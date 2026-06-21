@@ -1,0 +1,36 @@
+import 'dotenv/config';
+import { serve } from '@hono/node-server';
+import app from './app.js';
+import { initDatabase } from './config/database.js';
+import { logger } from './utils/logger.js';
+
+const PORT = parseInt(process.env.PORT || '3000', 10);
+
+/**
+ * 服务启动入口
+ * 先初始化数据库连接，再启动HTTP服务
+ */
+async function main() {
+  logger.info(`服务启动中，环境: ${process.env.NODE_ENV || 'development'}`);
+
+  // 初始化数据库连接
+  try {
+    await initDatabase();
+    logger.info('数据库连接成功');
+  } catch (error: any) {
+    logger.warn(`数据库连接失败: ${error.message}`);
+    logger.warn('服务将继续启动，但数据库相关接口将不可用');
+  }
+
+  serve(
+    { fetch: app.fetch, port: PORT },
+    (info) => {
+      logger.info(`服务已启动: http://localhost:${info.port}`);
+      logger.info(`健康检查: http://localhost:${info.port}/api/health`);
+    }
+  );
+}
+
+main();
+
+export default app;

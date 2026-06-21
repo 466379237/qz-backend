@@ -1,0 +1,26 @@
+import { Hono } from 'hono';
+import { weeklyPlanController } from '../controllers/weeklyPlan.controller.js';
+
+/**
+ * 周计划路由（v1.1）
+ */
+export function registerWeeklyPlanRoutes(app: Hono) {
+  const wp = new Hono();
+
+  // GET /api/weeklyPlans - 查询周计划列表
+  wp.get('/', (c) => weeklyPlanController.getWeeklyPlans(c));
+
+  // POST /api/weeklyPlans - 创建周计划
+  wp.post('/', (c) => weeklyPlanController.createWeeklyPlan(c));
+
+  // PUT /api/weeklyPlans/:id - 编辑周计划
+  wp.put('/:id', (c) => weeklyPlanController.updateWeeklyPlan(c));
+
+  // DELETE /api/weeklyPlans/:id - 删除周计划
+  wp.delete('/:id', (c) => weeklyPlanController.deleteWeeklyPlan(c));
+
+  // PATCH /api/weeklyPlans/:id/status - 更新周计划状态
+  wp.patch('/:id/status', (c) => weeklyPlanController.updatePlanStatus(c));
+
+  app.route('/api/v1/weeklyPlans', wp);
+}

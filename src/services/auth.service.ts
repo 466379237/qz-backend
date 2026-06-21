@@ -1,0 +1,101 @@
+import { eq } from 'drizzle-orm';
+import jwt from 'jsonwebtoken';
+import { getDb } from '../config/database.js';
+import { users } from '../db/schema.js';
+import { comparePassword } from '../utils/crypto.js';
+import { CONFIG } from '../config/index.js';
+import { logger } from '../utils/logger.js';
+
+/**
+ * 认证服务 — 登录验证 + JWT生成/验证 + 用户管理
+ */
+export class AuthService {
+
+  /**
+   * 用户登录
+   * @param username 用户名
+   * @param password 明文密码
+   * @returns 登录结果（含JWT token）
+   */
+  async login(username: string, password: string) {
+    const db = getDb();
+
+    // 查询用户
+    const userList = await db
+      .select()
+      .from(users)
+      .where(eq(users.username, username))
+      .limit(1);
+
+    if (userList.length === 0) {
+      throw new Error('用户名或密码错误');
+    }
+
+    const user = userList[0];
+
+    // 验证密码
+    const valid = await comparePassword(password, user.passwordHash);
+    if (!valid) {
+      throw new Error('用户名或密码错误');
+    }
+
+    // 更新最后登录时间
+    await db
+      .update(users)
+      .set({ lastLoginAt: new Date() })
+      .where(eq(users.id, user.id));
+
+    // 生成 JWT
+    const token = this.generateJwt(user);
+
+    return {
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        role: user.role,
+        lastLoginAt: user.lastLoginAt?.toISOString() || null,
+      },
+    };
+  }
+
+  /**
+   * 获取用户信息
+   */
+  async getProfile(userId: number) {
+    const db = getDb();
+    const userList = await db
+      .select()
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    if (userList.length === 0) return null;
+
+    const user = userList[0];
+    return {
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      role: user.role,
+      lastLoginAt: user.lastLoginAt?.toISOString() || null,
+    };
+  }
+
+  /**
+   * 生成 JWT
+   */
+  private generateJwt(user: any) {
+    const payload = {
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+    };
+    return jwt.sign(payload, CONFIG.jwtSecret, {
+      expiresIn: CONFIG.jwtExpiresIn,
+    });
+  }
+}
+
+export const authService = new AuthService();

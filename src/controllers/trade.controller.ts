@@ -1,0 +1,103 @@
+import { Context } from 'hono';
+import { tradeService } from '../services/trade.service.js';
+import { success, fail } from '../utils/response.js';
+import { logger } from '../utils/logger.js';
+
+/**
+ * 交易记录控制器
+ */
+export const tradeController = {
+  /**
+   * GET /api/trades
+   * 查询交易记录列表（分页+筛选）
+   */
+  async getTrades(c: Context) {
+    try {
+      const query = c.req.query();
+      const result = await tradeService.getTrades({
+        page: query.page ? parseInt(query.page) : 1,
+        pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
+        stockCode: query.stockCode,
+        direction: query.direction,
+        startDate: query.startDate,
+        endDate: query.endDate,
+        sortBy: query.sortBy,
+        sortOrder: query.sortOrder,
+      });
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询交易记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/trades
+   * 手动创建交易记录
+   */
+  async createTrade(c: Context) {
+    try {
+      const body = await c.req.json();
+      const { stockCode, direction, quantity, price, tradeDate, note, sourceSmsId } = body;
+
+      if (!stockCode) return c.json(fail(1001, 'stockCode 不能为空'));
+      if (!direction || !['BUY', 'SELL'].includes(direction)) return c.json(fail(1001, 'direction 必须为 BUY 或 SELL'));
+      if (!quantity || quantity <= 0) return c.json(fail(1001, 'quantity 必须为正整数'));
+      if (!price || price <= 0) return c.json(fail(1001, 'price 必须为正数'));
+      if (!tradeDate) return c.json(fail(1001, 'tradeDate 不能为空'));
+
+      const result = await tradeService.createTrade({
+        stockCode,
+        direction,
+        quantity,
+        price,
+        tradeDate,
+        note,
+        sourceSmsId,
+        source: 'manual',
+      });
+
+      return c.json(success(result, '创建成功'));
+    } catch (error: any) {
+      logger.error('创建交易记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * PUT /api/trades/:id
+   * 修改交易记录
+   */
+  async updateTrade(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const body = await c.req.json();
+
+      const existing = await tradeService.getTradeById(id);
+      if (!existing) {
+        return c.json(fail(1005, '交易记录不存在'));
+      }
+
+      const result = await tradeService.updateTrade(id, body);
+      return c.json(success(result, '更新成功'));
+    } catch (error: any) {
+      logger.error('更新交易记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * DELETE /api/trades/:id
+   * 逻辑删除交易记录
+   */
+  async deleteTrade(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const result = await tradeService.deleteTrade(id);
+      return c.json(success(result, '删除成功'));
+    } catch (error: any) {
+      logger.error('删除交易记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+};
