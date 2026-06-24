@@ -1,32 +1,20 @@
 # ============================================================
 # 股票短信智能分析系统 - 后端 Dockerfile
-# 基于 Node.js 20 LTS
+# 基于 Node.js 20 LTS，使用 tsx 运行时直接运行 TypeScript
 # ============================================================
 
-FROM node:20-alpine AS builder
+FROM node:20-alpine
 
 WORKDIR /app
 
 # 安装依赖
-COPY package.json tsconfig.json ./
+COPY package.json package-lock.json ./
 RUN npm ci
 
-# 编译 TypeScript
+# 复制源代码
 COPY src/ ./src/
 COPY migrations/ ./migrations/
-RUN npm run build
-
-# ============================================================
-# 生产镜像
-FROM node:20-alpine AS production
-
-WORKDIR /app
-
-# 复制编译产物和依赖
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/migrations ./migrations
-COPY package.json ./
+COPY tsconfig.json ./
 
 # 环境变量
 ENV NODE_ENV=production
@@ -34,5 +22,5 @@ ENV PORT=3000
 
 EXPOSE 3000
 
-# 启动服务
-CMD ["node", "dist/server.js"]
+# 使用 tsx 直接运行 TypeScript（跳过 tsc 编译）
+CMD ["npx", "tsx", "src/server.ts"]

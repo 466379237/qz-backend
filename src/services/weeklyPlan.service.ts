@@ -91,7 +91,7 @@ export class WeeklyPlanService {
         weekStartDate: data.weekYear ? `${data.weekYear}-01-01` : weekInfo.weekStartDate,
         weekEndDate: data.weekYear ? `${data.weekYear}-12-31` : weekInfo.weekEndDate,
         note: data.note || null,
-      })
+      } as any)
       .$returningId();
 
     const planId = result[0]?.id;

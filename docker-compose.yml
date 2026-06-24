@@ -1,0 +1,31 @@
+# ============================================================
+# qz-backend Docker Compose 编排文件
+# 用途: 在阿里云 ECS 上启动后端服务容器
+# 使用: docker-compose up -d
+# ============================================================
+
+version: '3.8'
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: stock-sms-backend:latest
+    container_name: stock-sms-backend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env.production
+    volumes:
+      # 持久化日志文件
+      - ./logs:/app/logs
+      # 迁移脚本（用于手动执行 db:migrate）
+      - ./migrations:/app/migrations
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s

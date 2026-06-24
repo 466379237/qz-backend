@@ -59,8 +59,8 @@ export class TradeService {
     const conditions = [isNull(trades.deletedAt)];
     if (params.stockCode) conditions.push(eq(trades.stockCode, params.stockCode));
     if (params.direction) conditions.push(eq(trades.tradeType, params.direction as any));
-    if (params.startDate) conditions.push(gte(trades.tradeTime, params.startDate));
-    if (params.endDate) conditions.push(lte(trades.tradeTime, params.endDate));
+    if (params.startDate) conditions.push(gte(trades.tradeTime, new Date(params.startDate)));
+    if (params.endDate) conditions.push(lte(trades.tradeTime, new Date(params.endDate)));
 
     const where = and(...conditions);
     const sortField = params.sortBy === 'tradeDate' ? trades.tradeTime : trades.tradeTime;
@@ -88,8 +88,8 @@ export class TradeService {
     const today = new Date().toISOString().slice(0, 10);
     const conditions = [
       isNull(trades.deletedAt),
-      gte(trades.tradeTime, `${today} 00:00:00`),
-      lte(trades.tradeTime, `${today} 23:59:59`),
+      gte(trades.tradeTime, new Date(`${today} 00:00:00`)),
+      lte(trades.tradeTime, new Date(`${today} 23:59:59`)),
     ];
 
     return db

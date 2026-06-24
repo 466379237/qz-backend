@@ -6,3 +6,4 @@ logs/
 .DS_Store
 scripts/test-*.mjs
 scripts/verify-*.mjs
+.trae/

@@ -20,6 +20,7 @@ export async function initDatabase() {
       waitForConnections: true,
       connectionLimit: 10,
       queueLimit: 0,
+      charset: 'utf8mb4', // 显式指定连接字符集，避免因MySQL默认连接编码(latin1)导致中文字符乱码
     });
 
     db = drizzle(pool, { schema, mode: 'default' });
