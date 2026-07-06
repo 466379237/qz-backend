@@ -138,6 +138,70 @@ export interface UpdateTradeDto {
   price?: number;
   tradeDate?: string;
   note?: string;
+  /** 交易理由（买入时必填，卖出时选填） */
+  reason?: string;
+}
+
+// --- 交易轮次模块 ---
+
+/** 交易轮次 */
+export interface TradingRound {
+  id: number;
+  stockCode: string;
+  stockName: string;
+  roundNumber: number;
+  status: 'ACTIVE' | 'CLOSED';
+  openDate: string;
+  closeDate?: string;
+  totalProfit?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 轮次详情（含关联交易） */
+export interface RoundDetail extends TradingRound {
+  trades: Trade[];
+}
+
+// --- 止损配置模块 ---
+
+/** 止损配置 */
+export interface StopLossConfig {
+  id?: number;
+  stockCode: string;
+  stopLossPrice?: number;
+  stopLossRatio?: number;
+  trailingStopRatio?: number;
+  isActive: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** 创建/更新止损配置请求 */
+export interface SaveStopLossDto {
+  stockCode: string;
+  stopLossPrice?: number;
+  stopLossRatio?: number;
+  trailingStopRatio?: number;
+  isActive?: boolean;
+}
+
+// --- 持仓模块（扩展） ---
+
+/** 持仓详情（扩展止损信息） */
+export interface HoldingDetail extends HoldingView {
+  /** 止损价 */
+  stopLossPrice?: number;
+  /** 本轮次最高价 */
+  highestPrice?: number;
+  /** 追踪止损价 */
+  trailingStopPrice?: number;
+  /** 是否触发止损 */
+  isStopLossTriggered: boolean;
+  /** 当前轮次 */
+  currentRound?: TradingRound;
+  /** 历史轮次 */
+  roundHistory?: TradingRound[];
 }
 
 // --- 持仓模块 ---
@@ -325,4 +389,62 @@ export interface DashboardSummary {
   watchlistCount: number;
   recentTrades: Trade[];
   holdings: HoldingView[];
+}
+
+// --- 系统配置模块 ---
+
+/** 系统配置 */
+export interface SysConfig {
+  id: number;
+  configKey: string;
+  configValue: string;
+  configName: string;
+  configGroup: string;
+  description: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 创建/更新系统配置请求 */
+export interface SaveSysConfigDto {
+  configKey: string;
+  configValue: string;
+  configName: string;
+  configGroup?: string;
+  description?: string;
+  enabled?: boolean;
+}
+
+// --- 数据字典模块 ---
+
+/** 数据字典 */
+export interface DataDict {
+  id: number;
+  dictName: string | null;
+  dictKey: string | null;
+  dictLabel: string;
+  dictValue: string;
+  sort: number;
+  enabled: boolean;
+  description: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 创建/更新数据字典请求（新增字典值用） */
+export interface SaveDataDictDto {
+  dictName?: string;
+  dictKey?: string;
+  dictLabel: string;
+  dictValue: string;
+  sort?: number;
+  enabled?: boolean;
+  description?: string;
+}
+
+/** 创建字典类目请求（dictRowType 由后端写死为 CATALOG） */
+export interface CreateDictTypeDto {
+  dictName: string;
+  dictKey: string;
 }

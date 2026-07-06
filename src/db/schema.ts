@@ -42,10 +42,60 @@ export const trades = mysqlTable('trades', {
   parseStatus: mysqlEnum('parse_status', ['SUCCESS', 'FAILED', 'MANUAL']).default('SUCCESS').notNull(),
   manualCorrected: boolean('manual_corrected').default(false).notNull(),
   note: text('note'),
+  /** 交易理由（买入时必填，卖出时选填） */
+  reason: text('reason'),
+  /** 关联的交易轮次ID */
+  roundId: bigint('round_id', { mode: 'number' }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 交易轮次表 trading_rounds
+ * 记录每只股票的交易轮次，持仓清零时结束当前轮次，再次买入时开启新轮次
+ */
+export const tradingRounds = mysqlTable('trading_rounds', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 股票代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 股票名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 轮次序号（同一股票递增） */
+  roundNumber: int('round_number').notNull(),
+  /** 轮次状态：ACTIVE-进行中，CLOSED-已结束 */
+  status: mysqlEnum('status', ['ACTIVE', 'CLOSED']).default('ACTIVE').notNull(),
+  /** 开仓时间（首次买入时间） */
+  openDate: datetime('open_date').notNull(),
+  /** 平仓时间（持仓清零时间） */
+  closeDate: datetime('close_date'),
+  /** 本轮次总盈亏 */
+  totalProfit: decimal('total_profit', { precision: 12, scale: 2 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+});
+
+/**
+ * 止损配置表 stop_loss_configs
+ * 存储每只持仓股票的止损线配置（固定价格/比例/追踪止损）
+ */
+export const stopLossConfigs = mysqlTable('stop_loss_configs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 股票代码（唯一，每只股票一个配置） */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 固定止损价格 */
+  stopLossPrice: decimal('stop_loss_price', { precision: 10, scale: 3 }),
+  /** 止损比例（百分比，如-5表示-5%） */
+  stopLossRatio: decimal('stop_loss_ratio', { precision: 5, scale: 2 }),
+  /** 追踪止损比例（从最高点回落百分比） */
+  trailingStopRatio: decimal('trailing_stop_ratio', { precision: 5, scale: 2 }),
+  /** 是否启用 */
+  isActive: boolean('is_active').default(true).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
 });
 
 /**
@@ -141,6 +191,74 @@ export const watchlist = mysqlTable('watchlist', {
   status: mysqlEnum('status', ['WATCHING', 'HOLDING', 'PAST_HOLDING']).default('WATCHING').notNull(),
   promotedTradeId: bigint('promoted_trade_id', { mode: 'number' }),
   promotedAt: datetime('promoted_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 股票实时价格表 stock_prices
+ * 存储从外部API同步的实时股价
+ */
+export const stockPrices = mysqlTable('stock_prices', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull().unique(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  currentPrice: decimal('current_price', { precision: 10, scale: 3 }).notNull(),
+  /** 本轮次最高价（同步股价时自动更新） */
+  highestPrice: decimal('highest_price', { precision: 10, scale: 3 }),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * 系统配置表 sys_configs
+ * 存储系统运行参数（如同步频率、通知开关等）
+ */
+export const sysConfigs = mysqlTable('sys_configs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 配置键（如 sync_interval），唯一 */
+  configKey: varchar('config_key', { length: 64 }).notNull().unique(),
+  /** 配置值 */
+  configValue: varchar('config_value', { length: 256 }).notNull(),
+  /** 配置名称（中文） */
+  configName: varchar('config_name', { length: 64 }).notNull(),
+  /** 配置分组（如 system、notification） */
+  configGroup: varchar('config_group', { length: 32 }).default('system').notNull(),
+  /** 说明 */
+  description: varchar('description', { length: 128 }),
+  /** 是否启用 */
+  enabled: boolean('enabled').default(true).notNull(),
+  /** 软删除时间 */
+  deletedAt: datetime('deleted_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * 数据字典表 data_dicts
+ * 管理枚举值（如行业分类、交易方向、信号类型等），支持增删启停
+ */
+export const dataDicts = mysqlTable('data_dicts', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 行类型: CATALOG=字典类目, ITEM=字典值 */
+  dictRowType: mysqlEnum('dict_row_type', ['CATALOG', 'ITEM']).default('ITEM').notNull(),
+  /** 字典类型（已弃用，统一使用 dictKey） */
+  dictType: varchar('dict_type', { length: 32 }),
+  /** 字典展示名称（如行业分类） */
+  dictName: varchar('dict_name', { length: 64 }),
+  /** 字典引用 key（其他下拉框配置时引用） */
+  dictKey: varchar('dict_key', { length: 64 }),
+  /** 字典标签（显示值） */
+  dictLabel: varchar('dict_label', { length: 64 }).notNull(),
+  /** 字典值（存储值） */
+  dictValue: varchar('dict_value', { length: 64 }).notNull(),
+  /** 排序号 */
+  sort: int('sort').default(0).notNull(),
+  /** 是否启用 */
+  enabled: boolean('enabled').default(true).notNull(),
+  /** 说明 */
+  description: varchar('description', { length: 128 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),

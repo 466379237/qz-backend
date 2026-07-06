@@ -14,6 +14,10 @@ import { registerWeeklyPlanRoutes } from './weeklyPlan.routes.js';
 import { registerWatchlistRoutes } from './watchlist.routes.js';
 import { registerDashboardRoutes } from './dashboard.routes.js';
 
+// 导入 v1.2 系统配置和数据字典路由注册函数
+import { registerSysConfigRoutes } from './sysConfig.routes.js';
+import { registerDataDictRoutes } from './dataDict.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -35,4 +39,8 @@ export function registerRoutes(app: Hono) {
   registerWeeklyPlanRoutes(app);
   registerWatchlistRoutes(app);
   registerDashboardRoutes(app);
+
+  // v1.2 系统配置和数据字典
+  registerSysConfigRoutes(app);
+  registerDataDictRoutes(app);
 }

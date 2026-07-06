@@ -2,19 +2,33 @@ import { eq, and, like, gte, lte, desc, asc, count, isNull, sql } from 'drizzle-
 import { getDb } from '../config/database.js';
 import { trades } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
+import { tradingRoundService } from './tradingRound.service.js';
 import type { CreateTradeDto, UpdateTradeDto } from '../types/index.js';
 
 /**
- * 交易记录服务 — CRUD + 查询
+ * 交易记录服务 — CRUD + 查询 + 轮次管理集成
  */
 export class TradeService {
 
   /**
-   * 创建交易记录
+   * 创建交易记录（集成交易轮次管理）
+   * 买入时：自动获取或创建活跃轮次，关联到交易记录
+   * 卖出时：创建交易后检查持仓是否清零，清零则自动结束当前轮次
    */
-  async createTrade(data: CreateTradeDto & { smsRecordId?: number; source?: string; parseConfidence?: number; parseStatus?: string }) {
+  async createTrade(data: CreateTradeDto & { smsRecordId?: number; source?: string; parseConfidence?: number; parseStatus?: string; reason?: string }) {
     const db = getDb();
-    const tradeTime = `${data.tradeDate} ${new Date().toTimeString().slice(0, 8)}`;
+    let roundId: number | null = null;
+
+    // 买入操作：获取或创建活跃轮次
+    if (data.direction === 'BUY') {
+      const round = await tradingRoundService.getOrCreateActiveRound(
+        data.stockCode,
+        data.stockName || '',
+        new Date(data.tradeDate)
+      );
+      roundId = round.id;
+      logger.info(`买入交易关联轮次: ${data.stockCode} 轮次ID=${roundId}, 第${round.roundNumber}轮`);
+    }
 
     const result = await db
       .insert(trades)
@@ -26,16 +40,61 @@ export class TradeService {
         quantity: data.quantity,
         price: data.price.toString(),
         amount: (data.quantity * data.price).toFixed(2),
-        tradeTime: data.tradeDate,
+        tradeTime: new Date(data.tradeDate),
         source: data.source || 'manual',
         parseConfidence: data.parseConfidence?.toString() || null,
         parseStatus: (data.parseStatus as any) || 'SUCCESS',
+        reason: data.reason || null,
+        roundId: roundId,
       })
       .$returningId();
 
     const tradeId = result[0]?.id;
     logger.info(`交易记录已创建: id=${tradeId}, ${data.stockCode} ${data.direction} ${data.quantity}`);
-    return { id: tradeId, ...data };
+
+    // 卖出操作：检查持仓是否清零，清零则结束当前轮次
+    if (data.direction === 'SELL') {
+      await this.checkAndCloseRound(data.stockCode, data.tradeDate);
+    }
+
+    return { id: tradeId, ...data, roundId };
+  }
+
+  /**
+   * 检查持仓是否清零，清零则自动结束当前交易轮次
+   * 卖出后调用：计算当前持仓数量，如果为0则结束轮次
+   * @param stockCode 股票代码
+   * @param tradeDate 交易日期
+   */
+  private async checkAndCloseRound(stockCode: string, tradeDate: string): Promise<void> {
+    const db = getDb();
+
+    // 计算当前持仓数量（买入总量 - 卖出总量）
+    const holdingResult = await db
+      .select({
+        totalBuyQty: sql<number>`SUM(CASE WHEN trade_type = 'BUY' THEN quantity ELSE 0 END)`,
+        totalSellQty: sql<number>`SUM(CASE WHEN trade_type = 'SELL' THEN quantity ELSE 0 END)`,
+        buyAmount: sql<number>`SUM(CASE WHEN trade_type = 'BUY' THEN CAST(amount AS DECIMAL(12,2)) ELSE 0 END)`,
+        sellAmount: sql<number>`SUM(CASE WHEN trade_type = 'SELL' THEN CAST(amount AS DECIMAL(12,2)) ELSE 0 END)`,
+      })
+      .from(trades)
+      .where(and(eq(trades.stockCode, stockCode), isNull(trades.deletedAt)));
+
+    const row = holdingResult[0];
+    if (!row) return;
+
+    const totalBuyQty = Number(row.totalBuyQty) || 0;
+    const totalSellQty = Number(row.totalSellQty) || 0;
+    const holdingQty = totalBuyQty - totalSellQty;
+
+    // 持仓清零：结束当前轮次
+    if (holdingQty <= 0) {
+      const buyAmount = Number(row.buyAmount) || 0;
+      const sellAmount = Number(row.sellAmount) || 0;
+      const totalProfit = sellAmount - buyAmount;
+      await tradingRoundService.closeRound(stockCode, new Date(tradeDate), totalProfit);
+      logger.info(`持仓清零，已自动结束轮次: ${stockCode}, 盈亏=${totalProfit}`);
+    }
   }
 
   /**
@@ -132,6 +191,7 @@ export class TradeService {
       }
     }
     if (data.tradeDate) updateData.tradeTime = data.tradeDate;
+    if (data.reason !== undefined) updateData.reason = data.reason;
 
     await db.update(trades).set(updateData).where(eq(trades.id, id));
     logger.info(`交易记录已更新: id=${id}`);

@@ -38,9 +38,10 @@ export const tradeController = {
   async createTrade(c: Context) {
     try {
       const body = await c.req.json();
-      const { stockCode, direction, quantity, price, tradeDate, note, sourceSmsId } = body;
+      const { stockCode, stockName, direction, quantity, price, tradeDate, note, sourceSmsId } = body;
 
       if (!stockCode) return c.json(fail(1001, 'stockCode 不能为空'));
+      if (!stockName) return c.json(fail(1001, 'stockName 不能为空'));
       if (!direction || !['BUY', 'SELL'].includes(direction)) return c.json(fail(1001, 'direction 必须为 BUY 或 SELL'));
       if (!quantity || quantity <= 0) return c.json(fail(1001, 'quantity 必须为正整数'));
       if (!price || price <= 0) return c.json(fail(1001, 'price 必须为正数'));
@@ -48,6 +49,7 @@ export const tradeController = {
 
       const result = await tradeService.createTrade({
         stockCode,
+        stockName,
         direction,
         quantity,
         price,
