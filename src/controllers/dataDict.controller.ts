@@ -101,10 +101,16 @@ export const dataDictController = {
       const body = await c.req.json();
       if (!body.dictLabel) return c.json(fail(1001, 'dictLabel 不能为空'));
       if (!body.dictValue) return c.json(fail(1001, 'dictValue 不能为空'));
+      if (!/^[a-zA-Z0-9]+$/.test(body.dictValue)) {
+        return c.json(fail(1001, '字典值只能包含英文和数字'));
+      }
       await dataDictService.create(body);
       return c.json(success(null, '创建成功'));
     } catch (error: any) {
       logger.error('创建数据字典失败:', error);
+      if (error.message?.includes('Duplicate entry') || error.errno === 1062) {
+        return c.json(fail(1002, '字典值已存在，请使用其他值'));
+      }
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
@@ -114,6 +120,9 @@ export const dataDictController = {
     try {
       const id = parseInt(c.req.param('id'));
       const body = await c.req.json();
+      if (body.dictValue !== undefined && body.dictValue !== null) {
+        return c.json(fail(1001, '字典值不允许修改'));
+      }
       await dataDictService.update(id, body);
       return c.json(success(null, '更新成功'));
     } catch (error: any) {

@@ -86,7 +86,6 @@ export class DataDictService {
     if (data.dictName !== undefined) updateData.dictName = data.dictName;
     if (data.dictKey !== undefined) updateData.dictKey = data.dictKey;
     if (data.dictLabel !== undefined) updateData.dictLabel = data.dictLabel;
-    if (data.dictValue !== undefined) updateData.dictValue = data.dictValue;
     if (data.sort !== undefined) updateData.sort = data.sort;
     if (data.description !== undefined) updateData.description = data.description;
     if (data.enabled !== undefined) updateData.enabled = data.enabled;

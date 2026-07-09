@@ -2,21 +2,24 @@ import { Hono } from 'hono';
 import { authMiddleware } from '../middleware/auth.middleware.js';
 
 // 导入 v1.0 路由注册函数
-import { registerSmsRoutes } from './sms.routes.js';
 import { registerTradeRoutes } from './trade.routes.js';
-import { registerSignalRoutes } from './signal.routes.js';
 import { registerHoldingRoutes } from './holding.routes.js';
 import { registerConfigRoutes } from './config.routes.js';
 
 // 导入 v1.1 增量路由注册函数
 import { registerAuthRoutes } from './auth.routes.js';
 import { registerWeeklyPlanRoutes } from './weeklyPlan.routes.js';
-import { registerWatchlistRoutes } from './watchlist.routes.js';
 import { registerDashboardRoutes } from './dashboard.routes.js';
 
 // 导入 v1.2 系统配置和数据字典路由注册函数
 import { registerSysConfigRoutes } from './sysConfig.routes.js';
 import { registerDataDictRoutes } from './dataDict.routes.js';
+
+// 导入 v1.3 止损配置路由注册函数
+import { registerStopLossRoutes } from './stopLoss.routes.js';
+
+// 导入日历事件路由注册函数
+import { registerCalendarEventRoutes } from './calendarEvent.routes.js';
 
 /**
  * 路由汇总注册
@@ -28,19 +31,22 @@ export function registerRoutes(app: Hono) {
   app.use('/api/v1/*', authMiddleware);
 
   // v1.0 基础模块路由
-  registerSmsRoutes(app);
   registerTradeRoutes(app);
-  registerSignalRoutes(app);
   registerHoldingRoutes(app);
   registerConfigRoutes(app);
 
   // v1.1 增量模块路由
   registerAuthRoutes(app);
   registerWeeklyPlanRoutes(app);
-  registerWatchlistRoutes(app);
   registerDashboardRoutes(app);
 
   // v1.2 系统配置和数据字典
   registerSysConfigRoutes(app);
   registerDataDictRoutes(app);
+
+  // v1.3 止损配置（含警戒线/撤离线）
+  registerStopLossRoutes(app);
+
+  // 日历事件
+  registerCalendarEventRoutes(app);
 }

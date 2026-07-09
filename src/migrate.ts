@@ -128,6 +128,72 @@ async function runMigrations() {
       logger.warn('新增 dict_row_type 迁移执行失败:', error.message);
     }
 
+    // 执行交易方向和是否数据字典迁移
+    try {
+      const dictSeedStatements = parseSqlFile(join(__dirname, '..', 'migrations', '010AddTradeDirectionAndYesNo.sql'));
+      for (const stmt of dictSeedStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('010AddTradeDirectionAndYesNo.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('交易方向/是否数据字典迁移执行失败:', error.message);
+    }
+
+    // 执行持仓快照表迁移
+    try {
+      const snapshotStatements = parseSqlFile(join(__dirname, '..', 'migrations', '011AddHoldingSnapshots.sql'));
+      for (const stmt of snapshotStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('011AddHoldingSnapshots.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('持仓快照表迁移执行失败:', error.message);
+    }
+
+    // 执行警戒线/撤离线字段迁移
+    try {
+      const warningStatements = parseSqlFile(join(__dirname, '..', 'migrations', '012AddWarningWithdrawalLine.sql'));
+      for (const stmt of warningStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('012AddWarningWithdrawalLine.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('警戒线/撤离线字段迁移执行失败:', error.message);
+    }
+
+    // 执行 dict_key 约束迁移
+    try {
+      const dictKeyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '013AddDictKeyConstraints.sql'));
+      for (const stmt of dictKeyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('013AddDictKeyConstraints.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('dict_key 约束迁移执行失败:', error.message);
+    }
+
+    // 执行持股状态字典迁移
+    try {
+      const statusDictStatements = parseSqlFile(join(__dirname, '..', 'migrations', '014AddHoldingStatusDict.sql'));
+      for (const stmt of statusDictStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('014AddHoldingStatusDict.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('持股状态字典迁移执行失败:', error.message);
+    }
+
+    // 执行评估字段迁移
+    try {
+      const assessmentStatements = parseSqlFile(join(__dirname, '..', 'migrations', '015AddAssessmentFields.sql'));
+      for (const stmt of assessmentStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('015AddAssessmentFields.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('评估字段迁移执行失败:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

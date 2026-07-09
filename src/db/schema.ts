@@ -24,6 +24,25 @@ export const smsRecords = mysqlTable('sms_records', {
 });
 
 /**
+ * 日历事件表 calendar_events
+ * 存储日历面板的自定义事件
+ */
+export const calendarEvents = mysqlTable('calendar_events', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  date: date('date').notNull(),
+  priority: int('priority').notNull(),
+  title: varchar('title', { length: 100 }).notNull(),
+  content: text('content').notNull(),
+  status: varchar('status', { length: 20 }).default('todo').notNull(),
+  color: varchar('color', { length: 10 }).default('#409eff').notNull(),
+  note: text('note'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
  * 交易记录表 trades
  */
 export const trades = mysqlTable('trades', {
@@ -80,6 +99,7 @@ export const tradingRounds = mysqlTable('trading_rounds', {
 /**
  * 止损配置表 stop_loss_configs
  * 存储每只持仓股票的止损线配置（固定价格/比例/追踪止损）
+ * 扩展：警戒线、撤离线、持股状态
  */
 export const stopLossConfigs = mysqlTable('stop_loss_configs', {
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
@@ -93,6 +113,12 @@ export const stopLossConfigs = mysqlTable('stop_loss_configs', {
   trailingStopRatio: decimal('trailing_stop_ratio', { precision: 5, scale: 2 }),
   /** 是否启用 */
   isActive: boolean('is_active').default(true).notNull(),
+  /** 警戒线（百分比），盈利上涨后跌破此比例预警 */
+  warningLine: decimal('warning_line', { precision: 5, scale: 2 }),
+  /** 撤离线（百分比），跌破此比例建议撤离 */
+  withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }),
+  /** 持股状态：持有/试探/稳定/紧急/撤离 */
+  holdingStatus: varchar('holding_status', { length: 16 }).default('持有'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
@@ -212,6 +238,53 @@ export const stockPrices = mysqlTable('stock_prices', {
 });
 
 /**
+ * 持仓快照表 holding_snapshots
+ * 每天上传的持仓数据历史记录，用于趋势展示
+ */
+export const holdingSnapshots = mysqlTable('holding_snapshots', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 上传批次ID(yyyyMMddHHmmss) */
+  batchId: varchar('batch_id', { length: 20 }).notNull(),
+  /** 快照时间（上传时间，精确到秒） */
+  snapshotDate: datetime('snapshot_date').notNull(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 持仓数量 */
+  quantity: int('quantity').notNull(),
+  /** 最新价格 */
+  latestPrice: decimal('latest_price', { precision: 10, scale: 3 }).notNull(),
+  /** 成本价 */
+  costPrice: decimal('cost_price', { precision: 10, scale: 3 }).notNull(),
+  /** 市值 */
+  marketValue: decimal('market_value', { precision: 14, scale: 2 }).notNull(),
+  /** 成本总额 */
+  totalCost: decimal('total_cost', { precision: 14, scale: 2 }).notNull(),
+  /** 盈亏金额 */
+  unrealizedPnl: decimal('unrealized_pnl', { precision: 14, scale: 2 }).notNull(),
+  /** 盈亏率（百分比） */
+  pnlRatio: decimal('pnl_ratio', { precision: 8, scale: 2 }).notNull(),
+  /** AI评估评分(1-10) */
+  aiScore: decimal('ai_score', { precision: 3, scale: 1 }),
+  /** AI评估建议 */
+  aiSuggestion: varchar('ai_suggestion', { length: 32 }),
+  /** AI评估理由 */
+  aiReason: text('ai_reason'),
+  /** 个人评估评分(1-10) */
+  personalScore: decimal('personal_score', { precision: 3, scale: 1 }),
+  /** 个人评估建议 */
+  personalSuggestion: varchar('personal_suggestion', { length: 32 }),
+  /** 个人评估理由 */
+  personalReason: text('personal_reason'),
+  /** 加权平均分 */
+  weightedScore: decimal('weighted_score', { precision: 3, scale: 1 }),
+  /** 评估得出的持股状态 */
+  assessedStatus: varchar('assessed_status', { length: 16 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+});
+
+/**
  * 系统配置表 sys_configs
  * 存储系统运行参数（如同步频率、通知开关等）
  */
@@ -248,7 +321,7 @@ export const dataDicts = mysqlTable('data_dicts', {
   /** 字典展示名称（如行业分类） */
   dictName: varchar('dict_name', { length: 64 }),
   /** 字典引用 key（其他下拉框配置时引用） */
-  dictKey: varchar('dict_key', { length: 64 }),
+  dictKey: varchar('dict_key', { length: 64 }).notNull(),
   /** 字典标签（显示值） */
   dictLabel: varchar('dict_label', { length: 64 }).notNull(),
   /** 字典值（存储值） */

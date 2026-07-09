@@ -36,6 +36,9 @@ export class StopLossService {
           stopLossPrice: data.stopLossPrice?.toString() || null,
           stopLossRatio: data.stopLossRatio?.toString() || null,
           trailingStopRatio: data.trailingStopRatio?.toString() || null,
+          warningLine: data.warningLine?.toString() || null,
+          withdrawalLine: data.withdrawalLine?.toString() || null,
+          holdingStatus: data.holdingStatus || undefined,
           isActive: data.isActive !== undefined ? data.isActive : true,
           updatedAt: new Date(),
         })
@@ -60,6 +63,9 @@ export class StopLossService {
           stopLossPrice: data.stopLossPrice?.toString() || null,
           stopLossRatio: data.stopLossRatio?.toString() || null,
           trailingStopRatio: data.trailingStopRatio?.toString() || null,
+          warningLine: data.warningLine?.toString() || null,
+          withdrawalLine: data.withdrawalLine?.toString() || null,
+          holdingStatus: data.holdingStatus || '持有',
           isActive: data.isActive !== undefined ? data.isActive : true,
         })
         .$returningId();
@@ -190,6 +196,9 @@ export class StopLossService {
       stopLossPrice: config.stopLossPrice ? parseFloat(config.stopLossPrice) : undefined,
       stopLossRatio: config.stopLossRatio ? parseFloat(config.stopLossRatio) : undefined,
       trailingStopRatio: config.trailingStopRatio ? parseFloat(config.trailingStopRatio) : undefined,
+      warningLine: config.warningLine ? parseFloat(config.warningLine) : undefined,
+      withdrawalLine: config.withdrawalLine ? parseFloat(config.withdrawalLine) : undefined,
+      holdingStatus: config.holdingStatus || '持有',
       isActive: config.isActive,
       createdAt: config.createdAt.toISOString(),
       updatedAt: config.updatedAt.toISOString(),

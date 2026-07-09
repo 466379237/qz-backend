@@ -1,12 +1,58 @@
 import { Context } from 'hono';
-import { eq } from 'drizzle-orm';
+import { eq, and, sql, inArray } from 'drizzle-orm';
 import { holdingService } from '../services/holding.service.js';
 import { stockPriceService } from '../services/stockPrice.service.js';
 import { tradeService } from '../services/trade.service.js';
 import { getDb } from '../config/database.js';
-import { stockPrices } from '../db/schema.js';
+import { stockPrices, stopLossConfigs } from '../db/schema.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
+import type { HoldingView, UpdateHoldingStatusDto } from '../types/index.js';
+
+/**
+ * 为持仓数据叠加止损配置信息（持股状态、警戒线、撤离线、危险等级）
+ */
+async function enrichHoldings(holdings: HoldingView[]): Promise<HoldingView[]> {
+  if (!holdings.length) return holdings;
+
+  const db = getDb();
+
+  // 批量查询所有持仓股票的止损配置
+  const stockCodes = holdings.map(h => h.stockCode);
+  const configs = await db
+    .select({
+      stockCode: stopLossConfigs.stockCode,
+      warningLine: stopLossConfigs.warningLine,
+      withdrawalLine: stopLossConfigs.withdrawalLine,
+      holdingStatus: stopLossConfigs.holdingStatus,
+    })
+    .from(stopLossConfigs)
+    .where(
+        and(
+          inArray(stopLossConfigs.stockCode, stockCodes),
+          sql`${stopLossConfigs.deletedAt} IS NULL`
+        )
+      );
+
+  const configMap = new Map(configs.map(c => [c.stockCode, c]));
+
+  return holdings.map(h => {
+    const config = configMap.get(h.stockCode);
+    const status = config?.holdingStatus || '持有';
+    // dangerLevel 计算
+    let dangerLevel: 'safe' | 'warning' | 'danger' = 'safe';
+    if (status === '撤离') dangerLevel = 'danger';
+    else if (status === '紧急') dangerLevel = 'warning';
+
+    return {
+      ...h,
+      warningLine: config?.warningLine ? Number(config.warningLine) : undefined,
+      withdrawalLine: config?.withdrawalLine ? Number(config.withdrawalLine) : undefined,
+      holdingStatus: status,
+      dangerLevel,
+    };
+  });
+}
 
 /**
  * 持仓查询控制器
@@ -14,12 +60,17 @@ import { logger } from '../utils/logger.js';
 export const holdingController = {
   /**
    * GET /api/holdings
-   * 查询当前持仓（实时计算）
+   * 查询当前持仓（基于快照数据）
    */
   async getHoldings(c: Context) {
     try {
-      const holdings = await holdingService.calculateHoldings();
-      return c.json(success(holdings));
+      // 优先使用快照数据，无快照时回退到交易记录计算
+      let holdings = await holdingService.calculateHoldingsFromSnapshots();
+      if (!holdings.length) {
+        holdings = await holdingService.calculateHoldings();
+      }
+      const enriched = await enrichHoldings(holdings);
+      return c.json(success(enriched));
     } catch (error: any) {
       logger.error('查询持仓失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
@@ -37,7 +88,8 @@ export const holdingController = {
       if (!holding) {
         return c.json(fail(1005, '该股票无持仓记录'));
       }
-      return c.json(success(holding));
+      const enriched = await enrichHoldings([holding]);
+      return c.json(success(enriched[0]));
     } catch (error: any) {
       logger.error('查询单只股票持仓失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
@@ -66,11 +118,38 @@ export const holdingController = {
         ? ((highestPrice - holding.latestPrice) / highestPrice) * 100
         : 0;
 
+      // 获取止损配置（含警戒线/撤离线）
+      const db = getDb();
+      const configs = await db
+        .select({
+          warningLine: stopLossConfigs.warningLine,
+          withdrawalLine: stopLossConfigs.withdrawalLine,
+          holdingStatus: stopLossConfigs.holdingStatus,
+        })
+        .from(stopLossConfigs)
+        .where(
+          and(
+            eq(stopLossConfigs.stockCode, stockCode),
+            sql`${stopLossConfigs.deletedAt} IS NULL`
+          )
+        )
+        .limit(1);
+
+      const config = configs[0];
+      const status = config?.holdingStatus || '持有';
+      let dangerLevel: 'safe' | 'warning' | 'danger' = 'safe';
+      if (status === '撤离') dangerLevel = 'danger';
+      else if (status === '紧急') dangerLevel = 'warning';
+
       return c.json(success({
         ...holding,
         trades: tradesResult.list,
         highestProfit: Math.round(highestProfit * 100) / 100,
         currentDrawdown: Math.round(currentDrawdown * 100) / 100,
+        warningLine: config?.warningLine ? Number(config.warningLine) : undefined,
+        withdrawalLine: config?.withdrawalLine ? Number(config.withdrawalLine) : undefined,
+        holdingStatus: status,
+        dangerLevel,
       }));
     } catch (error: any) {
       logger.error('查询持仓详情失败:', error.message);
@@ -158,6 +237,55 @@ export const holdingController = {
     } catch (error: any) {
       logger.error('同步股价失败:', error.message);
       return c.json(fail(5000, '同步股价失败'));
+    }
+  },
+
+  /**
+   * PATCH /api/holdings/holding-status/:stockCode
+   * 更新持股状态
+   */
+  async updateHoldingStatus(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const body = await c.req.json<UpdateHoldingStatusDto>();
+      if (!body.holdingStatus) {
+        return c.json(fail(4001, '持股状态不能为空'));
+      }
+
+      const db = getDb();
+      // 检查是否存在配置
+      const existing = await db
+        .select()
+        .from(stopLossConfigs)
+        .where(
+          and(
+            eq(stopLossConfigs.stockCode, stockCode),
+            sql`${stopLossConfigs.deletedAt} IS NULL`
+          )
+        )
+        .limit(1);
+
+      if (existing.length > 0) {
+        await db
+          .update(stopLossConfigs)
+          .set({ holdingStatus: body.holdingStatus, updatedAt: new Date() })
+          .where(eq(stopLossConfigs.id, existing[0].id));
+      } else {
+        // 没有配置则创建新配置
+        await db
+          .insert(stopLossConfigs)
+          .values({
+            stockCode,
+            holdingStatus: body.holdingStatus,
+            isActive: true,
+          });
+      }
+
+      logger.info(`更新持股状态: ${stockCode} → ${body.holdingStatus}`);
+      return c.json(success({ stockCode, holdingStatus: body.holdingStatus }, '更新成功'));
+    } catch (error: any) {
+      logger.error('更新持股状态失败:', error.message);
+      return c.json(fail(5000, '更新持股状态失败'));
     }
   },
 };

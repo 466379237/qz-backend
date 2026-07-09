@@ -1,11 +1,27 @@
 import { Hono } from 'hono';
 import { holdingController } from '../controllers/holding.controller.js';
+import { assessmentController } from '../controllers/assessment.controller.js';
+import { snapshotController } from '../controllers/snapshot.controller.js';
 
 /**
- * 持仓查询路由
+ * 持仓查询路由（含快照路由，合并到同一 Hono 实例避免路由冲突）
+ * 注意：snapshot-batches 必须注册在 :stockCode 路由之前，
+ * 否则 Hono 的 SmartRouter 可能将 "/snapshot-batches" 当作 :stockCode 参数匹配
  */
 export function registerHoldingRoutes(app: Hono) {
   const holding = new Hono();
+
+  // 快照路由（先注册，避免被 :stockCode 吞掉）
+  // POST /api/v1/holdings/upload-snapshot - 上传快照数据
+  holding.post('/upload-snapshot', (c) => snapshotController.uploadSnapshot(c));
+  // GET /api/v1/holdings/snapshot-history/:stockCode - 获取单只股票历史快照
+  holding.get('/snapshot-history/:stockCode', (c) => snapshotController.getSnapshotHistory(c));
+  // GET /api/v1/holdings/snapshot-batches - 获取上传批次列表
+  holding.get('/snapshot-batches', (c) => snapshotController.listBatches(c));
+  // GET /api/v1/holdings/snapshot-batches/:batchId - 获取批次详情
+  holding.get('/snapshot-batches/:batchId', (c) => snapshotController.getBatchDetail(c));
+  // DELETE /api/v1/holdings/snapshot-batches/:batchId - 删除某批次所有记录
+  holding.delete('/snapshot-batches/:batchId', (c) => snapshotController.deleteBatch(c));
 
   // GET /api/holdings - 查询当前持仓
   holding.get('/', (c) => holdingController.getHoldings(c));
@@ -18,6 +34,18 @@ export function registerHoldingRoutes(app: Hono) {
 
   // GET /api/holdings/:stockCode - 查询单只股票持仓
   holding.get('/:stockCode', (c) => holdingController.getHoldingByStock(c));
+
+  // PATCH /api/holdings/holding-status/:stockCode - 更新持股状态
+  holding.patch('/holding-status/:stockCode', (c) => holdingController.updateHoldingStatus(c));
+
+  // POST /api/holdings/save-assessment - 保存当天评估
+  holding.post('/save-assessment', (c) => assessmentController.saveAssessment(c));
+
+  // GET /api/holdings/assessments/:stockCode - 获取最新评估
+  holding.get('/assessments/:stockCode', (c) => assessmentController.getAssessment(c));
+
+  // POST /api/holdings/batch-ai-assessment - 批量 AI 评估
+  holding.post('/batch-ai-assessment', (c) => assessmentController.batchAiAssessment(c));
 
   app.route('/api/v1/holdings', holding);
 }

@@ -1,6 +1,5 @@
 import { holdingService } from './holding.service.js';
 import { tradeService } from './trade.service.js';
-import { watchlistService } from './watchlist.service.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 
 /**
@@ -41,13 +40,6 @@ export class DashboardService {
   }
 
   /**
-   * 获取频道分组数据
-   */
-  async getChannelGroups() {
-    return watchlistService.getGroupedWatchlist();
-  }
-
-  /**
    * 获取仪表盘聚合数据
    */
   async getDashboardSummary() {
@@ -59,8 +51,6 @@ export class DashboardService {
     return {
       holdingCount: holdings.length,
       todayTradeCount: todayTrades.length,
-      activeSignalCount: 0, // 后续对接SignalService补充
-      watchlistCount: 0,    // 后续对接WatchlistService补充
       recentTrades: todayTrades.slice(0, 10),
       holdings: holdings.slice(0, 10),
     };

@@ -173,6 +173,12 @@ export interface StopLossConfig {
   stopLossRatio?: number;
   trailingStopRatio?: number;
   isActive: boolean;
+  /** 警戒线（百分比） */
+  warningLine?: number;
+  /** 撤离线（百分比） */
+  withdrawalLine?: number;
+  /** 持股状态 */
+  holdingStatus?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -184,6 +190,12 @@ export interface SaveStopLossDto {
   stopLossRatio?: number;
   trailingStopRatio?: number;
   isActive?: boolean;
+  /** 警戒线（百分比） */
+  warningLine?: number;
+  /** 撤离线（百分比） */
+  withdrawalLine?: number;
+  /** 持股状态 */
+  holdingStatus?: string;
 }
 
 // --- 持仓模块（扩展） ---
@@ -221,6 +233,108 @@ export interface HoldingView {
   unrealizedPnl: number;
   pnlRatio: number;
   updatedAt: string;
+  /** 警戒线（扩展字段，来自 stop_loss_configs） */
+  warningLine?: number;
+  /** 撤离线（扩展字段，来自 stop_loss_configs） */
+  withdrawalLine?: number;
+  /** 持股状态（扩展字段，来自 stop_loss_configs） */
+  holdingStatus?: string;
+  /** 危险等级（计算字段） */
+  dangerLevel?: 'safe' | 'warning' | 'danger';
+}
+
+// --- 持仓快照模块 ---
+
+/** 持仓快照记录 */
+export interface HoldingSnapshot {
+  id: number;
+  snapshotDate: string;
+  stockCode: string;
+  stockName: string;
+  quantity: number;
+  latestPrice: number;
+  costPrice: number;
+  marketValue: number;
+  totalCost: number;
+  unrealizedPnl: number;
+  pnlRatio: number;
+  /** AI评估评分 */
+  aiScore?: number;
+  /** AI评估建议 */
+  aiSuggestion?: string;
+  /** AI评估理由 */
+  aiReason?: string;
+  /** 个人评估评分 */
+  personalScore?: number;
+  /** 个人评估建议 */
+  personalSuggestion?: string;
+  /** 个人评估理由 */
+  personalReason?: string;
+  /** 加权平均分 */
+  weightedScore?: number;
+  /** 评估得出的持股状态 */
+  assessedStatus?: string;
+  createdAt: string;
+}
+
+/** 上传快照请求 */
+export interface UploadSnapshotDto {
+  content: string;
+  snapshotDate?: string;
+}
+
+/** 上传快照响应 */
+export interface UploadSnapshotResult {
+  message: string;
+  snapshotDate: string;
+  batchId: string;
+  count: number;
+}
+
+/** 上传批次（列表用） */
+export interface SnapshotBatchItem {
+  batchId: string;
+  snapshotDate: string;
+  stockCount: number;
+}
+
+/** 更新持股状态请求 */
+export interface UpdateHoldingStatusDto {
+  holdingStatus: string;
+}
+
+// --- 评估模块 ---
+
+/** 保存评估请求 */
+export interface SaveAssessmentDto {
+  stockCode: string;
+  aiScore?: number;
+  aiSuggestion?: string;
+  aiReason?: string;
+  personalScore?: number;
+  personalSuggestion?: string;
+  personalReason?: string;
+}
+
+/** 批量AI评估请求 */
+export interface BatchAiAssessmentDto {
+  content: string;
+  snapshotDate?: string;
+}
+
+/** 评估查询响应 */
+export interface AssessmentResult {
+  hasAssessment: boolean;
+  isToday: boolean;
+  snapshotDate: string;
+  aiScore?: number;
+  aiSuggestion?: string;
+  aiReason?: string;
+  personalScore?: number;
+  personalSuggestion?: string;
+  personalReason?: string;
+  weightedScore?: number;
+  assessedStatus?: string;
 }
 
 // --- 信号模块 ---
@@ -447,4 +561,41 @@ export interface SaveDataDictDto {
 export interface CreateDictTypeDto {
   dictName: string;
   dictKey: string;
+}
+
+// --- 日历事件模块 ---
+
+/** 日历事件 */
+export interface CalendarEvent {
+  id: number;
+  date: string;
+  priority: 1 | 2 | 3;
+  title: string;
+  content: string;
+  status: string;
+  color: string;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 创建日历事件请求 */
+export interface CreateCalendarEventDto {
+  date: string;
+  priority: 1 | 2 | 3;
+  title: string;
+  content: string;
+  status?: string;
+  color?: string;
+  note?: string;
+}
+
+/** 更新日历事件请求 */
+export interface UpdateCalendarEventDto {
+  priority?: 1 | 2 | 3;
+  title?: string;
+  content?: string;
+  status?: string;
+  color?: string;
+  note?: string;
 }

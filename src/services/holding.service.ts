@@ -1,6 +1,6 @@
-import { eq, sql, and, desc, isNull } from 'drizzle-orm';
+import { eq, sql, and, desc, asc, isNull, inArray } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { trades, stockPrices } from '../db/schema.js';
+import { trades, stockPrices, holdingSnapshots } from '../db/schema.js';
 import { stopLossService } from './stopLoss.service.js';
 import { tradingRoundService } from './tradingRound.service.js';
 import type { HoldingView, HoldingDetail } from '../types/index.js';
@@ -80,9 +80,99 @@ export class HoldingService {
   }
 
   /**
+   * 基于快照表计算当前持仓
+   * 从 holding_snapshots 表查询每只股票的最新快照记录作为持仓数据
+   */
+  async calculateHoldingsFromSnapshots(): Promise<HoldingView[]> {
+    const db = getDb();
+
+    // 查询所有快照记录，按股票代码和日期排序（同股票取最新一条）
+    const allRecords = await db
+      .select()
+      .from(holdingSnapshots)
+      .orderBy(asc(holdingSnapshots.stockCode), desc(holdingSnapshots.snapshotDate));
+
+    // 用 Map 取每只股票的最新一条
+    const latestMap = new Map<string, typeof allRecords[0]>();
+    for (const record of allRecords) {
+      if (!latestMap.has(record.stockCode) && record.quantity > 0) {
+        latestMap.set(record.stockCode, record);
+      }
+    }
+
+    // 收集需要修正名称的股票代码（名称是纯数字的说明存成了代码）
+    const nameFixMap = new Map<string, string>();
+    for (const [, row] of latestMap) {
+      if (/^\d+$/.test(row.stockName)) {
+        nameFixMap.set(row.stockCode, row.stockName);
+      }
+    }
+
+    // 批量从 trades 表查询正确的股票名称
+    if (nameFixMap.size > 0) {
+      const fixResults = await db
+        .select({
+          stockCode: trades.stockCode,
+          stockName: trades.stockName,
+        })
+        .from(trades)
+        .where(
+          and(
+            inArray(trades.stockCode, [...nameFixMap.keys()]),
+            isNull(trades.deletedAt)
+          )
+        )
+        .groupBy(trades.stockCode, trades.stockName);
+
+      for (const fix of fixResults) {
+        if (nameFixMap.has(fix.stockCode)) {
+          nameFixMap.set(fix.stockCode, fix.stockName);
+        }
+      }
+    }
+
+    const holdings: HoldingView[] = [];
+    for (const [, row] of latestMap) {
+      const quantity = row.quantity;
+      const costPrice = Number(row.costPrice);
+      const latestPrice = Number(row.latestPrice);
+      const totalCost = Number(row.totalCost);
+      const marketValue = Number(row.marketValue);
+
+      // 修正名称：如果名称是纯数字，使用从 trades 查到的正确名称
+      const correctName = nameFixMap.get(row.stockCode) || row.stockName;
+
+      holdings.push({
+        stockCode: row.stockCode,
+        stockName: correctName,
+        totalBuyQuantity: quantity,
+        totalSellQuantity: 0,
+        holdingQuantity: quantity,
+        avgBuyPrice: costPrice,
+        avgCostPrice: costPrice,
+        totalCost,
+        latestPrice,
+        marketValue,
+        unrealizedPnl: Number(row.unrealizedPnl),
+        pnlRatio: Number(row.pnlRatio),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    return holdings;
+  }
+
+  /**
    * 查询单只股票的持仓
+   * 优先使用快照数据，无快照时回退到交易记录计算
    */
   async getHoldingByStock(stockCode: string): Promise<HoldingView | null> {
+    // 优先从快照获取
+    const snapshots = await this.calculateHoldingsFromSnapshots();
+    const snapshotHolding = snapshots.find(h => h.stockCode === stockCode);
+    if (snapshotHolding) return snapshotHolding;
+
+    // 回退到交易记录计算
     const holdings = await this.calculateHoldings();
     return holdings.find(h => h.stockCode === stockCode) || null;
   }

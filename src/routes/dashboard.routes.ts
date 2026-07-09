@@ -19,18 +19,5 @@ export function registerDashboardRoutes(app: Hono) {
   // GET /api/dashboard/summary - 仪表盘聚合
   dashboard.get('/summary', (c) => dashboardController.getSummary(c));
 
-  // GET /api/channels/grouped - 频道分组查询
-  dashboard.get('/channels/grouped', async (c) => {
-    try {
-      const { watchlistService } = await import('../services/watchlist.service.js');
-      const grouped = await watchlistService.getGroupedWatchlist();
-      const { success } = await import('../utils/response.js');
-      return c.json(success(grouped));
-    } catch (error: any) {
-      const { fail } = await import('../utils/response.js');
-      return c.json(fail(5000, '服务器内部错误'));
-    }
-  });
-
   app.route('/api/v1/dashboard', dashboard);
 }
