@@ -2,6 +2,9 @@ node_modules/
 dist/
 logs/
 .env
+.env.production
+.env.*
+!.env.example
 *.log
 .DS_Store
 scripts/test-*.mjs

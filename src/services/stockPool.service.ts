@@ -1,0 +1,198 @@
+import { eq, and, asc, desc, count, isNull, like, sql } from 'drizzle-orm';
+import { getDb } from '../config/database.js';
+import { stockPool } from '../db/schema.js';
+import { logger } from '../utils/logger.js';
+import type { StockPoolItem, SaveStockPoolDto } from '../types/index.js';
+
+/**
+ * 股池服务 — CRUD + 批量查询
+ */
+export class StockPoolService {
+
+  /** 前端排序字段 → DB 列映射 */
+  private readonly sortFieldMap: Record<string, any> = {
+    stockCode: stockPool.stockCode,
+    stockName: stockPool.stockName,
+    quantity: stockPool.quantity,
+    costPrice: stockPool.costPrice,
+    latestPrice: stockPool.latestPrice,
+    marketValue: stockPool.marketValue,
+    unrealizedPnl: stockPool.unrealizedPnl,
+    pnlRatio: stockPool.pnlRatio,
+    highestProfit: stockPool.highestProfit,
+    currentDrawdown: stockPool.currentDrawdown,
+    highestPrice: stockPool.highestPrice,
+    warningLine: stockPool.warningLine,
+    withdrawalLine: stockPool.withdrawalLine,
+    stockStatus: stockPool.stockStatus,
+    dangerLevel: stockPool.dangerLevel,
+    industry: stockPool.industry,
+  };
+
+  /**
+   * 分页查询股池列表
+   * 支持 stockCode/stockName/industry 模糊搜索、动态排序
+   */
+  async getList(params: {
+    page?: number;
+    pageSize?: number;
+    stockCode?: string;
+    stockName?: string;
+    industry?: string;
+    sortField?: string;
+    sortOrder?: string;
+  }) {
+    const db = getDb();
+    const page = params.page || 1;
+    const pageSize = params.pageSize || 20;
+    const offset = (page - 1) * pageSize;
+
+    const conditions: any[] = [isNull(stockPool.deletedAt)];
+    if (params.stockCode) conditions.push(like(stockPool.stockCode, `%${params.stockCode}%`));
+    if (params.stockName) conditions.push(like(stockPool.stockName, `%${params.stockName}%`));
+    if (params.industry) conditions.push(like(stockPool.industry, `%${params.industry}%`));
+
+    const where = and(...conditions);
+    const totalResult = await db.select({ total: count() }).from(stockPool).where(where);
+    const total = totalResult[0]?.total || 0;
+
+    // 动态排序：根据 sortField 映射到 DB 列，sortOrder 决定升降序
+    const mappedField = this.sortFieldMap[params.sortField || ''] || null;
+    const orderDir = params.sortOrder === 'asc' ? asc : desc;
+    const orderBy = mappedField ? orderDir(mappedField) : desc(stockPool.updatedAt);
+
+    const list = await db
+      .select()
+      .from(stockPool)
+      .where(where)
+      .orderBy(orderBy)
+      .limit(pageSize)
+      .offset(offset);
+
+    return { list: list.map(this.formatItem), total, page, pageSize };
+  }
+
+  /**
+   * 按ID查询
+   */
+  async getById(id: number): Promise<StockPoolItem | null> {
+    const db = getDb();
+    const [record] = await db
+      .select()
+      .from(stockPool)
+      .where(and(eq(stockPool.id, id), isNull(stockPool.deletedAt)))
+      .limit(1);
+    return record ? this.formatItem(record) : null;
+  }
+
+  /**
+   * 按股票代码查询
+   */
+  async getByStockCode(stockCode: string): Promise<StockPoolItem | null> {
+    const db = getDb();
+    const [record] = await db
+      .select()
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+    return record ? this.formatItem(record) : null;
+  }
+
+  /**
+   * 批量查询（供 enrichHoldings 使用）
+   */
+  async getByStockCodes(stockCodes: string[]): Promise<StockPoolItem[]> {
+    if (!stockCodes.length) return [];
+    const db = getDb();
+    const records = await db
+      .select()
+      .from(stockPool)
+      .where(
+        and(
+          sql`${stockPool.stockCode} IN (${sql.join(stockCodes.map(c => sql`${c}`), sql`,`)})`,
+          isNull(stockPool.deletedAt)
+        )
+      );
+    return records.map(this.formatItem);
+  }
+
+  /**
+   * 创建股池记录
+   */
+  async create(data: SaveStockPoolDto): Promise<StockPoolItem> {
+    const db = getDb();
+    const result = await db
+      .insert(stockPool)
+      .values({
+        stockCode: data.stockCode,
+        stockName: data.stockName,
+        warningLine: data.warningLine?.toString() || '4.00',
+        withdrawalLine: data.withdrawalLine?.toString() || '8.00',
+        stockStatus: data.stockStatus || '持有',
+        industry: data.industry || null,
+        note: data.note || null,
+      } as any)
+      .$returningId();
+
+    const id = result[0]?.id;
+    logger.info(`股池创建: id=${id}, ${data.stockCode} ${data.stockName}`);
+    return this.getById(id!) as Promise<StockPoolItem>;
+  }
+
+  /**
+   * 更新股池记录（仅更新可编辑的元数据字段）
+   */
+  async update(id: number, data: SaveStockPoolDto): Promise<StockPoolItem> {
+    const db = getDb();
+    const updateData: Record<string, any> = { updatedAt: new Date() };
+
+    if (data.stockCode) updateData.stockCode = data.stockCode;
+    if (data.stockName) updateData.stockName = data.stockName;
+    if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
+    if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
+    if (data.stockStatus) updateData.stockStatus = data.stockStatus;
+    if (data.industry !== undefined) updateData.industry = data.industry;
+    if (data.note !== undefined) updateData.note = data.note;
+
+    await db
+      .update(stockPool)
+      .set(updateData)
+      .where(and(eq(stockPool.id, id), isNull(stockPool.deletedAt)));
+
+    logger.info(`股池更新: id=${id}`);
+    return this.getById(id) as Promise<StockPoolItem>;
+  }
+
+  /**
+   * 软删除股池记录
+   */
+  async delete(id: number): Promise<{ id: number; deletedAt: string }> {
+    const db = getDb();
+    const deletedAt = new Date();
+    await db
+      .update(stockPool)
+      .set({ deletedAt, deletedBy: 'system', updatedAt: deletedAt })
+      .where(eq(stockPool.id, id));
+    logger.info(`股池删除: id=${id}`);
+    return { id, deletedAt: deletedAt.toISOString() };
+  }
+
+  /** 格式化 Decimal/Numeric 字段为 number */
+  private formatItem(item: any): StockPoolItem {
+    return {
+      ...item,
+      costPrice: item.costPrice ? Number(item.costPrice) : undefined,
+      latestPrice: item.latestPrice ? Number(item.latestPrice) : undefined,
+      marketValue: item.marketValue ? Number(item.marketValue) : undefined,
+      unrealizedPnl: item.unrealizedPnl ? Number(item.unrealizedPnl) : undefined,
+      pnlRatio: item.pnlRatio ? Number(item.pnlRatio) : undefined,
+      highestProfit: item.highestProfit ? Number(item.highestProfit) : undefined,
+      currentDrawdown: item.currentDrawdown ? Number(item.currentDrawdown) : undefined,
+      highestPrice: item.highestPrice ? Number(item.highestPrice) : undefined,
+      warningLine: item.warningLine ? Number(item.warningLine) : undefined,
+      withdrawalLine: item.withdrawalLine ? Number(item.withdrawalLine) : undefined,
+    };
+  }
+}
+
+export const stockPoolService = new StockPoolService();

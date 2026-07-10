@@ -92,11 +92,18 @@ export class HoldingService {
       .from(holdingSnapshots)
       .orderBy(asc(holdingSnapshots.stockCode), desc(holdingSnapshots.snapshotDate));
 
-    // 用 Map 取每只股票的最新一条
+    // 用 Map 取每只股票的最新一条（不论 quantity）
     const latestMap = new Map<string, typeof allRecords[0]>();
     for (const record of allRecords) {
-      if (!latestMap.has(record.stockCode) && record.quantity > 0) {
+      if (!latestMap.has(record.stockCode)) {
         latestMap.set(record.stockCode, record);
+      }
+    }
+
+    // 过滤掉 quantity=0 的记录（已清仓的股票）
+    for (const [key, value] of latestMap) {
+      if (value.quantity <= 0) {
+        latestMap.delete(key);
       }
     }
 

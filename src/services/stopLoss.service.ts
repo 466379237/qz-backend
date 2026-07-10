@@ -1,6 +1,6 @@
 import { eq, and, isNull } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { stopLossConfigs } from '../db/schema.js';
+import { stopLossConfigs, stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { StopLossConfig, SaveStopLossDto } from '../types/index.js';
 
@@ -36,8 +36,8 @@ export class StopLossService {
           stopLossPrice: data.stopLossPrice?.toString() || null,
           stopLossRatio: data.stopLossRatio?.toString() || null,
           trailingStopRatio: data.trailingStopRatio?.toString() || null,
-          warningLine: data.warningLine?.toString() || null,
-          withdrawalLine: data.withdrawalLine?.toString() || null,
+          warningLine: data.warningLine?.toString() || '4.00',
+          withdrawalLine: data.withdrawalLine?.toString() || '8.00',
           holdingStatus: data.holdingStatus || undefined,
           isActive: data.isActive !== undefined ? data.isActive : true,
           updatedAt: new Date(),
@@ -52,6 +52,9 @@ export class StopLossService {
         .from(stopLossConfigs)
         .where(eq(stopLossConfigs.id, existing[0].id))
         .limit(1);
+      
+      // 同步更新股池
+      await this.syncPool(data.stockCode, data);
       
       return this.formatConfig(updated[0]);
     } else {
@@ -73,6 +76,9 @@ export class StopLossService {
       const configId = result[0]?.id;
       logger.info(`创建止损配置: id=${configId}, ${data.stockCode}`);
       
+      // 同步更新股池
+      await this.syncPool(data.stockCode, data);
+      
       // 返回新创建的配置
       const created = await db
         .select()
@@ -84,6 +90,27 @@ export class StopLossService {
     }
   }
   
+  /**
+   * 同步更新股池的警戒线/撤离线/持股状态
+   */
+  private async syncPool(stockCode: string, data: SaveStopLossDto): Promise<void> {
+    const db = getDb();
+    const poolRecord = await db
+      .select()
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+
+    if (poolRecord.length > 0) {
+      const poolUpdate: Record<string, any> = { updatedAt: new Date() };
+      if (data.warningLine !== undefined) poolUpdate.warningLine = data.warningLine.toString();
+      if (data.withdrawalLine !== undefined) poolUpdate.withdrawalLine = data.withdrawalLine.toString();
+      if (data.holdingStatus !== undefined) poolUpdate.stockStatus = data.holdingStatus;
+      await db.update(stockPool).set(poolUpdate).where(eq(stockPool.id, poolRecord[0].id));
+      logger.info(`股池同步: ${stockCode} 警戒线/撤离线/持股状态已更新`);
+    }
+  }
+
   /**
    * 获取止损配置
    * @param stockCode 股票代码

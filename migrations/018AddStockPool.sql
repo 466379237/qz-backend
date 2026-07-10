@@ -1,0 +1,28 @@
+-- 股池表（存储股票当前状态，作为所有股票数据查询的唯一数据源）
+CREATE TABLE IF NOT EXISTS stock_pool (
+  id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+  stock_code VARCHAR(10) NOT NULL COMMENT '证券代码',
+  stock_name VARCHAR(32) NOT NULL COMMENT '证券名称',
+  quantity INT DEFAULT 0 COMMENT '持仓数量',
+  cost_price DECIMAL(10,3) COMMENT '成本价',
+  latest_price DECIMAL(10,3) COMMENT '最新价',
+  market_value DECIMAL(14,2) COMMENT '市值',
+  unrealized_pnl DECIMAL(14,2) COMMENT '盈亏金额',
+  pnl_ratio DECIMAL(8,2) COMMENT '盈亏率(%)',
+  highest_profit DECIMAL(14,2) COMMENT '最高盈利',
+  current_drawdown DECIMAL(8,2) COMMENT '当前跌落(%)',
+  highest_price DECIMAL(10,3) COMMENT '最高价',
+  warning_line DECIMAL(5,2) COMMENT '警戒线(%)',
+  withdrawal_line DECIMAL(5,2) COMMENT '撤离线(%)',
+  stock_status VARCHAR(16) DEFAULT '持有' COMMENT '持股状态',
+  danger_level VARCHAR(16) DEFAULT 'safe' COMMENT '危险等级',
+  industry VARCHAR(64) COMMENT '行业',
+  note TEXT COMMENT '备注',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  deleted_at DATETIME COMMENT '软删除时间',
+  deleted_by VARCHAR(50) COMMENT '删除人',
+  PRIMARY KEY (id),
+  INDEX idx_stock_code (stock_code),
+  INDEX idx_deleted_at (deleted_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='股池表';

@@ -24,6 +24,55 @@ export const smsRecords = mysqlTable('sms_records', {
 });
 
 /**
+ * 股池表 stock_pool
+ * 存储股票当前状态，作为所有股票数据查询的唯一数据源
+ * 上传快照时自动更新动态字段，用户手动编辑元数据字段
+ */
+export const stockPool = mysqlTable('stock_pool', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 持仓数量 */
+  quantity: int('quantity').default(0),
+  /** 成本价 */
+  costPrice: decimal('cost_price', { precision: 10, scale: 3 }),
+  /** 最新价 */
+  latestPrice: decimal('latest_price', { precision: 10, scale: 3 }),
+  /** 市值 */
+  marketValue: decimal('market_value', { precision: 14, scale: 2 }),
+  /** 盈亏金额 */
+  unrealizedPnl: decimal('unrealized_pnl', { precision: 14, scale: 2 }),
+  /** 盈亏率(%) */
+  pnlRatio: decimal('pnl_ratio', { precision: 8, scale: 2 }),
+  /** 最高盈利 */
+  highestProfit: decimal('highest_profit', { precision: 14, scale: 2 }),
+  /** 当前跌落(%) */
+  currentDrawdown: decimal('current_drawdown', { precision: 8, scale: 2 }),
+  /** 最高价（用于计算最高盈利和当前跌落） */
+  highestPrice: decimal('highest_price', { precision: 10, scale: 3 }),
+  /** 警戒线(%) */
+  warningLine: decimal('warning_line', { precision: 5, scale: 2 }),
+  /** 撤离线(%) */
+  withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }),
+  /** 持股状态：持有/试探/稳定/紧急/撤离 */
+  stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
+  /** 危险等级：safe/warning/danger */
+  dangerLevel: varchar('danger_level', { length: 16 }).default('safe'),
+  /** 行业 */
+  industry: varchar('industry', { length: 64 }),
+  /** 备注 */
+  note: text('note'),
+  /** 持有轮次版本号（每次 quantity 归零时自增 1，用于隔离不同轮次最高盈利） */
+  version: int('version').default(0),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
  * 日历事件表 calendar_events
  * 存储日历面板的自定义事件
  */
@@ -114,9 +163,9 @@ export const stopLossConfigs = mysqlTable('stop_loss_configs', {
   /** 是否启用 */
   isActive: boolean('is_active').default(true).notNull(),
   /** 警戒线（百分比），盈利上涨后跌破此比例预警 */
-  warningLine: decimal('warning_line', { precision: 5, scale: 2 }),
+  warningLine: decimal('warning_line', { precision: 5, scale: 2 }).default('4.00'),
   /** 撤离线（百分比），跌破此比例建议撤离 */
-  withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }),
+  withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }).default('8.00'),
   /** 持股状态：持有/试探/稳定/紧急/撤离 */
   holdingStatus: varchar('holding_status', { length: 16 }).default('持有'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -281,6 +330,20 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   weightedScore: decimal('weighted_score', { precision: 3, scale: 1 }),
   /** 评估得出的持股状态 */
   assessedStatus: varchar('assessed_status', { length: 16 }),
+  /** 最高盈利 */
+  highestProfit: decimal('highest_profit', { precision: 14, scale: 2 }),
+  /** 当前跌落(%) */
+  currentDrawdown: decimal('current_drawdown', { precision: 8, scale: 2 }),
+  /** 最高价 */
+  highestPrice: decimal('highest_price', { precision: 10, scale: 3 }),
+  /** 警戒线(%) */
+  warningLine: decimal('warning_line', { precision: 5, scale: 2 }),
+  /** 撤离线(%) */
+  withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }),
+  /** 持股状态 */
+  stockStatus: varchar('stock_status', { length: 16 }),
+  /** 危险等级 */
+  dangerLevel: varchar('danger_level', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
 });
 

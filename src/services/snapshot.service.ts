@@ -1,6 +1,6 @@
-import { eq, and, desc, sql, gte, lte, inArray, isNull } from 'drizzle-orm';
+import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne } from 'drizzle-orm';
 import { getDb, mysql } from '../config/database.js';
-import { holdingSnapshots, stopLossConfigs, trades } from '../db/schema.js';
+import { holdingSnapshots, stopLossConfigs, trades, stockPool, stockPrices } from '../db/schema.js';
 import { parseMdTable } from '../utils/mdParser.js';
 import { logger } from '../utils/logger.js';
 import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem } from '../types/index.js';
@@ -45,9 +45,10 @@ export class SnapshotService {
   /**
    * 上传并解析快照数据
    * 1. 解析 Markdown 表格文本
-   * 2. 计算衍生指标
-   * 3. 写入 holding_snapshots 表（每次上传生成独立批次，不会覆盖已有数据）
-   * 4. 自动检查警戒线/撤离线 → 更新持股状态
+   * 2. 对比已持有股票，处理未上传的股票
+   * 3. 计算完整利润指标（最高盈利、回撤、持股状态）
+   * 4. 写入 holding_snapshots 表（包含完整指标）
+   * 5. 写入/更新 stock_pool 表（复用计算指标）
    * @param content data.md 文本内容
    * @returns 上传结果
    */
@@ -66,8 +67,12 @@ export class SnapshotService {
       : new Date();
     let insertedCount = 0;
 
+    // ★ 1. 对比已持有股票，处理未上传的股票
+    const uploadedStockCodes = rows.map(r => r.stockCode);
+    await this.handleUnuploadedStocks(uploadedStockCodes, batchId, snapshotDate);
+
     for (const row of rows) {
-      // 计算衍生指标
+      // 2. 计算衍生指标
       const marketValue = Math.round(row.quantity * row.latestPrice * 100) / 100;
       const totalCost = Math.round(row.quantity * row.costPrice * 100) / 100;
       const unrealizedPnl = Math.round((marketValue - totalCost) * 100) / 100;
@@ -75,7 +80,14 @@ export class SnapshotService {
         ? Math.round(((marketValue - totalCost) / totalCost) * 10000) / 100
         : 0;
 
-      // 纯 INSERT，不覆盖已有数据（每批次独立 batch_id）
+      // ★ 3. 先计算完整指标（最高盈利、回撤、持股状态）
+      const profitMetrics = await this.calculateProfitMetrics(
+        row.stockCode, row.stockName,
+        row.quantity, row.costPrice, row.latestPrice,
+        marketValue, unrealizedPnl, pnlRatio
+      );
+
+      // ★ 4. 将完整结果保存到 holding_snapshots
       await db
         .insert(holdingSnapshots)
         .values({
@@ -90,10 +102,23 @@ export class SnapshotService {
           totalCost: totalCost.toString(),
           unrealizedPnl: unrealizedPnl.toString(),
           pnlRatio: pnlRatio.toString(),
+          // ★ 新增完整指标
+          highestProfit: profitMetrics.highestProfit.toString(),
+          currentDrawdown: profitMetrics.currentDrawdown.toString(),
+          highestPrice: profitMetrics.highestPrice.toString(),
+          warningLine: profitMetrics.warningLine ? profitMetrics.warningLine.toString() : null,
+          withdrawalLine: profitMetrics.withdrawalLine ? profitMetrics.withdrawalLine.toString() : null,
+          stockStatus: profitMetrics.stockStatus,
+          dangerLevel: profitMetrics.dangerLevel,
         });
 
-      // ★ 自动检查警戒线/撤离线 → 更新持股状态
-      await this.checkWarningAndUpdateStatus(row.stockCode, pnlRatio);
+      // ★ 5. upsert 股池（复用相同的计算结果）
+      await this.upsertStockPoolWithMetrics(
+        row.stockCode, row.stockName,
+        row.quantity, row.costPrice, row.latestPrice,
+        marketValue, unrealizedPnl, pnlRatio,
+        profitMetrics
+      );
 
       insertedCount++;
     }
@@ -115,8 +140,12 @@ export class SnapshotService {
   async listBatches(startDate?: string, endDate?: string): Promise<SnapshotBatchItem[]> {
     const db = getDb();
 
-    // 构建查询条件
-    const conditions: any[] = [];
+    // 构建查询条件（排除空 batchId 的旧数据）
+    const conditions: any[] = [
+      ne(holdingSnapshots.batchId, ''),
+      /** 只统计 quantity > 0 的真实持仓，排除 handleUnuploadedStocks 插入的零值记录 */
+      gt(holdingSnapshots.quantity, 0),
+    ];
     if (startDate) {
       conditions.push(gte(holdingSnapshots.snapshotDate, new Date(`${startDate}T00:00:00`)));
     }
@@ -131,13 +160,12 @@ export class SnapshotService {
         stockCount: sql<number>`COUNT(*)`,
       })
       .from(holdingSnapshots)
+      .where(and(...conditions))
       .groupBy(holdingSnapshots.batchId, holdingSnapshots.snapshotDate)
       .orderBy(desc(holdingSnapshots.snapshotDate));
 
-    // 应用过滤条件
-    const results = conditions.length > 0
-      ? await query.where(and(...conditions))
-      : await query;
+    // 执行查询（条件已嵌入 query 中）
+    const results = await query;
 
     return results.map(r => ({
       batchId: r.batchId,
@@ -235,6 +263,272 @@ export class SnapshotService {
   }
 
   /**
+   * 处理已持有但本次未上传的股票
+   * 对比本次上传的股票列表和 stock_pool 中已持有的股票，
+   * 将不在上传列表中的股票数量和最高利润设为 0，
+   * 并向 holding_snapshots 插入一条 quantity=0 的快照记录
+   * @param uploadedStockCodes 本次上传的股票代码列表
+   * @param batchId 当前上传批次ID
+   * @param snapshotDate 当前快照日期
+   */
+  private async handleUnuploadedStocks(uploadedStockCodes: string[], batchId: string, snapshotDate: Date): Promise<void> {
+    const db = getDb();
+
+    // 1. 获取当前已持有的股票列表（从 stock_pool 查询，quantity > 0）
+    const heldStocks = await db
+      .select({ stockCode: stockPool.stockCode, stockName: stockPool.stockName })
+      .from(stockPool)
+      .where(and(
+        gt(stockPool.quantity, 0),
+        isNull(stockPool.deletedAt)
+      ));
+
+    // 2. 找出已持有但本次未上传的股票
+    const unuploadedStocks = heldStocks.filter(
+      h => !uploadedStockCodes.includes(h.stockCode)
+    );
+
+    if (unuploadedStocks.length === 0) {
+      return; // 没有未上传的股票，无需处理
+    }
+
+    // 3. 将未上传的股票数量和最高利润设为 0，版本号自增（开启新轮次）
+    const unuploadedCodes = unuploadedStocks.map(s => s.stockCode);
+
+    await db
+      .update(stockPool)
+      .set({
+        quantity: 0,
+        highestProfit: '0',
+        currentDrawdown: '0',
+        highestPrice: '0',
+        latestPrice: '0',
+        marketValue: '0',
+        unrealizedPnl: '0',
+        pnlRatio: '0',
+        version: sql`version + 1`,  // ★ 清仓时版本号+1，下次上传从新轮次开始
+        updatedAt: new Date(),
+      })
+      .where(and(
+        inArray(stockPool.stockCode, unuploadedCodes),
+        isNull(stockPool.deletedAt)
+      ));
+
+    // 4. 向 holding_snapshots 插入 quantity=0 的快照记录
+    //    确保 calculateHoldingsFromSnapshots 能正确排除这些股票
+    for (const stock of unuploadedStocks) {
+      await db.insert(holdingSnapshots).values({
+        batchId,
+        snapshotDate,
+        stockCode: stock.stockCode,
+        stockName: stock.stockName,
+        quantity: 0,
+        latestPrice: '0',
+        costPrice: '0',
+        marketValue: '0',
+        totalCost: '0',
+        unrealizedPnl: '0',
+        pnlRatio: '0',
+        highestProfit: '0',
+        currentDrawdown: '0',
+        highestPrice: '0',
+      });
+    }
+
+    logger.info(`未上传股票已清零: ${unuploadedCodes.join(', ')}，已写入 ${unuploadedStocks.length} 条零值快照`);
+  }
+
+  /**
+   * 计算完整利润指标（最高盈利、回撤、持股状态）
+   * 一次性计算所有衍生指标，供 holding_snapshots 和 stock_pool 复用
+   */
+  private async calculateProfitMetrics(
+    stockCode: string, stockName: string,
+    quantity: number, costPrice: number, latestPrice: number,
+    marketValue: number, unrealizedPnl: number, pnlRatio: number
+  ): Promise<{
+    highestProfit: number;
+    currentDrawdown: number;
+    highestPrice: number;
+    warningLine: number | null;
+    withdrawalLine: number | null;
+    stockStatus: string;
+    dangerLevel: string;
+  }> {
+    const db = getDb();
+
+    // 1. 查询已有的股池记录（获取历史最高价和最高盈利）
+    const existing = await db
+      .select()
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+
+    // 2. 读取 stock_prices 表的最高价
+    const priceRecord = await db
+      .select({ highestPrice: stockPrices.highestPrice })
+      .from(stockPrices)
+      .where(eq(stockPrices.stockCode, stockCode))
+      .limit(1);
+    const dbHighestPrice = Number(priceRecord[0]?.highestPrice) || 0;
+    const previousHighestPrice = existing.length > 0 ? Number(existing[0].highestPrice) || 0 : 0;
+
+    // 3. 计算最高价（三者取最大）
+    const highestPrice = Math.max(dbHighestPrice, previousHighestPrice, latestPrice);
+
+    // 4. 用本次快照的实际盈亏（市值-成本总额）与历史最高比较取最大值
+    const existingHighestProfit = existing.length > 0 ? Number(existing[0].highestProfit) || 0 : 0;
+    const highestProfit = Math.max(existingHighestProfit, unrealizedPnl);
+
+    // 6. 计算当前跌落
+    const currentDrawdown = highestPrice > 0
+      ? ((highestPrice - latestPrice) / highestPrice) * 100
+      : 0;
+
+    // 7. 读取止损配置
+    const configs = await db
+      .select({
+        warningLine: stopLossConfigs.warningLine,
+        withdrawalLine: stopLossConfigs.withdrawalLine,
+      })
+      .from(stopLossConfigs)
+      .where(and(eq(stopLossConfigs.stockCode, stockCode), sql`${stopLossConfigs.deletedAt} IS NULL`))
+      .limit(1);
+
+    const config = configs[0];
+    const warningLine = config?.warningLine ? Number(config.warningLine) : null;
+    const withdrawalLine = config?.withdrawalLine ? Number(config.withdrawalLine) : null;
+
+    // ★ 8. 基于最高盈利回撤比例重新评估持股状态
+    const stockStatus = await this.evaluateStockStatus(
+      stockCode, highestProfit, unrealizedPnl, warningLine, withdrawalLine, pnlRatio
+    );
+
+    // 9. 计算危险等级
+    let dangerLevel = 'safe';
+    if (stockStatus === '撤离') dangerLevel = 'danger';
+    else if (stockStatus === '紧急') dangerLevel = 'warning';
+
+    return {
+      highestProfit: Math.round(highestProfit * 100) / 100,
+      currentDrawdown: Math.round(currentDrawdown * 100) / 100,
+      highestPrice,
+      warningLine,
+      withdrawalLine,
+      stockStatus,
+      dangerLevel,
+    };
+  }
+
+  /**
+   * 评估持股状态
+   * 优先级：评估状态 > 最高盈利回撤比例 > 当前盈亏率 > 默认持有
+   */
+  private async evaluateStockStatus(
+    stockCode: string,
+    highestProfit: number,
+    currentProfit: number,
+    warningLine: number | null,
+    withdrawalLine: number | null,
+    pnlRatio: number
+  ): Promise<string> {
+    const db = getDb();
+
+    // 1. 优先检查是否有最新评估状态
+    const latestSnapshot = await db
+      .select({ assessedStatus: holdingSnapshots.assessedStatus })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.stockCode, stockCode),
+        sql`${holdingSnapshots.assessedStatus} IS NOT NULL`
+      ))
+      .orderBy(desc(holdingSnapshots.snapshotDate))
+      .limit(1);
+
+    if (latestSnapshot.length > 0 && latestSnapshot[0].assessedStatus) {
+      return latestSnapshot[0].assessedStatus;
+    }
+
+    // 2. 基于回撤比例评估（使用最高盈利回撤）
+    if (highestProfit > 0 && withdrawalLine) {
+      const drawdownRatio = ((highestProfit - currentProfit) / highestProfit) * 100;
+      if (drawdownRatio >= withdrawalLine) {
+        return '撤离';
+      }
+      if (warningLine && drawdownRatio >= warningLine) {
+        return '紧急';
+      }
+    }
+
+    // 3. 基于当前盈亏率评估
+    if (pnlRatio > 0) {
+      return '稳定';
+    }
+
+    // 4. 基于亏损程度评估（仅当 drawdown 未触发时）
+    if (pnlRatio < 0) {
+      if (pnlRatio <= -10) return '撤离';
+      if (pnlRatio <= -5) return '紧急';
+      return '试探'; // 轻度亏损，谨慎观察
+    }
+
+    // 5. 默认：持有（刚好持平）
+    return '持有';
+  }
+
+  /**
+   * 使用已计算的指标更新股池（避免重复计算）
+   * 复用 calculateProfitMetrics 的计算结果，直接更新 stock_pool
+   */
+  private async upsertStockPoolWithMetrics(
+    stockCode: string, stockName: string,
+    quantity: number, costPrice: number, latestPrice: number,
+    marketValue: number, unrealizedPnl: number, pnlRatio: number,
+    metrics: {
+      highestProfit: number;
+      currentDrawdown: number;
+      highestPrice: number;
+      warningLine: number | null;
+      withdrawalLine: number | null;
+      stockStatus: string;
+      dangerLevel: string;
+    }
+  ): Promise<void> {
+    const db = getDb();
+
+    const existing = await db
+      .select()
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+
+    const poolData = {
+      stockCode, stockName,
+      quantity, costPrice: costPrice.toString(),
+      latestPrice: latestPrice.toString(), marketValue: marketValue.toString(),
+      unrealizedPnl: unrealizedPnl.toString(), pnlRatio: pnlRatio.toString(),
+      highestProfit: metrics.highestProfit.toString(),
+      currentDrawdown: metrics.currentDrawdown.toString(),
+      highestPrice: metrics.highestPrice.toString(),
+      warningLine: metrics.warningLine ? metrics.warningLine.toString() : '4.00',
+      withdrawalLine: metrics.withdrawalLine ? metrics.withdrawalLine.toString() : '8.00',
+      stockStatus: metrics.stockStatus,
+      dangerLevel: metrics.dangerLevel,
+      updatedAt: new Date(),
+    };
+
+    if (existing.length > 0) {
+      // UPDATE: 保留已有的 industry/note 不变，仅更新动态字段
+      await db.update(stockPool).set(poolData).where(eq(stockPool.id, existing[0].id));
+    } else {
+      // INSERT: 首次创建
+      await db.insert(stockPool).values({ ...poolData, createdAt: new Date() } as any);
+    }
+
+    logger.info(`股池 upsert: ${stockCode} ${stockName}, 最高盈利=${metrics.highestProfit}, 当前跌落=${metrics.currentDrawdown}%`);
+  }
+
+  /**
    * 检查警戒线/撤离线并自动更新持股状态
    * @param stockCode 股票代码
    * @param pnlRatio 当前盈亏率
@@ -286,7 +580,7 @@ export class SnapshotService {
         .set({ holdingStatus: newStatus, updatedAt: new Date() })
         .where(eq(stopLossConfigs.stockCode, stockCode));
 
-      logger.info(`自动更新持股状态: ${stockCode} → ${newStatus} (盈亏率: ${pnlRatio}%)`);
+      logger.info(`持股状态已记录（upsertStockPoolWithMetrics 会同步）: ${stockCode} → ${newStatus} (盈亏率: ${pnlRatio}%)`);
     }
   }
 
@@ -316,6 +610,28 @@ export class SnapshotService {
       unrealizedPnl: Number(r.unrealizedPnl),
       pnlRatio: Number(r.pnlRatio),
     }));
+  }
+
+  /**
+   * 重新计算单只股票的盈利指标和持股状态，并更新 stock_pool
+   * 供 syncPrices 等外部流程调用
+   */
+  async recalculateHoldingMetrics(
+    stockCode: string, stockName: string,
+    quantity: number, costPrice: number, latestPrice: number,
+    marketValue: number, unrealizedPnl: number, pnlRatio: number
+  ): Promise<void> {
+    const metrics = await this.calculateProfitMetrics(
+      stockCode, stockName,
+      quantity, costPrice, latestPrice,
+      marketValue, unrealizedPnl, pnlRatio
+    );
+    await this.upsertStockPoolWithMetrics(
+      stockCode, stockName,
+      quantity, costPrice, latestPrice,
+      marketValue, unrealizedPnl, pnlRatio,
+      metrics
+    );
   }
 }
 

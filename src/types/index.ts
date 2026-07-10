@@ -274,6 +274,20 @@ export interface HoldingSnapshot {
   weightedScore?: number;
   /** 评估得出的持股状态 */
   assessedStatus?: string;
+  /** 最高盈利 */
+  highestProfit?: number;
+  /** 当前跌落(%) */
+  currentDrawdown?: number;
+  /** 最高价 */
+  highestPrice?: number;
+  /** 警戒线(%) */
+  warningLine?: number;
+  /** 撤离线(%) */
+  withdrawalLine?: number;
+  /** 持股状态 */
+  stockStatus?: string;
+  /** 危险等级 */
+  dangerLevel?: string;
   createdAt: string;
 }
 
@@ -308,6 +322,7 @@ export interface UpdateHoldingStatusDto {
 /** 保存评估请求 */
 export interface SaveAssessmentDto {
   stockCode: string;
+  stockName?: string;
   aiScore?: number;
   aiSuggestion?: string;
   aiReason?: string;
@@ -597,5 +612,42 @@ export interface UpdateCalendarEventDto {
   content?: string;
   status?: string;
   color?: string;
+  note?: string;
+}
+
+// --- 股池模块 ---
+
+/** 股池记录 */
+export interface StockPoolItem {
+  id: number;
+  stockCode: string;
+  stockName: string;
+  quantity?: number;
+  costPrice?: number;
+  latestPrice?: number;
+  marketValue?: number;
+  unrealizedPnl?: number;
+  pnlRatio?: number;
+  highestProfit?: number;
+  currentDrawdown?: number;
+  highestPrice?: number;
+  warningLine?: number;
+  withdrawalLine?: number;
+  stockStatus?: string;
+  dangerLevel?: string;
+  industry?: string;
+  note?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 创建/更新股池请求 */
+export interface SaveStockPoolDto {
+  stockCode: string;
+  stockName: string;
+  warningLine?: number;
+  withdrawalLine?: number;
+  stockStatus?: string;
+  industry?: string;
   note?: string;
 }

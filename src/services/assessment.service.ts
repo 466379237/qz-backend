@@ -1,6 +1,6 @@
 import { eq, and, desc, sql, gte, lte } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { holdingSnapshots, stopLossConfigs } from '../db/schema.js';
+import { holdingSnapshots, stopLossConfigs, stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { AssessmentResult, SaveAssessmentDto } from '../types/index.js';
 
@@ -86,7 +86,7 @@ export class AssessmentService {
         .values({
           snapshotDate,
           stockCode: dto.stockCode,
-          stockName: dto.stockCode,
+          stockName: dto.stockName || dto.stockCode,
           quantity: 0,
           latestPrice: '0',
           costPrice: '0',
@@ -125,6 +125,23 @@ export class AssessmentService {
             isActive: true,
           });
       }
+
+      // 同步更新 stock_pool 的持股状态
+      const poolRecord = await db
+        .select()
+        .from(stockPool)
+        .where(and(eq(stockPool.stockCode, dto.stockCode), sql`${stockPool.deletedAt} IS NULL`))
+        .limit(1);
+
+      if (poolRecord.length > 0) {
+        let dangerLevel = 'safe';
+        if (assessedStatus === '撤离') dangerLevel = 'danger';
+        else if (assessedStatus === '紧急') dangerLevel = 'warning';
+        await db
+          .update(stockPool)
+          .set({ stockStatus: assessedStatus, dangerLevel, updatedAt: new Date() })
+          .where(eq(stockPool.id, poolRecord[0].id));
+      }
     }
 
     logger.info(`评估保存成功: ${dto.stockCode}, 加权分=${weightedScore}, 状态=${assessedStatus}`);
@@ -134,19 +151,38 @@ export class AssessmentService {
 
   /**
    * 获取某只股票的最新评估数据
+   * 优先返回有评估数据的行；无评估数据时返回最新快照行
    */
   async getAssessment(stockCode: string): Promise<AssessmentResult> {
     const db = getDb();
     const today = new Date().toISOString().slice(0, 10);
 
-    const rows = await db
+    // 1. 优先查找最新的有评估数据的行
+    const [assessed] = await db
+      .select()
+      .from(holdingSnapshots)
+      .where(
+        and(
+          eq(holdingSnapshots.stockCode, stockCode),
+          sql`(${holdingSnapshots.aiScore} IS NOT NULL OR ${holdingSnapshots.personalScore} IS NOT NULL)`
+        )
+      )
+      .orderBy(desc(holdingSnapshots.snapshotDate))
+      .limit(1);
+
+    if (assessed) {
+      return this.rowToResult(assessed, today);
+    }
+
+    // 2. 无评估数据，取最新快照行
+    const [row] = await db
       .select()
       .from(holdingSnapshots)
       .where(eq(holdingSnapshots.stockCode, stockCode))
       .orderBy(desc(holdingSnapshots.snapshotDate))
       .limit(1);
 
-    if (!rows.length) {
+    if (!row) {
       return {
         hasAssessment: false,
         isToday: false,
@@ -154,27 +190,48 @@ export class AssessmentService {
       };
     }
 
-    const row = rows[0];
-    const rowDate = row.snapshotDate instanceof Date
-      ? row.snapshotDate.toISOString().slice(0, 10)
-      : String(row.snapshotDate);
-
-    const aiScore = row.aiScore ? Number(row.aiScore) : undefined;
-    const personalScore = row.personalScore ? Number(row.personalScore) : undefined;
-
     return {
-      hasAssessment: aiScore !== undefined || personalScore !== undefined,
-      isToday: rowDate === today,
-      snapshotDate: rowDate,
-      aiScore,
+      hasAssessment: false,
+      isToday: this.isSameDay(row.snapshotDate, today),
+      snapshotDate: this.formatDate(row.snapshotDate),
+      aiScore: undefined,
+      aiSuggestion: undefined,
+      aiReason: undefined,
+      personalScore: undefined,
+      personalSuggestion: undefined,
+      personalReason: undefined,
+      weightedScore: undefined,
+      assessedStatus: undefined,
+    };
+  }
+
+  /** 将快照行转为评估结果 */
+  private rowToResult(row: typeof holdingSnapshots.$inferSelect, today: string): AssessmentResult {
+    return {
+      hasAssessment: true,
+      isToday: this.isSameDay(row.snapshotDate, today),
+      snapshotDate: this.formatDate(row.snapshotDate),
+      aiScore: row.aiScore ? Number(row.aiScore) : undefined,
       aiSuggestion: row.aiSuggestion ?? undefined,
       aiReason: row.aiReason ?? undefined,
-      personalScore,
+      personalScore: row.personalScore ? Number(row.personalScore) : undefined,
       personalSuggestion: row.personalSuggestion ?? undefined,
       personalReason: row.personalReason ?? undefined,
       weightedScore: row.weightedScore ? Number(row.weightedScore) : undefined,
       assessedStatus: row.assessedStatus ?? undefined,
     };
+  }
+
+  /** 判断 DATETIME 是否为今天 */
+  private isSameDay(date: Date | string, today: string): boolean {
+    const d = date instanceof Date ? date : new Date(date);
+    return d.toISOString().slice(0, 10) === today;
+  }
+
+  /** 格式化 DATETIME 为 YYYY-MM-DD */
+  private formatDate(date: Date | string): string {
+    const d = date instanceof Date ? date : new Date(date);
+    return d.toISOString().slice(0, 10);
   }
 
   /**
@@ -186,17 +243,21 @@ export class AssessmentService {
 
     for (const line of lines) {
       const parts = line.split('|').map(s => s.trim());
-      if (parts.length < 4) continue;
+      // 新格式：证券代码 | 证券名称 | 建议 | 理由 | 评分（5列）
+      // 兼容旧格式：证券代码 | 建议 | 理由 | 评分（4列）
+      const isNewFormat = parts.length >= 5;
 
       const stockCode = parts[0];
-      const suggestion = parts[1];
-      const reason = parts[2];
-      const score = parseFloat(parts[3]);
+      const suggestion = isNewFormat ? parts[2] : parts[1];
+      const reason = isNewFormat ? parts[3] : parts[2];
+      const score = parseFloat(isNewFormat ? parts[4] : parts[3]);
+      const stockName = isNewFormat ? parts[1] : undefined;
 
       if (!stockCode || isNaN(score)) continue;
 
       await this.saveAssessment({
         stockCode,
+        stockName,
         aiScore: score,
         aiSuggestion: suggestion,
         aiReason: reason,

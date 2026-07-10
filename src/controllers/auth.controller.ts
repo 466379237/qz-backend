@@ -26,7 +26,8 @@ export const authController = {
       if (error.message === '用户名或密码错误') {
         return c.json(fail(1101, '用户名或密码错误'));
       }
-      logger.error('登录失败:', error.message, error.stack);
+      logger.error('登录失败:', error.message);
+      if (error.stack) logger.error(error.stack);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

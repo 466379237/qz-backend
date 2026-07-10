@@ -194,6 +194,17 @@ async function runMigrations() {
       logger.warn('评估字段迁移执行失败:', error.message);
     }
 
+    // 执行股池表迁移
+    try {
+      const stockPoolStatements = parseSqlFile(join(__dirname, '..', 'migrations', '018AddStockPool.sql'));
+      for (const stmt of stockPoolStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('018AddStockPool.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('股池表迁移执行失败:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

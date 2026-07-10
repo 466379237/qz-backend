@@ -2,9 +2,10 @@ import { Context } from 'hono';
 import { eq, and, sql, inArray } from 'drizzle-orm';
 import { holdingService } from '../services/holding.service.js';
 import { stockPriceService } from '../services/stockPrice.service.js';
+import { snapshotService } from '../services/snapshot.service.js';
 import { tradeService } from '../services/trade.service.js';
 import { getDb } from '../config/database.js';
-import { stockPrices, stopLossConfigs } from '../db/schema.js';
+import { stockPrices, stopLossConfigs, stockPool } from '../db/schema.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import type { HoldingView, UpdateHoldingStatusDto } from '../types/index.js';
@@ -17,8 +18,21 @@ async function enrichHoldings(holdings: HoldingView[]): Promise<HoldingView[]> {
 
   const db = getDb();
 
-  // 批量查询所有持仓股票的止损配置
+  // 批量查询股池数据（优先使用股池中的持股状态/警戒线/撤离线）
   const stockCodes = holdings.map(h => h.stockCode);
+  const poolRecords = await db
+    .select()
+    .from(stockPool)
+    .where(
+      and(
+        inArray(stockPool.stockCode, stockCodes),
+        sql`${stockPool.deletedAt} IS NULL`
+      )
+    );
+
+  const poolMap = new Map(poolRecords.map(p => [p.stockCode, p]));
+
+  // fallback: 从 stop_loss_configs 读取（兼容历史数据）
   const configs = await db
     .select({
       stockCode: stopLossConfigs.stockCode,
@@ -37,9 +51,20 @@ async function enrichHoldings(holdings: HoldingView[]): Promise<HoldingView[]> {
   const configMap = new Map(configs.map(c => [c.stockCode, c]));
 
   return holdings.map(h => {
+    // 优先使用股池数据
+    const pool = poolMap.get(h.stockCode);
+    if (pool) {
+      return {
+        ...h,
+        warningLine: pool.warningLine ? Number(pool.warningLine) : undefined,
+        withdrawalLine: pool.withdrawalLine ? Number(pool.withdrawalLine) : undefined,
+        holdingStatus: pool.stockStatus || '持有',
+        dangerLevel: (pool.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
+      };
+    }
+    // fallback: 使用 stop_loss_configs
     const config = configMap.get(h.stockCode);
     const status = config?.holdingStatus || '持有';
-    // dangerLevel 计算
     let dangerLevel: 'safe' | 'warning' | 'danger' = 'safe';
     if (status === '撤离') dangerLevel = 'danger';
     else if (status === '紧急') dangerLevel = 'warning';
@@ -118,8 +143,35 @@ export const holdingController = {
         ? ((highestPrice - holding.latestPrice) / highestPrice) * 100
         : 0;
 
-      // 获取止损配置（含警戒线/撤离线）
+      // 优先从股池查询数据（stock_pool 包含预计算的完整字段）
       const db = getDb();
+      const poolRecord = await db
+        .select()
+        .from(stockPool)
+        .where(and(eq(stockPool.stockCode, stockCode), sql`${stockPool.deletedAt} IS NULL`))
+        .limit(1);
+
+      if (poolRecord.length > 0) {
+        const p = poolRecord[0];
+        return c.json(success({
+          ...holding,
+          trades: tradesResult.list,
+          holdingQuantity: p.quantity || 0,
+          avgCostPrice: Number(p.costPrice) || 0,
+          latestPrice: Number(p.latestPrice) || 0,
+          marketValue: Number(p.marketValue) || 0,
+          unrealizedPnl: Number(p.unrealizedPnl) || 0,
+          pnlRatio: Number(p.pnlRatio) || 0,
+          highestProfit: Number(p.highestProfit) || 0,
+          currentDrawdown: Number(p.currentDrawdown) || 0,
+          warningLine: p.warningLine ? Number(p.warningLine) : undefined,
+          withdrawalLine: p.withdrawalLine ? Number(p.withdrawalLine) : undefined,
+          holdingStatus: p.stockStatus || '持有',
+          dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
+        }));
+      }
+
+      // fallback: 从 stop_loss_configs 读取（历史数据兼容）
       const configs = await db
         .select({
           warningLine: stopLossConfigs.warningLine,
@@ -229,6 +281,20 @@ export const holdingController = {
 
       const successCount = syncResults.filter(r => r.synced).length;
       logger.info(`股价同步完成: ${successCount}/${holdings.length} 只股票更新成功`);
+
+      // 同步价格后，重新计算每只股票的盈利指标和持股状态
+      for (const h of holdings) {
+        const newPrice = realtimePrices[h.stockCode] ?? h.latestPrice;
+        const marketValue = h.holdingQuantity * newPrice;
+        const unrealizedPnl = marketValue - h.totalCost;
+        const pnlRatio = h.totalCost > 0 ? (unrealizedPnl / h.totalCost) * 100 : 0;
+
+        await snapshotService.recalculateHoldingMetrics(
+          h.stockCode, h.stockName,
+          h.holdingQuantity, h.avgCostPrice, newPrice,
+          marketValue, unrealizedPnl, pnlRatio
+        );
+      }
 
       return c.json(success({
         message: `成功同步 ${successCount} 只股票价格`,
