@@ -1,5 +1,5 @@
 import { Context } from 'hono';
-import { eq, and, sql, inArray } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import { holdingService } from '../services/holding.service.js';
 import { stockPriceService } from '../services/stockPrice.service.js';
 import { snapshotService } from '../services/snapshot.service.js';
@@ -11,91 +11,56 @@ import { logger } from '../utils/logger.js';
 import type { HoldingView, UpdateHoldingStatusDto } from '../types/index.js';
 
 /**
- * 为持仓数据叠加止损配置信息（持股状态、警戒线、撤离线、危险等级）
- */
-async function enrichHoldings(holdings: HoldingView[]): Promise<HoldingView[]> {
-  if (!holdings.length) return holdings;
-
-  const db = getDb();
-
-  // 批量查询股池数据（优先使用股池中的持股状态/警戒线/撤离线）
-  const stockCodes = holdings.map(h => h.stockCode);
-  const poolRecords = await db
-    .select()
-    .from(stockPool)
-    .where(
-      and(
-        inArray(stockPool.stockCode, stockCodes),
-        sql`${stockPool.deletedAt} IS NULL`
-      )
-    );
-
-  const poolMap = new Map(poolRecords.map(p => [p.stockCode, p]));
-
-  // fallback: 从 stop_loss_configs 读取（兼容历史数据）
-  const configs = await db
-    .select({
-      stockCode: stopLossConfigs.stockCode,
-      warningLine: stopLossConfigs.warningLine,
-      withdrawalLine: stopLossConfigs.withdrawalLine,
-      holdingStatus: stopLossConfigs.holdingStatus,
-    })
-    .from(stopLossConfigs)
-    .where(
-        and(
-          inArray(stopLossConfigs.stockCode, stockCodes),
-          sql`${stopLossConfigs.deletedAt} IS NULL`
-        )
-      );
-
-  const configMap = new Map(configs.map(c => [c.stockCode, c]));
-
-  return holdings.map(h => {
-    // 优先使用股池数据
-    const pool = poolMap.get(h.stockCode);
-    if (pool) {
-      return {
-        ...h,
-        warningLine: pool.warningLine ? Number(pool.warningLine) : undefined,
-        withdrawalLine: pool.withdrawalLine ? Number(pool.withdrawalLine) : undefined,
-        holdingStatus: pool.stockStatus || '持有',
-        dangerLevel: (pool.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
-      };
-    }
-    // fallback: 使用 stop_loss_configs
-    const config = configMap.get(h.stockCode);
-    const status = config?.holdingStatus || '持有';
-    let dangerLevel: 'safe' | 'warning' | 'danger' = 'safe';
-    if (status === '撤离') dangerLevel = 'danger';
-    else if (status === '紧急') dangerLevel = 'warning';
-
-    return {
-      ...h,
-      warningLine: config?.warningLine ? Number(config.warningLine) : undefined,
-      withdrawalLine: config?.withdrawalLine ? Number(config.withdrawalLine) : undefined,
-      holdingStatus: status,
-      dangerLevel,
-    };
-  });
-}
-
-/**
  * 持仓查询控制器
  */
 export const holdingController = {
   /**
    * GET /api/holdings
-   * 查询当前持仓（基于快照数据）
+   * 查询当前持仓 — 统一从 stock_pool 表读取（唯一数据源）
+   * 过滤条件：quantity > 0 AND deletedAt IS NULL
    */
   async getHoldings(c: Context) {
     try {
-      // 优先使用快照数据，无快照时回退到交易记录计算
-      let holdings = await holdingService.calculateHoldingsFromSnapshots();
-      if (!holdings.length) {
-        holdings = await holdingService.calculateHoldings();
-      }
-      const enriched = await enrichHoldings(holdings);
-      return c.json(success(enriched));
+      const db = getDb();
+      const poolRecords = await db
+        .select()
+        .from(stockPool)
+        .where(and(
+          sql`${stockPool.quantity} > 0`,
+          sql`${stockPool.deletedAt} IS NULL`
+        ))
+        .orderBy(sql`${stockPool.stockCode} ASC`);
+
+      const holdings: HoldingView[] = poolRecords.map(p => {
+        const quantity = p.quantity || 0;
+        const costPrice = Number(p.costPrice) || 0;
+        const latestPrice = Number(p.latestPrice) || 0;
+        const totalCost = Math.round(quantity * costPrice * 100) / 100;
+
+        return {
+          stockCode: p.stockCode,
+          stockName: p.stockName,
+          totalBuyQuantity: quantity,
+          totalSellQuantity: 0,
+          holdingQuantity: quantity,
+          avgBuyPrice: costPrice,
+          avgCostPrice: costPrice,
+          totalCost,
+          latestPrice,
+          marketValue: Number(p.marketValue) || 0,
+          unrealizedPnl: Number(p.unrealizedPnl) || 0,
+          pnlRatio: Number(p.pnlRatio) || 0,
+          updatedAt: p.updatedAt
+            ? new Date(p.updatedAt as any).toISOString()
+            : new Date().toISOString(),
+          warningLine: p.warningLine ? Number(p.warningLine) : undefined,
+          withdrawalLine: p.withdrawalLine ? Number(p.withdrawalLine) : undefined,
+          holdingStatus: p.stockStatus || '持有',
+          dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
+        };
+      });
+
+      return c.json(success(holdings));
     } catch (error: any) {
       logger.error('查询持仓失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
@@ -104,17 +69,51 @@ export const holdingController = {
 
   /**
    * GET /api/holdings/:stockCode
-   * 查询单只股票持仓
+   * 查询单只股票持仓 — 从 stock_pool 表读取
    */
   async getHoldingByStock(c: Context) {
     try {
       const stockCode = c.req.param('stockCode');
-      const holding = await holdingService.getHoldingByStock(stockCode);
-      if (!holding) {
+      const db = getDb();
+      const [poolRecord] = await db
+        .select()
+        .from(stockPool)
+        .where(and(
+          eq(stockPool.stockCode, stockCode),
+          sql`${stockPool.deletedAt} IS NULL`
+        ))
+        .limit(1);
+
+      if (!poolRecord) {
         return c.json(fail(1005, '该股票无持仓记录'));
       }
-      const enriched = await enrichHoldings([holding]);
-      return c.json(success(enriched[0]));
+
+      const quantity = poolRecord.quantity || 0;
+      const costPrice = Number(poolRecord.costPrice) || 0;
+      const latestPrice = Number(poolRecord.latestPrice) || 0;
+      const totalCost = Math.round(quantity * costPrice * 100) / 100;
+
+      return c.json(success({
+        stockCode: poolRecord.stockCode,
+        stockName: poolRecord.stockName,
+        totalBuyQuantity: quantity,
+        totalSellQuantity: 0,
+        holdingQuantity: quantity,
+        avgBuyPrice: costPrice,
+        avgCostPrice: costPrice,
+        totalCost,
+        latestPrice,
+        marketValue: Number(poolRecord.marketValue) || 0,
+        unrealizedPnl: Number(poolRecord.unrealizedPnl) || 0,
+        pnlRatio: Number(poolRecord.pnlRatio) || 0,
+        updatedAt: poolRecord.updatedAt
+          ? new Date(poolRecord.updatedAt as any).toISOString()
+          : new Date().toISOString(),
+        warningLine: poolRecord.warningLine ? Number(poolRecord.warningLine) : undefined,
+        withdrawalLine: poolRecord.withdrawalLine ? Number(poolRecord.withdrawalLine) : undefined,
+        holdingStatus: poolRecord.stockStatus || '持有',
+        dangerLevel: (poolRecord.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
+      }));
     } catch (error: any) {
       logger.error('查询单只股票持仓失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
@@ -123,85 +122,45 @@ export const holdingController = {
 
   /**
    * GET /api/holdings/:stockCode/detail
-   * 查询持仓详情（含交易记录、轮次信息、最高盈利、跌落）
+   * 查询持仓详情 — 只从 stock_pool 读取（唯一数据源）
+   * stock_pool 无记录时直接返回无持仓
    */
   async getHoldingDetail(c: Context) {
     try {
       const stockCode = c.req.param('stockCode');
-      const holding = await holdingService.getHoldingDetail(stockCode);
-      if (!holding) {
-        return c.json(fail(1005, '该股票无持仓记录'));
-      }
-
-      // 获取交易记录
-      const tradesResult = await tradeService.getTrades({ stockCode, pageSize: 100 });
-
-      // 计算最高盈利和当前跌落
-      const highestPrice = holding.highestPrice || holding.latestPrice;
-      const highestProfit = holding.holdingQuantity * (highestPrice - holding.avgCostPrice);
-      const currentDrawdown = highestPrice > 0
-        ? ((highestPrice - holding.latestPrice) / highestPrice) * 100
-        : 0;
-
-      // 优先从股池查询数据（stock_pool 包含预计算的完整字段）
       const db = getDb();
+
+      // 从 stock_pool 查询
       const poolRecord = await db
         .select()
         .from(stockPool)
         .where(and(eq(stockPool.stockCode, stockCode), sql`${stockPool.deletedAt} IS NULL`))
         .limit(1);
 
-      if (poolRecord.length > 0) {
-        const p = poolRecord[0];
-        return c.json(success({
-          ...holding,
-          trades: tradesResult.list,
-          holdingQuantity: p.quantity || 0,
-          avgCostPrice: Number(p.costPrice) || 0,
-          latestPrice: Number(p.latestPrice) || 0,
-          marketValue: Number(p.marketValue) || 0,
-          unrealizedPnl: Number(p.unrealizedPnl) || 0,
-          pnlRatio: Number(p.pnlRatio) || 0,
-          highestProfit: Number(p.highestProfit) || 0,
-          currentDrawdown: Number(p.currentDrawdown) || 0,
-          warningLine: p.warningLine ? Number(p.warningLine) : undefined,
-          withdrawalLine: p.withdrawalLine ? Number(p.withdrawalLine) : undefined,
-          holdingStatus: p.stockStatus || '持有',
-          dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
-        }));
+      if (poolRecord.length === 0) {
+        return c.json(fail(1005, '该股票无持仓记录'));
       }
 
-      // fallback: 从 stop_loss_configs 读取（历史数据兼容）
-      const configs = await db
-        .select({
-          warningLine: stopLossConfigs.warningLine,
-          withdrawalLine: stopLossConfigs.withdrawalLine,
-          holdingStatus: stopLossConfigs.holdingStatus,
-        })
-        .from(stopLossConfigs)
-        .where(
-          and(
-            eq(stopLossConfigs.stockCode, stockCode),
-            sql`${stopLossConfigs.deletedAt} IS NULL`
-          )
-        )
-        .limit(1);
-
-      const config = configs[0];
-      const status = config?.holdingStatus || '持有';
-      let dangerLevel: 'safe' | 'warning' | 'danger' = 'safe';
-      if (status === '撤离') dangerLevel = 'danger';
-      else if (status === '紧急') dangerLevel = 'warning';
+      const p = poolRecord[0];
+      // 获取辅助信息：交易记录、轮次信息等
+      const holding = await holdingService.getHoldingDetail(stockCode);
+      const tradesResult = await tradeService.getTrades({ stockCode, pageSize: 100 });
 
       return c.json(success({
         ...holding,
         trades: tradesResult.list,
-        highestProfit: Math.round(highestProfit * 100) / 100,
-        currentDrawdown: Math.round(currentDrawdown * 100) / 100,
-        warningLine: config?.warningLine ? Number(config.warningLine) : undefined,
-        withdrawalLine: config?.withdrawalLine ? Number(config.withdrawalLine) : undefined,
-        holdingStatus: status,
-        dangerLevel,
+        holdingQuantity: p.quantity || 0,
+        avgCostPrice: Number(p.costPrice) || 0,
+        latestPrice: Number(p.latestPrice) || 0,
+        marketValue: Number(p.marketValue) || 0,
+        unrealizedPnl: Number(p.unrealizedPnl) || 0,
+        pnlRatio: Number(p.pnlRatio) || 0,
+        highestProfit: Number(p.highestProfit) || 0,
+        currentDrawdown: Number(p.currentDrawdown) || 0,
+        warningLine: p.warningLine ? Number(p.warningLine) : undefined,
+        withdrawalLine: p.withdrawalLine ? Number(p.withdrawalLine) : undefined,
+        holdingStatus: p.stockStatus || '持有',
+        dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
       }));
     } catch (error: any) {
       logger.error('查询持仓详情失败:', error.message);
