@@ -214,6 +214,10 @@ export interface HoldingDetail extends HoldingView {
   currentRound?: TradingRound;
   /** 历史轮次 */
   roundHistory?: TradingRound[];
+  /** 总轮回次数 */
+  roundCount: number;
+  /** 当前轮次的原因和备注记录 */
+  currentRoundRecords: StockRoundRecord[];
 }
 
 // --- 持仓模块 ---
@@ -241,6 +245,8 @@ export interface HoldingView {
   holdingStatus?: string;
   /** 危险等级（计算字段） */
   dangerLevel?: 'safe' | 'warning' | 'danger';
+  /** 股票来源（数据字典：stock_source） */
+  stockSource?: string;
 }
 
 // --- 持仓快照模块 ---
@@ -637,6 +643,8 @@ export interface StockPoolItem {
   dangerLevel?: string;
   industry?: string;
   note?: string | null;
+  /** 股票来源（数据字典：stock_source） */
+  stockSource?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -650,4 +658,27 @@ export interface SaveStockPoolDto {
   stockStatus?: string;
   industry?: string;
   note?: string;
+  /** 股票来源（数据字典：stock_source） */
+  stockSource?: string;
+}
+
+// --- 股池轮次记录模块 ---
+
+/** 股池轮次记录 */
+export interface StockRoundRecord {
+  id: number
+  stockCode: string
+  stockName: string
+  roundNumber: number
+  reason?: string | null
+  note?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+/** 创建/更新轮次记录请求 */
+export interface SaveStockRoundRecordDto {
+  roundNumber: number
+  reason?: string
+  note?: string
 }

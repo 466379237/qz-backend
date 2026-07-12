@@ -50,9 +50,11 @@ export async function rateLimiter(c: Context, next: Next) {
     }
     limit = 10;
   } else {
-    // 其他接口：基于 IP
-    key = `api:${c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || 'local'}`;
-    limit = 60;
+    // 其他接口：基于用户 ID（优先）或 IP
+    const userId = c.get('userId');
+    const ip = c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || 'local';
+    key = userId ? `user:${userId}` : `api:${ip}`;
+    limit = 300;
   }
 
   const now = Date.now();

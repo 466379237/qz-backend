@@ -1,8 +1,8 @@
 import { eq, and, asc, desc, count, isNull, like, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { stockPool } from '../db/schema.js';
+import { stockPool, stockRoundRecords } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
-import type { StockPoolItem, SaveStockPoolDto } from '../types/index.js';
+import type { StockPoolItem, SaveStockPoolDto, StockRoundRecord, SaveStockRoundRecordDto } from '../types/index.js';
 
 /**
  * 股池服务 — CRUD + 批量查询
@@ -27,6 +27,7 @@ export class StockPoolService {
     stockStatus: stockPool.stockStatus,
     dangerLevel: stockPool.dangerLevel,
     industry: stockPool.industry,
+    stockSource: stockPool.stockSource,
   };
 
   /**
@@ -39,6 +40,8 @@ export class StockPoolService {
     stockCode?: string;
     stockName?: string;
     industry?: string;
+    /** 股票来源（精确匹配） */
+    stockSource?: string;
     sortField?: string;
     sortOrder?: string;
   }) {
@@ -51,6 +54,7 @@ export class StockPoolService {
     if (params.stockCode) conditions.push(like(stockPool.stockCode, `%${params.stockCode}%`));
     if (params.stockName) conditions.push(like(stockPool.stockName, `%${params.stockName}%`));
     if (params.industry) conditions.push(like(stockPool.industry, `%${params.industry}%`));
+    if (params.stockSource) conditions.push(eq(stockPool.stockSource, params.stockSource));
 
     const where = and(...conditions);
     const totalResult = await db.select({ total: count() }).from(stockPool).where(where);
@@ -131,6 +135,7 @@ export class StockPoolService {
         stockStatus: data.stockStatus || '持有',
         industry: data.industry || null,
         note: data.note || null,
+        stockSource: data.stockSource || null,
       } as any)
       .$returningId();
 
@@ -153,6 +158,7 @@ export class StockPoolService {
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;
     if (data.industry !== undefined) updateData.industry = data.industry;
     if (data.note !== undefined) updateData.note = data.note;
+    if (data.stockSource !== undefined) updateData.stockSource = data.stockSource;
 
     await db
       .update(stockPool)
@@ -191,6 +197,123 @@ export class StockPoolService {
       highestPrice: item.highestPrice ? Number(item.highestPrice) : undefined,
       warningLine: item.warningLine ? Number(item.warningLine) : undefined,
       withdrawalLine: item.withdrawalLine ? Number(item.withdrawalLine) : undefined,
+    };
+  }
+
+  // ========== 轮次记录管理 ==========
+
+  /**
+   * 获取当前轮次（最新版本）的所有记录
+   * 先查 stock_pool.version，再查 round_number = version 的记录
+   */
+  async getLatestRoundRecords(stockCode: string): Promise<StockRoundRecord[]> {
+    const db = getDb();
+    const [poolRecord] = await db
+      .select({ version: stockPool.version })
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+    if (!poolRecord) return [];
+    const records = await db
+      .select()
+      .from(stockRoundRecords)
+      .where(
+        and(
+          eq(stockRoundRecords.stockCode, stockCode),
+          eq(stockRoundRecords.roundNumber, poolRecord.version ?? 0),
+          isNull(stockRoundRecords.deletedAt)
+        )
+      )
+      .orderBy(stockRoundRecords.createdAt);
+    return records.map(this.formatRoundRecord);
+  }
+
+  /**
+   * 获取某股票所有轮次记录
+   */
+  async getRoundRecords(stockCode: string): Promise<StockRoundRecord[]> {
+    const db = getDb();
+    const records = await db
+      .select()
+      .from(stockRoundRecords)
+      .where(
+        and(
+          eq(stockRoundRecords.stockCode, stockCode),
+          isNull(stockRoundRecords.deletedAt)
+        )
+      )
+      .orderBy(desc(stockRoundRecords.roundNumber), stockRoundRecords.createdAt);
+    return records.map(this.formatRoundRecord);
+  }
+
+  /**
+   * 新增轮次记录
+   */
+  async addRoundRecord(stockCode: string, stockName: string, data: SaveStockRoundRecordDto): Promise<StockRoundRecord> {
+    const db = getDb();
+    const result = await db
+      .insert(stockRoundRecords)
+      .values({
+        stockCode,
+        stockName,
+        roundNumber: data.roundNumber,
+        reason: data.reason ?? null,
+        note: data.note ?? null,
+      })
+      .$returningId();
+    const id = result[0]?.id;
+    const [record] = await db
+      .select()
+      .from(stockRoundRecords)
+      .where(eq(stockRoundRecords.id, id))
+      .limit(1);
+    return this.formatRoundRecord(record);
+  }
+
+  /**
+   * 更新轮次记录
+   */
+  async updateRoundRecord(id: number, data: SaveStockRoundRecordDto): Promise<StockRoundRecord> {
+    const db = getDb();
+    const updateData: Record<string, any> = { updatedAt: new Date() };
+    if (data.roundNumber !== undefined) updateData.roundNumber = data.roundNumber;
+    if (data.reason !== undefined) updateData.reason = data.reason;
+    if (data.note !== undefined) updateData.note = data.note;
+    await db
+      .update(stockRoundRecords)
+      .set(updateData)
+      .where(eq(stockRoundRecords.id, id));
+    const [record] = await db
+      .select()
+      .from(stockRoundRecords)
+      .where(eq(stockRoundRecords.id, id))
+      .limit(1);
+    return this.formatRoundRecord(record);
+  }
+
+  /**
+   * 软删除轮次记录
+   */
+  async deleteRoundRecord(id: number): Promise<void> {
+    const db = getDb();
+    await db
+      .update(stockRoundRecords)
+      .set({ deletedAt: new Date(), updatedAt: new Date() })
+      .where(eq(stockRoundRecords.id, id));
+    logger.info(`轮次记录删除: id=${id}`);
+  }
+
+  /** 格式化轮次记录 */
+  private formatRoundRecord(item: any): StockRoundRecord {
+    return {
+      id: item.id,
+      stockCode: item.stockCode,
+      stockName: item.stockName,
+      roundNumber: item.roundNumber,
+      reason: item.reason ?? null,
+      note: item.note ?? null,
+      createdAt: item.createdAt?.toISOString ? item.createdAt.toISOString() : item.createdAt,
+      updatedAt: item.updatedAt?.toISOString ? item.updatedAt.toISOString() : item.updatedAt,
     };
   }
 }

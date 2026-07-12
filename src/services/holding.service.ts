@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { trades, stockPrices, holdingSnapshots } from '../db/schema.js';
 import { stopLossService } from './stopLoss.service.js';
 import { tradingRoundService } from './tradingRound.service.js';
+import { stockPoolService } from './stockPool.service.js';
 import type { HoldingView, HoldingDetail } from '../types/index.js';
 
 /**
@@ -220,6 +221,13 @@ export class HoldingService {
     const roundHistory = await tradingRoundService.getRoundHistory(stockCode);
     const currentRound = roundHistory.find(r => r.status === 'ACTIVE');
 
+    // 计算总轮回次数（历史已关闭轮次 + 当前轮）
+    const closedRounds = roundHistory.filter(r => r.status === 'CLOSED');
+    const roundCount = closedRounds.length + 1;
+
+    // 获取当前轮次的原因和备注记录
+    const currentRoundRecords = await stockPoolService.getLatestRoundRecords(stockCode);
+
     // 计算追踪止损价
     let trailingStopPrice: number | undefined;
     if (stopLossConfig?.trailingStopRatio && highestPrice > 0) {
@@ -233,7 +241,9 @@ export class HoldingService {
       trailingStopPrice,
       isStopLossTriggered: stopLossResult.triggered,
       currentRound,
-      roundHistory: roundHistory.filter(r => r.status === 'CLOSED'),
+      roundHistory: closedRounds,
+      roundCount,
+      currentRoundRecords: currentRoundRecords || [],
     };
   }
 

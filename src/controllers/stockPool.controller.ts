@@ -20,6 +20,7 @@ export const stockPoolController = {
         stockCode: query.stockCode,
         stockName: query.stockName,
         industry: query.industry,
+        stockSource: query.stockSource,
         sortField: query.sortField,
         sortOrder: query.sortOrder,
       });
@@ -87,6 +88,107 @@ export const stockPoolController = {
       return c.json(success(result, '删除成功'));
     } catch (error: any) {
       logger.error('删除股池失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  // ========== 轮次记录 ==========
+
+  /**
+   * GET /api/stockPool/:stockCode
+   * 按股票代码查询单条股池记录
+   */
+  async getByStockCode(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const result = await stockPoolService.getByStockCode(stockCode);
+      if (!result) return c.json(fail(1005, '股池记录不存在'));
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询股池记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * GET /api/stockPool/:stockCode/roundRecords/latest
+   * 获取该股票当前轮次的所有记录
+   */
+  async getLatestRoundRecords(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const result = await stockPoolService.getLatestRoundRecords(stockCode);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询当前轮次记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * GET /api/stockPool/:stockCode/roundRecords
+   * 获取该股票所有轮次记录
+   */
+  async getRoundRecords(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const result = await stockPoolService.getRoundRecords(stockCode);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询轮次记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/stockPool/:stockCode/roundRecords
+   * 新增轮次记录
+   */
+  async createRoundRecord(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const body = await c.req.json();
+      if (!body.roundNumber && body.roundNumber !== 0) return c.json(fail(1001, 'roundNumber 不能为空'));
+
+      // 获取股票名称
+      const poolRecord = await stockPoolService.getByStockCode(stockCode);
+      const stockName = poolRecord?.stockName || '';
+
+      const result = await stockPoolService.addRoundRecord(stockCode, stockName, body);
+      return c.json(success(result, '创建成功'));
+    } catch (error: any) {
+      logger.error('创建轮次记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * PUT /api/stockPool/roundRecords/:id
+   * 更新轮次记录
+   */
+  async updateRoundRecord(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const body = await c.req.json();
+      const result = await stockPoolService.updateRoundRecord(id, body);
+      return c.json(success(result, '更新成功'));
+    } catch (error: any) {
+      logger.error('更新轮次记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * DELETE /api/stockPool/roundRecords/:id
+   * 软删除轮次记录
+   */
+  async deleteRoundRecord(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      await stockPoolService.deleteRoundRecord(id);
+      return c.json(success(null, '删除成功'));
+    } catch (error: any) {
+      logger.error('删除轮次记录失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

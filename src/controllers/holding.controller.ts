@@ -57,6 +57,7 @@ export const holdingController = {
           withdrawalLine: p.withdrawalLine ? Number(p.withdrawalLine) : undefined,
           holdingStatus: p.stockStatus || '持有',
           dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
+          stockSource: (p as any).stockSource || undefined,
         };
       });
 
@@ -161,6 +162,7 @@ export const holdingController = {
         withdrawalLine: p.withdrawalLine ? Number(p.withdrawalLine) : undefined,
         holdingStatus: p.stockStatus || '持有',
         dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
+        stockSource: (p as any).stockSource || undefined,
       }));
     } catch (error: any) {
       logger.error('查询持仓详情失败:', error.message);

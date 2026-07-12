@@ -64,6 +64,8 @@ export const stockPool = mysqlTable('stock_pool', {
   industry: varchar('industry', { length: 64 }),
   /** 备注 */
   note: text('note'),
+  /** 股票来源（数据字典：stock_source） */
+  stockSource: varchar('stock_source', { length: 32 }),
   /** 持有轮次版本号（每次 quantity 归零时自增 1，用于隔离不同轮次最高盈利） */
   version: int('version').default(0),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -168,6 +170,27 @@ export const stopLossConfigs = mysqlTable('stop_loss_configs', {
   withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }).default('8.00'),
   /** 持股状态：持有/试探/稳定/紧急/撤离 */
   holdingStatus: varchar('holding_status', { length: 16 }).default('持有'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+});
+
+/**
+ * 股池轮次记录表 stock_round_records
+ * 每条记录是一条独立的轮次原因/备注条目，同一股票同一轮次可有多条
+ */
+export const stockRoundRecords = mysqlTable('stock_round_records', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 股票代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 股票名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 轮次号（对应 stock_pool.version） */
+  roundNumber: int('round_number').notNull(),
+  /** 发起原因 */
+  reason: text('reason'),
+  /** 备注信息 */
+  note: text('note'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
