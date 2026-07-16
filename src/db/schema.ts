@@ -66,6 +66,16 @@ export const stockPool = mysqlTable('stock_pool', {
   note: text('note'),
   /** 股票来源（数据字典：stock_source） */
   stockSource: varchar('stock_source', { length: 32 }),
+  /** 网格交易策略值（数据字典：grid_trading） */
+  gridTrading: varchar('grid_trading', { length: 32 }),
+  /** 交易策略值（数据字典：trading_strategy） */
+  tradingStrategy: varchar('trading_strategy', { length: 32 }),
+  /** 股票锁定数量（与金额锁定二选一） */
+  stockLock: int('stock_lock'),
+  /** 金额锁定（与股票锁定二选一） */
+  amountLock: decimal('amount_lock', { precision: 14, scale: 2 }),
+  /** 欠缺备注（锁定检查后自动生成） */
+  remark: varchar('remark', { length: 255 }),
   /** 持有轮次版本号（每次 quantity 归零时自增 1，用于隔离不同轮次最高盈利） */
   version: int('version').default(0),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -368,6 +378,22 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   /** 危险等级 */
   dangerLevel: varchar('danger_level', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
+});
+
+/**
+ * 股票评估条件表 stock_assessment_conditions
+ * 存储每只股票的手动评估条件及是否符合的判断结果
+ */
+export const stockAssessmentConditions = mysqlTable('stock_assessment_conditions', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 股票代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 条件值（对应 data_dict.dictValue） */
+  conditionValue: varchar('condition_value', { length: 64 }).notNull(),
+  /** 是否符合：1=符合, 0=不符合 */
+  isMet: boolean('is_met').default(true).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });
 
 /**

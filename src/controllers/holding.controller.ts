@@ -1,5 +1,5 @@
 import { Context } from 'hono';
-import { eq, and, sql } from 'drizzle-orm';
+import { eq, and, sql, isNull } from 'drizzle-orm';
 import { holdingService } from '../services/holding.service.js';
 import { stockPriceService } from '../services/stockPrice.service.js';
 import { snapshotService } from '../services/snapshot.service.js';
@@ -313,6 +313,29 @@ export const holdingController = {
     } catch (error: any) {
       logger.error('更新持股状态失败:', error.message);
       return c.json(fail(5000, '更新持股状态失败'));
+    }
+  },
+
+  /**
+   * PATCH /api/holdings/stock-source/:stockCode
+   * 更新股票来源（直接更新 stock_pool 表）
+   */
+  async updateStockSource(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const { stockSource } = await c.req.json();
+      if (!stockSource) {
+        return c.json(fail(1001, '股票来源不能为空'));
+      }
+      const db = getDb();
+      await db
+        .update(stockPool)
+        .set({ stockSource, updatedAt: new Date() })
+        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+      return c.json(success(null, '股票来源更新成功'));
+    } catch (error: any) {
+      logger.error('更新股票来源失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
     }
   },
 };

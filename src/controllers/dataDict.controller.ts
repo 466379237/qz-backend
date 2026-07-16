@@ -11,9 +11,14 @@ export const dataDictController = {
   /** GET /api/v1/data-dicts */
   async getList(c: Context) {
     try {
-      const dictKey = c.req.query('dictKey');
-      const list = await dataDictService.getList(dictKey);
-      return c.json(success(list));
+      const query = c.req.query();
+      const result = await dataDictService.getList({
+        dictKey: query.dictKey,
+        page: query.page ? parseInt(query.page) : undefined,
+        pageSize: query.pageSize ? parseInt(query.pageSize) : undefined,
+        keyword: query.keyword,
+      });
+      return c.json(success(result));
     } catch (error: any) {
       logger.error('查询数据字典失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
@@ -101,8 +106,8 @@ export const dataDictController = {
       const body = await c.req.json();
       if (!body.dictLabel) return c.json(fail(1001, 'dictLabel 不能为空'));
       if (!body.dictValue) return c.json(fail(1001, 'dictValue 不能为空'));
-      if (!/^[a-zA-Z0-9]+$/.test(body.dictValue)) {
-        return c.json(fail(1001, '字典值只能包含英文和数字'));
+      if (!/^[a-zA-Z0-9_]+$/.test(body.dictValue)) {
+        return c.json(fail(1001, '字典值只能包含英文、数字和下划线'));
       }
       await dataDictService.create(body);
       return c.json(success(null, '创建成功'));

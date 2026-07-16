@@ -1,4 +1,4 @@
-import { eq, and, desc, isNull } from 'drizzle-orm';
+import { eq, and, desc, isNull, count, like, or } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { dataDicts } from '../db/schema.js';
 import type { SaveDataDictDto, CreateDictTypeDto } from '../types/index.js';
@@ -9,13 +9,55 @@ import type { SaveDataDictDto, CreateDictTypeDto } from '../types/index.js';
  * 统一使用 dict_key 作为字典类型标识（dict_type 已弃用）
  */
 export class DataDictService {
-  /** 查询字典值列表，支持按 dictKey 筛选（只返回 ITEM 行，过滤 CATALOG 行） */
-  async getList(dictKey?: string) {
+  /**
+   * 分页查询字典值列表，支持按 dictKey 筛选 + keyword 模糊搜索（只返回 ITEM 行，过滤 CATALOG 行）
+   */
+  async getList(params: {
+    dictKey?: string;
+    page?: number;
+    pageSize?: number;
+    keyword?: string;
+  }) {
     const db = getDb();
-    const conditions = dictKey
-      ? and(eq(dataDicts.dictKey, dictKey), eq(dataDicts.dictRowType, 'ITEM'), isNull(dataDicts.deletedAt))
-      : isNull(dataDicts.deletedAt);
-    return db.select().from(dataDicts).where(conditions).orderBy(dataDicts.dictKey, dataDicts.sort);
+
+    const conditions: any[] = [
+      eq(dataDicts.dictRowType, 'ITEM'),
+      isNull(dataDicts.deletedAt),
+    ];
+    if (params.dictKey) conditions.push(eq(dataDicts.dictKey, params.dictKey));
+    if (params.keyword) {
+      conditions.push(
+        or(
+          like(dataDicts.dictLabel, `%${params.keyword}%`),
+          like(dataDicts.dictValue, `%${params.keyword}%`),
+        )
+      );
+    }
+
+    const where = and(...conditions);
+
+    // 未传 page 时：返回全量数组（向后兼容，供全量调用方使用）
+    if (params.page === undefined) {
+      return db.select().from(dataDicts).where(where).orderBy(dataDicts.sort);
+    }
+
+    // 传 page 时：返回分页格式
+    const page = params.page || 1;
+    const pageSize = params.pageSize || 10;
+    const offset = (page - 1) * pageSize;
+
+    const totalResult = await db.select({ total: count() }).from(dataDicts).where(where);
+    const total = totalResult[0]?.total || 0;
+
+    const list = await db
+      .select()
+      .from(dataDicts)
+      .where(where)
+      .orderBy(dataDicts.sort)
+      .limit(pageSize)
+      .offset(offset);
+
+    return { list, total, page, pageSize };
   }
 
   /** 获取所有字典 Key 列表（去重，过滤已软删除） */

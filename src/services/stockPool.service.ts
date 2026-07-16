@@ -28,6 +28,10 @@ export class StockPoolService {
     dangerLevel: stockPool.dangerLevel,
     industry: stockPool.industry,
     stockSource: stockPool.stockSource,
+    gridTrading: stockPool.gridTrading,
+    tradingStrategy: stockPool.tradingStrategy,
+    stockLock: stockPool.stockLock,
+    amountLock: stockPool.amountLock,
   };
 
   /**
@@ -136,6 +140,10 @@ export class StockPoolService {
         industry: data.industry || null,
         note: data.note || null,
         stockSource: data.stockSource || null,
+        gridTrading: data.gridTrading || null,
+        tradingStrategy: data.tradingStrategy || null,
+        stockLock: data.stockLock ?? null,
+        amountLock: data.amountLock ? data.amountLock.toString() : null,
       } as any)
       .$returningId();
 
@@ -159,6 +167,11 @@ export class StockPoolService {
     if (data.industry !== undefined) updateData.industry = data.industry;
     if (data.note !== undefined) updateData.note = data.note;
     if (data.stockSource !== undefined) updateData.stockSource = data.stockSource;
+    if (data.gridTrading !== undefined) updateData.gridTrading = data.gridTrading;
+    if (data.tradingStrategy !== undefined) updateData.tradingStrategy = data.tradingStrategy;
+    if (data.stockLock !== undefined) updateData.stockLock = data.stockLock;
+    if (data.amountLock !== undefined) updateData.amountLock = data.amountLock ? data.amountLock.toString() : null;
+    if (data.remark !== undefined) updateData.remark = data.remark;
 
     await db
       .update(stockPool)
@@ -197,6 +210,7 @@ export class StockPoolService {
       highestPrice: item.highestPrice ? Number(item.highestPrice) : undefined,
       warningLine: item.warningLine ? Number(item.warningLine) : undefined,
       withdrawalLine: item.withdrawalLine ? Number(item.withdrawalLine) : undefined,
+      amountLock: item.amount_lock ? Number(item.amount_lock) : undefined,
     };
   }
 

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { holdingController } from '../controllers/holding.controller.js';
-import { assessmentController } from '../controllers/assessment.controller.js';
+import { assessmentConditionController } from '../controllers/assessment-condition.controller.js';
 import { snapshotController } from '../controllers/snapshot.controller.js';
 
 /**
@@ -38,14 +38,14 @@ export function registerHoldingRoutes(app: Hono) {
   // PATCH /api/holdings/holding-status/:stockCode - 更新持股状态
   holding.patch('/holding-status/:stockCode', (c) => holdingController.updateHoldingStatus(c));
 
-  // POST /api/holdings/save-assessment - 保存当天评估
-  holding.post('/save-assessment', (c) => assessmentController.saveAssessment(c));
+  // PATCH /api/v1/holdings/stock-source/:stockCode - 更新股票来源
+  holding.patch('/stock-source/:stockCode', (c) => holdingController.updateStockSource(c));
 
-  // GET /api/holdings/assessments/:stockCode - 获取最新评估
-  holding.get('/assessments/:stockCode', (c) => assessmentController.getAssessment(c));
+  // GET /api/v1/holdings/assessment-conditions/:stockCode - 获取评估条件
+  holding.get('/assessment-conditions/:stockCode', (c) => assessmentConditionController.getConditions(c));
 
-  // POST /api/holdings/batch-ai-assessment - 批量 AI 评估
-  holding.post('/batch-ai-assessment', (c) => assessmentController.batchAiAssessment(c));
+  // POST /api/v1/holdings/assessment-conditions/:stockCode - 保存评估条件
+  holding.post('/assessment-conditions/:stockCode', (c) => assessmentConditionController.saveConditions(c));
 
   app.route('/api/v1/holdings', holding);
 }

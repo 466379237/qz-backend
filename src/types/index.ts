@@ -323,39 +323,17 @@ export interface UpdateHoldingStatusDto {
   holdingStatus: string;
 }
 
-// --- 评估模块 ---
+// --- 评估条件模块 ---
 
-/** 保存评估请求 */
-export interface SaveAssessmentDto {
-  stockCode: string;
-  stockName?: string;
-  aiScore?: number;
-  aiSuggestion?: string;
-  aiReason?: string;
-  personalScore?: number;
-  personalSuggestion?: string;
-  personalReason?: string;
+/** 评估条件项 */
+export interface AssessmentConditionItem {
+  conditionValue: string
+  isMet: boolean
 }
 
-/** 批量AI评估请求 */
-export interface BatchAiAssessmentDto {
-  content: string;
-  snapshotDate?: string;
-}
-
-/** 评估查询响应 */
-export interface AssessmentResult {
-  hasAssessment: boolean;
-  isToday: boolean;
-  snapshotDate: string;
-  aiScore?: number;
-  aiSuggestion?: string;
-  aiReason?: string;
-  personalScore?: number;
-  personalSuggestion?: string;
-  personalReason?: string;
-  weightedScore?: number;
-  assessedStatus?: string;
+/** 保存评估条件请求 */
+export interface SaveAssessmentConditionsDto {
+  conditions: AssessmentConditionItem[]
 }
 
 // --- 信号模块 ---
@@ -645,6 +623,16 @@ export interface StockPoolItem {
   note?: string | null;
   /** 股票来源（数据字典：stock_source） */
   stockSource?: string;
+  /** 网格交易策略值（数据字典：grid_trading） */
+  gridTrading?: string;
+  /** 交易策略值（数据字典：trading_strategy） */
+  tradingStrategy?: string;
+  /** 股票锁定数量（与金额锁定二选一） */
+  stockLock?: number;
+  /** 金额锁定（与股票锁定二选一） */
+  amountLock?: number;
+  /** 欠缺备注（上传后自动生成） */
+  remark?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -660,6 +648,16 @@ export interface SaveStockPoolDto {
   note?: string;
   /** 股票来源（数据字典：stock_source） */
   stockSource?: string;
+  /** 网格交易策略值（数据字典：grid_trading） */
+  gridTrading?: string;
+  /** 交易策略值（数据字典：trading_strategy） */
+  tradingStrategy?: string;
+  /** 股票锁定数量（与金额锁定二选一） */
+  stockLock?: number;
+  /** 金额锁定（与股票锁定二选一） */
+  amountLock?: number;
+  /** 欠缺备注（上传后自动生成） */
+  remark?: string;
 }
 
 // --- 股池轮次记录模块 ---

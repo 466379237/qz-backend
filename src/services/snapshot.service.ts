@@ -120,6 +120,9 @@ export class SnapshotService {
         profitMetrics
       );
 
+      // ★ 6. 锁定检查：判断股票/金额锁定是否满足
+      await this.checkLockConstraints(row.stockCode);
+
       insertedCount++;
     }
 
@@ -336,6 +339,55 @@ export class SnapshotService {
     }
 
     logger.info(`未上传股票已清零: ${unuploadedCodes.join(', ')}，已写入 ${unuploadedStocks.length} 条零值快照`);
+  }
+
+  /**
+   * 锁定检查：判断股票/金额锁定是否满足
+   * 上传快照后调用，若锁定值大于实际值则更新 stockStatus="欠缺" 并设置 remark
+   */
+  private async checkLockConstraints(stockCode: string): Promise<void> {
+    const db = getDb();
+    const [record] = await db
+      .select()
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+
+    if (!record) return;
+
+    const stockLock = record.stockLock;
+    const amountLock = record.amountLock ? Number(record.amountLock) : null;
+    const quantity = record.quantity || 0;
+    const marketValue = record.marketValue ? Number(record.marketValue) : 0;
+
+    let newStatus: string | null = null;
+    let newRemark: string | null = null;
+
+    // 检查股票锁定
+    if (stockLock && stockLock > 0 && quantity < stockLock) {
+      newStatus = '欠缺';
+      newRemark = `股票欠缺${stockLock - quantity}股`;
+    }
+
+    // 检查金额锁定（仅在股票锁定未触发时检查）
+    if (!newStatus && amountLock && amountLock > 0 && marketValue < amountLock) {
+      newStatus = '欠缺';
+      newRemark = `金额欠缺${(amountLock - marketValue).toFixed(2)}元`;
+    }
+
+    if (newStatus) {
+      await db
+        .update(stockPool)
+        .set({ stockStatus: newStatus, remark: newRemark, updatedAt: new Date() })
+        .where(eq(stockPool.id, record.id));
+      logger.info(`锁定检查: ${stockCode} → ${newRemark}`);
+    } else if (record.remark) {
+      // 已满足条件，清除之前的欠缺备注（不恢复 stockStatus，保留用户手动设置的状态）
+      await db
+        .update(stockPool)
+        .set({ remark: null, updatedAt: new Date() })
+        .where(eq(stockPool.id, record.id));
+    }
   }
 
   /**
