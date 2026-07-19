@@ -1,4 +1,5 @@
 import { eq, and, desc, isNull, sql } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { tradingRounds, trades } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -54,6 +55,7 @@ export class TradingRoundService {
     const result = await db
       .insert(tradingRounds)
       .values({
+        uuid: generateUuid(),
         stockCode,
         stockName,
         roundNumber: nextRoundNumber,
@@ -207,6 +209,7 @@ export class TradingRoundService {
    */
   private formatRound(round: any): TradingRound {
     return {
+      uuid: round.uuid,
       id: round.id,
       stockCode: round.stockCode,
       stockName: round.stockName,

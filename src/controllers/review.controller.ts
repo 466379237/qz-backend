@@ -2,6 +2,21 @@ import { Context } from 'hono';
 import { reviewService } from '../services/review.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
+import { eq } from 'drizzle-orm';
+import { getDb } from '../config/database.js';
+import { reviewRecords } from '../db/schema.js';
+
+/** 根据 uuid 查找 review_records 的内部 id */
+async function getReviewIdByUuid(uuid: string): Promise<number> {
+  const db = getDb();
+  const result = await db
+    .select({ id: reviewRecords.id })
+    .from(reviewRecords)
+    .where(eq(reviewRecords.uuid, uuid))
+    .limit(1);
+  if (!result[0]) throw new Error('复盘记录不存在');
+  return result[0].id;
+}
 
 /**
  * 复盘管理控制器
@@ -32,7 +47,13 @@ export const reviewController = {
    */
   async getReviewDetail(c: Context) {
     try {
-      const id = parseInt(c.req.param('id'));
+      const uuidParam = c.req.query('uuid');
+let id: number;
+if (uuidParam) {
+  id = await getReviewIdByUuid(uuidParam);
+} else {
+  id = parseInt(c.req.param('id'));
+}
       const result = await reviewService.getReviewById(id);
       if (!result) {
         return c.json(fail(1005, '复盘记录不存在'));
@@ -75,7 +96,13 @@ export const reviewController = {
    */
   async updateReview(c: Context) {
     try {
-      const id = parseInt(c.req.param('id'));
+      const uuidParam = c.req.query('uuid');
+let id: number;
+if (uuidParam) {
+  id = await getReviewIdByUuid(uuidParam);
+} else {
+  id = parseInt(c.req.param('id'));
+}
       const body = await c.req.json();
 
       const existing = await reviewService.getReviewById(id);
@@ -97,7 +124,13 @@ export const reviewController = {
    */
   async completePersonalReview(c: Context) {
     try {
-      const id = parseInt(c.req.param('id'));
+      const uuidParam = c.req.query('uuid');
+let id: number;
+if (uuidParam) {
+  id = await getReviewIdByUuid(uuidParam);
+} else {
+  id = parseInt(c.req.param('id'));
+}
       const body = await c.req.json();
       const { personalReviews } = body;
 
@@ -138,7 +171,13 @@ export const reviewController = {
    */
   async deleteReview(c: Context) {
     try {
-      const id = parseInt(c.req.param('id'));
+      const uuidParam = c.req.query('uuid');
+let id: number;
+if (uuidParam) {
+  id = await getReviewIdByUuid(uuidParam);
+} else {
+  id = parseInt(c.req.param('id'));
+}
       const result = await reviewService.deleteReview(id);
       return c.json(success(result, '删除成功'));
     } catch (error: any) {
@@ -153,7 +192,13 @@ export const reviewController = {
    */
   async completeReview(c: Context) {
     try {
-      const id = parseInt(c.req.param('id'));
+      const uuidParam = c.req.query('uuid');
+let id: number;
+if (uuidParam) {
+  id = await getReviewIdByUuid(uuidParam);
+} else {
+  id = parseInt(c.req.param('id'));
+}
       const existing = await reviewService.getReviewById(id);
       if (!existing) {
         return c.json(fail(1005, '复盘记录不存在'));
@@ -191,7 +236,13 @@ export const reviewController = {
    */
   async batchCompleteHoldings(c: Context) {
     try {
-      const id = parseInt(c.req.param('id'));
+      const uuidParam = c.req.query('uuid');
+let id: number;
+if (uuidParam) {
+  id = await getReviewIdByUuid(uuidParam);
+} else {
+  id = parseInt(c.req.param('id'));
+}
       const existing = await reviewService.getReviewById(id);
       if (!existing) {
         return c.json(fail(1005, '复盘记录不存在'));

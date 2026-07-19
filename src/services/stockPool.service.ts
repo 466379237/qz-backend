@@ -1,4 +1,5 @@
 import { eq, and, asc, desc, count, isNull, like, sql } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { stockPool, stockRoundRecords } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -132,6 +133,7 @@ export class StockPoolService {
     const result = await db
       .insert(stockPool)
       .values({
+        uuid: generateUuid(),
         stockCode: data.stockCode,
         stockName: data.stockName,
         warningLine: data.warningLine?.toString() || '4.00',
@@ -268,6 +270,7 @@ export class StockPoolService {
     const result = await db
       .insert(stockRoundRecords)
       .values({
+        uuid: generateUuid(),
         stockCode,
         stockName,
         roundNumber: data.roundNumber,
@@ -320,6 +323,7 @@ export class StockPoolService {
   /** 格式化轮次记录 */
   private formatRoundRecord(item: any): StockRoundRecord {
     return {
+      uuid: item.uuid,
       id: item.id,
       stockCode: item.stockCode,
       stockName: item.stockName,

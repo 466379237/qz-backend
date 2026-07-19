@@ -13,7 +13,10 @@ export function registerWeeklyPlanRoutes(app: Hono) {
   // POST /api/weeklyPlans - 创建周计划
   wp.post('/', (c) => weeklyPlanController.createWeeklyPlan(c));
 
-  // POST /api/weeklyPlans/:id/review - 复盘计划（静态路由在前）
+  // POST /api/weeklyPlans/generate-reminders - 生成交割日提醒计划（静态路由在前）
+  wp.post('/generate-reminders', (c) => weeklyPlanController.generateReminderPlans(c));
+
+  // POST /api/weeklyPlans/:id/review - 复盘计划
   wp.post('/:id/review', (c) => weeklyPlanController.reviewPlan(c));
 
   // PATCH /api/weeklyPlans/:id/status - 更新周计划状态

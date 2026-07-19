@@ -21,6 +21,7 @@ export const weeklyPlanController = {
         weekNumber: query.weekNumber ? parseInt(query.weekNumber) : undefined,
         planYear: query.planYear ? parseInt(query.planYear) : undefined,
         planMonth: query.planMonth ? parseInt(query.planMonth) : undefined,
+        planDate: query.planDate,
         status: query.status,
         stockCode: query.stockCode,
       });
@@ -125,6 +126,25 @@ export const weeklyPlanController = {
       return c.json(success(result, '状态已更新'));
     } catch (error: any) {
       logger.error('更新周计划状态失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/weeklyPlans/generate-reminders
+   * 生成指定月的交割日提醒计划
+   */
+  async generateReminderPlans(c: Context) {
+    try {
+      const body = await c.req.json();
+      const { year, month } = body;
+
+      if (!year || !month) return c.json(fail(1001, 'year 和 month 不能为空'));
+
+      const result = await weeklyPlanService.generateReminderPlans(year, month);
+      return c.json(success(result, '提醒计划生成完成'));
+    } catch (error: any) {
+      logger.error('生成交割日提醒计划失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

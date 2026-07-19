@@ -1,4 +1,5 @@
 import { eq, and, isNull } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { signalSources } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -28,6 +29,7 @@ export class ConfigService {
     const result = await db
       .insert(signalSources)
       .values({
+        uuid: generateUuid(),
         sourceName: data.sourceName,
         sourcePhone: data.sourcePhone,
         keywordPattern: data.keywordPattern,

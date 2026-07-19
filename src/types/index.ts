@@ -146,6 +146,7 @@ export interface UpdateTradeDto {
 
 /** 交易轮次 */
 export interface TradingRound {
+  uuid: string;
   id: number;
   stockCode: string;
   stockName: string;
@@ -239,8 +240,12 @@ export interface HoldingView {
   updatedAt: string;
   /** 警戒线（扩展字段，来自 stop_loss_configs） */
   warningLine?: number;
-  /** 撤离线（扩展字段，来自 stop_loss_configs） */
+  /** 撤离线（百分比） */
   withdrawalLine?: number;
+  /** 警戒价格（highestPrice * (100 - warningLine) / 100） */
+  warningPrice?: number;
+  /** 撤离价格（highestPrice * (100 - withdrawalLine) / 100） */
+  withdrawalPrice?: number;
   /** 持股状态（扩展字段，来自 stop_loss_configs） */
   holdingStatus?: string;
   /** 危险等级（计算字段） */
@@ -292,6 +297,10 @@ export interface HoldingSnapshot {
   warningLine?: number;
   /** 撤离线(%) */
   withdrawalLine?: number;
+  /** 警戒价格 */
+  warningPrice?: number;
+  /** 撤离价格 */
+  withdrawalPrice?: number;
   /** 持股状态 */
   stockStatus?: string;
   /** 危险等级 */
@@ -347,6 +356,7 @@ export interface SaveAssessmentConditionsDto {
 
 /** 信号记录 */
 export interface Signal {
+  uuid: string;
   id: number;
   smsRecordId: number;
   sourceName: string;
@@ -479,6 +489,7 @@ export interface ReviewPlanDto {
 
 /** 关注列表 */
 export interface WatchlistItem {
+  uuid: string;
   id: number;
   userId: number;
   stockCode: string;
@@ -567,6 +578,7 @@ export interface SaveSysConfigDto {
 
 /** 数据字典 */
 export interface DataDict {
+  uuid: string;
   id: number;
   dictName: string | null;
   dictKey: string | null;
@@ -651,6 +663,10 @@ export interface StockPoolItem {
   highestPrice?: number;
   warningLine?: number;
   withdrawalLine?: number;
+  /** 警戒价格（highestPrice * (100 - warningLine) / 100） */
+  warningPrice?: number;
+  /** 撤离价格（highestPrice * (100 - withdrawalLine) / 100） */
+  withdrawalPrice?: number;
   stockStatus?: string;
   dangerLevel?: string;
   industry?: string;
@@ -698,6 +714,7 @@ export interface SaveStockPoolDto {
 
 /** 股池轮次记录 */
 export interface StockRoundRecord {
+  uuid: string;
   id: number
   stockCode: string
   stockName: string

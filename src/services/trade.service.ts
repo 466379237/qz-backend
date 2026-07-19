@@ -1,4 +1,5 @@
 import { eq, and, like, gte, lte, desc, asc, count, isNull, sql } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { trades } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -33,6 +34,7 @@ export class TradeService {
     const result = await db
       .insert(trades)
       .values({
+        uuid: generateUuid(),
         smsRecordId: data.smsRecordId || null,
         stockCode: data.stockCode,
         stockName: data.stockName || '',

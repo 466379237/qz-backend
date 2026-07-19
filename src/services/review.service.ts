@@ -1,4 +1,5 @@
 import { eq, and, desc, count, isNull, gt } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { reviewRecords, reviewHoldings, holdingSnapshots } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -87,6 +88,7 @@ export class ReviewService {
     }
 
     const insertData: Record<string, any> = {
+      uuid: generateUuid(),
       title: data.title,
       batchId: data.batchId,
       reviewTime: reviewTime,
@@ -107,6 +109,7 @@ export class ReviewService {
     const validSnapshots = snapshots.filter(s => Number(s.quantity) > 0);
     for (const snap of validSnapshots) {
       await db.insert(reviewHoldings).values({
+        uuid: generateUuid(),
         reviewId,
         stockCode: snap.stockCode,
         stockName: snap.stockName,
@@ -256,16 +259,24 @@ export class ReviewService {
 
   /**
    * 保存单只持股的个人复盘笔记，并标记状态为 DRAFT
+   * 仅在笔记非空时标记为 DRAFT，避免空笔记被误判为已复盘
    */
   async saveHoldingReview(holdingId: number, personalNote: string) {
     const db = getDb();
+    const note = personalNote?.trim() || '';
+
+    // 仅在笔记非空时标记为 DRAFT，避免空笔记被误判为已复盘
+    const updateData: Record<string, any> = {
+      personalNote: note,
+      updatedAt: new Date(),
+    };
+    if (note) {
+      updateData.personalReviewStatus = 'DRAFT';
+    }
+
     await db
       .update(reviewHoldings)
-      .set({
-        personalNote,
-        personalReviewStatus: 'DRAFT',
-        updatedAt: new Date(),
-      })
+      .set(updateData)
       .where(eq(reviewHoldings.id, holdingId));
 
     const result = await db
@@ -278,7 +289,7 @@ export class ReviewService {
       throw new Error('持股记录不存在');
     }
 
-    logger.info(`持股复盘已保存: holdingId=${holdingId}, status=DRAFT`);
+    logger.info(`持股复盘已保存: holdingId=${holdingId}, status=${note ? 'DRAFT' : 'NULL'}`);
     return result[0];
   }
 

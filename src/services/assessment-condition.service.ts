@@ -1,4 +1,5 @@
 import { eq, and } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { stockAssessmentConditions } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -51,6 +52,7 @@ export class AssessmentConditionService {
     if (conditions.length > 0) {
       await db.insert(stockAssessmentConditions).values(
         conditions.map(c => ({
+          uuid: generateUuid(),
           stockCode,
           conditionValue: c.conditionValue,
           isMet: c.isMet,

@@ -1,4 +1,5 @@
 import { eq, and, isNull } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { sysConfigs } from '../db/schema.js';
 import type { SaveSysConfigDto } from '../types/index.js';
@@ -29,6 +30,7 @@ export class SysConfigService {
   async create(data: SaveSysConfigDto) {
     const db = getDb();
     await db.insert(sysConfigs).values({
+      uuid: generateUuid(),
       configKey: data.configKey,
       configValue: data.configValue,
       configName: data.configName,

@@ -1,4 +1,5 @@
 import { eq, and, isNull } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { stopLossConfigs, stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -62,6 +63,7 @@ export class StopLossService {
       const result = await db
         .insert(stopLossConfigs)
         .values({
+          uuid: generateUuid(),
           stockCode: data.stockCode,
           stopLossPrice: data.stopLossPrice?.toString() || null,
           stopLossRatio: data.stopLossRatio?.toString() || null,

@@ -1,4 +1,5 @@
 import { eq, and, desc, isNull, count, like, or } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { dataDicts } from '../db/schema.js';
 import type { SaveDataDictDto, CreateDictTypeDto } from '../types/index.js';
@@ -112,6 +113,7 @@ export class DataDictService {
   async create(data: SaveDataDictDto) {
     const db = getDb();
     await db.insert(dataDicts).values({
+      uuid: generateUuid(),
       dictType: data.dictKey || null,
       dictName: data.dictName || null,
       dictKey: data.dictKey || null,
@@ -166,6 +168,7 @@ export class DataDictService {
   async createType(data: CreateDictTypeDto) {
     const db = getDb();
     await db.insert(dataDicts).values({
+      uuid: generateUuid(),
       dictRowType: 'CATALOG',
       dictType: data.dictKey,
       dictName: data.dictName,

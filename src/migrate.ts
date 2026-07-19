@@ -150,6 +150,38 @@ async function runMigrations() {
       logger.warn('weekly_plans 补全列迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行 UUID 字段迁移（所有表新增 uuid 列）
+    try {
+      const uuidStatements = parseSqlFile(join(__dirname, '..', 'migrations', '040AddUuidToAllTables.sql'));
+      for (const stmt of uuidStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('040AddUuidToAllTables.sql 迁移完成（所有表已新增 uuid 字段）');
+    } catch (error: any) {
+      logger.warn('UUID字段迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // --- 新增 041~042 警戒价格/撤离价格 ---
+    try {
+      const priceStatements = parseSqlFile(join(__dirname, '..', 'migrations', '041AddWarningWithdrawalPrice.sql'));
+      for (const stmt of priceStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('041AddWarningWithdrawalPrice.sql 迁移完成（股池表 + 快照表新增预警/撤离价格字段）');
+    } catch (error: any) {
+      logger.warn('041 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    try {
+      const backfillStatements = parseSqlFile(join(__dirname, '..', 'migrations', '042BackfillWarningWithdrawalPrice.sql'));
+      for (const stmt of backfillStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('042BackfillWarningWithdrawalPrice.sql 迁移完成（回填已有数据的预警/撤离价格）');
+    } catch (error: any) {
+      logger.warn('042 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

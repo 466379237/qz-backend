@@ -1,4 +1,5 @@
 import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb, mysql } from '../config/database.js';
 import { holdingSnapshots, stopLossConfigs, trades, stockPool, stockPrices, reviewRecords } from '../db/schema.js';
 import { parseMdTable } from '../utils/mdParser.js';
@@ -47,8 +48,9 @@ export class SnapshotService {
    * 1. 解析 Markdown 表格文本
    * 2. 对比已持有股票，处理未上传的股票
    * 3. 计算完整利润指标（最高盈利、回撤、持股状态）
-   * 4. 写入 holding_snapshots 表（包含完整指标）
-   * 5. 写入/更新 stock_pool 表（复用计算指标）
+   * 4. 应用试探状态逻辑（新股票/清仓重买=试探，连续3次上传后解除）
+   * 5. 写入 holding_snapshots 表（包含完整指标）
+   * 6. 写入/更新 stock_pool 表（复用计算指标）
    * @param content data.md 文本内容
    * @returns 上传结果
    */
@@ -87,10 +89,18 @@ export class SnapshotService {
         marketValue, unrealizedPnl, pnlRatio
       );
 
-      // ★ 4. 将完整结果保存到 holding_snapshots
+      // ★ 4. 试探状态逻辑：新股票/重新买入设为试探，连续3次上传后解除
+      const { stockStatus: finalStatus, dangerLevel: finalDangerLevel } = await this.applyProbeLogic(
+        row.stockCode, profitMetrics.stockStatus, profitMetrics.dangerLevel
+      );
+      profitMetrics.stockStatus = finalStatus;
+      profitMetrics.dangerLevel = finalDangerLevel;
+
+      // ★ 5. 将完整结果保存到 holding_snapshots
       await db
         .insert(holdingSnapshots)
         .values({
+          uuid: generateUuid(),
           batchId,
           snapshotDate,
           stockCode: row.stockCode,
@@ -108,12 +118,14 @@ export class SnapshotService {
           highestPrice: profitMetrics.highestPrice.toString(),
           warningLine: profitMetrics.warningLine ? profitMetrics.warningLine.toString() : null,
           withdrawalLine: profitMetrics.withdrawalLine ? profitMetrics.withdrawalLine.toString() : null,
+          warningPrice: profitMetrics.warningPrice?.toString() ?? null,
+          withdrawalPrice: profitMetrics.withdrawalPrice?.toString() ?? null,
           stockStatus: profitMetrics.stockStatus,
           dangerLevel: profitMetrics.dangerLevel,
           title: title || '',
         });
 
-      // ★ 5. upsert 股池（复用相同的计算结果）
+      // ★ 6. upsert 股池（复用相同的计算结果）
       await this.upsertStockPoolWithMetrics(
         row.stockCode, row.stockName,
         row.quantity, row.costPrice, row.latestPrice,
@@ -385,6 +397,7 @@ export class SnapshotService {
     //    确保 calculateHoldingsFromSnapshots 能正确排除这些股票
     for (const stock of unuploadedStocks) {
       await db.insert(holdingSnapshots).values({
+        uuid: generateUuid(),
         batchId,
         snapshotDate,
         stockCode: stock.stockCode,
@@ -408,6 +421,7 @@ export class SnapshotService {
   /**
    * 锁定检查：判断股票/金额锁定是否满足
    * 上传快照后调用，若锁定值大于实际值则更新 stockStatus="欠缺" 并设置 remark
+   * 注意：当前状态为"试探"时跳过覆盖（试探阶段不标记欠缺）
    */
   private async checkLockConstraints(stockCode: string): Promise<void> {
     const db = getDb();
@@ -418,6 +432,9 @@ export class SnapshotService {
       .limit(1);
 
     if (!record) return;
+
+    // 试探阶段跳过锁定检查（新股票/重新买入不标记欠缺）
+    if (record.stockStatus === '试探') return;
 
     const stockLock = record.stockLock;
     const amountLock = record.amountLock ? Number(record.amountLock) : null;
@@ -455,6 +472,102 @@ export class SnapshotService {
   }
 
   /**
+   * 检查股票是否应设为"试探"状态
+   * 条件：新股票（stock_pool 无记录）或之前已清仓（quantity = 0）
+   * @param stockCode 股票代码
+   * @returns 应设为"试探"时返回 '试探'，否则返回 null
+   */
+  private async checkProbeStatus(stockCode: string): Promise<string | null> {
+    const db = getDb();
+
+    const [record] = await db
+      .select({ quantity: stockPool.quantity })
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+
+    if (!record) {
+      // stock_pool 无记录 → 新股票 → 设为试探
+      return '试探';
+    }
+
+    if (Number(record.quantity) === 0) {
+      // 之前已清仓（quantity = 0）→ 重新买入 → 设为试探
+      return '试探';
+    }
+
+    // 已有正常持仓 → 无需试探
+    return null;
+  }
+
+  /**
+   * 检查股票是否满足解除"试探"状态的条件
+   * 条件：holding_snapshots 中该股票至少有 3 个不同批次（quantity > 0）的记录
+   * @param stockCode 股票代码
+   * @returns 满足解除条件返回 true，否则返回 false
+   */
+  private async checkProbeResolution(stockCode: string): Promise<boolean> {
+    const db = getDb();
+
+    // 统计该股票不同批次的记录数（仅统计 quantity > 0 的真实持仓）
+    const result = await db
+      .select({ batchCount: sql<number>`COUNT(DISTINCT ${holdingSnapshots.batchId})` })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.stockCode, stockCode),
+        gt(holdingSnapshots.quantity, 0)
+      ));
+
+    const batchCount = Number(result[0]?.batchCount) || 0;
+    return batchCount >= 3;
+  }
+
+  /**
+   * 应用试探状态逻辑
+   * 1. 新股票/清仓后重新买入 → 设为"试探"
+   * 2. 当前已是"试探"且不足3次上传 → 保持"试探"
+   * 3. 当前已是"试探"且满足3次上传 → 解除试探，使用正常评估结果
+   * @param stockCode 股票代码
+   * @param normalStatus calculateProfitMetrics 正常评估的状态
+   * @param normalDangerLevel 正常评估的危险等级
+   * @returns 最终状态和危险等级
+   */
+  private async applyProbeLogic(
+    stockCode: string,
+    normalStatus: string,
+    normalDangerLevel: string
+  ): Promise<{ stockStatus: string; dangerLevel: string }> {
+    // a. 检查是否应设为试探（新股票/重新买入）
+    const probeStatus = await this.checkProbeStatus(stockCode);
+    if (probeStatus) {
+      return { stockStatus: probeStatus, dangerLevel: 'safe' };
+    }
+
+    // b. 查询当前 stock_pool 中的持股状态
+    const db = getDb();
+    const [record] = await db
+      .select({ stockStatus: stockPool.stockStatus })
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+
+    const currentStatus = record?.stockStatus;
+
+    // c. 若当前已是"试探"，检查是否满足解除条件
+    if (currentStatus === '试探') {
+      const resolved = await this.checkProbeResolution(stockCode);
+      if (!resolved) {
+        // 不足3次上传 → 保持试探
+        return { stockStatus: '试探', dangerLevel: 'safe' };
+      }
+      // 满足3次 → 解除试探，使用正常评估结果
+    }
+
+    // d. 其他情况 → 保留正常评估结果
+    return { stockStatus: normalStatus, dangerLevel: normalDangerLevel };
+  }
+
+  /**
    * 计算完整利润指标（最高盈利、回撤、持股状态）
    * 一次性计算所有衍生指标，供 holding_snapshots 和 stock_pool 复用
    */
@@ -468,6 +581,8 @@ export class SnapshotService {
     highestPrice: number;
     warningLine: number | null;
     withdrawalLine: number | null;
+    warningPrice: number;
+    withdrawalPrice: number;
     stockStatus: string;
     dangerLevel: string;
   }> {
@@ -532,20 +647,27 @@ export class SnapshotService {
     if (stockStatus === '撤离') dangerLevel = 'danger';
     else if (stockStatus === '紧急') dangerLevel = 'warning';
 
+    // ★ 10. 计算警戒价格和撤离价格（每股价格）
+    const warningPrice = Math.round(highestPrice * (100 - warningLine) / 100 * 1000) / 1000;
+    const withdrawalPrice = Math.round(highestPrice * (100 - withdrawalLine) / 100 * 1000) / 1000;
+
     return {
       highestProfit: Math.round(highestProfit * 100) / 100,
       currentDrawdown: Math.round(currentDrawdown * 100) / 100,
       highestPrice,
       warningLine,
       withdrawalLine,
+      warningPrice,
+      withdrawalPrice,
       stockStatus,
       dangerLevel,
     };
   }
 
   /**
-   * 评估持股状态
-   * 优先级：评估状态 > 盈利回撤比例 > 价格从最高点跌落比例 > 当前盈亏率 > 默认持有
+   * 评估持股状态（仅基于盈亏指标，不再包含"试探"逻辑）
+   * "试探"状态由 applyProbeLogic 单独控制
+   * 优先级：人工评估状态 > 盈利回撤比例 > 价格从最高点跌落比例 > 当前盈亏率 > 默认持有
    */
   private async evaluateStockStatus(
     stockCode: string,
@@ -605,7 +727,7 @@ export class SnapshotService {
     if (pnlRatio < 0) {
       if (pnlRatio <= -10) return '撤离';
       if (pnlRatio <= -5) return '紧急';
-      return '试探'; // 轻度亏损，谨慎观察
+      return '持有'; // 轻度亏损但未达紧急线，归为持有
     }
 
     // 5. 默认：持有（刚好持平）
@@ -626,6 +748,8 @@ export class SnapshotService {
       highestPrice: number;
       warningLine: number | null;
       withdrawalLine: number | null;
+      warningPrice: number;
+      withdrawalPrice: number;
       stockStatus: string;
       dangerLevel: string;
     }
@@ -639,6 +763,7 @@ export class SnapshotService {
       .limit(1);
 
     const poolData = {
+      uuid: generateUuid(),
       stockCode, stockName,
       quantity, costPrice: costPrice.toString(),
       latestPrice: latestPrice.toString(), marketValue: marketValue.toString(),
@@ -648,6 +773,8 @@ export class SnapshotService {
       highestPrice: metrics.highestPrice.toString(),
       warningLine: metrics.warningLine ? metrics.warningLine.toString() : '4.00',
       withdrawalLine: metrics.withdrawalLine ? metrics.withdrawalLine.toString() : '8.00',
+      warningPrice: metrics.warningPrice?.toString() ?? null,
+      withdrawalPrice: metrics.withdrawalPrice?.toString() ?? null,
       stockStatus: metrics.stockStatus,
       dangerLevel: metrics.dangerLevel,
       updatedAt: new Date(),

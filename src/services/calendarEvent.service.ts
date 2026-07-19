@@ -3,6 +3,7 @@
  * 支持按月查询、创建、更新、删除
  */
 import { eq, and, gte, lte, desc, isNull } from 'drizzle-orm';
+import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { calendarEvents } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -44,6 +45,7 @@ export class CalendarEventService {
     const result = await db
       .insert(calendarEvents)
       .values({
+        uuid: generateUuid(),
         date: data.date,
         priority: data.priority,
         title: data.title,

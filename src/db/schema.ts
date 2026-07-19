@@ -8,6 +8,7 @@ import { mysqlTable, bigint, varchar, text, datetime, decimal, int, boolean, mys
  * 短信原始记录表 sms_records
  */
 export const smsRecords = mysqlTable('sms_records', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   deviceId: varchar('device_id', { length: 64 }).notNull(),
   senderPhone: varchar('sender_phone', { length: 20 }).notNull(),
@@ -29,6 +30,7 @@ export const smsRecords = mysqlTable('sms_records', {
  * 上传快照时自动更新动态字段，用户手动编辑元数据字段
  */
 export const stockPool = mysqlTable('stock_pool', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 证券代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -56,6 +58,10 @@ export const stockPool = mysqlTable('stock_pool', {
   warningLine: decimal('warning_line', { precision: 5, scale: 2 }),
   /** 撤离线(%) */
   withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }),
+  /** 警戒价格（highestPrice * (100 - warningLine) / 100） */
+  warningPrice: decimal('warning_price', { precision: 10, scale: 3 }),
+  /** 撤离价格（highestPrice * (100 - withdrawalLine) / 100） */
+  withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   /** 持股状态：持有/试探/稳定/紧急/撤离 */
   stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
   /** 危险等级：safe/warning/danger */
@@ -107,6 +113,7 @@ export const calendarEvents = mysqlTable('calendar_events', {
  * 交易记录表 trades
  */
 export const trades = mysqlTable('trades', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   smsRecordId: bigint('sms_record_id', { mode: 'number' }),
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -137,6 +144,7 @@ export const trades = mysqlTable('trades', {
  * 记录每只股票的交易轮次，持仓清零时结束当前轮次，再次买入时开启新轮次
  */
 export const tradingRounds = mysqlTable('trading_rounds', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 股票代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -163,6 +171,7 @@ export const tradingRounds = mysqlTable('trading_rounds', {
  * 扩展：警戒线、撤离线、持股状态
  */
 export const stopLossConfigs = mysqlTable('stop_loss_configs', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 股票代码（唯一，每只股票一个配置） */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -190,6 +199,7 @@ export const stopLossConfigs = mysqlTable('stop_loss_configs', {
  * 每条记录是一条独立的轮次原因/备注条目，同一股票同一轮次可有多条
  */
 export const stockRoundRecords = mysqlTable('stock_round_records', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 股票代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -210,6 +220,7 @@ export const stockRoundRecords = mysqlTable('stock_round_records', {
  * 会员信号表 signals
  */
 export const signals = mysqlTable('signals', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   smsRecordId: bigint('sms_record_id', { mode: 'number' }).notNull(),
   sourceName: varchar('source_name', { length: 64 }).notNull(),
@@ -234,6 +245,7 @@ export const signals = mysqlTable('signals', {
  * 信号来源配置表 signal_sources
  */
 export const signalSources = mysqlTable('signal_sources', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   sourceName: varchar('source_name', { length: 64 }).notNull(),
   sourcePhone: varchar('source_phone', { length: 20 }).notNull(),
@@ -249,6 +261,7 @@ export const signalSources = mysqlTable('signal_sources', {
  * 用户表 users (v1.1)
  */
 export const users = mysqlTable('users', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   username: varchar('username', { length: 64 }).notNull().unique(),
   passwordHash: varchar('password_hash', { length: 256 }).notNull(),
@@ -263,6 +276,7 @@ export const users = mysqlTable('users', {
  * 周计划表 weekly_plans (v1.1)
  */
 export const weeklyPlans = mysqlTable('weekly_plans', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   userId: bigint('user_id', { mode: 'number' }).notNull(),
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -298,6 +312,7 @@ export const weeklyPlans = mysqlTable('weekly_plans', {
  * 关注列表表 watchlist (v1.1)
  */
 export const watchlist = mysqlTable('watchlist', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   userId: bigint('user_id', { mode: 'number' }).notNull(),
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -334,6 +349,7 @@ export const stockPrices = mysqlTable('stock_prices', {
  * 每天上传的持仓数据历史记录，用于趋势展示
  */
 export const holdingSnapshots = mysqlTable('holding_snapshots', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 上传批次ID(yyyyMMddHHmmss) */
   batchId: varchar('batch_id', { length: 20 }).notNull(),
@@ -383,6 +399,10 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   warningLine: decimal('warning_line', { precision: 5, scale: 2 }),
   /** 撤离线(%) */
   withdrawalLine: decimal('withdrawal_line', { precision: 5, scale: 2 }),
+  /** 警戒价格（highestPrice * (100 - warningLine) / 100） */
+  warningPrice: decimal('warning_price', { precision: 10, scale: 3 }),
+  /** 撤离价格（highestPrice * (100 - withdrawalLine) / 100） */
+  withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   /** 持股状态 */
   stockStatus: varchar('stock_status', { length: 16 }),
   /** 危险等级 */
@@ -413,6 +433,7 @@ export const stockAssessmentConditions = mysqlTable('stock_assessment_conditions
  * 存储系统运行参数（如同步频率、通知开关等）
  */
 export const sysConfigs = mysqlTable('sys_configs', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 配置键（如 sync_interval），唯一 */
   configKey: varchar('config_key', { length: 64 }).notNull().unique(),
@@ -437,6 +458,7 @@ export const sysConfigs = mysqlTable('sys_configs', {
  * 管理枚举值（如行业分类、交易方向、信号类型等），支持增删启停
  */
 export const dataDicts = mysqlTable('data_dicts', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 行类型: CATALOG=字典类目, ITEM=字典值 */
   dictRowType: mysqlEnum('dict_row_type', ['CATALOG', 'ITEM']).default('ITEM').notNull(),
@@ -467,6 +489,7 @@ export const dataDicts = mysqlTable('data_dicts', {
  * 存储每次股票复盘的记录，包含上传的持股数据和AI复盘内容
  */
 export const reviewRecords = mysqlTable('review_records', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 关联的快照批次ID */
   batchId: varchar('batch_id', { length: 20 }),
@@ -495,6 +518,7 @@ export const reviewRecords = mysqlTable('review_records', {
  * 存储每一次复盘中逐只股票的复盘详情
  */
 export const reviewHoldings = mysqlTable('review_holdings', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 关联复盘记录ID */
   reviewId: bigint('review_id', { mode: 'number' }).notNull(),
