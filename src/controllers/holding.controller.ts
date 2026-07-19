@@ -50,6 +50,7 @@ export const holdingController = {
           marketValue: Number(p.marketValue) || 0,
           unrealizedPnl: Number(p.unrealizedPnl) || 0,
           pnlRatio: Number(p.pnlRatio) || 0,
+          currentDrawdown: Number(p.currentDrawdown) || 0,
           updatedAt: p.updatedAt
             ? new Date(p.updatedAt as any).toISOString()
             : new Date().toISOString(),

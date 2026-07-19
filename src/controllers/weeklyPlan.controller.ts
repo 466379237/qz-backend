@@ -9,16 +9,18 @@ import { logger } from '../utils/logger.js';
 export const weeklyPlanController = {
   /**
    * GET /api/weeklyPlans
-   * 查询周计划列表
+   * 查询周计划列表（支持按月/按周）
    */
   async getWeeklyPlans(c: Context) {
     try {
       const query = c.req.query();
       const result = await weeklyPlanService.getWeeklyPlans({
         page: query.page ? parseInt(query.page) : 1,
-        pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
+        pageSize: query.pageSize ? parseInt(query.pageSize) : 100,
         weekYear: query.weekYear ? parseInt(query.weekYear) : undefined,
         weekNumber: query.weekNumber ? parseInt(query.weekNumber) : undefined,
+        planYear: query.planYear ? parseInt(query.planYear) : undefined,
+        planMonth: query.planMonth ? parseInt(query.planMonth) : undefined,
         status: query.status,
         stockCode: query.stockCode,
       });
@@ -36,22 +38,27 @@ export const weeklyPlanController = {
   async createWeeklyPlan(c: Context) {
     try {
       const body = await c.req.json();
-      const { stockCode, stockName, action, targetPrice, weekYear, weekNumber, note } = body;
+      const { stockCode, stockName, action, targetPrice, planYear, planMonth, planDate, weekYear, weekNumber, note, priority, content, color, status } = body;
 
       if (!stockCode) return c.json(fail(1001, 'stockCode 不能为空'));
       if (!stockName) return c.json(fail(1001, 'stockName 不能为空'));
       if (!action) return c.json(fail(1001, 'action 不能为空'));
-      if (!weekYear) return c.json(fail(1001, 'weekYear 不能为空'));
-      if (!weekNumber) return c.json(fail(1001, 'weekNumber 不能为空'));
 
       const result = await weeklyPlanService.createWeeklyPlan({
         stockCode,
         stockName,
         action,
         targetPrice,
+        planYear,
+        planMonth,
+        planDate,
         weekYear,
         weekNumber,
         note,
+        priority,
+        content,
+        color,
+        status,
       });
       return c.json(success(result, '创建成功'));
     } catch (error: any) {
@@ -118,6 +125,31 @@ export const weeklyPlanController = {
       return c.json(success(result, '状态已更新'));
     } catch (error: any) {
       logger.error('更新周计划状态失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/weeklyPlans/:id/review
+   * 复盘计划
+   */
+  async reviewPlan(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const body = await c.req.json();
+      const { targetReached, actualPrice, reviewNote } = body;
+
+      if (targetReached === undefined) return c.json(fail(1001, 'targetReached 不能为空'));
+
+      const existing = await weeklyPlanService.getWeeklyPlanById(id);
+      if (!existing) {
+        return c.json(fail(1005, '周计划不存在'));
+      }
+
+      const result = await weeklyPlanService.reviewPlan(id, { targetReached, actualPrice, reviewNote });
+      return c.json(success(result, '复盘保存成功'));
+    } catch (error: any) {
+      logger.error('复盘计划失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

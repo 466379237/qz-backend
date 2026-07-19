@@ -1,6 +1,6 @@
 import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne } from 'drizzle-orm';
 import { getDb, mysql } from '../config/database.js';
-import { holdingSnapshots, stopLossConfigs, trades, stockPool, stockPrices } from '../db/schema.js';
+import { holdingSnapshots, stopLossConfigs, trades, stockPool, stockPrices, reviewRecords } from '../db/schema.js';
 import { parseMdTable } from '../utils/mdParser.js';
 import { logger } from '../utils/logger.js';
 import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem } from '../types/index.js';
@@ -52,7 +52,7 @@ export class SnapshotService {
    * @param content data.md 文本内容
    * @returns 上传结果
    */
-  async uploadSnapshot(content: string, snapshotDateStr?: string): Promise<UploadSnapshotResult> {
+  async uploadSnapshot(content: string, snapshotDateStr?: string, title?: string): Promise<UploadSnapshotResult> {
     const db = getDb();
     const rows = parseMdTable(content);
 
@@ -110,6 +110,7 @@ export class SnapshotService {
           withdrawalLine: profitMetrics.withdrawalLine ? profitMetrics.withdrawalLine.toString() : null,
           stockStatus: profitMetrics.stockStatus,
           dangerLevel: profitMetrics.dangerLevel,
+          title: title || '',
         });
 
       // ★ 5. upsert 股池（复用相同的计算结果）
@@ -132,6 +133,7 @@ export class SnapshotService {
       snapshotDate: formatLocalDate(snapshotDate),
       batchId,
       count: insertedCount,
+      title: title || '',
     };
   }
 
@@ -161,10 +163,17 @@ export class SnapshotService {
         batchId: holdingSnapshots.batchId,
         snapshotDate: holdingSnapshots.snapshotDate,
         stockCount: sql<number>`COUNT(*)`,
+        title: sql<string>`MAX(${holdingSnapshots.title})`,
+        reviewId: reviewRecords.id,
+        reviewStatus: reviewRecords.status,
       })
       .from(holdingSnapshots)
+      .leftJoin(reviewRecords, and(
+        eq(holdingSnapshots.batchId, reviewRecords.batchId),
+        isNull(reviewRecords.deletedAt),
+      ))
       .where(and(...conditions))
-      .groupBy(holdingSnapshots.batchId, holdingSnapshots.snapshotDate)
+      .groupBy(holdingSnapshots.batchId, holdingSnapshots.snapshotDate, reviewRecords.id, reviewRecords.status)
       .orderBy(desc(holdingSnapshots.snapshotDate));
 
     // 执行查询（条件已嵌入 query 中）
@@ -176,6 +185,9 @@ export class SnapshotService {
         ? formatLocalDate(r.snapshotDate)
         : String(r.snapshotDate),
       stockCount: r.stockCount,
+      title: r.title || '',
+      reviewId: r.reviewId ?? null,
+      reviewStatus: r.reviewStatus ?? null,
     }));
   }
 
@@ -258,6 +270,58 @@ export class SnapshotService {
               )
             );
           logger.info(`清理关联交易记录: stockCode=${stockCode}, batchId=${batchId}`);
+
+          // 同步清零 stock_pool（无快照残留，股池数据也清空）
+          await db
+            .update(stockPool)
+            .set({
+              quantity: 0,
+              latestPrice: '0',
+              costPrice: '0',
+              marketValue: '0',
+              unrealizedPnl: '0',
+              pnlRatio: '0',
+              highestProfit: '0',
+              currentDrawdown: '0',
+              highestPrice: '0',
+              updatedAt: new Date(),
+            })
+            .where(and(
+              eq(stockPool.stockCode, stockCode),
+              isNull(stockPool.deletedAt)
+            ));
+          logger.info(`股池已清零: stockCode=${stockCode}（无快照残留）`);
+        } else {
+          // 还有剩余快照 → 用最新快照更新 stock_pool
+          const latestSnapshot = await db
+            .select()
+            .from(holdingSnapshots)
+            .where(eq(holdingSnapshots.stockCode, stockCode))
+            .orderBy(desc(holdingSnapshots.snapshotDate))
+            .limit(1);
+
+          if (latestSnapshot.length > 0) {
+            const snap = latestSnapshot[0];
+            await db
+              .update(stockPool)
+              .set({
+                quantity: snap.quantity,
+                latestPrice: snap.latestPrice,
+                costPrice: snap.costPrice,
+                marketValue: snap.marketValue,
+                unrealizedPnl: snap.unrealizedPnl,
+                pnlRatio: snap.pnlRatio,
+                highestProfit: snap.highestProfit,
+                currentDrawdown: snap.currentDrawdown,
+                highestPrice: snap.highestPrice,
+                updatedAt: new Date(),
+              })
+              .where(and(
+                eq(stockPool.stockCode, stockCode),
+                isNull(stockPool.deletedAt)
+              ));
+            logger.info(`股池已恢复: stockCode=${stockCode}（从最新快照 ${snap.batchId} 恢复）`);
+          }
         }
       }
     }
@@ -432,10 +496,16 @@ export class SnapshotService {
     const existingHighestProfit = existing.length > 0 ? Number(existing[0].highestProfit) || 0 : 0;
     const highestProfit = Math.max(existingHighestProfit, unrealizedPnl);
 
-    // 6. 计算当前跌落
-    const currentDrawdown = highestPrice > 0
-      ? ((highestPrice - latestPrice) / highestPrice) * 100
-      : 0;
+    // 6. 计算当前跌落（基于最高盈利和当前盈利的差距）
+    // 如果最高盈利 > 0：计算盈利回撤比例
+    // 如果最高盈利 <= 0：直接用当前亏损的绝对值作为跌落
+    let currentDrawdown: number;
+    if (highestProfit > 0) {
+      currentDrawdown = ((highestProfit - unrealizedPnl) / highestProfit) * 100;
+    } else {
+      // 最高盈利为 0 或负数时，直接用当前亏损的绝对值
+      currentDrawdown = pnlRatio;
+    }
 
     // 7. 读取止损配置
     const configs = await db
@@ -448,12 +518,13 @@ export class SnapshotService {
       .limit(1);
 
     const config = configs[0];
-    const warningLine = config?.warningLine ? Number(config.warningLine) : null;
-    const withdrawalLine = config?.withdrawalLine ? Number(config.withdrawalLine) : null;
+    // 从止损配置读取警戒线/撤离线，未配置时使用默认值（与 upsertStockPoolWithMetrics 保持一致）
+    const warningLine = config?.warningLine ? Number(config.warningLine) : 4.00;
+    const withdrawalLine = config?.withdrawalLine ? Number(config.withdrawalLine) : 8.00;
 
-    // ★ 8. 基于最高盈利回撤比例重新评估持股状态
+    // ★ 8. 基于最高盈利回撤比例 + 价格从最高点跌落重新评估持股状态
     const stockStatus = await this.evaluateStockStatus(
-      stockCode, highestProfit, unrealizedPnl, warningLine, withdrawalLine, pnlRatio
+      stockCode, highestProfit, unrealizedPnl, warningLine, withdrawalLine, pnlRatio, currentDrawdown
     );
 
     // 9. 计算危险等级
@@ -474,7 +545,7 @@ export class SnapshotService {
 
   /**
    * 评估持股状态
-   * 优先级：评估状态 > 最高盈利回撤比例 > 当前盈亏率 > 默认持有
+   * 优先级：评估状态 > 盈利回撤比例 > 价格从最高点跌落比例 > 当前盈亏率 > 默认持有
    */
   private async evaluateStockStatus(
     stockCode: string,
@@ -482,7 +553,8 @@ export class SnapshotService {
     currentProfit: number,
     warningLine: number | null,
     withdrawalLine: number | null,
-    pnlRatio: number
+    pnlRatio: number,
+    currentDrawdown: number
   ): Promise<string> {
     const db = getDb();
 
@@ -501,13 +573,25 @@ export class SnapshotService {
       return latestSnapshot[0].assessedStatus;
     }
 
-    // 2. 基于回撤比例评估（使用最高盈利回撤）
+    // 2. 基于回撤比例评估（最高盈利回撤 + 价格从最高点跌落）
+    // 2a. 检查盈利回撤（highestProfit > 0 时）
     if (highestProfit > 0 && withdrawalLine) {
       const drawdownRatio = ((highestProfit - currentProfit) / highestProfit) * 100;
       if (drawdownRatio >= withdrawalLine) {
         return '撤离';
       }
       if (warningLine && drawdownRatio >= warningLine) {
+        return '紧急';
+      }
+    }
+
+    // 2b. 检查价格从最高点跌落
+    // 即使最高盈利很小或为 0，只要价格从最高点跌幅超过警戒线/撤离线，也应触发
+    if (currentDrawdown > 0) {
+      if (withdrawalLine && currentDrawdown >= withdrawalLine) {
+        return '撤离';
+      }
+      if (warningLine && currentDrawdown >= warningLine) {
         return '紧急';
       }
     }

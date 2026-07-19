@@ -1,0 +1,22 @@
+import { Hono } from 'hono';
+import { reviewController } from '../controllers/review.controller.js';
+
+/**
+ * 复盘管理路由
+ */
+export function registerReviewRoutes(app: Hono) {
+  const review = new Hono();
+
+  review.get('/', (c) => reviewController.getReviewList(c));
+  review.post('/', (c) => reviewController.createReview(c));
+  review.post('/:id/complete', (c) => reviewController.completeReview(c));
+  review.post('/:id/personal-complete', (c) => reviewController.completePersonalReview(c));
+  review.get('/:id', (c) => reviewController.getReviewDetail(c));
+  review.put('/:id', (c) => reviewController.updateReview(c));
+  review.delete('/:id', (c) => reviewController.deleteReview(c));
+  review.put('/holdings/:holdingId/note', (c) => reviewController.updateHoldingNote(c));
+  review.post('/holdings/:holdingId/save-personal-review', (c) => reviewController.saveHoldingReview(c));
+  review.put('/:id/batch-complete-holdings', (c) => reviewController.batchCompleteHoldings(c));
+
+  app.route('/api/v1/reviews', review);
+}

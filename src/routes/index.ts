@@ -24,6 +24,9 @@ import { registerCalendarEventRoutes } from './calendarEvent.routes.js';
 // 导入股池路由注册函数
 import { registerStockPoolRoutes } from './stockPool.routes.js';
 
+// 导入复盘管理路由注册函数
+import { registerReviewRoutes } from './review.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -55,4 +58,7 @@ export function registerRoutes(app: Hono) {
 
   // 股池管理
   registerStockPoolRoutes(app);
+
+  // 复盘管理
+  registerReviewRoutes(app);
 }

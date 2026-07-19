@@ -1,9 +1,16 @@
 /**
- * Markdown 表格解析工具
- * 解析 data.md 格式的持仓数据表格
- * 输入格式：
+ * Markdown 表格 / CSV 解析工具
+ * 解析持仓数据表格，支持两种格式：
+ *
+ * 格式一（Markdown 管道分隔）：
  *   证券代码 | 证券名称 | 持仓数量 | 最新价格（元） | 成本价（元）
  *   000333   | 美的集团 | 300      | 77.010         | 76.456
+ *
+ * 格式二（CSV/逗号分隔）：
+ *   代码,名称,数量,成本价,现价,市值,盈亏,盈亏率
+ *   000001,平安银行,1000,10.50,11.20,11200,700,6.67
+ *
+ * 注意：两种格式列顺序不同（latestPrice 和 costPrice 互换），解析时会自动检测格式
  */
 
 export interface ParsedHoldingRow {
@@ -14,8 +21,18 @@ export interface ParsedHoldingRow {
   costPrice: number
 }
 
+/** CSV 表头关键词，用于跳过表头行 */
+const CSV_HEADER_PATTERN = /^(代码|证券|stock|名称|数量|成本|最新|现价|市值|盈亏|价格)/i;
+
 /**
- * 解析 Markdown 表格文本内容
+ * 判断一行是否为 CSV 分隔行（纯数字/标点，如 "------,------,------"）
+ */
+function isCsvSeparatorLine(line: string): boolean {
+  return /^[\s\-,\.\t]+$/.test(line);
+}
+
+/**
+ * 解析 Markdown 表格或 CSV 文本内容
  * @param content 表格文本
  * @returns 解析后的持仓行数组
  */
@@ -23,30 +40,59 @@ export function parseMdTable(content: string): ParsedHoldingRow[] {
   const lines = content.trim().split('\n')
   const results: ParsedHoldingRow[] = []
 
+  // 检测格式：如果第一行数据行包含 | 则视为 Markdown 管道格式，否则视为 CSV 格式
+  const isPipeFormat = lines.some(line => line.includes('|'))
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim()
     if (!line) continue
 
-    // 跳过表头行（第1行）：包含"证券代码"等字段名
-    if (i === 0 && /证券/.test(line)) continue
+    if (isPipeFormat) {
+      // === Markdown 管道格式 ===
+      // 跳过表头行：包含"证券"等字段名
+      if (/证券/.test(line)) continue
+      // 跳过分隔行：包含 "---|---" 等
+      if (/^[\s\|\.\-]+$/.test(line)) continue
 
-    // 跳过分隔行（第2行）：包含 "---|---" 等
-    if (/^[\s\|\.\-]+$/.test(line)) continue
+      const parts = line.split('|').map(s => s.trim())
+      if (parts.length < 5) continue
 
-    // 按 | 分割字段
-    const parts = line.split('|').map(s => s.trim())
-    if (parts.length < 5) continue
+      // 管道格式列顺序：stockCode | stockName | quantity | latestPrice | costPrice
+      const stockCode = parts[0]
+      const stockName = parts[1]
+      const quantity = parseInt(parts[2], 10)
+      const latestPrice = parseFloat(parts[3])
+      const costPrice = parseFloat(parts[4])
 
-    const stockCode = parts[0]
-    const stockName = parts[1]
-    const quantity = parseInt(parts[2], 10)
-    const latestPrice = parseFloat(parts[3])
-    const costPrice = parseFloat(parts[4])
+      if (isNaN(quantity) || isNaN(latestPrice) || isNaN(costPrice)) continue
+      if (!stockCode || !stockName) continue
 
-    if (isNaN(quantity) || isNaN(latestPrice) || isNaN(costPrice)) continue
-    if (!stockCode || !stockName) continue
+      results.push({ stockCode, stockName, quantity, latestPrice, costPrice })
+    } else {
+      // === CSV / 逗号/空格/制表符分隔格式 ===
+      // 跳过表头行
+      if (CSV_HEADER_PATTERN.test(line)) continue
+      // 跳过分隔行
+      if (isCsvSeparatorLine(line)) continue
 
-    results.push({ stockCode, stockName, quantity, latestPrice, costPrice })
+      // 按逗号、制表符、或多个空白字符分割
+      const parts = line.split(/[,\t，\s]+/).filter(p => p.length > 0)
+      if (parts.length < 3) continue
+
+      const stockCode = parts[0].replace(/\D/g, '').padStart(6, '0')
+      const stockName = parts[1]
+      const quantity = parseInt(parts[2], 10)
+
+      // CSV 格式列顺序：stockCode | stockName | quantity | costPrice | latestPrice | ...
+      // 至少需要前 5 列才有价格数据；不足 5 列时 latestPrice/costPrice 设为 0
+      const costPrice = parts.length >= 4 ? parseFloat(parts[3]) || 0 : 0
+      const latestPrice = parts.length >= 5 ? parseFloat(parts[4]) || 0 : 0
+
+      if (isNaN(quantity) || quantity <= 0) continue
+      if (!stockCode || !stockName) continue
+
+      results.push({ stockCode, stockName, quantity, latestPrice, costPrice })
+    }
   }
 
   return results

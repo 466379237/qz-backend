@@ -19,7 +19,7 @@ export const snapshotController = {
       if (!body.content || !body.content.trim()) {
         return c.json(fail(4001, '快照内容不能为空'));
       }
-      const result = await snapshotService.uploadSnapshot(body.content, body.snapshotDate);
+      const result = await snapshotService.uploadSnapshot(body.content, body.snapshotDate, body.title);
       return c.json(success(result));
     } catch (error: any) {
       logger.error('上传快照失败:', error.message);

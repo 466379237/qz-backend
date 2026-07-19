@@ -117,6 +117,39 @@ async function runMigrations() {
       logger.warn('股池轮次记录表迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行 v1.x review_records 增加 batchId 迁移
+    try {
+      const batchIdStatements = parseSqlFile(join(__dirname, '..', 'migrations', '032AddBatchIdToReviewRecords.sql'));
+      for (const stmt of batchIdStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('032AddBatchIdToReviewRecords.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('review_records batchId 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x weekly_plans 新增 priority/content/color 列迁移
+    try {
+      const wpColStatements = parseSqlFile(join(__dirname, '..', 'migrations', '034AddWeeklyPlanColumns.sql'));
+      for (const stmt of wpColStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('034AddWeeklyPlanColumns.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('weekly_plans 新增列迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 补全 weekly_plans 缺失列（plan_date / plan_year / plan_month / target_reached / actual_price / review_note / reviewed_at）
+    try {
+      const missingStatements = parseSqlFile(join(__dirname, '..', 'migrations', '035AddMissingWeeklyPlanColumns.sql'));
+      for (const stmt of missingStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('035AddMissingWeeklyPlanColumns.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('weekly_plans 补全列迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

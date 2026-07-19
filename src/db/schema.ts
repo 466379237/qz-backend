@@ -95,7 +95,7 @@ export const calendarEvents = mysqlTable('calendar_events', {
   title: varchar('title', { length: 100 }).notNull(),
   content: text('content').notNull(),
   status: varchar('status', { length: 20 }).default('todo').notNull(),
-  color: varchar('color', { length: 10 }).default('#409eff').notNull(),
+  color: varchar('color', { length: 30 }).default('#409eff').notNull(),
   note: text('note'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
@@ -269,15 +269,25 @@ export const weeklyPlans = mysqlTable('weekly_plans', {
   stockName: varchar('stock_name', { length: 32 }).notNull(),
   action: mysqlEnum('action', ['BUY', 'SELL', 'WATCH']).notNull(),
   targetPrice: decimal('target_price', { precision: 10, scale: 3 }),
-  weekYear: int('week_year').notNull(),
-  weekNumber: int('week_number').notNull(),
-  weekStartDate: date('week_start_date').notNull(),
-  weekEndDate: date('week_end_date').notNull(),
+  weekYear: int('week_year'),
+  weekNumber: int('week_number'),
+  planYear: int('plan_year'),
+  planMonth: int('plan_month'),
+  planDate: date('plan_date'),
+  weekStartDate: date('week_start_date'),
+  weekEndDate: date('week_end_date'),
   note: text('note'),
+  priority: int('priority').default(2).notNull(),
+  content: text('content'),
+  color: varchar('color', { length: 10 }).default('#409eff').notNull(),
   status: mysqlEnum('status', ['PENDING', 'EXECUTED', 'CANCELLED', 'SKIPPED', 'REVIEWED']).default('PENDING').notNull(),
   source: varchar('source', { length: 32 }).default('MANUAL').notNull(),
   executedTradeId: bigint('executed_trade_id', { mode: 'number' }),
   executedAt: datetime('executed_at'),
+  targetReached: boolean('target_reached'),
+  actualPrice: decimal('actual_price', { precision: 10, scale: 3 }),
+  reviewNote: text('review_note'),
+  reviewedAt: datetime('reviewed_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
@@ -377,6 +387,8 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   stockStatus: varchar('stock_status', { length: 16 }),
   /** 危险等级 */
   dangerLevel: varchar('danger_level', { length: 16 }),
+  /** 批次标题（可选，上传时填写） */
+  title: varchar('title', { length: 128 }).default(''),
   createdAt: datetime('created_at').default(new Date()).notNull(),
 });
 
@@ -448,4 +460,68 @@ export const dataDicts = mysqlTable('data_dicts', {
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 复盘记录表 review_records
+ * 存储每次股票复盘的记录，包含上传的持股数据和AI复盘内容
+ */
+export const reviewRecords = mysqlTable('review_records', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 关联的快照批次ID */
+  batchId: varchar('batch_id', { length: 20 }),
+  /** 复盘时间 */
+  reviewTime: datetime('review_time').notNull(),
+  /** 复盘标题 */
+  title: varchar('title', { length: 128 }).notNull(),
+  /** 复盘内容/总结 */
+  content: text('content'),
+  /** 上传的持股原始数据（JSON格式） */
+  holdingData: json('holding_data'),
+  /** AI逐行复盘结果（JSON格式） */
+  aiReviewResult: json('ai_review_result'),
+  /** 复盘状态：PENDING-待个人复盘, PERSONAL_REVIEWED-个人复盘完成待AI, COMPLETED-AI复盘完成, FAILED-失败 */
+  status: mysqlEnum('status', ['PENDING', 'PERSONAL_REVIEWED', 'COMPLETED', 'FAILED']).default('PENDING').notNull(),
+  /** 备注 */
+  note: text('note'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 复盘持股明细表 review_holdings
+ * 存储每一次复盘中逐只股票的复盘详情
+ */
+export const reviewHoldings = mysqlTable('review_holdings', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 关联复盘记录ID */
+  reviewId: bigint('review_id', { mode: 'number' }).notNull(),
+  /** 股票代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 股票名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 持仓数量 */
+  quantity: int('quantity'),
+  /** 成本价 */
+  costPrice: decimal('cost_price', { precision: 10, scale: 3 }),
+  /** 现价 */
+  latestPrice: decimal('latest_price', { precision: 10, scale: 3 }),
+  /** 市值 */
+  marketValue: decimal('market_value', { precision: 14, scale: 2 }),
+  /** 盈亏 */
+  unrealizedPnl: decimal('unrealized_pnl', { precision: 14, scale: 2 }),
+  /** 盈亏率 */
+  pnlRatio: decimal('pnl_ratio', { precision: 8, scale: 2 }),
+  /** AI复盘分析 */
+  aiAnalysis: text('ai_analysis'),
+  /** AI建议 */
+  aiSuggestion: text('ai_suggestion'),
+  /** 个人复盘笔记 */
+  personalNote: text('personal_note'),
+  /** 个人复盘状态：NULL-未编辑, DRAFT-草稿, COMPLETED-已完成 */
+  personalReviewStatus: varchar('personal_review_status', { length: 16 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });

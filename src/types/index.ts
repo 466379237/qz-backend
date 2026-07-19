@@ -247,6 +247,8 @@ export interface HoldingView {
   dangerLevel?: 'safe' | 'warning' | 'danger';
   /** 股票来源（数据字典：stock_source） */
   stockSource?: string;
+  /** 当前跌落(%) */
+  currentDrawdown?: number;
 }
 
 // --- 持仓快照模块 ---
@@ -301,6 +303,7 @@ export interface HoldingSnapshot {
 export interface UploadSnapshotDto {
   content: string;
   snapshotDate?: string;
+  title?: string;
 }
 
 /** 上传快照响应 */
@@ -309,6 +312,7 @@ export interface UploadSnapshotResult {
   snapshotDate: string;
   batchId: string;
   count: number;
+  title?: string;
 }
 
 /** 上传批次（列表用） */
@@ -316,6 +320,9 @@ export interface SnapshotBatchItem {
   batchId: string;
   snapshotDate: string;
   stockCount: number;
+  title?: string;
+  reviewId?: number | null;
+  reviewStatus?: string | null;
 }
 
 /** 更新持股状态请求 */
@@ -394,6 +401,9 @@ export interface UpdateSourceDto {
 
 // --- 周计划模块 (v1.1) ---
 
+/** 周计划状态 */
+export type WeeklyPlanStatus = 'PENDING' | 'EXECUTED' | 'CANCELLED' | 'SKIPPED' | 'REVIEWED';
+
 /** 周计划 */
 export interface WeeklyPlan {
   id: number;
@@ -402,15 +412,25 @@ export interface WeeklyPlan {
   stockName: string;
   action: 'BUY' | 'SELL' | 'WATCH';
   targetPrice: number | null;
-  weekYear: number;
-  weekNumber: number;
-  weekStartDate: string;
-  weekEndDate: string;
+  weekYear: number | null;
+  weekNumber: number | null;
+  planYear: number | null;
+  planMonth: number | null;
+  planDate: string | null;
+  weekStartDate: string | null;
+  weekEndDate: string | null;
   note: string | null;
-  status: 'PENDING' | 'EXECUTED' | 'CANCELLED' | 'SKIPPED' | 'REVIEWED';
+  priority: number;
+  content: string | null;
+  color: string;
+  status: WeeklyPlanStatus;
   source: string;
   executedTradeId: number | null;
   executedAt: string | null;
+  targetReached: boolean | null;
+  actualPrice: number | null;
+  reviewNote: string | null;
+  reviewedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -421,9 +441,16 @@ export interface CreateWeeklyPlanDto {
   stockName: string;
   action: 'BUY' | 'SELL' | 'WATCH';
   targetPrice?: number;
-  weekYear: number;
-  weekNumber: number;
+  planYear?: number;
+  planMonth?: number;
+  planDate?: string;
+  weekYear?: number;
+  weekNumber?: number;
   note?: string;
+  priority?: 1 | 2 | 3;
+  content?: string;
+  color?: string;
+  status?: string;
 }
 
 /** 更新周计划请求 */
@@ -437,8 +464,15 @@ export interface UpdateWeeklyPlanDto {
 
 /** 更新周计划状态请求 */
 export interface UpdatePlanStatusDto {
-  status: 'PENDING' | 'EXECUTED' | 'CANCELLED';
+  status: WeeklyPlanStatus;
   executedTradeId?: number;
+}
+
+/** 复盘请求 */
+export interface ReviewPlanDto {
+  targetReached: boolean;
+  actualPrice?: number;
+  reviewNote?: string;
 }
 
 // --- 关注列表模块 (v1.1) ---
@@ -679,4 +713,79 @@ export interface SaveStockRoundRecordDto {
   roundNumber: number
   reason?: string
   note?: string
+}
+
+// --- 复盘管理模块 ---
+
+/** 复盘状态 */
+export type ReviewStatus = 'PENDING' | 'PERSONAL_REVIEWED' | 'COMPLETED' | 'FAILED'
+
+/** 复盘持股明细 */
+export interface ReviewHolding {
+  id?: number
+  reviewId?: number
+  stockCode: string
+  stockName: string
+  quantity?: number
+  costPrice?: number
+  latestPrice?: number
+  marketValue?: number
+  unrealizedPnl?: number
+  pnlRatio?: number
+  aiAnalysis?: string
+  aiSuggestion?: string
+  personalNote?: string
+  /** 个人复盘状态：NULL-未编辑, DRAFT-草稿, COMPLETED-已完成 */
+  personalReviewStatus?: string | null
+  createdAt?: string
+  updatedAt?: string
+}
+
+/** 复盘记录 */
+export interface ReviewRecord {
+  id: number
+  reviewTime: string
+  title: string
+  content?: string
+  holdingData?: any
+  aiReviewResult?: any
+  status: ReviewStatus
+  note?: string
+  createdAt: string
+  updatedAt: string
+  holdings?: ReviewHolding[]
+}
+
+/** 创建复盘请求 */
+export interface CreateReviewDto {
+  title: string
+  reviewTime?: string
+  content?: string
+  note?: string
+  /** 关联的快照批次ID（取代 holdingData，数据从 holding_snapshots 读取） */
+  batchId?: string
+}
+
+/** 更新复盘请求 */
+export interface UpdateReviewDto {
+  title?: string
+  reviewTime?: string
+  content?: string
+  note?: string
+  status?: ReviewStatus
+}
+
+/** 批量保存个人复盘笔记请求 */
+export interface SavePersonalReviewsDto {
+  personalReviews: {
+    holdingId: number
+    personalNote: string
+  }[]
+}
+
+/** 上传持股数据请求 */
+export interface UploadHoldingDataDto {
+  content: string
+  title?: string
+  reviewTime?: string
 }

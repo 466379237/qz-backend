@@ -42,7 +42,7 @@ export const calendarEventController = {
       const result = await calendarEventService.createCalendarEvent(body);
       return c.json(success(result, '创建成功'));
     } catch (error: any) {
-      logger.error('创建日历事件失败:', error.message);
+      logger.error('创建日历事件失败: ' + (error.message || '') + (error.stack ? '\n' + error.stack : ''));
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

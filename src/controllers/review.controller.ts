@@ -1,0 +1,207 @@
+import { Context } from 'hono';
+import { reviewService } from '../services/review.service.js';
+import { success, fail } from '../utils/response.js';
+import { logger } from '../utils/logger.js';
+
+/**
+ * 复盘管理控制器
+ */
+export const reviewController = {
+  /**
+   * GET /api/reviews
+   * 查询复盘记录列表
+   */
+  async getReviewList(c: Context) {
+    try {
+      const query = c.req.query();
+      const result = await reviewService.getReviewList({
+        page: query.page ? parseInt(query.page) : 1,
+        pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
+        status: query.status,
+      });
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询复盘列表失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * GET /api/reviews/:id
+   * 获取复盘详情
+   */
+  async getReviewDetail(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const result = await reviewService.getReviewById(id);
+      if (!result) {
+        return c.json(fail(1005, '复盘记录不存在'));
+      }
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('获取复盘详情失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/reviews
+   * 创建复盘记录（通过 batchId 从 holding_snapshots 读取数据）
+   */
+  async createReview(c: Context) {
+    try {
+      const body = await c.req.json();
+      const { title, reviewTime, content, note, batchId } = body;
+
+      if (!title) return c.json(fail(1001, '标题不能为空'));
+
+      const result = await reviewService.createReview({
+        title,
+        reviewTime,
+        content,
+        note,
+        batchId,
+      });
+      return c.json(success(result, '创建成功'));
+    } catch (error: any) {
+      logger.error('创建复盘失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /**
+   * PUT /api/reviews/:id
+   * 更新复盘记录
+   */
+  async updateReview(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const body = await c.req.json();
+
+      const existing = await reviewService.getReviewById(id);
+      if (!existing) {
+        return c.json(fail(1005, '复盘记录不存在'));
+      }
+
+      const result = await reviewService.updateReview(id, body);
+      return c.json(success(result, '更新成功'));
+    } catch (error: any) {
+      logger.error('更新复盘失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/reviews/:id/personal-complete
+   * 完成个人复盘，保存所有笔记
+   */
+  async completePersonalReview(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const body = await c.req.json();
+      const { personalReviews } = body;
+
+      const existing = await reviewService.getReviewById(id);
+      if (!existing) {
+        return c.json(fail(1005, '复盘记录不存在'));
+      }
+
+      const result = await reviewService.completePersonalReview(id, { personalReviews: personalReviews || [] });
+      return c.json(success(result, '个人复盘已完成'));
+    } catch (error: any) {
+      logger.error('完成个人复盘失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * PUT /api/reviews/holdings/:holdingId/note
+   * 更新持股明细笔记
+   */
+  async updateHoldingNote(c: Context) {
+    try {
+      const holdingId = parseInt(c.req.param('holdingId'));
+      const body = await c.req.json();
+      const { personalNote } = body;
+
+      const result = await reviewService.updateHoldingNote(holdingId, personalNote || '');
+      return c.json(success(result, '笔记已保存'));
+    } catch (error: any) {
+      logger.error('更新笔记失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * DELETE /api/reviews/:id
+   * 删除复盘记录
+   */
+  async deleteReview(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const result = await reviewService.deleteReview(id);
+      return c.json(success(result, '删除成功'));
+    } catch (error: any) {
+      logger.error('删除复盘失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/reviews/:id/complete
+   * 触发AI复盘完成
+   */
+  async completeReview(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const existing = await reviewService.getReviewById(id);
+      if (!existing) {
+        return c.json(fail(1005, '复盘记录不存在'));
+      }
+
+      const result = await reviewService.completeReview(id);
+      return c.json(success(result, 'AI复盘完成'));
+    } catch (error: any) {
+      logger.error('AI复盘失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/reviews/holdings/:holdingId/save-personal-review
+   * 保存单只持股的个人复盘信息（笔记 + 标记为草稿）
+   */
+  async saveHoldingReview(c: Context) {
+    try {
+      const holdingId = parseInt(c.req.param('holdingId'));
+      const body = await c.req.json();
+      const { personalNote } = body;
+
+      const result = await reviewService.saveHoldingReview(holdingId, personalNote || '');
+      return c.json(success(result, '已保存'));
+    } catch (error: any) {
+      logger.error('保存个人复盘笔记失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /**
+   * PUT /api/reviews/:id/batch-complete-holdings
+   * 批量完成所有持股复盘（DRAFT → COMPLETED）
+   */
+  async batchCompleteHoldings(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const existing = await reviewService.getReviewById(id);
+      if (!existing) {
+        return c.json(fail(1005, '复盘记录不存在'));
+      }
+
+      const result = await reviewService.batchCompleteHoldings(id);
+      return c.json(success(result, '所有持股复盘已完成'));
+    } catch (error: any) {
+      logger.error('批量完成持股复盘失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+};
