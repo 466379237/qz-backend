@@ -414,6 +414,32 @@ export interface UpdateSourceDto {
 /** 周计划状态 */
 export type WeeklyPlanStatus = 'PENDING' | 'EXECUTED' | 'CANCELLED' | 'SKIPPED' | 'REVIEWED';
 
+/** 计划模板 */
+export interface PlanTemplate {
+  id: number;
+  uuid: string;
+  /** 模板类型标识（如 BUY_STOCK/SELL_STOCK/POSITION_CTRL） */
+  type: string;
+  /** 模板名称（如 买入股票） */
+  name: string;
+  /** 默认操作方向 */
+  action: 'BUY' | 'SELL' | 'WATCH';
+  /** 默认优先级 */
+  priority: number;
+  /** 默认颜色 */
+  color: string;
+  /** 默认计划内容模板 */
+  content?: string;
+  /** 默认备注模板 */
+  note?: string;
+  /** 排序号 */
+  sort: number;
+  /** 是否启用 */
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** 周计划 */
 export interface WeeklyPlan {
   id: number;
@@ -435,6 +461,8 @@ export interface WeeklyPlan {
   color: string;
   status: WeeklyPlanStatus;
   source: string;
+  /** 模板类型标识 */
+  planType?: string;
   executedTradeId: number | null;
   executedAt: string | null;
   targetReached: boolean | null;
@@ -461,6 +489,8 @@ export interface CreateWeeklyPlanDto {
   content?: string;
   color?: string;
   status?: string;
+  /** 模板类型标识 */
+  planType?: string;
 }
 
 /** 更新周计划请求 */
@@ -470,6 +500,8 @@ export interface UpdateWeeklyPlanDto {
   action?: 'BUY' | 'SELL' | 'WATCH';
   targetPrice?: number;
   note?: string;
+  /** 模板类型标识 */
+  planType?: string;
 }
 
 /** 更新周计划状态请求 */
@@ -768,6 +800,10 @@ export interface ReviewRecord {
   aiReviewResult?: any
   status: ReviewStatus
   note?: string
+  /** 今天总体感受 */
+  overallFeeling?: string
+  /** 今日持仓百分比 */
+  positionPercent?: number
   createdAt: string
   updatedAt: string
   holdings?: ReviewHolding[]
@@ -779,6 +815,10 @@ export interface CreateReviewDto {
   reviewTime?: string
   content?: string
   note?: string
+  /** 今天总体感受 */
+  overallFeeling?: string
+  /** 今日持仓百分比 */
+  positionPercent?: number
   /** 关联的快照批次ID（取代 holdingData，数据从 holding_snapshots 读取） */
   batchId?: string
 }
@@ -789,6 +829,10 @@ export interface UpdateReviewDto {
   reviewTime?: string
   content?: string
   note?: string
+  /** 今天总体感受 */
+  overallFeeling?: string
+  /** 今日持仓百分比 */
+  positionPercent?: number
   status?: ReviewStatus
 }
 

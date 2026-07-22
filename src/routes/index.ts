@@ -27,6 +27,9 @@ import { registerStockPoolRoutes } from './stockPool.routes.js';
 // 导入复盘管理路由注册函数
 import { registerReviewRoutes } from './review.routes.js';
 
+// 导入计划模板路由注册函数
+import { registerPlanTemplateRoutes } from './planTemplate.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -61,4 +64,7 @@ export function registerRoutes(app: Hono) {
 
   // 复盘管理
   registerReviewRoutes(app);
+
+  // 计划模板管理
+  registerPlanTemplateRoutes(app);
 }

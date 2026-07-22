@@ -59,7 +59,8 @@ export function parseMdTable(content: string): ParsedHoldingRow[] {
 
       // 管道格式列顺序：stockCode | stockName | quantity | latestPrice | costPrice
       const stockCode = parts[0]
-      const stockName = parts[1]
+      // 统一处理 \*ST → *ST（如 \*ST闻泰 → *ST闻泰）
+      const stockName = parts[1].replace(/\\\*/g, '*')
       const quantity = parseInt(parts[2], 10)
       const latestPrice = parseFloat(parts[3])
       const costPrice = parseFloat(parts[4])
@@ -80,7 +81,8 @@ export function parseMdTable(content: string): ParsedHoldingRow[] {
       if (parts.length < 3) continue
 
       const stockCode = parts[0].replace(/\D/g, '').padStart(6, '0')
-      const stockName = parts[1]
+      // 统一处理 \*ST → *ST（如 \*ST闻泰 → *ST闻泰）
+      const stockName = parts[1].replace(/\\\*/g, '*')
       const quantity = parseInt(parts[2], 10)
 
       // CSV 格式列顺序：stockCode | stockName | quantity | costPrice | latestPrice | ...

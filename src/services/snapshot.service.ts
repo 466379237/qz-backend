@@ -296,6 +296,7 @@ export class SnapshotService {
               highestProfit: '0',
               currentDrawdown: '0',
               highestPrice: '0',
+              stockSource: null,  // 清零时同时清空股票来源
               updatedAt: new Date(),
             })
             .where(and(
@@ -386,6 +387,7 @@ export class SnapshotService {
         unrealizedPnl: '0',
         pnlRatio: '0',
         version: sql`version + 1`,  // ★ 清仓时版本号+1，下次上传从新轮次开始
+        stockSource: null,  // 清零时同时清空股票来源
         updatedAt: new Date(),
       })
       .where(and(

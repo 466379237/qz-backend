@@ -212,6 +212,8 @@ export class StockPoolService {
       highestPrice: item.highestPrice ? Number(item.highestPrice) : undefined,
       warningLine: item.warningLine ? Number(item.warningLine) : undefined,
       withdrawalLine: item.withdrawalLine ? Number(item.withdrawalLine) : undefined,
+      warningPrice: item.warningPrice ? Number(item.warningPrice) : undefined,
+      withdrawalPrice: item.withdrawalPrice ? Number(item.withdrawalPrice) : undefined,
       amountLock: item.amount_lock ? Number(item.amount_lock) : undefined,
     };
   }

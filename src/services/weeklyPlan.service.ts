@@ -104,6 +104,9 @@ export class WeeklyPlanService {
       source: 'MANUAL',
     };
 
+    // planType 处理
+    if (data.planType) insertData.planType = data.planType;
+
     // status 映射：来自日历事件的 'todo' / 'done' / 'cancelled' → 周计划枚举
     if (data.status === 'todo') insertData.status = 'PENDING';
     else if (data.status === 'done') insertData.status = 'EXECUTED';
@@ -164,6 +167,7 @@ export class WeeklyPlanService {
     if (data.priority !== undefined) updateData.priority = data.priority;
     if (data.content !== undefined) updateData.content = data.content;
     if (data.color !== undefined) updateData.color = data.color;
+    if (data.planType !== undefined) updateData.planType = data.planType;
 
     await db
       .update(weeklyPlans)

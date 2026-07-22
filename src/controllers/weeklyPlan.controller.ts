@@ -39,7 +39,7 @@ export const weeklyPlanController = {
   async createWeeklyPlan(c: Context) {
     try {
       const body = await c.req.json();
-      const { stockCode, stockName, action, targetPrice, planYear, planMonth, planDate, weekYear, weekNumber, note, priority, content, color, status } = body;
+      const { stockCode, stockName, action, targetPrice, planYear, planMonth, planDate, weekYear, weekNumber, note, priority, content, color, status, planType } = body;
 
       if (!stockCode) return c.json(fail(1001, 'stockCode 不能为空'));
       if (!stockName) return c.json(fail(1001, 'stockName 不能为空'));
@@ -60,6 +60,7 @@ export const weeklyPlanController = {
         content,
         color,
         status,
+        planType,
       });
       return c.json(success(result, '创建成功'));
     } catch (error: any) {

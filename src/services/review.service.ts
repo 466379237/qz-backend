@@ -94,6 +94,8 @@ export class ReviewService {
       reviewTime: reviewTime,
       content: data.content || null,
       note: data.note || null,
+      overallFeeling: data.overallFeeling || null,
+      positionPercent: data.positionPercent || null,
       status: 'PENDING',
     };
 
@@ -138,6 +140,8 @@ export class ReviewService {
     if (data.reviewTime !== undefined) updateData.reviewTime = new Date(data.reviewTime);
     if (data.content !== undefined) updateData.content = data.content;
     if (data.note !== undefined) updateData.note = data.note;
+    if (data.overallFeeling !== undefined) updateData.overallFeeling = data.overallFeeling;
+    if (data.positionPercent !== undefined) updateData.positionPercent = data.positionPercent;
     if (data.status !== undefined) updateData.status = data.status;
 
     await db

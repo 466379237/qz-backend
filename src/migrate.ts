@@ -182,6 +182,28 @@ async function runMigrations() {
       logger.warn('042 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行 v1.x review_records 新增 overall_feeling 和 position_percent 字段迁移
+    try {
+      const feelingStatements = parseSqlFile(join(__dirname, '..', 'migrations', '043AddOverallFeelingAndPositionPercent.sql'));
+      for (const stmt of feelingStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('043AddOverallFeelingAndPositionPercent.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('043 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 计划模板表及 weekly_plans 新增 plan_type 字段迁移
+    try {
+      const templateStatements = parseSqlFile(join(__dirname, '..', 'migrations', '044AddPlanTemplatesAndType.sql'));
+      for (const stmt of templateStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('044AddPlanTemplatesAndType.sql 迁移完成');
+    } catch (error: any) {
+      logger.warn('044 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

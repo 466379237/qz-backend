@@ -72,7 +72,7 @@ if (uuidParam) {
   async createReview(c: Context) {
     try {
       const body = await c.req.json();
-      const { title, reviewTime, content, note, batchId } = body;
+      const { title, reviewTime, content, note, batchId, overallFeeling, positionPercent } = body;
 
       if (!title) return c.json(fail(1001, '标题不能为空'));
 

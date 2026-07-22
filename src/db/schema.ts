@@ -296,6 +296,8 @@ export const weeklyPlans = mysqlTable('weekly_plans', {
   color: varchar('color', { length: 10 }).default('#409eff').notNull(),
   status: mysqlEnum('status', ['PENDING', 'EXECUTED', 'CANCELLED', 'SKIPPED', 'REVIEWED']).default('PENDING').notNull(),
   source: varchar('source', { length: 32 }).default('MANUAL').notNull(),
+  /** 模板类型标识（关联 plan_templates.type） */
+  planType: varchar('plan_type', { length: 32 }),
   executedTradeId: bigint('executed_trade_id', { mode: 'number' }),
   executedAt: datetime('executed_at'),
   targetReached: boolean('target_reached'),
@@ -417,6 +419,7 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
  * 存储每只股票的手动评估条件及是否符合的判断结果
  */
 export const stockAssessmentConditions = mysqlTable('stock_assessment_conditions', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 股票代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
@@ -485,6 +488,35 @@ export const dataDicts = mysqlTable('data_dicts', {
 });
 
 /**
+ * 计划模板表 plan_templates
+ * 存储预定义的周计划模板，用于快速创建计划
+ */
+export const planTemplates = mysqlTable('plan_templates', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 模板类型标识（如 BUY_STOCK/SELL_STOCK/POSITION_CTRL） */
+  type: varchar('type', { length: 32 }).notNull().unique(),
+  /** 模板名称（如 买入股票） */
+  name: varchar('name', { length: 64 }).notNull(),
+  /** 默认操作方向 */
+  action: mysqlEnum('action', ['BUY', 'SELL', 'WATCH']).notNull(),
+  /** 默认优先级 1=高 2=中 3=低 */
+  priority: int('priority').default(2).notNull(),
+  /** 默认颜色 */
+  color: varchar('color', { length: 10 }).default('#409eff').notNull(),
+  /** 默认计划内容模板 */
+  content: text('content'),
+  /** 默认备注模板 */
+  note: text('note'),
+  /** 排序号 */
+  sort: int('sort').default(0).notNull(),
+  /** 是否启用 */
+  enabled: boolean('enabled').default(true).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
  * 复盘记录表 review_records
  * 存储每次股票复盘的记录，包含上传的持股数据和AI复盘内容
  */
@@ -507,6 +539,10 @@ export const reviewRecords = mysqlTable('review_records', {
   status: mysqlEnum('status', ['PENDING', 'PERSONAL_REVIEWED', 'COMPLETED', 'FAILED']).default('PENDING').notNull(),
   /** 备注 */
   note: text('note'),
+  /** 今天总体感受 */
+  overallFeeling: varchar('overall_feeling', { length: 255 }),
+  /** 今日持仓百分比 */
+  positionPercent: decimal('position_percent', { precision: 5, scale: 2 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
