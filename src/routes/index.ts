@@ -30,6 +30,9 @@ import { registerReviewRoutes } from './review.routes.js';
 // 导入计划模板路由注册函数
 import { registerPlanTemplateRoutes } from './planTemplate.routes.js';
 
+// 导入关注列表路由注册函数
+import { registerWatchlistRoutes } from './watchlist.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -67,4 +70,7 @@ export function registerRoutes(app: Hono) {
 
   // 计划模板管理
   registerPlanTemplateRoutes(app);
+
+  // 关注列表管理
+  registerWatchlistRoutes(app);
 }

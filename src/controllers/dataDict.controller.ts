@@ -106,8 +106,8 @@ export const dataDictController = {
       const body = await c.req.json();
       if (!body.dictLabel) return c.json(fail(1001, 'dictLabel 不能为空'));
       if (!body.dictValue) return c.json(fail(1001, 'dictValue 不能为空'));
-      if (!/^[a-zA-Z0-9_]+$/.test(body.dictValue)) {
-        return c.json(fail(1001, '字典值只能包含英文、数字和下划线'));
+      if (!/^[a-zA-Z0-9_\-./]+$/.test(body.dictValue)) {
+        return c.json(fail(1001, '字典值只能包含英文、数字、下划线和常用标点符号'));
       }
       await dataDictService.create(body);
       return c.json(success(null, '创建成功'));

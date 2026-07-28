@@ -5,7 +5,7 @@ import { stockPriceService } from '../services/stockPrice.service.js';
 import { snapshotService } from '../services/snapshot.service.js';
 import { tradeService } from '../services/trade.service.js';
 import { getDb } from '../config/database.js';
-import { stockPrices, stopLossConfigs, stockPool } from '../db/schema.js';
+import { stockPrices, stockPool } from '../db/schema.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import type { HoldingView, UpdateHoldingStatusDto } from '../types/index.js';
@@ -281,33 +281,11 @@ export const holdingController = {
       }
 
       const db = getDb();
-      // 检查是否存在配置
-      const existing = await db
-        .select()
-        .from(stopLossConfigs)
-        .where(
-          and(
-            eq(stopLossConfigs.stockCode, stockCode),
-            sql`${stopLossConfigs.deletedAt} IS NULL`
-          )
-        )
-        .limit(1);
-
-      if (existing.length > 0) {
-        await db
-          .update(stopLossConfigs)
-          .set({ holdingStatus: body.holdingStatus, updatedAt: new Date() })
-          .where(eq(stopLossConfigs.id, existing[0].id));
-      } else {
-        // 没有配置则创建新配置
-        await db
-          .insert(stopLossConfigs)
-          .values({
-            stockCode,
-            holdingStatus: body.holdingStatus,
-            isActive: true,
-          });
-      }
+      // 直接更新 stock_pool 的持股状态
+      await db
+        .update(stockPool)
+        .set({ stockStatus: body.holdingStatus, updatedAt: new Date() } as any)
+        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
 
       logger.info(`更新持股状态: ${stockCode} → ${body.holdingStatus}`);
       return c.json(success({ stockCode, holdingStatus: body.holdingStatus }, '更新成功'));

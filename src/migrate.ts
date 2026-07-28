@@ -204,6 +204,83 @@ async function runMigrations() {
       logger.warn('044 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行 v1.x 网格交易档位推荐系统迁移（grid_tier 字段 + grid_trading_count 配置）
+    try {
+      const gridTierStatements = parseSqlFile(join(__dirname, '..', 'migrations', '045AddGridTierAndConfig.sql'));
+      for (const stmt of gridTierStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('045AddGridTierAndConfig.sql 迁移完成（网格交易档位推荐系统）');
+    } catch (error: any) {
+      logger.warn('045 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 股价趋势分析迁移（trend_type/trend_days 字段 + trend_flat_threshold 配置）
+    try {
+      const trendStatements = parseSqlFile(join(__dirname, '..', 'migrations', '046AddTrendAnalysis.sql'));
+      for (const stmt of trendStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('046AddTrendAnalysis.sql 迁移完成（股价趋势分析：连涨/连跌/横盘）');
+    } catch (error: any) {
+      logger.warn('046 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 趋势参考字典迁移（stock_trend_rules：连涨/连跌/横盘 对应的买卖点位规律）
+    try {
+      const trendRulesStatements = parseSqlFile(join(__dirname, '..', 'migrations', '047AddStockTrendRulesDict.sql'));
+      for (const stmt of trendRulesStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('047AddStockTrendRulesDict.sql 迁移完成（趋势参考字典：7 条规律）');
+    } catch (error: any) {
+      logger.warn('047 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x review_holdings 新增风控指标固化字段迁移（grid_tier/warning_price/withdrawal_price）
+    try {
+      const reviewMetricsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '048AddGridTierAndPricesToReviewHoldings.sql'));
+      for (const stmt of reviewMetricsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('048AddGridTierAndPricesToReviewHoldings.sql 迁移完成（复盘持股新增使用档位/警戒价格/撤离价格字段）');
+    } catch (error: any) {
+      logger.warn('048 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 新增盈利缓冲区阈值配置项迁移（profit_buffer_threshold）
+    try {
+      const bufferStatements = parseSqlFile(join(__dirname, '..', 'migrations', '049AddProfitBufferThreshold.sql'));
+      for (const stmt of bufferStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('049AddProfitBufferThreshold.sql 迁移完成（新增盈利缓冲区阈值配置项，默认 100 元）');
+    } catch (error: any) {
+      logger.warn('049 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 新增亏损模式专用回跌线字典迁移（pullback_line_loss，默认套餐 6_10）
+    try {
+      const lossLineStatements = parseSqlFile(join(__dirname, '..', 'migrations', '050AddPullbackLineLossDict.sql'));
+      for (const stmt of lossLineStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('050AddPullbackLineLossDict.sql 迁移完成（新增亏损模式专用回跌线字典，默认套餐 6_10）');
+    } catch (error: any) {
+      logger.warn('050 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 新增"来自渠道商"评估条件字典项迁移
+    try {
+      const channelSourceStatements = parseSqlFile(join(__dirname, '..', 'migrations', '051AddChannelSourceAssessment.sql'));
+      for (const stmt of channelSourceStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('051AddChannelSourceAssessment.sql 迁移完成（新增"来自渠道商"评估条件）');
+    } catch (error: any) {
+      logger.warn('051 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

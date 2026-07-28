@@ -1,10 +1,12 @@
-import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne } from 'drizzle-orm';
+import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne, asc } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb, mysql } from '../config/database.js';
-import { holdingSnapshots, stopLossConfigs, trades, stockPool, stockPrices, reviewRecords } from '../db/schema.js';
+import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs } from '../db/schema.js';
 import { parseMdTable } from '../utils/mdParser.js';
 import { logger } from '../utils/logger.js';
 import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem } from '../types/index.js';
+import { dataDictService } from './dataDict.service.js';
+import { sysConfigService } from './sysConfig.service.js';
 
 /** 使用本地时区格式化日期为 YYYY-MM-DD */
 function formatLocalDate(d: Date): string {
@@ -96,6 +98,9 @@ export class SnapshotService {
       profitMetrics.stockStatus = finalStatus;
       profitMetrics.dangerLevel = finalDangerLevel;
 
+      // ★ 趋势分析：基于历史价格序列判断连涨/连跌/横盘
+      const trendResult = await this.analyzePriceTrend(row.stockCode, row.latestPrice);
+
       // ★ 5. 将完整结果保存到 holding_snapshots
       await db
         .insert(holdingSnapshots)
@@ -122,6 +127,8 @@ export class SnapshotService {
           withdrawalPrice: profitMetrics.withdrawalPrice?.toString() ?? null,
           stockStatus: profitMetrics.stockStatus,
           dangerLevel: profitMetrics.dangerLevel,
+          trendType: trendResult.trendType,
+          trendDays: trendResult.trendDays,
           title: title || '',
         });
 
@@ -130,7 +137,8 @@ export class SnapshotService {
         row.stockCode, row.stockName,
         row.quantity, row.costPrice, row.latestPrice,
         marketValue, unrealizedPnl, pnlRatio,
-        profitMetrics
+        profitMetrics,
+        trendResult
       );
 
       // ★ 6. 锁定检查：判断股票/金额锁定是否满足
@@ -258,7 +266,29 @@ export class SnapshotService {
     const deletedCount = result.affectedRows || 0;
     logger.info(`删除快照批次: batchId=${batchId}, 影响行数=${deletedCount}`);
 
-    // 3. 对批次中的每只股票，检查是否还有任何快照记录
+    // 3. 级联删除关联的复盘记录（软删除）
+    const relatedReviews = await db
+      .select({ id: reviewRecords.id })
+      .from(reviewRecords)
+      .where(and(
+        eq(reviewRecords.batchId, batchId),
+        isNull(reviewRecords.deletedAt)
+      ));
+
+    if (relatedReviews.length > 0) {
+      const reviewIds = relatedReviews.map(r => r.id);
+      await db
+        .update(reviewRecords)
+        .set({
+          deletedAt: new Date(),
+          deletedBy: 'batch-delete',
+          updatedAt: new Date(),
+        })
+        .where(inArray(reviewRecords.id, reviewIds));
+      logger.info(`级联删除关联的复盘记录: batchId=${batchId}, reviewIds=${reviewIds.join(',')}`);
+    }
+
+    // 4. 对批次中的每只股票，检查是否还有任何快照记录
     if (stocksInBatch.length > 0) {
       for (const { stockCode } of stocksInBatch) {
         const remaining = await db
@@ -418,6 +448,60 @@ export class SnapshotService {
     }
 
     logger.info(`未上传股票已清零: ${unuploadedCodes.join(', ')}，已写入 ${unuploadedStocks.length} 条零值快照`);
+  }
+
+  /**
+   * 网格交易档位推荐算法
+   * 根据成本价与现价的涨跌幅，结合 grid_trading 字典档位和 grid_trading_count 配置，自动推荐档位
+   * @param costPrice 成本价
+   * @param latestPrice 最新价
+   * @returns 推荐档位值（如 "3.2/3"），无法计算时返回 null
+   */
+  private async calculateGridTier(costPrice: number, latestPrice: number): Promise<string | null> {
+    if (!costPrice || costPrice <= 0 || !latestPrice || latestPrice <= 0) return null
+
+    // 1. 计算涨跌幅（绝对值）
+    const changeRate = Math.abs((latestPrice - costPrice) / costPrice) * 100
+
+    // 2. 获取 grid_trading 字典项（按 sort 升序，仅已启用）
+    const db = getDb()
+    const dictItems = await db
+      .select({ dictValue: dataDicts.dictValue, sort: dataDicts.sort })
+      .from(dataDicts)
+      .where(and(
+        eq(dataDicts.dictKey, 'grid_trading'),
+        eq(dataDicts.enabled, true as any),
+        isNull(dataDicts.deletedAt)
+      ))
+      .orderBy(asc(dataDicts.sort))
+
+    if (!dictItems.length) return null
+
+    // 3. 读取 grid_trading_count 配置值（默认 2）
+    const configs = await db
+      .select({ configValue: sysConfigs.configValue })
+      .from(sysConfigs)
+      .where(and(
+        eq(sysConfigs.configKey, 'grid_trading_count'),
+        eq(sysConfigs.enabled, true as any)
+      ))
+      .limit(1)
+    const tradeCount = Number(configs[0]?.configValue) || 2
+
+    // 4. 逐档位累加 (sell + buy) * tradeCount，第一个满足的即为推荐档位
+    let cumulative = 0
+    for (const item of dictItems) {
+      const [sellStr, buyStr] = item.dictValue.split('/')
+      const sell = Number(sellStr) || 0
+      const buy = Number(buyStr) || 0
+      cumulative += (sell + buy) * tradeCount
+      if (cumulative >= changeRate) {
+        return item.dictValue
+      }
+    }
+
+    // 5. 所有档位都不满足，返回最后一个
+    return dictItems[dictItems.length - 1].dictValue
   }
 
   /**
@@ -624,34 +708,97 @@ export class SnapshotService {
       currentDrawdown = pnlRatio;
     }
 
-    // 7. 读取止损配置
-    const configs = await db
-      .select({
-        warningLine: stopLossConfigs.warningLine,
-        withdrawalLine: stopLossConfigs.withdrawalLine,
+    // 7. 读取缓冲区阈值，判定盈利/亏损模式（提前到 warningLine 读取之前）
+    //    缓冲区阈值从 sys_configs.profit_buffer_threshold 读取（默认 100 元）
+    //    - highestProfit >= profitBuffer → 盈利模式（用 pullback_line 字典 40_70）
+    //    - highestProfit < profitBuffer  → 亏损模式（用 pullback_line_loss 字典 6_10）
+    const PROFIT_BUFFER_DEFAULT = 100;
+    let profitBuffer = PROFIT_BUFFER_DEFAULT;
+    try {
+      const bufferCfg = await sysConfigService.getByKey('profit_buffer_threshold');
+      if (bufferCfg && bufferCfg.enabled) {
+        const parsed = parseFloat(bufferCfg.configValue);
+        if (!Number.isNaN(parsed) && parsed >= 0) profitBuffer = parsed;
+      }
+    } catch (e) {
+      logger.warn('读取 profit_buffer_threshold 配置失败，使用默认值 100');
+    }
+
+    const totalCost = Math.round(quantity * costPrice * 100) / 100;
+    const useProfitAnchor = highestProfit >= profitBuffer;
+
+    // 8. 按模式读取警戒线/撤离线（强制用对应字典默认值，不读 stock_pool 旧值）
+    //    盈利模式：pullback_line 字典（默认 40_70）
+    //    亏损模式：pullback_line_loss 字典（默认 6_10）
+    let warningLine: number, withdrawalLine: number;
+    if (useProfitAnchor) {
+      // 盈利模式：读 pullback_line 字典默认值
+      const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
+      warningLine = Number(pullbackDefaults.warningLine);
+      withdrawalLine = Number(pullbackDefaults.withdrawalLine);
+    } else {
+      // 亏损模式：强制使用 pullback_line_loss 字典默认值
+      const lossDefaults = await dataDictService.getPullbackLineLossDefaults();
+      warningLine = Number(lossDefaults.warningLine);
+      withdrawalLine = Number(lossDefaults.withdrawalLine);
+    }
+
+    // 9. 同步写回 stock_pool（让前端显示的 warningLine/withdrawalLine 与当前模式一致）
+    //    这样股票从亏损转盈利时，stock_pool 字段会自动从 6/10 更新为 40/70，反之亦然
+    //    注意：此操作会覆盖用户在 RiskConfigDialog 手动配置的值，这是用户期望的行为
+    await db
+      .update(stockPool)
+      .set({
+        warningLine: warningLine.toFixed(2),
+        withdrawalLine: withdrawalLine.toFixed(2),
+        updatedAt: new Date(),
       })
-      .from(stopLossConfigs)
-      .where(and(eq(stopLossConfigs.stockCode, stockCode), sql`${stopLossConfigs.deletedAt} IS NULL`))
-      .limit(1);
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
 
-    const config = configs[0];
-    // 从止损配置读取警戒线/撤离线，未配置时使用默认值（与 upsertStockPoolWithMetrics 保持一致）
-    const warningLine = config?.warningLine ? Number(config.warningLine) : 4.00;
-    const withdrawalLine = config?.withdrawalLine ? Number(config.withdrawalLine) : 8.00;
-
-    // ★ 8. 基于最高盈利回撤比例 + 价格从最高点跌落重新评估持股状态
+    // ★ 10. 基于最高盈利回撤比例 + 价格从最高点跌落重新评估持股状态
     const stockStatus = await this.evaluateStockStatus(
       stockCode, highestProfit, unrealizedPnl, warningLine, withdrawalLine, pnlRatio, currentDrawdown
     );
 
-    // 9. 计算危险等级
+    // 11. 计算危险等级
     let dangerLevel = 'safe';
     if (stockStatus === '撤离') dangerLevel = 'danger';
     else if (stockStatus === '紧急') dangerLevel = 'warning';
 
-    // ★ 10. 计算警戒价格和撤离价格（每股价格）
-    const warningPrice = Math.round(highestPrice * (100 - warningLine) / 100 * 1000) / 1000;
-    const withdrawalPrice = Math.round(highestPrice * (100 - withdrawalLine) / 100 * 1000) / 1000;
+    // ★ 12. 计算警戒价格和撤离价格（每股价格）
+    // 双分支公式：根据"最高盈利金额"是否达到缓冲区阈值切换锚点
+    //   盈利逻辑（highestProfit >= bufferThreshold）：
+    //     warningPnl = highestProfit × (100 - 警戒线) / 100
+    //     withdrawalPnl = highestProfit × (100 - 撤离线) / 100
+    //   亏损逻辑（highestProfit < bufferThreshold）：
+    //     warningPnl = -totalCost × 警戒线 / 100
+    //     withdrawalPnl = -totalCost × 撤离线 / 100
+    //   然后转换为每股价格：warningPrice = costPrice + warningPnl / quantity
+    // 说明：
+    //   - 警戒线/撤离线按模式从对应字典读取（盈利 pullback_line，亏损 pullback_line_loss）
+    //   - 盈利锚点用 highestProfit（历史最高盈利金额），与图表 Y 轴单位一致
+    //   - 亏损锚点用 totalCost（成本总额），语义为"从成本价下跌 line%"
+    //   - highestProfit 为负或 0 时，必然走亏损逻辑
+    let warningPnl: number, withdrawalPnl: number;
+    if (useProfitAnchor) {
+      // 盈利逻辑：从最高盈利回撤
+      warningPnl = highestProfit * (100 - warningLine) / 100;
+      withdrawalPnl = highestProfit * (100 - withdrawalLine) / 100;
+    } else {
+      // 亏损逻辑：从成本回撤（亏损 line% 的成本）
+      warningPnl = -totalCost * warningLine / 100;
+      withdrawalPnl = -totalCost * withdrawalLine / 100;
+    }
+
+    let warningPrice: number, withdrawalPrice: number;
+    if (quantity > 0) {
+      warningPrice = Math.round((costPrice + warningPnl / quantity) * 1000) / 1000;
+      withdrawalPrice = Math.round((costPrice + withdrawalPnl / quantity) * 1000) / 1000;
+    } else {
+      // 无持仓时无法计算每股价格
+      warningPrice = 0;
+      withdrawalPrice = 0;
+    }
 
     return {
       highestProfit: Math.round(highestProfit * 100) / 100,
@@ -664,6 +811,86 @@ export class SnapshotService {
       stockStatus,
       dangerLevel,
     };
+  }
+
+  /**
+   * 分析股价趋势（连涨/连跌/横盘/无）
+   * 基于 holding_snapshots.latestPrice 历史序列 + 本次价格
+   * 横盘振幅阈值从 sys_configs.trend_flat_threshold 读取（默认 4%）
+   * @param stockCode 股票代码
+   * @param currentLatestPrice 本次上传的最新价
+   * @returns { trendType, trendDays }
+   */
+  private async analyzePriceTrend(
+    stockCode: string,
+    currentLatestPrice: number
+  ): Promise<{ trendType: string; trendDays: number }> {
+    const db = getDb();
+
+    // ★ 读取横盘振幅阈值配置（缺失/禁用/无效时回退到默认 4）
+    const FLAT_THRESHOLD_DEFAULT = 4;
+    let flatThreshold = FLAT_THRESHOLD_DEFAULT;
+    try {
+      const cfg = await sysConfigService.getByKey('trend_flat_threshold');
+      if (cfg && cfg.enabled) {
+        const parsed = parseFloat(cfg.configValue);
+        if (!Number.isNaN(parsed) && parsed > 0) flatThreshold = parsed;
+      }
+    } catch (e) {
+      logger.warn('读取 trend_flat_threshold 配置失败，使用默认值 4');
+    }
+
+    // 取最近 29 条历史快照（不含本次），按时间降序
+    const history = await db
+      .select({ latestPrice: holdingSnapshots.latestPrice, snapshotDate: holdingSnapshots.snapshotDate })
+      .from(holdingSnapshots)
+      .where(eq(holdingSnapshots.stockCode, stockCode))
+      .orderBy(desc(holdingSnapshots.snapshotDate))
+      .limit(29);
+
+    if (history.length === 0) {
+      // 首次上传，无历史可比
+      return { trendType: '无', trendDays: 0 };
+    }
+
+    // 组成完整价格序列（升序）：历史(反转) + 本次
+    const prices = [
+      ...history.reverse().map(h => Number(h.latestPrice)),
+      currentLatestPrice,
+    ];
+
+    // 1. 连涨：统计连续上涨的次数（每次后一个价格严格大于前一个）
+    // 语义：upDays 表示"上涨次数"，即 N+1 个数据点依次递增对应 upDays=N
+    // 例：3 个数据点 A<B<C → upDays=2（2 次上涨）
+    let upDays = 0;
+    for (let i = prices.length - 1; i > 0; i--) {
+      if (prices[i] > prices[i - 1]) upDays++;
+      else break;
+    }
+    if (upDays >= 2) return { trendType: '连涨', trendDays: upDays };
+
+    // 2. 连跌：统计连续下跌的次数（每次后一个价格严格小于前一个）
+    // 语义：downDays 表示"下跌次数"，与 upDays 同理
+    let downDays = 0;
+    for (let i = prices.length - 1; i > 0; i--) {
+      if (prices[i] < prices[i - 1]) downDays++;
+      else break;
+    }
+    if (downDays >= 2) return { trendType: '连跌', trendDays: downDays };
+
+    // 3. 横盘：从末尾往前累计窗口，振幅 (max-min)/min ≤ flatThreshold
+    // flatDays 表示"横盘天数"，至少 3 天才判定为横盘
+    let flatDays = 1;
+    for (let i = prices.length - 1; i > 0; i--) {
+      const window = prices.slice(i - 1); // 包含当前及之前所有候选
+      const max = Math.max(...window);
+      const min = Math.min(...window);
+      if (min > 0 && (max - min) / min * 100 <= flatThreshold) flatDays++;
+      else break;
+    }
+    if (flatDays >= 3) return { trendType: '横盘', trendDays: flatDays };
+
+    return { trendType: '无', trendDays: 0 };
   }
 
   /**
@@ -754,9 +981,12 @@ export class SnapshotService {
       withdrawalPrice: number;
       stockStatus: string;
       dangerLevel: string;
-    }
+    },
+    trend: { trendType: string; trendDays: number }
   ): Promise<void> {
     const db = getDb();
+    // 从数据字典读取回跌线默认值（metrics 中缺失时兜底，虽然上游已修复但保留双重保险）
+    const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
 
     const existing = await db
       .select()
@@ -773,12 +1003,17 @@ export class SnapshotService {
       highestProfit: metrics.highestProfit.toString(),
       currentDrawdown: metrics.currentDrawdown.toString(),
       highestPrice: metrics.highestPrice.toString(),
-      warningLine: metrics.warningLine ? metrics.warningLine.toString() : '4.00',
-      withdrawalLine: metrics.withdrawalLine ? metrics.withdrawalLine.toString() : '8.00',
+      warningLine: metrics.warningLine ? metrics.warningLine.toString() : pullbackDefaults.warningLine,
+      withdrawalLine: metrics.withdrawalLine ? metrics.withdrawalLine.toString() : pullbackDefaults.withdrawalLine,
       warningPrice: metrics.warningPrice?.toString() ?? null,
       withdrawalPrice: metrics.withdrawalPrice?.toString() ?? null,
       stockStatus: metrics.stockStatus,
       dangerLevel: metrics.dangerLevel,
+      // 网格交易推荐档位（自动计算）
+      gridTier: await this.calculateGridTier(costPrice, latestPrice),
+      // 股价趋势（每次上传时同步更新）
+      trendType: trend.trendType,
+      trendDays: trend.trendDays,
       updatedAt: new Date(),
     };
 
@@ -801,28 +1036,25 @@ export class SnapshotService {
   private async checkWarningAndUpdateStatus(stockCode: string, pnlRatio: number): Promise<void> {
     const db = getDb();
 
-    // 读取该股票的止损配置（含警戒线/撤离线）
+    // 从 stock_pool 读取该股票当前的警戒线/撤离线/持股状态
     const configs = await db
       .select({
-        warningLine: stopLossConfigs.warningLine,
-        withdrawalLine: stopLossConfigs.withdrawalLine,
-        holdingStatus: stopLossConfigs.holdingStatus,
+        warningLine: stockPool.warningLine,
+        withdrawalLine: stockPool.withdrawalLine,
+        stockStatus: stockPool.stockStatus,
       })
-      .from(stopLossConfigs)
-      .where(
-        and(
-          eq(stopLossConfigs.stockCode, stockCode),
-          sql`${stopLossConfigs.deletedAt} IS NULL`
-        )
-      )
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
       .limit(1);
 
     if (!configs.length) {
-      // 没有配置，不自动检查
+      // 股票不存在，不检查
       return;
     }
 
     const config = configs[0];
+    // 没有设置警戒线/撤离线时，自动检查无意义，跳过
+    if (!config.warningLine && !config.withdrawalLine) return;
 
     // 计算亏损率（正数表示亏损百分比）
     const lossRatio = pnlRatio < 0 ? Math.abs(-pnlRatio) : 0;
@@ -839,13 +1071,13 @@ export class SnapshotService {
       newStatus = '稳定';
     }
 
-    if (newStatus && newStatus !== config.holdingStatus) {
+    if (newStatus && newStatus !== config.stockStatus) {
       await db
-        .update(stopLossConfigs)
-        .set({ holdingStatus: newStatus, updatedAt: new Date() })
-        .where(eq(stopLossConfigs.stockCode, stockCode));
+        .update(stockPool)
+        .set({ stockStatus: newStatus, updatedAt: new Date() } as any)
+        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
 
-      logger.info(`持股状态已记录（upsertStockPoolWithMetrics 会同步）: ${stockCode} → ${newStatus} (盈亏率: ${pnlRatio}%)`);
+      logger.info(`持股状态已更新: ${stockCode} → ${newStatus} (盈亏率: ${pnlRatio}%)`);
     }
   }
 
@@ -880,6 +1112,7 @@ export class SnapshotService {
   /**
    * 重新计算单只股票的盈利指标和持股状态，并更新 stock_pool
    * 供 syncPrices 等外部流程调用
+   * 注意：trend 也会基于最新价重新分析，确保股池趋势与最新价格同步
    */
   async recalculateHoldingMetrics(
     stockCode: string, stockName: string,
@@ -891,11 +1124,14 @@ export class SnapshotService {
       quantity, costPrice, latestPrice,
       marketValue, unrealizedPnl, pnlRatio
     );
+    // 重新分析趋势（基于最新价和历史快照），保证股池趋势数据同步更新
+    const trend = await this.analyzePriceTrend(stockCode, latestPrice);
     await this.upsertStockPoolWithMetrics(
       stockCode, stockName,
       quantity, costPrice, latestPrice,
       marketValue, unrealizedPnl, pnlRatio,
-      metrics
+      metrics,
+      trend
     );
   }
 }

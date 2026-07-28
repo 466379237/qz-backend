@@ -38,8 +38,9 @@ export class DataDictService {
     const where = and(...conditions);
 
     // 未传 page 时：返回全量数组（向后兼容，供全量调用方使用）
+    // 排序：启用状态优先（enabled DESC），再按 sort 升序
     if (params.page === undefined) {
-      return db.select().from(dataDicts).where(where).orderBy(dataDicts.sort);
+      return db.select().from(dataDicts).where(where).orderBy(desc(dataDicts.enabled), dataDicts.sort);
     }
 
     // 传 page 时：返回分页格式
@@ -54,7 +55,7 @@ export class DataDictService {
       .select()
       .from(dataDicts)
       .where(where)
-      .orderBy(dataDicts.sort)
+      .orderBy(desc(dataDicts.enabled), dataDicts.sort)
       .limit(pageSize)
       .offset(offset);
 
@@ -71,7 +72,7 @@ export class DataDictService {
   /** 获取类型汇总：每个类型的名称、key、项数、启用数（过滤已软删除） */
   async getTypesSummary() {
     const db = getDb();
-    const result = await db.select().from(dataDicts).where(isNull(dataDicts.deletedAt)).orderBy(dataDicts.dictKey);
+    const result = await db.select().from(dataDicts).where(isNull(dataDicts.deletedAt)).orderBy(dataDicts.dictKey, desc(dataDicts.enabled), dataDicts.sort);
     const map = new Map<string, { total: number; enabled: number; dictName: string | null; dictKey: string | null }>();
     for (const item of result) {
       const key = item.dictKey;
@@ -89,6 +90,41 @@ export class DataDictService {
       itemCount: stats.total,
       enabledCount: stats.enabled,
     }));
+  }
+
+  /**
+   * 读取 pullback_line 数据字典的默认套餐，解析为警戒线/撤离线
+   * 字典值格式：'40_70'（下划线分隔：警戒线_撤离线）
+   * 字典缺失或格式异常时兜底 40/70
+   */
+  async getPullbackLineDefaults(): Promise<{ warningLine: string; withdrawalLine: string }> {
+    const items = await this.getList({ dictKey: 'pullback_line' }) as any[];
+    // 按 sort 排序取第一个启用的项
+    const first = items.filter((i: any) => i.enabled).sort((a: any, b: any) => (a.sort ?? 0) - (b.sort ?? 0))[0];
+    const parts = first?.dictValue?.split('_') ?? [];
+    const warning = parts[0] !== undefined && parts[0] !== '' ? Number(parts[0]) : NaN;
+    const withdrawal = parts[1] !== undefined && parts[1] !== '' ? Number(parts[1]) : NaN;
+    return {
+      warningLine: Number.isFinite(warning) ? warning.toFixed(2) : '40.00',
+      withdrawalLine: Number.isFinite(withdrawal) ? withdrawal.toFixed(2) : '70.00',
+    };
+  }
+
+  /**
+   * 读取 pullback_line_loss 数据字典的默认套餐（亏损模式专用）
+   * 字典值格式：'6_10'（下划线分隔：警戒线_撤离线）
+   * 字典缺失或格式异常时兜底 6/10
+   */
+  async getPullbackLineLossDefaults(): Promise<{ warningLine: string; withdrawalLine: string }> {
+    const items = await this.getList({ dictKey: 'pullback_line_loss' }) as any[];
+    const first = items.filter((i: any) => i.enabled).sort((a: any, b: any) => (a.sort ?? 0) - (b.sort ?? 0))[0];
+    const parts = first?.dictValue?.split('_') ?? [];
+    const warning = parts[0] !== undefined && parts[0] !== '' ? Number(parts[0]) : NaN;
+    const withdrawal = parts[1] !== undefined && parts[1] !== '' ? Number(parts[1]) : NaN;
+    return {
+      warningLine: Number.isFinite(warning) ? warning.toFixed(2) : '6.00',
+      withdrawalLine: Number.isFinite(withdrawal) ? withdrawal.toFixed(2) : '10.00',
+    };
   }
 
   /** 软删除指定 Key 的所有字典项 */
@@ -112,10 +148,20 @@ export class DataDictService {
   /** 创建字典项 */
   async create(data: SaveDataDictDto) {
     const db = getDb();
+    // 如果未传 dictName，从同类 CATALOG 行获取
+    let dictName = data.dictName || null;
+    if (!dictName && data.dictKey) {
+      const catalog = await db
+        .select()
+        .from(dataDicts)
+        .where(and(eq(dataDicts.dictKey, data.dictKey), eq(dataDicts.dictRowType, 'CATALOG')))
+        .limit(1);
+      if (catalog[0]?.dictName) dictName = catalog[0].dictName;
+    }
     await db.insert(dataDicts).values({
       uuid: generateUuid(),
       dictType: data.dictKey || null,
-      dictName: data.dictName || null,
+      dictName,
       dictKey: data.dictKey || null,
       dictLabel: data.dictLabel,
       dictValue: data.dictValue,

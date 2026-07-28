@@ -74,6 +74,8 @@ export const stockPool = mysqlTable('stock_pool', {
   stockSource: varchar('stock_source', { length: 32 }),
   /** 网格交易策略值（数据字典：grid_trading） */
   gridTrading: varchar('grid_trading', { length: 32 }),
+  /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
+  gridTier: varchar('grid_tier', { length: 32 }),
   /** 交易策略值（数据字典：trading_strategy） */
   tradingStrategy: varchar('trading_strategy', { length: 32 }),
   /** 股票锁定数量（与金额锁定二选一） */
@@ -84,6 +86,10 @@ export const stockPool = mysqlTable('stock_pool', {
   remark: varchar('remark', { length: 255 }),
   /** 持有轮次版本号（每次 quantity 归零时自增 1，用于隔离不同轮次最高盈利） */
   version: int('version').default(0),
+  /** 股价趋势: 连涨/连跌/横盘/无（每次上传时同步更新） */
+  trendType: varchar('trend_type', { length: 16 }),
+  /** 趋势持续天数 */
+  trendDays: int('trend_days'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
@@ -411,6 +417,10 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   dangerLevel: varchar('danger_level', { length: 16 }),
   /** 批次标题（可选，上传时填写） */
   title: varchar('title', { length: 128 }).default(''),
+  /** 股价趋势: 连涨/连跌/横盘/无（每次上传时记录当时的趋势） */
+  trendType: varchar('trend_type', { length: 16 }),
+  /** 趋势持续天数 */
+  trendDays: int('trend_days'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
 });
 
@@ -582,6 +592,16 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   personalNote: text('personal_note'),
   /** 个人复盘状态：NULL-未编辑, DRAFT-草稿, COMPLETED-已完成 */
   personalReviewStatus: varchar('personal_review_status', { length: 16 }),
+  /** 股价趋势: 连涨/连跌/横盘/无（创建复盘时从快照复制，固化上传时的趋势） */
+  trendType: varchar('trend_type', { length: 16 }),
+  /** 趋势持续天数 */
+  trendDays: int('trend_days'),
+  /** 使用档位（完成个人复盘时从 stock_pool 实时数据固化） */
+  gridTier: varchar('grid_tier', { length: 16 }),
+  /** 警戒价格（完成个人复盘时从 stock_pool 实时数据固化） */
+  warningPrice: decimal('warning_price', { precision: 10, scale: 3 }),
+  /** 撤离价格（完成个人复盘时从 stock_pool 实时数据固化） */
+  withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });

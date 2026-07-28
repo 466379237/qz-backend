@@ -1,236 +1,154 @@
 import { eq, and, isNull } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { stopLossConfigs, stockPool } from '../db/schema.js';
+import { stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { StopLossConfig, SaveStopLossDto } from '../types/index.js';
+import { dataDictService } from './dataDict.service.js';
 
 /**
  * 止损配置服务
- * 管理每只持仓股票的止损线配置（固定价格/比例止损/追踪止损）
+ * 数据源统一改为 stock_pool 表（stop_loss_configs 已废弃）
  */
 export class StopLossService {
   /**
-   * 创建或更新止损配置
+   * 创建或更新止损配置（直写 stock_pool）
    * @param data 止损配置数据
    */
   async saveConfig(data: SaveStopLossDto): Promise<StopLossConfig> {
     const db = getDb();
-    
-    // 查询是否已存在配置
+    const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
+
+    // 查询 stock_pool 是否已存在该股票
     const existing = await db
       .select()
-      .from(stopLossConfigs)
-      .where(
-        and(
-          eq(stopLossConfigs.stockCode, data.stockCode),
-          isNull(stopLossConfigs.deletedAt)
-        )
-      )
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, data.stockCode), isNull(stockPool.deletedAt)))
       .limit(1);
-    
+
     if (existing.length > 0) {
-      // 更新现有配置
+      // 更新
+      const updateData: Record<string, any> = { updatedAt: new Date() };
+      if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
+      else updateData.warningLine = pullbackDefaults.warningLine;
+      if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
+      else updateData.withdrawalLine = pullbackDefaults.withdrawalLine;
+      if (data.holdingStatus !== undefined) updateData.stockStatus = data.holdingStatus;
+
       await db
-        .update(stopLossConfigs)
-        .set({
-          stopLossPrice: data.stopLossPrice?.toString() || null,
-          stopLossRatio: data.stopLossRatio?.toString() || null,
-          trailingStopRatio: data.trailingStopRatio?.toString() || null,
-          warningLine: data.warningLine?.toString() || '4.00',
-          withdrawalLine: data.withdrawalLine?.toString() || '8.00',
-          holdingStatus: data.holdingStatus || undefined,
-          isActive: data.isActive !== undefined ? data.isActive : true,
-          updatedAt: new Date(),
-        })
-        .where(eq(stopLossConfigs.id, existing[0].id));
-      
-      logger.info(`更新止损配置: ${data.stockCode}`);
-      
-      // 返回更新后的配置
+        .update(stockPool)
+        .set(updateData)
+        .where(eq(stockPool.id, existing[0].id));
+
+      logger.info(`止损配置已保存（stock_pool）: ${data.stockCode}`);
+
       const updated = await db
         .select()
-        .from(stopLossConfigs)
-        .where(eq(stopLossConfigs.id, existing[0].id))
+        .from(stockPool)
+        .where(eq(stockPool.id, existing[0].id))
         .limit(1);
-      
-      // 同步更新股池
-      await this.syncPool(data.stockCode, data);
-      
+
       return this.formatConfig(updated[0]);
     } else {
-      // 创建新配置
-      const result = await db
-        .insert(stopLossConfigs)
-        .values({
-          uuid: generateUuid(),
+      // stock_pool 没有该股票记录 → 只写入有值字段
+      const updateData: Record<string, any> = { updatedAt: new Date() };
+      if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
+      if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
+      if (data.holdingStatus !== undefined) updateData.stockStatus = data.holdingStatus;
+
+      // 如果没有任何字段可写，直接返回空配置
+      if (Object.keys(updateData).length <= 1) {
+        return {
           stockCode: data.stockCode,
-          stopLossPrice: data.stopLossPrice?.toString() || null,
-          stopLossRatio: data.stopLossRatio?.toString() || null,
-          trailingStopRatio: data.trailingStopRatio?.toString() || null,
-          warningLine: data.warningLine?.toString() || null,
-          withdrawalLine: data.withdrawalLine?.toString() || null,
-          holdingStatus: data.holdingStatus || '持有',
-          isActive: data.isActive !== undefined ? data.isActive : true,
-        })
-        .$returningId();
-      
-      const configId = result[0]?.id;
-      logger.info(`创建止损配置: id=${configId}, ${data.stockCode}`);
-      
-      // 同步更新股池
-      await this.syncPool(data.stockCode, data);
-      
-      // 返回新创建的配置
-      const created = await db
-        .select()
-        .from(stopLossConfigs)
-        .where(eq(stopLossConfigs.id, configId))
-        .limit(1);
-      
-      return this.formatConfig(created[0]);
+          isActive: false,
+          warningLine: undefined,
+          withdrawalLine: undefined,
+          holdingStatus: undefined,
+        };
+      }
+
+      await db
+        .update(stockPool)
+        .set(updateData)
+        .where(eq(stockPool.stockCode, data.stockCode));
+
+      logger.info(`止损配置已保存（无股票记录，仅更新字段）: ${data.stockCode}`);
+
+      return this.formatConfig({ stockCode: data.stockCode, ...updateData } as any);
     }
   }
-  
+
   /**
-   * 同步更新股池的警戒线/撤离线/持股状态
+   * 获取止损配置（从 stock_pool 读取）
+   * @param stockCode 股票代码
    */
-  private async syncPool(stockCode: string, data: SaveStopLossDto): Promise<void> {
+  async getConfig(stockCode: string): Promise<StopLossConfig | null> {
     const db = getDb();
-    const poolRecord = await db
+
+    const result = await db
       .select()
       .from(stockPool)
       .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
       .limit(1);
 
-    if (poolRecord.length > 0) {
-      const poolUpdate: Record<string, any> = { updatedAt: new Date() };
-      if (data.warningLine !== undefined) poolUpdate.warningLine = data.warningLine.toString();
-      if (data.withdrawalLine !== undefined) poolUpdate.withdrawalLine = data.withdrawalLine.toString();
-      if (data.holdingStatus !== undefined) poolUpdate.stockStatus = data.holdingStatus;
-      await db.update(stockPool).set(poolUpdate).where(eq(stockPool.id, poolRecord[0].id));
-      logger.info(`股池同步: ${stockCode} 警戒线/撤离线/持股状态已更新`);
-    }
-  }
-
-  /**
-   * 获取止损配置
-   * @param stockCode 股票代码
-   */
-  async getConfig(stockCode: string): Promise<StopLossConfig | null> {
-    const db = getDb();
-    
-    const result = await db
-      .select()
-      .from(stopLossConfigs)
-      .where(
-        and(
-          eq(stopLossConfigs.stockCode, stockCode),
-          isNull(stopLossConfigs.deletedAt)
-        )
-      )
-      .limit(1);
-    
     if (result.length === 0) {
       return null;
     }
-    
+
     return this.formatConfig(result[0]);
   }
-  
+
   /**
-   * 删除止损配置（逻辑删除）
+   * 清除止损配置（清空 stock_pool 中的相关字段）
    * @param stockCode 股票代码
    */
   async deleteConfig(stockCode: string): Promise<void> {
     const db = getDb();
-    
+
     await db
-      .update(stopLossConfigs)
+      .update(stockPool)
       .set({
-        deletedAt: new Date(),
+        warningLine: null,
+        withdrawalLine: null,
+        stockStatus: '持有',
         updatedAt: new Date(),
-      })
-      .where(eq(stopLossConfigs.stockCode, stockCode));
-    
-    logger.info(`删除止损配置: ${stockCode}`);
+      } as any)
+      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+
+    logger.info(`止损配置已清除: ${stockCode}`);
   }
-  
+
   /**
-   * 检查是否触发止损
-   * 根据配置的止损方式判断是否触发止损
-   * @param stockCode 股票代码
-   * @param currentPrice 当前价格
-   * @param avgCostPrice 成本均价
-   * @param highestPrice 本轮次最高价
+   * 检查是否触发止损（已废弃，始终返回 false）
+   * 固定止损/比例止损/追踪止损功能已移除
    */
   async checkStopLossTrigger(
-    stockCode: string,
-    currentPrice: number,
-    avgCostPrice: number,
-    highestPrice: number
+    _stockCode: string,
+    _currentPrice: number,
+    _avgCostPrice: number,
+    _highestPrice: number
   ): Promise<{ triggered: boolean; stopLossPrice?: number; trailingStopPrice?: number }> {
-    const config = await this.getConfig(stockCode);
-    
-    if (!config || !config.isActive) {
-      return { triggered: false };
-    }
-    
-    // 1. 固定价格止损：当前价 <= 止损价
-    if (config.stopLossPrice !== undefined && config.stopLossPrice !== null) {
-      if (currentPrice <= config.stopLossPrice) {
-        logger.info(`触发固定价格止损: ${stockCode}, 当前价=${currentPrice}, 止损价=${config.stopLossPrice}`);
-        return { triggered: true, stopLossPrice: config.stopLossPrice };
-      }
-    }
-    
-    // 2. 比例止损：盈亏比例 <= 止损比例
-    if (config.stopLossRatio !== undefined && config.stopLossRatio !== null) {
-      const pnlRatio = ((currentPrice - avgCostPrice) / avgCostPrice) * 100;
-      if (pnlRatio <= config.stopLossRatio) {
-        logger.info(`触发比例止损: ${stockCode}, 盈亏比例=${pnlRatio}%, 止损比例=${config.stopLossRatio}%`);
-        return { triggered: true, stopLossPrice: avgCostPrice * (1 + config.stopLossRatio / 100) };
-      }
-    }
-    
-    // 3. 追踪止损：从最高价回落比例 >= 追踪止损比例
-    if (config.trailingStopRatio !== undefined && config.trailingStopRatio !== null && highestPrice > 0) {
-      const dropRatio = ((highestPrice - currentPrice) / highestPrice) * 100;
-      if (dropRatio >= config.trailingStopRatio) {
-        const trailingStopPrice = highestPrice * (1 - config.trailingStopRatio / 100);
-        logger.info(`触发追踪止损: ${stockCode}, 回落比例=${dropRatio}%, 追踪止损比例=${config.trailingStopRatio}%`);
-        return { triggered: true, trailingStopPrice };
-      }
-    }
-    
     return { triggered: false };
   }
-  
+
   /**
-   * 计算追踪止损价
-   * @param highestPrice 最高价
-   * @param trailingStopRatio 追踪止损比例
+   * 计算追踪止损价（已废弃，保留方法签名）
    */
-  calculateTrailingStopPrice(highestPrice: number, trailingStopRatio: number): number {
-    return highestPrice * (1 - trailingStopRatio / 100);
+  calculateTrailingStopPrice(_highestPrice: number, _trailingStopRatio: number): number {
+    return 0;
   }
-  
+
   /**
    * 格式化止损配置数据
    */
   private formatConfig(config: any): StopLossConfig {
     return {
-      id: config.id,
       stockCode: config.stockCode,
-      stopLossPrice: config.stopLossPrice ? parseFloat(config.stopLossPrice) : undefined,
-      stopLossRatio: config.stopLossRatio ? parseFloat(config.stopLossRatio) : undefined,
-      trailingStopRatio: config.trailingStopRatio ? parseFloat(config.trailingStopRatio) : undefined,
       warningLine: config.warningLine ? parseFloat(config.warningLine) : undefined,
       withdrawalLine: config.withdrawalLine ? parseFloat(config.withdrawalLine) : undefined,
-      holdingStatus: config.holdingStatus || '持有',
-      isActive: config.isActive,
-      createdAt: config.createdAt.toISOString(),
-      updatedAt: config.updatedAt.toISOString(),
+      holdingStatus: config.stockStatus || '持有',
+      isActive: true,
+      createdAt: config.createdAt?.toISOString?.() ?? undefined,
+      updatedAt: config.updatedAt?.toISOString?.() ?? undefined,
     };
   }
 }

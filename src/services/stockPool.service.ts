@@ -4,6 +4,7 @@ import { getDb } from '../config/database.js';
 import { stockPool, stockRoundRecords } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { StockPoolItem, SaveStockPoolDto, StockRoundRecord, SaveStockRoundRecordDto } from '../types/index.js';
+import { dataDictService } from './dataDict.service.js';
 
 /**
  * 股池服务 — CRUD + 批量查询
@@ -33,6 +34,8 @@ export class StockPoolService {
     tradingStrategy: stockPool.tradingStrategy,
     stockLock: stockPool.stockLock,
     amountLock: stockPool.amountLock,
+    trendType: stockPool.trendType,
+    trendDays: stockPool.trendDays,
   };
 
   /**
@@ -130,14 +133,16 @@ export class StockPoolService {
    */
   async create(data: SaveStockPoolDto): Promise<StockPoolItem> {
     const db = getDb();
+    // 从数据字典读取回跌线默认值
+    const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
     const result = await db
       .insert(stockPool)
       .values({
         uuid: generateUuid(),
         stockCode: data.stockCode,
         stockName: data.stockName,
-        warningLine: data.warningLine?.toString() || '4.00',
-        withdrawalLine: data.withdrawalLine?.toString() || '8.00',
+        warningLine: data.warningLine?.toString() || pullbackDefaults.warningLine,
+        withdrawalLine: data.withdrawalLine?.toString() || pullbackDefaults.withdrawalLine,
         stockStatus: data.stockStatus || '持有',
         industry: data.industry || null,
         note: data.note || null,

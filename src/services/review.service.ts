@@ -1,4 +1,4 @@
-import { eq, and, desc, count, isNull, gt } from 'drizzle-orm';
+import { eq, and, desc, count, isNull, gt, ne, isNotNull } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { reviewRecords, reviewHoldings, holdingSnapshots } from '../db/schema.js';
@@ -68,6 +68,36 @@ export class ReviewService {
   }
 
   /**
+   * 查询某只股票的上一条复盘记录（排除当前复盘）
+   */
+  async getPreviousHoldingReview(stockCode: string, excludeReviewId: number) {
+    const db = getDb();
+    const result = await db
+      .select({
+        stockName: reviewHoldings.stockName,
+        stockCode: reviewHoldings.stockCode,
+        note: reviewHoldings.personalNote,
+        reviewTitle: reviewRecords.title,
+        reviewTime: reviewRecords.reviewTime,
+      })
+      .from(reviewHoldings)
+      .innerJoin(reviewRecords, eq(reviewHoldings.reviewId, reviewRecords.id))
+      .where(
+        and(
+          eq(reviewHoldings.stockCode, stockCode),
+          ne(reviewHoldings.reviewId, excludeReviewId),
+          isNotNull(reviewHoldings.personalNote),
+          ne(reviewHoldings.personalNote, ''),
+          isNull(reviewRecords.deletedAt),
+        )
+      )
+      .orderBy(desc(reviewRecords.reviewTime))
+      .limit(1);
+
+    return result[0] || null;
+  }
+
+  /**
    * 创建复盘记录
    * 通过 batchId 从 holding_snapshots 读取快照数据，写入 review_holdings
    */
@@ -121,6 +151,9 @@ export class ReviewService {
         marketValue: snap.marketValue,
         unrealizedPnl: snap.unrealizedPnl,
         pnlRatio: snap.pnlRatio,
+        // 复制上传时的股价趋势快照
+        trendType: snap.trendType,
+        trendDays: snap.trendDays,
       } as any);
     }
 
@@ -264,8 +297,15 @@ export class ReviewService {
   /**
    * 保存单只持股的个人复盘笔记，并标记状态为 DRAFT
    * 仅在笔记非空时标记为 DRAFT，避免空笔记被误判为已复盘
+   * @param holdingId 复盘持股明细 ID
+   * @param personalNote 个人复盘笔记
+   * @param metrics 风控指标快照（gridTier / warningPrice / withdrawalPrice），从 stock_pool 实时数据固化
    */
-  async saveHoldingReview(holdingId: number, personalNote: string) {
+  async saveHoldingReview(
+    holdingId: number,
+    personalNote: string,
+    metrics?: { gridTier?: string; warningPrice?: number; withdrawalPrice?: number }
+  ) {
     const db = getDb();
     const note = personalNote?.trim() || '';
 
@@ -276,6 +316,13 @@ export class ReviewService {
     };
     if (note) {
       updateData.personalReviewStatus = 'DRAFT';
+    }
+
+    // 固化风控指标到 review_holdings（从 stock_pool 实时数据快照）
+    if (metrics) {
+      if (metrics.gridTier !== undefined) updateData.gridTier = metrics.gridTier;
+      if (metrics.warningPrice !== undefined) updateData.warningPrice = metrics.warningPrice?.toString() ?? null;
+      if (metrics.withdrawalPrice !== undefined) updateData.withdrawalPrice = metrics.withdrawalPrice?.toString() ?? null;
     }
 
     await db
@@ -293,7 +340,7 @@ export class ReviewService {
       throw new Error('持股记录不存在');
     }
 
-    logger.info(`持股复盘已保存: holdingId=${holdingId}, status=${note ? 'DRAFT' : 'NULL'}`);
+    logger.info(`持股复盘已保存: holdingId=${holdingId}, status=${note ? 'DRAFT' : 'NULL'}, hasMetrics=${!!metrics}`);
     return result[0];
   }
 

@@ -168,11 +168,7 @@ export interface RoundDetail extends TradingRound {
 
 /** 止损配置 */
 export interface StopLossConfig {
-  id?: number;
   stockCode: string;
-  stopLossPrice?: number;
-  stopLossRatio?: number;
-  trailingStopRatio?: number;
   isActive: boolean;
   /** 警戒线（百分比） */
   warningLine?: number;
@@ -187,10 +183,6 @@ export interface StopLossConfig {
 /** 创建/更新止损配置请求 */
 export interface SaveStopLossDto {
   stockCode: string;
-  stopLossPrice?: number;
-  stopLossRatio?: number;
-  trailingStopRatio?: number;
-  isActive?: boolean;
   /** 警戒线（百分比） */
   warningLine?: number;
   /** 撤离线（百分比） */
@@ -201,16 +193,10 @@ export interface SaveStopLossDto {
 
 // --- 持仓模块（扩展） ---
 
-/** 持仓详情（扩展止损信息） */
+/** 持仓详情 */
 export interface HoldingDetail extends HoldingView {
-  /** 止损价 */
-  stopLossPrice?: number;
   /** 本轮次最高价 */
   highestPrice?: number;
-  /** 追踪止损价 */
-  trailingStopPrice?: number;
-  /** 是否触发止损 */
-  isStopLossTriggered: boolean;
   /** 当前轮次 */
   currentRound?: TradingRound;
   /** 历史轮次 */
@@ -305,6 +291,10 @@ export interface HoldingSnapshot {
   stockStatus?: string;
   /** 危险等级 */
   dangerLevel?: string;
+  /** 股价趋势: 连涨/连跌/横盘/无 */
+  trendType?: string;
+  /** 趋势持续天数 */
+  trendDays?: number;
   createdAt: string;
 }
 
@@ -679,6 +669,9 @@ export interface UpdateCalendarEventDto {
 
 // --- 股池模块 ---
 
+/** 股价趋势类型 */
+export type TrendType = '连涨' | '连跌' | '横盘' | '无';
+
 /** 股池记录 */
 export interface StockPoolItem {
   id: number;
@@ -707,6 +700,8 @@ export interface StockPoolItem {
   stockSource?: string;
   /** 网格交易策略值（数据字典：grid_trading） */
   gridTrading?: string;
+  /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
+  gridTier?: string;
   /** 交易策略值（数据字典：trading_strategy） */
   tradingStrategy?: string;
   /** 股票锁定数量（与金额锁定二选一） */
@@ -715,6 +710,10 @@ export interface StockPoolItem {
   amountLock?: number;
   /** 欠缺备注（上传后自动生成） */
   remark?: string | null;
+  /** 股价趋势: 连涨/连跌/横盘/无 */
+  trendType?: string;
+  /** 趋势持续天数 */
+  trendDays?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -732,6 +731,8 @@ export interface SaveStockPoolDto {
   stockSource?: string;
   /** 网格交易策略值（数据字典：grid_trading） */
   gridTrading?: string;
+  /** 网格交易推荐档位 */
+  gridTier?: string;
   /** 交易策略值（数据字典：trading_strategy） */
   tradingStrategy?: string;
   /** 股票锁定数量（与金额锁定二选一） */
@@ -786,6 +787,16 @@ export interface ReviewHolding {
   personalNote?: string
   /** 个人复盘状态：NULL-未编辑, DRAFT-草稿, COMPLETED-已完成 */
   personalReviewStatus?: string | null
+  /** 股价趋势: 连涨/连跌/横盘/无（创建复盘时从快照复制） */
+  trendType?: string
+  /** 趋势持续天数 */
+  trendDays?: number
+  /** 使用档位（完成个人复盘时从 stock_pool 实时数据固化） */
+  gridTier?: string
+  /** 警戒价格（完成个人复盘时从 stock_pool 实时数据固化） */
+  warningPrice?: number
+  /** 撤离价格（完成个人复盘时从 stock_pool 实时数据固化） */
+  withdrawalPrice?: number
   createdAt?: string
   updatedAt?: string
 }

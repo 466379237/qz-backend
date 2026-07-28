@@ -1,7 +1,6 @@
 import { eq, sql, and, desc, asc, isNull, inArray } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { trades, stockPrices, holdingSnapshots } from '../db/schema.js';
-import { stopLossService } from './stopLoss.service.js';
 import { tradingRoundService } from './tradingRound.service.js';
 import { stockPoolService } from './stockPool.service.js';
 import type { HoldingView, HoldingDetail } from '../types/index.js';
@@ -206,17 +205,6 @@ export class HoldingService {
 
     const highestPrice = Number(priceRecord[0]?.highestPrice) || await this.getRoundHighestPrice(stockCode);
 
-    // 查询止损配置
-    const stopLossConfig = await stopLossService.getConfig(stockCode);
-
-    // 检查是否触发止损
-    const stopLossResult = await stopLossService.checkStopLossTrigger(
-      stockCode,
-      holding.latestPrice,
-      holding.avgCostPrice,
-      highestPrice
-    );
-
     // 查询当前轮次和历史轮次
     const roundHistory = await tradingRoundService.getRoundHistory(stockCode);
     const currentRound = roundHistory.find(r => r.status === 'ACTIVE');
@@ -228,18 +216,9 @@ export class HoldingService {
     // 获取当前轮次的原因和备注记录
     const currentRoundRecords = await stockPoolService.getLatestRoundRecords(stockCode);
 
-    // 计算追踪止损价
-    let trailingStopPrice: number | undefined;
-    if (stopLossConfig?.trailingStopRatio && highestPrice > 0) {
-      trailingStopPrice = stopLossService.calculateTrailingStopPrice(highestPrice, stopLossConfig.trailingStopRatio);
-    }
-
     return {
       ...holding,
-      stopLossPrice: stopLossResult.stopLossPrice,
       highestPrice: highestPrice || undefined,
-      trailingStopPrice,
-      isStopLossTriggered: stopLossResult.triggered,
       currentRound,
       roundHistory: closedRounds,
       roundCount,
