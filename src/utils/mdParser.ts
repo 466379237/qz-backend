@@ -7,10 +7,10 @@
  *   000333   | 美的集团 | 300      | 77.010         | 76.456
  *
  * 格式二（CSV/逗号分隔）：
- *   代码,名称,数量,成本价,现价,市值,盈亏,盈亏率
- *   000001,平安银行,1000,10.50,11.20,11200,700,6.67
+ *   代码,名称,数量,最新价,成本价,市值,盈亏,盈亏率
+ *   000001,平安银行,1000,11.20,10.50,11200,700,6.67
  *
- * 注意：两种格式列顺序不同（latestPrice 和 costPrice 互换），解析时会自动检测格式
+ * 两种格式列顺序一致：第4列=最新价，第5列=成本价
  */
 
 export interface ParsedHoldingRow {
@@ -85,10 +85,11 @@ export function parseMdTable(content: string): ParsedHoldingRow[] {
       const stockName = parts[1].replace(/\\\*/g, '*')
       const quantity = parseInt(parts[2], 10)
 
-      // CSV 格式列顺序：stockCode | stockName | quantity | costPrice | latestPrice | ...
+      // CSV 格式列顺序：stockCode | stockName | quantity | latestPrice | costPrice | ...
+      // 与管道格式保持一致，第4列=最新价，第5列=成本价
       // 至少需要前 5 列才有价格数据；不足 5 列时 latestPrice/costPrice 设为 0
-      const costPrice = parts.length >= 4 ? parseFloat(parts[3]) || 0 : 0
-      const latestPrice = parts.length >= 5 ? parseFloat(parts[4]) || 0 : 0
+      const latestPrice = parts.length >= 4 ? parseFloat(parts[3]) || 0 : 0
+      const costPrice = parts.length >= 5 ? parseFloat(parts[4]) || 0 : 0
 
       if (isNaN(quantity) || quantity <= 0) continue
       if (!stockCode || !stockName) continue

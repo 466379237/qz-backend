@@ -1,9 +1,9 @@
-import { eq, and, gte, lte, desc, count, isNull, sql, inArray } from 'drizzle-orm';
+import { eq, and, gte, lte, desc, asc, count, isNull, sql, inArray } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { weeklyPlans } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
-import type { CreateWeeklyPlanDto, UpdateWeeklyPlanDto, UpdatePlanStatusDto, ReviewPlanDto } from '../types/index.js';
+import type { CreateWeeklyPlanDto, UpdateWeeklyPlanDto, UpdatePlanStatusDto, ReviewPlanDto, DeletePlanBatchDto, DeletePlanBatchResult } from '../types/index.js';
 
 /**
  * 周计划服务 — CRUD + 状态流转 + 复盘
@@ -84,7 +84,7 @@ export class WeeklyPlanService {
   }
 
   /**
-   * 创建周计划（支持单日/按月计划）
+   * 创建周计划（支持单日/按月计划/多天计划组）
    */
   async createWeeklyPlan(data: CreateWeeklyPlanDto) {
     const db = getDb();
@@ -93,8 +93,9 @@ export class WeeklyPlanService {
     const insertData: Record<string, any> = {
       uuid: generateUuid(),
       userId: 1,
-      stockCode: data.stockCode,
-      stockName: data.stockName,
+      // 股票字段兜底为空字符串，便于「无具体股票」计划（如整体仓位控制）
+      stockCode: data.stockCode || '',
+      stockName: data.stockName || '',
       action: data.action,
       targetPrice: data.targetPrice ? data.targetPrice.toString() : null,
       note: data.note || null,
@@ -106,6 +107,14 @@ export class WeeklyPlanService {
 
     // planType 处理
     if (data.planType) insertData.planType = data.planType;
+
+    // 多天计划组ID（外部传入时直接使用，否则为 NULL 表示单日计划）
+    if (data.groupId) insertData.groupId = data.groupId;
+
+    // 多天计划结束日期：仅组计划首条记录写入，其他展开记录为 NULL
+    if (data.planEndDate && !data.groupId) {
+      insertData.planEndDate = data.planEndDate;
+    }
 
     // status 映射：来自日历事件的 'todo' / 'done' / 'cancelled' → 周计划枚举
     if (data.status === 'todo') insertData.status = 'PENDING';
@@ -148,7 +157,7 @@ export class WeeklyPlanService {
       .$returningId();
 
     const planId = result[0]?.id;
-    logger.info(`计划已创建: id=${planId}, ${data.stockCode} ${data.action}`);
+    logger.info(`计划已创建: id=${planId}, ${data.stockCode || '(无股票)'} ${data.action}`);
     return this.getWeeklyPlanById(planId);
   }
 
@@ -159,8 +168,9 @@ export class WeeklyPlanService {
     const db = getDb();
     const updateData: Record<string, any> = { updatedAt: new Date() };
 
-    if (data.stockCode) updateData.stockCode = data.stockCode;
-    if (data.stockName) updateData.stockName = data.stockName;
+    // 股票字段允许清空（传空字符串时也写入）
+    if (data.stockCode !== undefined) updateData.stockCode = data.stockCode || '';
+    if (data.stockName !== undefined) updateData.stockName = data.stockName || '';
     if (data.action) updateData.action = data.action;
     if (data.targetPrice !== undefined) updateData.targetPrice = data.targetPrice ? data.targetPrice.toString() : null;
     if (data.note !== undefined) updateData.note = data.note;
@@ -168,6 +178,20 @@ export class WeeklyPlanService {
     if (data.content !== undefined) updateData.content = data.content;
     if (data.color !== undefined) updateData.color = data.color;
     if (data.planType !== undefined) updateData.planType = data.planType;
+    if (data.planEndDate !== undefined) updateData.planEndDate = data.planEndDate || null;
+
+    // 计划日期变更：重新计算 year/month/week 字段
+    if (data.planDate) {
+      updateData.planDate = data.planDate;
+      const planDateObj = new Date(data.planDate);
+      updateData.planYear = planDateObj.getFullYear();
+      updateData.planMonth = planDateObj.getMonth() + 1;
+      const weekInfo = this.getWeekInfo(planDateObj);
+      updateData.weekYear = weekInfo.weekYear;
+      updateData.weekNumber = weekInfo.weekNumber;
+      updateData.weekStartDate = weekInfo.weekStartDate;
+      updateData.weekEndDate = weekInfo.weekEndDate;
+    }
 
     await db
       .update(weeklyPlans)
@@ -240,6 +264,8 @@ export class WeeklyPlanService {
     const updateData: Record<string, any> = {
       status: 'REVIEWED',
       targetReached: data.targetReached ? 1 : 0,
+      // 完成度：未达到目标时必填，已达到时置空
+      completionRate: data.completionRate != null ? data.completionRate : null,
       reviewNote: data.reviewNote || null,
       reviewedAt: new Date(),
       updatedAt: new Date(),
@@ -254,8 +280,212 @@ export class WeeklyPlanService {
       .set(updateData)
       .where(and(eq(weeklyPlans.id, id), isNull(weeklyPlans.deletedAt)));
 
-    logger.info(`计划已复盘: id=${id}, targetReached=${data.targetReached}`);
+    logger.info(`计划已复盘: id=${id}, targetReached=${data.targetReached}, completionRate=${data.completionRate ?? 'null'}`);
     return this.getWeeklyPlanById(id);
+  }
+
+  // ============================================================
+  // 多天计划支持（v1.x）
+  // ============================================================
+
+  /**
+   * 格式化日期为 YYYY-MM-DD（避免 toISOString 的 UTC 偏移导致日期少一天）
+   */
+  private formatDate(date: Date): string {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  /**
+   * 展开日期范围（跳过周末）
+   * @returns 日期字符串数组（YYYY-MM-DD）
+   */
+  private expandDateRange(startDate: string, endDate: string): string[] {
+    const result: string[] = [];
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+    if (end < start) {
+      throw new Error('结束日期不能早于开始日期');
+    }
+    const cursor = new Date(start);
+    while (cursor <= end) {
+      const day = cursor.getDay();
+      // 跳过周末（0=周日，6=周六）
+      if (day !== 0 && day !== 6) {
+        result.push(this.formatDate(cursor));
+      }
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    return result;
+  }
+
+  /**
+   * 批量创建多天计划（按日期范围展开，跳过周末）
+   * 单日计划：planEndDate 为空 或 与 planDate 相同 → 直接走单条创建
+   * 多天计划：生成 groupId，按日期范围展开为多条记录
+   */
+  async createBatchPlans(data: CreateWeeklyPlanDto) {
+    const { planDate, planEndDate } = data;
+
+    // 单日计划：planEndDate 为空 或 与 planDate 相同
+    if (!planEndDate || planEndDate === planDate) {
+      return [await this.createWeeklyPlan(data)];
+    }
+
+    // 多天计划：生成 groupId，按日期范围展开
+    const groupId = generateUuid();
+    const dateList = this.expandDateRange(planDate!, planEndDate);
+
+    if (dateList.length === 0) {
+      throw new Error('日期范围内没有工作日（全部为周末）');
+    }
+
+    const createdPlans: any[] = [];
+    for (const dateStr of dateList) {
+      // 组内每条记录使用同一 groupId；planEndDate 仅在首条记录写入（便于回显原始范围）
+      const planData: CreateWeeklyPlanDto = {
+        ...data,
+        planDate: dateStr,
+        planEndDate: dateList.length > 1 && dateStr === dateList[0] ? planEndDate : undefined,
+        groupId,
+      };
+      const plan = await this.createWeeklyPlan(planData);
+      if (plan) createdPlans.push(plan);
+    }
+
+    logger.info(`多天计划已创建: groupId=${groupId}, 共 ${createdPlans.length} 条, ${planDate} ~ ${planEndDate}`);
+    return createdPlans;
+  }
+
+  /**
+   * 同步更新组计划
+   * 策略：按新日期范围重新展开，对同 groupId 的所有记录执行「软删除多余 + 更新共享字段 + 新建缺失」
+   */
+  async updateBatchPlans(groupId: string, data: UpdateWeeklyPlanDto) {
+    const db = getDb();
+
+    // 1. 查询当前组所有未删除计划
+    const existing = await db
+      .select()
+      .from(weeklyPlans)
+      .where(and(eq(weeklyPlans.groupId, groupId), isNull(weeklyPlans.deletedAt)));
+
+    if (existing.length === 0) {
+      throw new Error('组计划不存在或已全部删除');
+    }
+
+    // 2. 计算新日期范围（未传 planDate 视为保持原首条日期；未传 planEndDate 视为单日）
+    // 注意：drizzle date 字段类型推导为 Date，但实际查询返回的是 YYYY-MM-DD 字符串
+    const startDate = data.planDate || String(existing[0].planDate);
+    const endDate = data.planEndDate || startDate;
+    const newDateSet = this.expandDateRange(startDate, endDate);
+    const newDateSetMap = new Set(newDateSet);
+
+    // 3. 找出需要新建/删除/更新的日期
+    const existingDates = new Set(existing.map(p => String(p.planDate)));
+    const toCreate = newDateSet.filter(d => !existingDates.has(d));
+    const toDelete = existing.filter(p => !newDateSetMap.has(String(p.planDate)));
+    const toUpdate = existing.filter(p => newDateSetMap.has(String(p.planDate)));
+
+    // 4. 软删除多余记录
+    if (toDelete.length > 0) {
+      await db
+        .update(weeklyPlans)
+        .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
+        .where(inArray(weeklyPlans.id, toDelete.map(p => p.id)));
+    }
+
+    // 5. 更新共享字段（除日期相关字段外的所有字段）
+    const updateData: Record<string, any> = { updatedAt: new Date() };
+    if (data.stockCode !== undefined) updateData.stockCode = data.stockCode || '';
+    if (data.stockName !== undefined) updateData.stockName = data.stockName || '';
+    if (data.action) updateData.action = data.action;
+    if (data.targetPrice !== undefined) updateData.targetPrice = data.targetPrice ? data.targetPrice.toString() : null;
+    if (data.note !== undefined) updateData.note = data.note;
+    if (data.priority !== undefined) updateData.priority = data.priority;
+    if (data.content !== undefined) updateData.content = data.content;
+    if (data.color !== undefined) updateData.color = data.color;
+    if (data.planType !== undefined) updateData.planType = data.planType;
+    // planEndDate 同步到所有记录（便于前端展示原始范围）
+    if (data.planEndDate !== undefined) updateData.planEndDate = data.planEndDate || null;
+
+    if (toUpdate.length > 0) {
+      await db
+        .update(weeklyPlans)
+        .set(updateData)
+        .where(inArray(weeklyPlans.id, toUpdate.map(p => p.id)));
+    }
+
+    // 6. 新增缺失日期记录
+    for (const dateStr of toCreate) {
+      const planData: CreateWeeklyPlanDto = {
+        stockCode: data.stockCode,
+        stockName: data.stockName,
+        action: data.action || existing[0].action,
+        targetPrice: data.targetPrice,
+        planDate: dateStr,
+        note: data.note,
+        priority: data.priority,
+        content: data.content,
+        color: data.color,
+        planType: data.planType,
+        groupId,
+      };
+      await this.createWeeklyPlan(planData);
+    }
+
+    logger.info(`组计划已同步更新: groupId=${groupId}, 新增 ${toCreate.length}, 删除 ${toDelete.length}, 更新 ${toUpdate.length}`);
+
+    // 7. 返回最新组计划列表
+    return await db
+      .select()
+      .from(weeklyPlans)
+      .where(and(eq(weeklyPlans.groupId, groupId), isNull(weeklyPlans.deletedAt)))
+      .orderBy(asc(weeklyPlans.planDate));
+  }
+
+  /**
+   * 批量删除计划（按 groupId 或 ids）
+   */
+  async deleteBatchPlans(data: DeletePlanBatchDto): Promise<DeletePlanBatchResult> {
+    const db = getDb();
+    let ids: number[] = [];
+
+    if (data.groupId) {
+      const list = await db
+        .select({ id: weeklyPlans.id })
+        .from(weeklyPlans)
+        .where(and(eq(weeklyPlans.groupId, data.groupId), isNull(weeklyPlans.deletedAt)));
+      ids = list.map(p => p.id);
+    } else if (data.ids?.length) {
+      ids = data.ids;
+    }
+
+    if (ids.length === 0) {
+      return { count: 0, ids: [] };
+    }
+
+    await db
+      .update(weeklyPlans)
+      .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
+      .where(inArray(weeklyPlans.id, ids));
+
+    logger.info(`批量删除计划: ${ids.length} 条`);
+    return { count: ids.length, ids };
+  }
+
+  /**
+   * 查询组计划详情（用于编辑回显）
+   */
+  async getPlansByGroup(groupId: string) {
+    const db = getDb();
+    return await db
+      .select()
+      .from(weeklyPlans)
+      .where(and(eq(weeklyPlans.groupId, groupId), isNull(weeklyPlans.deletedAt)))
+      .orderBy(asc(weeklyPlans.planDate));
   }
 
   /**

@@ -220,13 +220,14 @@ if (uuidParam) {
     try {
       const holdingId = parseInt(c.req.param('holdingId'));
       const body = await c.req.json();
-      const { personalNote, gridTier, warningPrice, withdrawalPrice } = body;
+      const { personalNote, gridTier, warningPrice, withdrawalPrice, dkStatus } = body;
 
       // 从 stock_pool 实时数据固化的风控指标
       const metrics = {
         gridTier,
         warningPrice: warningPrice != null ? Number(warningPrice) : undefined,
         withdrawalPrice: withdrawalPrice != null ? Number(withdrawalPrice) : undefined,
+        dkStatus,
       };
 
       const result = await reviewService.saveHoldingReview(holdingId, personalNote || '', metrics);

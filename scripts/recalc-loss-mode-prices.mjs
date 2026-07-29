@@ -115,7 +115,7 @@ async function main() {
   // 2. 查询所有有效股票（持仓数 > 0）
   const [stocks] = await conn.execute(
     `SELECT id, stock_code, stock_name, quantity, cost_price, latest_price,
-            highest_profit, warning_line, withdrawal_line, warning_price, withdrawal_price
+            highest_profit, warning_line, withdrawal_line, warning_price, withdrawal_price, is_profit
      FROM stock_pool
      WHERE deleted_at IS NULL AND quantity > 0
      ORDER BY stock_code ASC`
@@ -135,6 +135,8 @@ async function main() {
 
     // 3. 判定模式
     const useProfitAnchor = highestProfit >= profitBuffer;
+    // 是否盈利：highestProfit >= profitBuffer 且 highestProfit > 0
+    const isProfit = highestProfit > 0 && useProfitAnchor;
     const mode = useProfitAnchor ? 'profit' : 'loss';
     const lines = useProfitAnchor ? profitDict : lossDict;
     if (useProfitAnchor) stats.profitMode++;
@@ -148,17 +150,20 @@ async function main() {
     // 5. 比较是否有变化
     const oldWarningLine = Number(stock.warning_line)?.toFixed(2);
     const oldWithdrawalLine = Number(stock.withdrawal_line)?.toFixed(2);
+    const oldIsProfit = Boolean(stock.is_profit);
     const newWarningLine = lines.warning.toFixed(2);
     const newWithdrawalLine = lines.withdrawal.toFixed(2);
     const changed =
       oldWarningLine !== newWarningLine ||
-      oldWithdrawalLine !== newWithdrawalLine;
+      oldWithdrawalLine !== newWithdrawalLine ||
+      oldIsProfit !== isProfit;
 
     results.push({
       stockCode,
       stockName,
       mode: useProfitAnchor ? '盈利' : '亏损',
       highestProfit: highestProfit.toFixed(2),
+      isProfit: isProfit ? '是' : '否',
       oldLines: `${oldWarningLine}/${oldWithdrawalLine}`,
       newLines: `${newWarningLine}/${newWithdrawalLine}`,
       oldPrices: `${Number(stock.warning_price).toFixed(3)}/${Number(stock.withdrawal_price).toFixed(3)}`,
@@ -172,14 +177,15 @@ async function main() {
     }
 
     if (applyMode) {
-      // 6a. 更新 stock_pool
+      // 6a. 更新 stock_pool（含 is_profit）
       await conn.execute(
         `UPDATE stock_pool
          SET warning_line = ?, withdrawal_line = ?,
              warning_price = ?, withdrawal_price = ?,
+             is_profit = ?,
              updated_at = NOW()
          WHERE id = ?`,
-        [newWarningLine, newWithdrawalLine, warningPrice.toFixed(3), withdrawalPrice.toFixed(3), stock.id]
+        [newWarningLine, newWithdrawalLine, warningPrice.toFixed(3), withdrawalPrice.toFixed(3), isProfit ? 1 : 0, stock.id]
       );
 
       // 6b. 同步更新该股票最新一条 holding_snapshots（保持与 stock_pool 一致）
@@ -207,6 +213,7 @@ async function main() {
     股票名称: r.stockName,
     模式: r.mode,
     最高盈利: r.highestProfit,
+    是否盈利: r.isProfit,
     旧线: r.oldLines,
     新线: r.newLines,
     旧价格: r.oldPrices,

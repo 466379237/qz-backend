@@ -154,6 +154,8 @@ export class ReviewService {
         // 复制上传时的股价趋势快照
         trendType: snap.trendType,
         trendDays: snap.trendDays,
+        // 复制上传时的 DK状态快照
+        dkStatus: snap.dkStatus,
       } as any);
     }
 
@@ -239,10 +241,29 @@ export class ReviewService {
    */
   async deleteReview(id: number) {
     const db = getDb();
+
+    // 1. 查询该复盘关联的 batchId（用于级联清理快照）
+    const [review] = await db
+      .select({ batchId: reviewRecords.batchId })
+      .from(reviewRecords)
+      .where(eq(reviewRecords.id, id))
+      .limit(1);
+
+    // 2. 软删除复盘记录
     await db
       .update(reviewRecords)
       .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
       .where(eq(reviewRecords.id, id));
+
+    // 3. 级联硬删除关联的持仓快照（holding_snapshots 无 deletedAt，硬删除）
+    //    避免图表 getHistoryByStock 查出脏数据
+    if (review?.batchId) {
+      const snapshotResult = await db
+        .delete(holdingSnapshots)
+        .where(eq(holdingSnapshots.batchId, review.batchId));
+      const deletedCount = snapshotResult.affectedRows || 0;
+      logger.info(`删除复盘 id=${id} 级联清理快照: batchId=${review.batchId}, 影响行数=${deletedCount}`);
+    }
 
     logger.info(`复盘记录已删除: id=${id}`);
     return { id, deletedAt: new Date().toISOString() };
@@ -304,7 +325,7 @@ export class ReviewService {
   async saveHoldingReview(
     holdingId: number,
     personalNote: string,
-    metrics?: { gridTier?: string; warningPrice?: number; withdrawalPrice?: number }
+    metrics?: { gridTier?: string; warningPrice?: number; withdrawalPrice?: number; dkStatus?: string }
   ) {
     const db = getDb();
     const note = personalNote?.trim() || '';
@@ -323,6 +344,8 @@ export class ReviewService {
       if (metrics.gridTier !== undefined) updateData.gridTier = metrics.gridTier;
       if (metrics.warningPrice !== undefined) updateData.warningPrice = metrics.warningPrice?.toString() ?? null;
       if (metrics.withdrawalPrice !== undefined) updateData.withdrawalPrice = metrics.withdrawalPrice?.toString() ?? null;
+      // DK状态固化（从 stock_pool 实时数据快照）
+      if (metrics.dkStatus !== undefined) updateData.dkStatus = metrics.dkStatus || null;
     }
 
     await db

@@ -453,9 +453,15 @@ export interface WeeklyPlan {
   source: string;
   /** 模板类型标识 */
   planType?: string;
+  /** 多天计划组ID（UUID），单日计划为 NULL */
+  groupId?: string | null;
+  /** 多天计划结束日期（含），单日计划为 NULL */
+  planEndDate?: string | null;
   executedTradeId: number | null;
   executedAt: string | null;
   targetReached: boolean | null;
+  /** 完成度(0-100)，未达到目标时必填 */
+  completionRate: number | null;
   actualPrice: number | null;
   reviewNote: string | null;
   reviewedAt: string | null;
@@ -465,13 +471,17 @@ export interface WeeklyPlan {
 
 /** 创建周计划请求 */
 export interface CreateWeeklyPlanDto {
-  stockCode: string;
-  stockName: string;
+  /** 股票代码（多天计划/无具体股票计划可空） */
+  stockCode?: string;
+  /** 股票名称（多天计划/无具体股票计划可空） */
+  stockName?: string;
   action: 'BUY' | 'SELL' | 'WATCH';
   targetPrice?: number;
   planYear?: number;
   planMonth?: number;
   planDate?: string;
+  /** 多天计划结束日期（含），与 planDate 同时传表示日期范围 */
+  planEndDate?: string;
   weekYear?: number;
   weekNumber?: number;
   note?: string;
@@ -481,6 +491,8 @@ export interface CreateWeeklyPlanDto {
   status?: string;
   /** 模板类型标识 */
   planType?: string;
+  /** 组ID（编辑组计划时传入，新建多天计划时后端自动生成） */
+  groupId?: string;
 }
 
 /** 更新周计划请求 */
@@ -489,9 +501,32 @@ export interface UpdateWeeklyPlanDto {
   stockName?: string;
   action?: 'BUY' | 'SELL' | 'WATCH';
   targetPrice?: number;
+  planDate?: string;
+  /** 多天计划结束日期（含） */
+  planEndDate?: string;
   note?: string;
+  priority?: 1 | 2 | 3;
+  content?: string;
+  color?: string;
+  status?: string;
   /** 模板类型标识 */
   planType?: string;
+  /** 是否同步更新同组所有计划（用于组计划编辑场景） */
+  syncGroup?: boolean;
+}
+
+/** 批量删除计划请求 */
+export interface DeletePlanBatchDto {
+  /** 按 groupId 批量删除 */
+  groupId?: string;
+  /** 按 id 列表批量删除 */
+  ids?: number[];
+}
+
+/** 批量删除计划响应 */
+export interface DeletePlanBatchResult {
+  count: number;
+  ids: number[];
 }
 
 /** 更新周计划状态请求 */
@@ -503,6 +538,8 @@ export interface UpdatePlanStatusDto {
 /** 复盘请求 */
 export interface ReviewPlanDto {
   targetReached: boolean;
+  /** 完成度(0-100)，未达到目标时必填 */
+  completionRate?: number;
   actualPrice?: number;
   reviewNote?: string;
 }
@@ -693,6 +730,8 @@ export interface StockPoolItem {
   /** 撤离价格（highestPrice * (100 - withdrawalLine) / 100） */
   withdrawalPrice?: number;
   stockStatus?: string;
+  /** DK状态（D/K，数据字典：dk_status） */
+  dkStatus?: string;
   dangerLevel?: string;
   industry?: string;
   note?: string | null;
@@ -725,6 +764,8 @@ export interface SaveStockPoolDto {
   warningLine?: number;
   withdrawalLine?: number;
   stockStatus?: string;
+  /** DK状态（D/K，数据字典：dk_status） */
+  dkStatus?: string;
   industry?: string;
   note?: string;
   /** 股票来源（数据字典：stock_source） */

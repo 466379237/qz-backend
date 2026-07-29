@@ -127,6 +127,8 @@ export class SnapshotService {
           withdrawalPrice: profitMetrics.withdrawalPrice?.toString() ?? null,
           stockStatus: profitMetrics.stockStatus,
           dangerLevel: profitMetrics.dangerLevel,
+          // DK状态：从 stock_pool 读取用户配置的值，作为每日历史记录
+          dkStatus: profitMetrics.dkStatus,
           trendType: trendResult.trendType,
           trendDays: trendResult.trendDays,
           title: title || '',
@@ -671,6 +673,9 @@ export class SnapshotService {
     withdrawalPrice: number;
     stockStatus: string;
     dangerLevel: string;
+    dkStatus: string | null;
+    /** 是否盈利（highestProfit >= profit_buffer_threshold 且 highestProfit > 0） */
+    isProfit: boolean;
   }> {
     const db = getDb();
 
@@ -680,6 +685,9 @@ export class SnapshotService {
       .from(stockPool)
       .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
       .limit(1);
+
+    // 读取用户在策略配置中设置的 DK状态（上传快照时记录到 holding_snapshots 作为每日历史）
+    const dkStatus = existing.length > 0 ? (existing[0].dkStatus as string | null) : null;
 
     // 2. 读取 stock_prices 表的最高价
     const priceRecord = await db
@@ -726,6 +734,8 @@ export class SnapshotService {
 
     const totalCost = Math.round(quantity * costPrice * 100) / 100;
     const useProfitAnchor = highestProfit >= profitBuffer;
+    // 是否盈利：highestProfit >= profitBuffer 且 highestProfit > 0（清零时自动变回 false）
+    const isProfit = highestProfit > 0 && useProfitAnchor;
 
     // 8. 按模式读取警戒线/撤离线（强制用对应字典默认值，不读 stock_pool 旧值）
     //    盈利模式：pullback_line 字典（默认 40_70）
@@ -810,6 +820,8 @@ export class SnapshotService {
       withdrawalPrice,
       stockStatus,
       dangerLevel,
+      dkStatus,
+      isProfit,
     };
   }
 
@@ -981,6 +993,9 @@ export class SnapshotService {
       withdrawalPrice: number;
       stockStatus: string;
       dangerLevel: string;
+      dkStatus: string | null;
+      /** 是否盈利 */
+      isProfit: boolean;
     },
     trend: { trendType: string; trendDays: number }
   ): Promise<void> {
@@ -1009,6 +1024,10 @@ export class SnapshotService {
       withdrawalPrice: metrics.withdrawalPrice?.toString() ?? null,
       stockStatus: metrics.stockStatus,
       dangerLevel: metrics.dangerLevel,
+      // DK状态
+      dkStatus: metrics.dkStatus || null,
+      // 是否盈利
+      isProfit: metrics.isProfit,
       // 网格交易推荐档位（自动计算）
       gridTier: await this.calculateGridTier(costPrice, latestPrice),
       // 股价趋势（每次上传时同步更新）

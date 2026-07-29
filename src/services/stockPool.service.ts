@@ -171,6 +171,7 @@ export class StockPoolService {
     if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
     if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;
+    if (data.dkStatus !== undefined) updateData.dkStatus = data.dkStatus || null;
     if (data.industry !== undefined) updateData.industry = data.industry;
     if (data.note !== undefined) updateData.note = data.note;
     if (data.stockSource !== undefined) updateData.stockSource = data.stockSource;
@@ -220,6 +221,7 @@ export class StockPoolService {
       warningPrice: item.warningPrice ? Number(item.warningPrice) : undefined,
       withdrawalPrice: item.withdrawalPrice ? Number(item.withdrawalPrice) : undefined,
       amountLock: item.amount_lock ? Number(item.amount_lock) : undefined,
+      isProfit: Boolean(item.isProfit),
     };
   }
 

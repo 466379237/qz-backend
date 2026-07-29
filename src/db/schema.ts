@@ -64,6 +64,10 @@ export const stockPool = mysqlTable('stock_pool', {
   withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   /** 持股状态：持有/试探/稳定/紧急/撤离 */
   stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
+  /** DK状态（D/K，用户在策略配置中手动设置，数据字典：dk_status） */
+  dkStatus: varchar('dk_status', { length: 16 }),
+  /** 是否盈利（highestProfit >= profit_buffer_threshold 时为 true） */
+  isProfit: boolean('is_profit').default(false).notNull(),
   /** 危险等级：safe/warning/danger */
   dangerLevel: varchar('danger_level', { length: 16 }).default('safe'),
   /** 行业 */
@@ -304,9 +308,15 @@ export const weeklyPlans = mysqlTable('weekly_plans', {
   source: varchar('source', { length: 32 }).default('MANUAL').notNull(),
   /** 模板类型标识（关联 plan_templates.type） */
   planType: varchar('plan_type', { length: 32 }),
+  /** 多天计划组ID（UUID），单日计划为NULL */
+  groupId: varchar('group_id', { length: 36 }),
+  /** 多天计划结束日期（含），单日计划为NULL */
+  planEndDate: date('plan_end_date'),
   executedTradeId: bigint('executed_trade_id', { mode: 'number' }),
   executedAt: datetime('executed_at'),
   targetReached: boolean('target_reached'),
+  // 完成度(0-100)，未达到目标时必填
+  completionRate: int('completion_rate'),
   actualPrice: decimal('actual_price', { precision: 10, scale: 3 }),
   reviewNote: text('review_note'),
   reviewedAt: datetime('reviewed_at'),
@@ -413,6 +423,8 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   /** 持股状态 */
   stockStatus: varchar('stock_status', { length: 16 }),
+  /** DK状态（上传快照时从 stock_pool 快照，数据字典：dk_status） */
+  dkStatus: varchar('dk_status', { length: 16 }),
   /** 危险等级 */
   dangerLevel: varchar('danger_level', { length: 16 }),
   /** 批次标题（可选，上传时填写） */
@@ -602,6 +614,8 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   warningPrice: decimal('warning_price', { precision: 10, scale: 3 }),
   /** 撤离价格（完成个人复盘时从 stock_pool 实时数据固化） */
   withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
+  /** DK状态（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：dk_status） */
+  dkStatus: varchar('dk_status', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });

@@ -281,6 +281,17 @@ async function runMigrations() {
       logger.warn('051 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行 v1.x 多天计划支持迁移（weekly_plans 新增 group_id / plan_end_date 字段及索引）
+    try {
+      const multiDayStatements = parseSqlFile(join(__dirname, '..', 'migrations', '052AddMultiDayPlanFields.sql'));
+      for (const stmt of multiDayStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('052AddMultiDayPlanFields.sql 迁移完成（多天计划支持：group_id / plan_end_date 字段及索引）');
+    } catch (error: any) {
+      logger.warn('052 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
