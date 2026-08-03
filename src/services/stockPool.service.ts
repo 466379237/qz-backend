@@ -15,6 +15,7 @@ export class StockPoolService {
   private readonly sortFieldMap: Record<string, any> = {
     stockCode: stockPool.stockCode,
     stockName: stockPool.stockName,
+    securityType: stockPool.securityType,
     quantity: stockPool.quantity,
     costPrice: stockPool.costPrice,
     latestPrice: stockPool.latestPrice,
@@ -47,6 +48,8 @@ export class StockPoolService {
     pageSize?: number;
     stockCode?: string;
     stockName?: string;
+    /** 证券类型（精确匹配） */
+    securityType?: string;
     industry?: string;
     /** 股票来源（精确匹配） */
     stockSource?: string;
@@ -61,6 +64,7 @@ export class StockPoolService {
     const conditions: any[] = [isNull(stockPool.deletedAt)];
     if (params.stockCode) conditions.push(like(stockPool.stockCode, `%${params.stockCode}%`));
     if (params.stockName) conditions.push(like(stockPool.stockName, `%${params.stockName}%`));
+    if (params.securityType) conditions.push(eq(stockPool.securityType, params.securityType));
     if (params.industry) conditions.push(like(stockPool.industry, `%${params.industry}%`));
     if (params.stockSource) conditions.push(eq(stockPool.stockSource, params.stockSource));
 
@@ -141,6 +145,7 @@ export class StockPoolService {
         uuid: generateUuid(),
         stockCode: data.stockCode,
         stockName: data.stockName,
+        securityType: data.securityType || 'STOCK',
         warningLine: data.warningLine?.toString() || pullbackDefaults.warningLine,
         withdrawalLine: data.withdrawalLine?.toString() || pullbackDefaults.withdrawalLine,
         stockStatus: data.stockStatus || '持有',
@@ -168,6 +173,7 @@ export class StockPoolService {
 
     if (data.stockCode) updateData.stockCode = data.stockCode;
     if (data.stockName) updateData.stockName = data.stockName;
+    if (data.securityType !== undefined) updateData.securityType = data.securityType;
     if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
     if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;

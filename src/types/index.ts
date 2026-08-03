@@ -238,6 +238,8 @@ export interface HoldingView {
   dangerLevel?: 'safe' | 'warning' | 'danger';
   /** 股票来源（数据字典：stock_source） */
   stockSource?: string;
+  /** 股票标签（逗号分隔，数据字典：stock_tags，如 "长期,龙头"） */
+  stockTags?: string;
   /** 当前跌落(%) */
   currentDrawdown?: number;
 }
@@ -633,6 +635,139 @@ export interface SaveSysConfigDto {
   enabled?: boolean;
 }
 
+// --- AI 技能模块 ---
+
+/** AI 技能记录（当前版本） */
+export interface AiSkill {
+  uuid: string;
+  id: number;
+  skillKey: string;
+  skillName: string;
+  description: string | null;
+  category: string;
+  path: string | null;
+  /** 技能内容（SKILL.md 全文） */
+  content: string | null;
+  version: number;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** AI 技能历史版本记录 */
+export interface AiSkillVersion {
+  uuid: string;
+  id: number;
+  skillId: number;
+  version: number;
+  skillKey: string;
+  skillName: string;
+  description: string | null;
+  category: string;
+  path: string | null;
+  /** 技能内容快照（SKILL.md 全文） */
+  content: string | null;
+  changeNote: string | null;
+  createdAt: string;
+}
+
+/** 创建/更新 AI 技能请求 */
+export interface SaveAiSkillDto {
+  skillKey?: string;
+  skillName?: string;
+  description?: string;
+  category?: string;
+  path?: string;
+  /** 技能内容（SKILL.md 全文） */
+  content?: string;
+  enabled?: boolean;
+  /** 变更说明（编辑保存时记录，写入版本快照） */
+  changeNote?: string;
+}
+
+/** 回滚请求 */
+export interface RollbackSkillDto {
+  /** 目标版本号，必填 */
+  version: number;
+}
+
+// --- AI 大模型模块 ---
+
+/** AI 大模型配置记录 */
+export interface AiModel {
+  uuid: string;
+  id: number;
+  /** 模型名称（用户自定义） */
+  modelName: string;
+  /** API 地址 */
+  apiUrl: string;
+  /** API Key（列表/详情返回时脱敏处理） */
+  apiKey: string;
+  /** 模型名 */
+  model: string;
+  /** 请求超时（毫秒） */
+  timeout: number;
+  /** 备注 */
+  remark: string | null;
+  /** 是否启用 */
+  enabled: boolean;
+  /** 是否默认模型 */
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 创建/更新 AI 大模型请求 */
+export interface SaveAiModelDto {
+  modelName?: string;
+  apiUrl?: string;
+  /** 编辑时传空字符串表示不修改原 Key */
+  apiKey?: string;
+  model?: string;
+  timeout?: number;
+  remark?: string;
+  enabled?: boolean;
+}
+
+// --- AI 模式模块（大模型 + Skills 调试台） ---
+
+/** 创建/更新 AI 模式请求 */
+export interface SaveAiModeDto {
+  modeName?: string;
+  description?: string;
+  /** 自定义系统提示词（可空，技能内容自动追加在后） */
+  systemPrompt?: string;
+  /** 绑定技能 ID 列表 */
+  skillIds?: number[];
+  enabled?: boolean;
+}
+
+/** AI 模式调试运行请求 */
+export interface RunAiModeDto {
+  /** 实际调用的大模型 id，必填 */
+  modelId: number;
+  /** 测试输入内容，必填 */
+  input: string;
+  /** 临时覆盖技能 ID 列表（缺省用模式绑定） */
+  skillIds?: number[];
+  /** 临时覆盖系统提示词（缺省用模式配置） */
+  systemPrompt?: string;
+}
+
+/** AI 模式调试运行结果 */
+export interface AiModeRunResult {
+  /** 落库后的运行记录 */
+  run: Record<string, any>;
+  /** 拼装后的完整请求（URL/模型/messages 全文） */
+  requestLog: string;
+  /** LLM 原始返回文本 */
+  responseLog: string;
+  /** 解析出的 JSON 对象（失败时为 null） */
+  parseResult: Record<string, any> | null;
+  /** 解析状态：success|failed|none */
+  parseStatus: string;
+}
+
 // --- 数据字典模块 ---
 
 /** 数据字典 */
@@ -714,6 +849,8 @@ export interface StockPoolItem {
   id: number;
   stockCode: string;
   stockName: string;
+  /** 证券类型（STOCK/ETF/CB，数据字典：security_type） */
+  securityType?: string;
   quantity?: number;
   costPrice?: number;
   latestPrice?: number;
@@ -761,6 +898,8 @@ export interface StockPoolItem {
 export interface SaveStockPoolDto {
   stockCode: string;
   stockName: string;
+  /** 证券类型（STOCK/ETF/CB，数据字典：security_type） */
+  securityType?: string;
   warningLine?: number;
   withdrawalLine?: number;
   stockStatus?: string;

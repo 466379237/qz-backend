@@ -1,4 +1,4 @@
-import { mysqlTable, bigint, varchar, text, datetime, decimal, int, boolean, mysqlEnum, date, json } from 'drizzle-orm/mysql-core';
+import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json } from 'drizzle-orm/mysql-core';
 
 // ============================================================
 // Drizzle ORM Schema 定义 — 8张表
@@ -36,6 +36,8 @@ export const stockPool = mysqlTable('stock_pool', {
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 证券名称 */
   stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 证券类型（STOCK/ETF/CB，数据字典：security_type） */
+  securityType: varchar('security_type', { length: 16 }).default('STOCK').notNull(),
   /** 持仓数量 */
   quantity: int('quantity').default(0),
   /** 成本价 */
@@ -70,8 +72,8 @@ export const stockPool = mysqlTable('stock_pool', {
   isProfit: boolean('is_profit').default(false).notNull(),
   /** 危险等级：safe/warning/danger */
   dangerLevel: varchar('danger_level', { length: 16 }).default('safe'),
-  /** 行业 */
-  industry: varchar('industry', { length: 64 }),
+  /** 行业（多选，多个值用英文逗号分隔，数据字典：industry） */
+  industry: varchar('industry', { length: 255 }),
   /** 备注 */
   note: text('note'),
   /** 股票来源（数据字典：stock_source） */
@@ -80,6 +82,8 @@ export const stockPool = mysqlTable('stock_pool', {
   gridTrading: varchar('grid_trading', { length: 32 }),
   /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
   gridTier: varchar('grid_tier', { length: 32 }),
+  /** 股票标签（逗号分隔，数据字典：stock_tags，如 "长期,龙头"） */
+  stockTags: varchar('stock_tags', { length: 64 }),
   /** 交易策略值（数据字典：trading_strategy） */
   tradingStrategy: varchar('trading_strategy', { length: 32 }),
   /** 股票锁定数量（与金额锁定二选一） */
@@ -618,4 +622,142 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   dkStatus: varchar('dk_status', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * AI 技能主表 ai_skills
+ * 管理 AI 技能清单，仅保存当前版本；历史版本存于 ai_skill_versions
+ */
+export const aiSkills = mysqlTable('ai_skills', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 技能标识（如 qz-planner），唯一 */
+  skillKey: varchar('skill_key', { length: 64 }).notNull().unique(),
+  /** 技能名称（中文） */
+  skillName: varchar('skill_name', { length: 64 }).notNull(),
+  /** 技能描述 */
+  description: varchar('description', { length: 255 }),
+  /** 技能分类（如 stock_analysis、general） */
+  category: varchar('category', { length: 32 }).default('general').notNull(),
+  /** 技能文件路径（如 .trae/skills/qz-planner） */
+  path: varchar('path', { length: 255 }),
+  /** 技能内容（SKILL.md 全文，AI 评估时作为数据来源读取） */
+  content: mediumtext('content'),
+  /** 当前版本号，初始为 1 */
+  version: int('version').default(1).notNull(),
+  /** 是否启用 */
+  enabled: boolean('enabled').default(true).notNull(),
+  /** 软删除时间 */
+  deletedAt: datetime('deleted_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * AI 技能版本表 ai_skill_versions
+ * 保存每次保存/回滚产生的历史版本快照，永久保留，用于查看历史与回滚
+ */
+export const aiSkillVersions = mysqlTable('ai_skill_versions', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 关联技能主表 ID */
+  skillId: bigint('skill_id', { mode: 'number' }).notNull(),
+  /** 版本号（同一技能内自增） */
+  version: int('version').notNull(),
+  /** 版本快照字段（保存时的内容） */
+  skillKey: varchar('skill_key', { length: 64 }).notNull(),
+  skillName: varchar('skill_name', { length: 64 }).notNull(),
+  description: varchar('description', { length: 255 }),
+  category: varchar('category', { length: 32 }).notNull(),
+  path: varchar('path', { length: 255 }),
+  /** 技能内容快照（SKILL.md 全文） */
+  content: mediumtext('content'),
+  /** 变更说明（如「回滚自 v2」） */
+  changeNote: varchar('change_note', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+});
+
+/**
+ * AI 大模型配置表 ai_models
+ * 支持配置多个大模型，is_default 标记默认模型（至多一个），LLM 调用运行时读取默认启用模型
+ */
+export const aiModels = mysqlTable('ai_models', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 模型名称（用户自定义，如 DeepSeek-V3） */
+  modelName: varchar('model_name', { length: 64 }).notNull(),
+  /** API 地址（兼容 OpenAI 协议，如 https://api.deepseek.com/v1/chat/completions） */
+  apiUrl: varchar('api_url', { length: 255 }).notNull(),
+  /** API Key */
+  apiKey: varchar('api_key', { length: 255 }).notNull(),
+  /** 模型名（如 deepseek-chat） */
+  model: varchar('model', { length: 64 }).notNull(),
+  /** 请求超时（毫秒） */
+  timeout: int('timeout').default(10000).notNull(),
+  /** 备注 */
+  remark: varchar('remark', { length: 255 }),
+  /** 是否启用 */
+  enabled: boolean('enabled').default(true).notNull(),
+  /** 是否默认模型（全局至多一个为 true） */
+  isDefault: boolean('is_default').default(false).notNull(),
+  /** 软删除时间 */
+  deletedAt: datetime('deleted_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * AI 模式表 ai_modes
+ * 大模型 + Skills 调试台的调试配置（名称/说明/系统提示词/绑定技能/启停）
+ * skill_ids 逗号分隔技能 ID 列表（如 1,2,3），无独立关联表
+ */
+export const aiModes = mysqlTable('ai_modes', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 模式名称 */
+  modeName: varchar('mode_name', { length: 64 }).notNull(),
+  /** 说明 */
+  description: varchar('description', { length: 255 }),
+  /** 自定义系统提示词（可空，技能内容自动追加在后） */
+  systemPrompt: mediumtext('system_prompt'),
+  /** 绑定技能 ID 列表，逗号分隔（如 1,2,3） */
+  skillIds: varchar('skill_ids', { length: 255 }),
+  /** 是否启用 */
+  enabled: boolean('enabled').default(true).notNull(),
+  /** 软删除时间 */
+  deletedAt: datetime('deleted_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * AI 模式调试运行记录表 ai_mode_runs
+ * 每次调试运行完整落库（请求日志/返回日志/解析结果），支持回看历史
+ */
+export const aiModeRuns = mysqlTable('ai_mode_runs', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 关联 ai_modes.id */
+  modeId: bigint('mode_id', { mode: 'number' }).notNull(),
+  /** 实际调用的大模型 id */
+  modelId: bigint('model_id', { mode: 'number' }).notNull(),
+  /** 模型名称冗余（列表展示用） */
+  modelName: varchar('model_name', { length: 64 }).notNull(),
+  /** 测试输入内容 */
+  inputContent: text('input_content').notNull(),
+  /** 拼装后的完整请求（URL/模型/messages 全文） */
+  requestLog: mediumtext('request_log'),
+  /** LLM 原始返回文本 */
+  responseLog: mediumtext('response_log'),
+  /** 解析结果 JSON 字符串 */
+  parseResult: text('parse_result'),
+  /** 解析状态：none|success|failed */
+  parseStatus: varchar('parse_status', { length: 16 }).default('none').notNull(),
+  /** 调用状态：success|error */
+  status: varchar('status', { length: 16 }).default('success').notNull(),
+  /** 调用失败的错误信息 */
+  errorMessage: varchar('error_message', { length: 500 }),
+  /** 调用耗时（毫秒） */
+  durationMs: int('duration_ms'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
 });

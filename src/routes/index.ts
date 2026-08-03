@@ -33,6 +33,15 @@ import { registerPlanTemplateRoutes } from './planTemplate.routes.js';
 // 导入关注列表路由注册函数
 import { registerWatchlistRoutes } from './watchlist.routes.js';
 
+// 导入 AI 技能路由注册函数
+import { registerAiSkillsRoutes } from './aiSkills.routes.js';
+
+// 导入 AI 大模型配置路由注册函数
+import { registerAiModelsRoutes } from './aiModel.routes.js';
+
+// 导入 AI 模式路由注册函数
+import { registerAiModesRoutes } from './aiMode.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -73,4 +82,13 @@ export function registerRoutes(app: Hono) {
 
   // 关注列表管理
   registerWatchlistRoutes(app);
+
+  // AI 技能管理（含版本管理）
+  registerAiSkillsRoutes(app);
+
+  // AI 大模型配置管理（多模型）
+  registerAiModelsRoutes(app);
+
+  // AI 模式（大模型 + Skills 调试台）
+  registerAiModesRoutes(app);
 }

@@ -292,6 +292,63 @@ async function runMigrations() {
       logger.warn('052 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行 v1.2 股票标签功能迁移（stock_pool 新增 stock_tags 字段 + 数据字典）
+    try {
+      const tagStatements = parseSqlFile(join(__dirname, '..', 'migrations', '057AddStockTagsDict.sql'));
+      for (const stmt of tagStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('057AddStockTagsDict.sql 迁移完成（股票标签：stock_tags 字段 + 数据字典）');
+    } catch (error: any) {
+      logger.warn('057 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 v1.x 行业多选扩列迁移（stock_pool.industry varchar(64) -> varchar(255)）
+    try {
+      const industryLenStatements = parseSqlFile(join(__dirname, '..', 'migrations', '058ExtendIndustryLength.sql'));
+      for (const stmt of industryLenStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('058ExtendIndustryLength.sql 迁移完成（行业多选：industry 列扩展为 varchar(255)）');
+    } catch (error: any) {
+      logger.warn('058 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 AI 技能管理迁移（ai_skills + ai_skill_versions 表 + ai 分组配置 + 示例数据）
+    try {
+      const aiSkillStatements = parseSqlFile(join(__dirname, '..', 'migrations', '059CreateAiSkills.sql'));
+      for (const stmt of aiSkillStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('059CreateAiSkills.sql 迁移完成（AI 技能管理：ai_skills / ai_skill_versions 表 + ai 分组配置）');
+    } catch (error: any) {
+      logger.warn('059 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行妙想金融 skills 内容入库迁移（ai_skills / ai_skill_versions 新增 content 列，幂等）
+    // 说明：6 条技能数据由 scripts/run-mx-skills-migration.mjs 参数化导入（含 SKILL.md 全文），
+    //       避免长文本嵌入 SQL 被 parseSqlFile 分号/注释解析破坏。
+    try {
+      const mxSkillStatements = parseSqlFile(join(__dirname, '..', 'migrations', '061AddMxSkills.sql'));
+      for (const stmt of mxSkillStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('061AddMxSkills.sql 迁移完成（AI 技能管理：content 列，妙想金融 skills 数据请运行 scripts/run-mx-skills-migration.mjs）');
+    } catch (error: any) {
+      logger.warn('061 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行 AI 模式调试台迁移（ai_modes + ai_mode_runs 表）
+    try {
+      const aiModeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '062CreateAiModes.sql'));
+      for (const stmt of aiModeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('062CreateAiModes.sql 迁移完成（AI 模式调试台：ai_modes / ai_mode_runs 表）');
+    } catch (error: any) {
+      logger.warn('062 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { holdingController } from '../controllers/holding.controller.js';
 import { assessmentConditionController } from '../controllers/assessment-condition.controller.js';
 import { snapshotController } from '../controllers/snapshot.controller.js';
+import { stockKlineController } from '../controllers/stockKline.controller.js';
 
 /**
  * 持仓查询路由（含快照路由，合并到同一 Hono 实例避免路由冲突）
@@ -22,6 +23,8 @@ export function registerHoldingRoutes(app: Hono) {
   holding.get('/snapshot-batches/:batchId', (c) => snapshotController.getBatchDetail(c));
   // DELETE /api/v1/holdings/snapshot-batches/:batchId - 删除某批次所有记录
   holding.delete('/snapshot-batches/:batchId', (c) => snapshotController.deleteBatch(c));
+  // GET /api/v1/holdings/kline/:stockCode - 获取股票历史K线（东方财富日K OHLC）
+  holding.get('/kline/:stockCode', (c) => stockKlineController.getKline(c));
 
   // GET /api/holdings - 查询当前持仓
   holding.get('/', (c) => holdingController.getHoldings(c));
@@ -40,6 +43,9 @@ export function registerHoldingRoutes(app: Hono) {
 
   // PATCH /api/v1/holdings/stock-source/:stockCode - 更新股票来源
   holding.patch('/stock-source/:stockCode', (c) => holdingController.updateStockSource(c));
+
+  // PATCH /api/v1/holdings/stock-tags/:stockCode - 更新股票标签
+  holding.patch('/stock-tags/:stockCode', (c) => holdingController.updateStockTags(c));
 
   // GET /api/v1/holdings/assessment-conditions/:stockCode - 获取评估条件
   holding.get('/assessment-conditions/:stockCode', (c) => assessmentConditionController.getConditions(c));

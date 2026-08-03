@@ -59,6 +59,7 @@ export const holdingController = {
           holdingStatus: p.stockStatus || '持有',
           dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
           stockSource: (p as any).stockSource || undefined,
+          stockTags: (p as any).stockTags || undefined,
         };
       });
 
@@ -115,6 +116,7 @@ export const holdingController = {
         withdrawalLine: poolRecord.withdrawalLine ? Number(poolRecord.withdrawalLine) : undefined,
         holdingStatus: poolRecord.stockStatus || '持有',
         dangerLevel: (poolRecord.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
+        stockTags: (poolRecord as any).stockTags || undefined,
       }));
     } catch (error: any) {
       logger.error('查询单只股票持仓失败:', error.message);
@@ -164,6 +166,7 @@ export const holdingController = {
         holdingStatus: p.stockStatus || '持有',
         dangerLevel: (p.dangerLevel || 'safe') as 'safe' | 'warning' | 'danger',
         stockSource: (p as any).stockSource || undefined,
+        stockTags: (p as any).stockTags || undefined,
       }));
     } catch (error: any) {
       logger.error('查询持仓详情失败:', error.message);
@@ -314,6 +317,30 @@ export const holdingController = {
       return c.json(success(null, '股票来源更新成功'));
     } catch (error: any) {
       logger.error('更新股票来源失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * PATCH /api/holdings/stock-tags/:stockCode
+   * 更新股票标签（逗号分隔字符串）
+   */
+  async updateStockTags(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const { stockTags } = await c.req.json();
+      if (stockTags === undefined || stockTags === null) {
+        return c.json(fail(4001, '股票标签不能为空'));
+      }
+      const db = getDb();
+      await db
+        .update(stockPool)
+        .set({ stockTags, updatedAt: new Date() })
+        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+      logger.info(`更新股票标签: ${stockCode} → ${stockTags}`);
+      return c.json(success({ stockCode, stockTags }, '股票标签更新成功'));
+    } catch (error: any) {
+      logger.error('更新股票标签失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

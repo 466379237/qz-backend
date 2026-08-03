@@ -82,6 +82,8 @@ if (uuidParam) {
         content,
         note,
         batchId,
+        overallFeeling,
+        positionPercent,
       });
       return c.json(success(result, '创建成功'));
     } catch (error: any) {

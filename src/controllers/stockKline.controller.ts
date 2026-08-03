@@ -1,0 +1,28 @@
+import { Context } from 'hono';
+import { stockKlineService } from '../services/stockKline.service.js';
+import { success, fail } from '../utils/response.js';
+import { logger } from '../utils/logger.js';
+
+/**
+ * 股票K线控制器 — 东方财富日K数据
+ */
+export const stockKlineController = {
+  /**
+   * GET /api/v1/holdings/kline/:stockCode
+   * 获取单只股票的历史K线（日K OHLC，供蜡烛图展示）
+   */
+  async getKline(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      if (!stockCode) {
+        return c.json(fail(4001, '股票代码不能为空'));
+      }
+      const limit = Number(c.req.query('limit')) || 120;
+      const klines = await stockKlineService.getDailyKline(stockCode, limit);
+      return c.json(success({ stockCode, klines }));
+    } catch (error: any) {
+      logger.error('获取K线失败:', error.message);
+      return c.json(fail(5000, error.message || '获取K线失败'));
+    }
+  },
+};

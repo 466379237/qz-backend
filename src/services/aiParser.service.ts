@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { CONFIG } from '../config/index.js';
 import { logger } from '../utils/logger.js';
+import { aiModelService } from './aiModel.service.js';
 
 /**
  * AI解析结果类型
@@ -13,9 +14,45 @@ export interface ParseResult {
 }
 
 /**
+ * 运行时解析出的 LLM 调用配置
+ */
+interface ResolvedLlmConfig {
+  apiUrl: string;
+  apiKey: string;
+  model: string;
+  timeout: number;
+}
+
+/**
  * AI解析服务 — 调用 LLM API 解析短信内容
+ * 模型来源优先级：ai_models 表中默认启用的模型 -> 环境变量 CONFIG.llm*（兼容旧配置）
  */
 export class AiParserService {
+
+  /**
+   * 运行时解析模型配置：优先读取 ai_models 默认启用模型，无有效配置时回退环境变量
+   */
+  private async resolveModelConfig(): Promise<ResolvedLlmConfig | null> {
+    const model = await aiModelService.getDefaultEnabled();
+    if (model && model.apiUrl && model.apiKey && model.model) {
+      return {
+        apiUrl: model.apiUrl,
+        apiKey: model.apiKey,
+        model: model.model,
+        timeout: model.timeout || 10000,
+      };
+    }
+    // 回退：环境变量配置（兼容改造前的部署）
+    if (CONFIG.llmApiKey) {
+      return {
+        apiUrl: CONFIG.llmApiUrl,
+        apiKey: CONFIG.llmApiKey,
+        model: CONFIG.llmModel,
+        timeout: 10000,
+      };
+    }
+    return null;
+  }
 
   /**
    * 构建 System Prompt
@@ -42,13 +79,15 @@ export class AiParserService {
 
   /**
    * 调用 LLM API
+   * @param prompt 用户输入
+   * @param llmConfig 运行时模型配置（默认模型）
    */
-  private async callLlmApi(prompt: string): Promise<string> {
+  private async callLlmApi(prompt: string, llmConfig: ResolvedLlmConfig): Promise<string> {
     try {
       const response = await axios.post(
-        CONFIG.llmApiUrl,
+        llmConfig.apiUrl,
         {
-          model: CONFIG.llmModel,
+          model: llmConfig.model,
           messages: [
             { role: 'system', content: this.buildSystemPrompt() },
             { role: 'user', content: prompt },
@@ -58,10 +97,10 @@ export class AiParserService {
         },
         {
           headers: {
-            'Authorization': `Bearer ${CONFIG.llmApiKey}`,
+            'Authorization': `Bearer ${llmConfig.apiKey}`,
             'Content-Type': 'application/json',
           },
-          timeout: 10000,
+          timeout: llmConfig.timeout,
         }
       );
       return response.data?.choices?.[0]?.message?.content || '';
@@ -97,14 +136,16 @@ export class AiParserService {
    * @returns 解析结果
    */
   async parseSms(smsContent: string, smsType?: string): Promise<ParseResult> {
-    if (!CONFIG.llmApiKey) {
-      logger.warn('LLM API Key 未配置，跳过AI解析');
+    // 运行时读取默认启用模型配置（无有效配置时回退环境变量）
+    const llmConfig = await this.resolveModelConfig();
+    if (!llmConfig) {
+      logger.warn('LLM 模型未配置，跳过AI解析');
       return { type: null, confidence: 0, error: 'LLM API未配置' };
     }
 
     try {
       const prompt = this.buildUserPrompt(smsContent, smsType);
-      const response = await this.callLlmApi(prompt);
+      const response = await this.callLlmApi(prompt, llmConfig);
       return this.validateParseResult(response);
     } catch (error: any) {
       logger.error('AI解析失败:', error.message);

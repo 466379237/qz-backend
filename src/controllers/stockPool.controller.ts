@@ -19,6 +19,7 @@ export const stockPoolController = {
         pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
         stockCode: query.stockCode,
         stockName: query.stockName,
+        securityType: query.securityType,
         industry: query.industry,
         stockSource: query.stockSource,
         sortField: query.sortField,
