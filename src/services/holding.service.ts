@@ -1,9 +1,9 @@
 import { eq, sql, and, desc, asc, isNull, inArray } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { trades, stockPrices, holdingSnapshots } from '../db/schema.js';
+import { trades, stockPrices, holdingSnapshots, tradingRounds, stockPool, clearedHoldingsHistory } from '../db/schema.js';
 import { tradingRoundService } from './tradingRound.service.js';
 import { stockPoolService } from './stockPool.service.js';
-import type { HoldingView, HoldingDetail } from '../types/index.js';
+import type { HoldingView, HoldingDetail, SourceStatsItem } from '../types/index.js';
 
 /**
  * 持仓计算服务 — 基于交易记录实时计算持仓，集成止损判断
@@ -255,6 +255,99 @@ export class HoldingService {
       );
 
     return Number(priceResult[0]?.maxPrice) || 0;
+  }
+
+  /**
+   * 按股票来源聚合统计「本轮 + 历史结束轮」盈亏
+   * 本轮：stock_pool 表 quantity>0 的 unrealized_pnl / total_cost
+   * 历史：trading_rounds 表 status=CLOSED 的 total_profit
+   * 仅返回 4 个标准来源（自选/北向大师/乘风而上/早盘之星），UNKNOWN 来源不展示
+   */
+  async getSourceStats(): Promise<SourceStatsItem[]> {
+    const db = getDb();
+
+    // 1. 本轮聚合：从 stock_pool 按 stock_source 分组
+    const currentResult = await db
+      .select({
+        stockSource: stockPool.stockSource,
+        count: sql<number>`COUNT(*)`,
+        currentPnl: sql<number>`COALESCE(SUM(CAST(${stockPool.unrealizedPnl} AS DECIMAL(14,2))), 0)`,
+        currentCost: sql<number>`COALESCE(SUM(${stockPool.quantity} * CAST(${stockPool.costPrice} AS DECIMAL(10,3))), 0)`,
+      })
+      .from(stockPool)
+      .where(and(sql`${stockPool.quantity} > 0`, isNull(stockPool.deletedAt)))
+      .groupBy(stockPool.stockSource);
+
+    // 2. 历史聚合：从 trading_rounds 按 stock_source 分组（status=CLOSED）
+    const closedResult = await db
+      .select({
+        stockSource: tradingRounds.stockSource,
+        closedRoundCount: sql<number>`COUNT(*)`,
+        closedPnl: sql<number>`COALESCE(SUM(CAST(${tradingRounds.totalProfit} AS DECIMAL(12,2))), 0)`,
+      })
+      .from(tradingRounds)
+      .where(and(eq(tradingRounds.status, 'CLOSED'), isNull(tradingRounds.deletedAt)))
+      .groupBy(tradingRounds.stockSource);
+
+    // 2.5 历史聚合补充：从 cleared_holdings_history 按 stock_source 分组（快照清零轮次）
+    // 覆盖交易卖出之外通过快照清零进入下一轮的历史盈亏
+    const clearedResult = await db
+      .select({
+        stockSource: clearedHoldingsHistory.stockSource,
+        clearedRoundCount: sql<number>`COUNT(*)`,
+        clearedPnl: sql<number>`COALESCE(SUM(CAST(${clearedHoldingsHistory.unrealizedPnl} AS DECIMAL(12,2))), 0)`,
+      })
+      .from(clearedHoldingsHistory)
+      .where(isNull(clearedHoldingsHistory.deletedAt))
+      .groupBy(clearedHoldingsHistory.stockSource);
+
+    // 3. 合并两个数据源（4 个标准来源的骨架，UNKNOWN 不展示）
+    const SOURCES = ['SELF_SELECT', 'NORTH_MASTER', 'RIDE_THE_WIND', 'MORNING_STAR'];
+    const sourceMap = new Map<string, SourceStatsItem>();
+    SOURCES.forEach(s => sourceMap.set(s, {
+      stockSource: s,
+      count: 0,
+      currentPnl: 0,
+      currentCost: 0,
+      closedRoundCount: 0,
+      closedPnl: 0,
+    }));
+
+    for (const row of currentResult) {
+      const key = row.stockSource || 'UNKNOWN';
+      const item = sourceMap.get(key);
+      if (!item) continue; // 非标准来源跳过
+      item.count = Number(row.count);
+      item.currentPnl = Number(row.currentPnl);
+      item.currentCost = Number(row.currentCost);
+    }
+
+    for (const row of closedResult) {
+      const key = row.stockSource || 'UNKNOWN';
+      const item = sourceMap.get(key);
+      if (!item) continue; // 非标准来源跳过
+      item.closedRoundCount = Number(row.closedRoundCount);
+      item.closedPnl = Number(row.closedPnl);
+    }
+
+    // 2.5 合并 cleared_holdings_history（快照清零历史，累加到历史汇总）
+    // 历史回填记录的 stockSource 为 NULL，归为 UNKNOWN 不计入展示；新增清零事件会从 stock_pool 捕获真实来源
+    for (const row of clearedResult) {
+      const key = row.stockSource || 'UNKNOWN';
+      const item = sourceMap.get(key);
+      if (!item) continue; // 非标准来源跳过
+      item.closedRoundCount += Number(row.clearedRoundCount);
+      item.closedPnl += Number(row.clearedPnl);
+    }
+
+    // 4. 计算累计盈亏与累计盈亏率，返回 4 个标准来源
+    const result: SourceStatsItem[] = [];
+    for (const item of sourceMap.values()) {
+      const totalPnl = item.currentPnl + item.closedPnl;
+      const totalPnlRatio = item.currentCost > 0 ? (totalPnl / item.currentCost) * 100 : 0;
+      result.push({ ...item, totalPnl, totalPnlRatio });
+    }
+    return result;
   }
 }
 

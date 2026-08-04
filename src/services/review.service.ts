@@ -103,6 +103,37 @@ export class ReviewService {
   }
 
   /**
+   * 查询某只股票的全部历史复盘记录列表（排除当前复盘，按复盘时间倒序）
+   * 供个人复盘页「上一条记录」的时间下拉切换使用
+   */
+  async getPreviousHoldingReviewList(stockCode: string, excludeReviewId: number) {
+    const db = getDb();
+    const result = await db
+      .select({
+        reviewId: reviewHoldings.reviewId,
+        stockName: reviewHoldings.stockName,
+        stockCode: reviewHoldings.stockCode,
+        note: reviewHoldings.personalNote,
+        reviewTitle: reviewRecords.title,
+        reviewTime: reviewRecords.reviewTime,
+      })
+      .from(reviewHoldings)
+      .innerJoin(reviewRecords, eq(reviewHoldings.reviewId, reviewRecords.id))
+      .where(
+        and(
+          eq(reviewHoldings.stockCode, stockCode),
+          ne(reviewHoldings.reviewId, excludeReviewId),
+          isNotNull(reviewHoldings.personalNote),
+          ne(reviewHoldings.personalNote, ''),
+          isNull(reviewRecords.deletedAt),
+        )
+      )
+      .orderBy(desc(reviewRecords.reviewTime));
+
+    return result;
+  }
+
+  /**
    * 创建复盘记录
    * 通过 batchId 从 holding_snapshots 读取快照数据，写入 review_holdings
    */
@@ -161,6 +192,8 @@ export class ReviewService {
         trendDays: snap.trendDays,
         // 复制上传时的 DK状态快照
         dkStatus: snap.dkStatus,
+        // 复制上传时的 BOLL指标快照
+        bollStatus: snap.bollStatus,
       } as any);
     }
 
@@ -376,7 +409,7 @@ export class ReviewService {
   async saveHoldingReview(
     holdingId: number,
     personalNote: string,
-    metrics?: { gridTier?: string; warningPrice?: number; withdrawalPrice?: number; dkStatus?: string }
+    metrics?: { gridTier?: string; warningPrice?: number; withdrawalPrice?: number; dkStatus?: string; bollStatus?: string }
   ) {
     const db = getDb();
     const note = personalNote?.trim() || '';
@@ -397,6 +430,8 @@ export class ReviewService {
       if (metrics.withdrawalPrice !== undefined) updateData.withdrawalPrice = metrics.withdrawalPrice?.toString() ?? null;
       // DK状态固化（从 stock_pool 实时数据快照）
       if (metrics.dkStatus !== undefined) updateData.dkStatus = metrics.dkStatus || null;
+      // BOLL指标固化（从 stock_pool 实时数据快照）
+      if (metrics.bollStatus !== undefined) updateData.bollStatus = metrics.bollStatus || null;
     }
 
     await db

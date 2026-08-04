@@ -10,6 +10,7 @@ export function registerReviewRoutes(app: Hono) {
   review.get('/', (c) => reviewController.getReviewList(c));
   review.post('/', (c) => reviewController.createReview(c));
   review.get('/previous-holding-review', (c) => reviewController.getPreviousHoldingReview(c));
+  review.get('/previous-holding-review-list', (c) => reviewController.getPreviousHoldingReviewList(c));
   review.post('/:id/complete', (c) => reviewController.completeReview(c));
   review.post('/:id/personal-complete', (c) => reviewController.completePersonalReview(c));
   review.get('/:id', (c) => reviewController.getReviewDetail(c));

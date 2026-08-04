@@ -15,6 +15,22 @@ import type { HoldingView, UpdateHoldingStatusDto } from '../types/index.js';
  */
 export const holdingController = {
   /**
+   * GET /api/v1/holdings/source-stats
+   * 按股票来源聚合统计「本轮 + 历史结束轮」盈亏
+   * 本轮：stock_pool 表 quantity>0 的 unrealized_pnl / total_cost
+   * 历史：trading_rounds 表 status=CLOSED 的 total_profit
+   */
+  async getSourceStats(c: Context) {
+    try {
+      const stats = await holdingService.getSourceStats();
+      return c.json(success(stats));
+    } catch (error: any) {
+      logger.error('查询来源盈亏统计失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
    * GET /api/holdings
    * 查询当前持仓 — 统一从 stock_pool 表读取（唯一数据源）
    * 过滤条件：quantity > 0 AND deletedAt IS NULL

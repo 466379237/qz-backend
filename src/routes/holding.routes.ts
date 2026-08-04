@@ -29,6 +29,10 @@ export function registerHoldingRoutes(app: Hono) {
   // GET /api/holdings - 查询当前持仓
   holding.get('/', (c) => holdingController.getHoldings(c));
 
+  // GET /api/v1/holdings/source-stats - 按来源聚合统计「本轮+历史结束轮」盈亏
+  // 必须注册在 :stockCode 之前，避免 source-stats 被当作 stockCode 参数
+  holding.get('/source-stats', (c) => holdingController.getSourceStats(c));
+
   // POST /api/holdings/sync-price - 同步所有持仓股票实时价格
   holding.post('/sync-price', (c) => holdingController.syncPrices(c));
 

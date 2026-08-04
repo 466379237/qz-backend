@@ -60,6 +60,20 @@ export const sysConfigController = {
     }
   },
 
+  /** GET /api/v1/sys-configs/key/:key — 按 key 查询单个配置 */
+  async getByKey(c: Context) {
+    try {
+      const key = c.req.param('key');
+      if (!key) return c.json(fail(1001, 'configKey 不能为空'));
+      const config = await sysConfigService.getByKey(key);
+      if (!config) return c.json(fail(1005, '配置不存在'));
+      return c.json(success(config));
+    } catch (error: any) {
+      logger.error('按 key 查询配置失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
   /** DELETE /api/v1/sys-configs/:id */
   async delete(c: Context) {
     try {

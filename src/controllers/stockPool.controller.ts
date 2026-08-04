@@ -1,5 +1,6 @@
 import { Context } from 'hono';
 import { stockPoolService } from '../services/stockPool.service.js';
+import { tradingRoundService } from '../services/tradingRound.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 
@@ -190,6 +191,39 @@ export const stockPoolController = {
       return c.json(success(null, '删除成功'));
     } catch (error: any) {
       logger.error('删除轮次记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  // ========== 交易轮次历史（历史记录模块） ==========
+
+  /**
+   * GET /api/stockPool/:stockCode/round-history
+   * 获取该股票的交易轮次历史列表（第几轮/状态/开平仓时间/总盈亏）
+   */
+  async getRoundHistory(c: Context) {
+    try {
+      const stockCode = c.req.param('stockCode');
+      const result = await tradingRoundService.getRoundHistory(stockCode);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询交易轮次历史失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * GET /api/stockPool/:stockCode/rounds/:roundId/detail
+   * 获取轮次详情（关联交易 + 轮次期间的复盘持股数据）
+   */
+  async getRoundDetail(c: Context) {
+    try {
+      const roundId = parseInt(c.req.param('roundId'));
+      const result = await tradingRoundService.getRoundDetail(roundId);
+      if (!result) return c.json(fail(1005, '轮次记录不存在'));
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询轮次详情失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

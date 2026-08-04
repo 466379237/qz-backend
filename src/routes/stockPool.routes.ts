@@ -9,6 +9,12 @@ export function registerStockPoolRoutes(app: Hono) {
 
   // 具体路径优先注册，避免与 /:id /:stockCode 冲突
 
+  // ---------- 交易轮次历史（具体路径优先，需在 /:stockCode 之前） ----------
+  // GET /api/stockPool/:stockCode/round-history - 交易轮次历史列表
+  sp.get('/:stockCode/round-history', (c) => stockPoolController.getRoundHistory(c));
+  // GET /api/stockPool/:stockCode/rounds/:roundId/detail - 轮次详情（交易+复盘数据）
+  sp.get('/:stockCode/rounds/:roundId/detail', (c) => stockPoolController.getRoundDetail(c));
+
   // ---------- 轮次记录（具体路径优先） ----------
   // GET /api/stockPool/:stockCode/roundRecords/latest - 当前轮次记录
   sp.get('/:stockCode/roundRecords/latest', (c) => stockPoolController.getLatestRoundRecords(c));

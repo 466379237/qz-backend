@@ -222,7 +222,7 @@ if (uuidParam) {
     try {
       const holdingId = parseInt(c.req.param('holdingId'));
       const body = await c.req.json();
-      const { personalNote, gridTier, warningPrice, withdrawalPrice, dkStatus } = body;
+      const { personalNote, gridTier, warningPrice, withdrawalPrice, dkStatus, bollStatus } = body;
 
       // 从 stock_pool 实时数据固化的风控指标
       const metrics = {
@@ -230,6 +230,7 @@ if (uuidParam) {
         warningPrice: warningPrice != null ? Number(warningPrice) : undefined,
         withdrawalPrice: withdrawalPrice != null ? Number(withdrawalPrice) : undefined,
         dkStatus,
+        bollStatus,
       };
 
       const result = await reviewService.saveHoldingReview(holdingId, personalNote || '', metrics);
@@ -283,6 +284,28 @@ if (uuidParam) {
       return c.json(success(result));
     } catch (error: any) {
       logger.error('查询上一条复盘记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * GET /api/reviews/previous-holding-review-list
+   * 查询某只股票的全部历史复盘记录列表（排除当前复盘，按时间倒序）
+   * 供个人复盘页「上一条记录」的时间下拉切换使用
+   */
+  async getPreviousHoldingReviewList(c: Context) {
+    try {
+      const stockCode = c.req.query('stockCode');
+      const excludeReviewId = parseInt(c.req.query('excludeReviewId') || '');
+
+      if (!stockCode || !excludeReviewId) {
+        return c.json(fail(1001, '缺少参数 stockCode 或 excludeReviewId'));
+      }
+
+      const result = await reviewService.getPreviousHoldingReviewList(stockCode, excludeReviewId);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询历史复盘记录列表失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

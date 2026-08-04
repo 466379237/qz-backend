@@ -1,7 +1,7 @@
 import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne, asc } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb, mysql } from '../config/database.js';
-import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs } from '../db/schema.js';
+import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs, clearedHoldingsHistory } from '../db/schema.js';
 import { parseMdTable } from '../utils/mdParser.js';
 import { logger } from '../utils/logger.js';
 import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem } from '../types/index.js';
@@ -129,6 +129,8 @@ export class SnapshotService {
           dangerLevel: profitMetrics.dangerLevel,
           // DK状态：从 stock_pool 读取用户配置的值，作为每日历史记录
           dkStatus: profitMetrics.dkStatus,
+          // BOLL指标：从 stock_pool 读取用户配置的值，作为每日历史记录
+          bollStatus: profitMetrics.bollStatus,
           trendType: trendResult.trendType,
           trendDays: trendResult.trendDays,
           title: title || '',
@@ -315,6 +317,39 @@ export class SnapshotService {
             );
           logger.info(`清理关联交易记录: stockCode=${stockCode}, batchId=${batchId}`);
 
+          // 查询清零前的 stock_pool 状态，记录被清零的历史数据（若该股票仍有持仓）
+          const [poolBefore] = await db
+            .select()
+            .from(stockPool)
+            .where(and(
+              eq(stockPool.stockCode, stockCode),
+              isNull(stockPool.deletedAt)
+            ))
+            .limit(1);
+
+          if (poolBefore && (poolBefore.quantity || 0) > 0) {
+            await db.insert(clearedHoldingsHistory).values({
+              uuid: generateUuid(),
+              stockCode: poolBefore.stockCode,
+              stockName: poolBefore.stockName,
+              stockSource: poolBefore.stockSource || null,
+              quantity: poolBefore.quantity || 0,
+              costPrice: poolBefore.costPrice?.toString() ?? null,
+              latestPrice: poolBefore.latestPrice?.toString() ?? null,
+              marketValue: poolBefore.marketValue?.toString() ?? null,
+              totalCost: poolBefore.totalCost?.toString() ?? null,
+              unrealizedPnl: poolBefore.unrealizedPnl?.toString() ?? null,
+              pnlRatio: poolBefore.pnlRatio?.toString() ?? null,
+              highestProfit: poolBefore.highestProfit?.toString() ?? null,
+              currentDrawdown: poolBefore.currentDrawdown?.toString() ?? null,
+              roundNumber: poolBefore.version ?? null,
+              closeDate: new Date(),
+              batchId,
+              reason: 'BATCH_DELETED',
+            });
+            logger.info(`批次删除清零已记录历史: stockCode=${stockCode}, batchId=${batchId}`);
+          }
+
           // 同步清零 stock_pool（无快照残留，股池数据也清空）
           await db
             .update(stockPool)
@@ -388,7 +423,21 @@ export class SnapshotService {
 
     // 1. 获取当前已持有的股票列表（从 stock_pool 查询，quantity > 0）
     const heldStocks = await db
-      .select({ stockCode: stockPool.stockCode, stockName: stockPool.stockName })
+      .select({
+        stockCode: stockPool.stockCode,
+        stockName: stockPool.stockName,
+        stockSource: stockPool.stockSource,
+        quantity: stockPool.quantity,
+        costPrice: stockPool.costPrice,
+        latestPrice: stockPool.latestPrice,
+        marketValue: stockPool.marketValue,
+        totalCost: stockPool.totalCost,
+        unrealizedPnl: stockPool.unrealizedPnl,
+        pnlRatio: stockPool.pnlRatio,
+        highestProfit: stockPool.highestProfit,
+        currentDrawdown: stockPool.currentDrawdown,
+        version: stockPool.version,
+      })
       .from(stockPool)
       .where(and(
         gt(stockPool.quantity, 0),
@@ -403,6 +452,30 @@ export class SnapshotService {
     if (unuploadedStocks.length === 0) {
       return; // 没有未上传的股票，无需处理
     }
+
+    // 2.5 记录被清零的历史数据（清零前状态快照，用于历史盈亏统计）
+    for (const stock of unuploadedStocks) {
+      await db.insert(clearedHoldingsHistory).values({
+        uuid: generateUuid(),
+        stockCode: stock.stockCode,
+        stockName: stock.stockName,
+        stockSource: stock.stockSource || null,
+        quantity: stock.quantity || 0,
+        costPrice: stock.costPrice?.toString() ?? null,
+        latestPrice: stock.latestPrice?.toString() ?? null,
+        marketValue: stock.marketValue?.toString() ?? null,
+        totalCost: stock.totalCost?.toString() ?? null,
+        unrealizedPnl: stock.unrealizedPnl?.toString() ?? null,
+        pnlRatio: stock.pnlRatio?.toString() ?? null,
+        highestProfit: stock.highestProfit?.toString() ?? null,
+        currentDrawdown: stock.currentDrawdown?.toString() ?? null,
+        roundNumber: stock.version ?? null,
+        closeDate: snapshotDate,
+        batchId,
+        reason: 'UPLOAD_NOT_INCLUDED',
+      });
+    }
+    logger.info(`未上传股票清零，已记录历史: ${unuploadedStocks.map(s => s.stockCode).join(', ')}`);
 
     // 3. 将未上传的股票数量和最高利润设为 0，版本号自增（开启新轮次）
     const unuploadedCodes = unuploadedStocks.map(s => s.stockCode);
@@ -674,6 +747,8 @@ export class SnapshotService {
     stockStatus: string;
     dangerLevel: string;
     dkStatus: string | null;
+    /** BOLL指标（上区/下区/持续突破/持续下跌，从 stock_pool 读取用户配置的值） */
+    bollStatus: string | null;
     /** 是否盈利（highestProfit >= profit_buffer_threshold 且 highestProfit > 0） */
     isProfit: boolean;
   }> {
@@ -688,6 +763,8 @@ export class SnapshotService {
 
     // 读取用户在策略配置中设置的 DK状态（上传快照时记录到 holding_snapshots 作为每日历史）
     const dkStatus = existing.length > 0 ? (existing[0].dkStatus as string | null) : null;
+    // 读取用户在股票指标中设置的 BOLL指标（上传快照时记录到 holding_snapshots 作为每日历史）
+    const bollStatus = existing.length > 0 ? (existing[0].bollStatus as string | null) : null;
 
     // 2. 读取 stock_prices 表的最高价
     const priceRecord = await db
@@ -821,6 +898,7 @@ export class SnapshotService {
       stockStatus,
       dangerLevel,
       dkStatus,
+      bollStatus,
       isProfit,
     };
   }
@@ -994,6 +1072,8 @@ export class SnapshotService {
       stockStatus: string;
       dangerLevel: string;
       dkStatus: string | null;
+      /** BOLL指标 */
+      bollStatus: string | null;
       /** 是否盈利 */
       isProfit: boolean;
     },
@@ -1026,6 +1106,8 @@ export class SnapshotService {
       dangerLevel: metrics.dangerLevel,
       // DK状态
       dkStatus: metrics.dkStatus || null,
+      // BOLL指标
+      bollStatus: metrics.bollStatus || null,
       // 是否盈利
       isProfit: metrics.isProfit,
       // 网格交易推荐档位（自动计算）

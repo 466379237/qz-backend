@@ -68,6 +68,8 @@ export const stockPool = mysqlTable('stock_pool', {
   stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
   /** DK状态（D/K，用户在策略配置中手动设置，数据字典：dk_status） */
   dkStatus: varchar('dk_status', { length: 16 }),
+  /** BOLL指标（上区/下区/持续突破/持续下跌，用户在股票指标中手动设置，数据字典：boll_status） */
+  bollStatus: varchar('boll_status', { length: 16 }),
   /** 是否盈利（highestProfit >= profit_buffer_threshold 时为 true） */
   isProfit: boolean('is_profit').default(false).notNull(),
   /** 危险等级：safe/warning/danger */
@@ -164,6 +166,8 @@ export const tradingRounds = mysqlTable('trading_rounds', {
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 股票名称 */
   stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 股票来源（数据字典：stock_source，开仓时从 stock_pool 同步） */
+  stockSource: varchar('stock_source', { length: 32 }),
   /** 轮次序号（同一股票递增） */
   roundNumber: int('round_number').notNull(),
   /** 轮次状态：ACTIVE-进行中，CLOSED-已结束 */
@@ -225,6 +229,50 @@ export const stockRoundRecords = mysqlTable('stock_round_records', {
   reason: text('reason'),
   /** 备注信息 */
   note: text('note'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+});
+
+/**
+ * 被清零持仓历史表 cleared_holdings_history
+ * 记录快照清零时被覆盖的持仓状态快照，用于统计历史盈亏
+ */
+export const clearedHoldingsHistory = mysqlTable('cleared_holdings_history', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 股票代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 股票名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 清零前股票来源（数据字典：stock_source，快照无法恢复时为空） */
+  stockSource: varchar('stock_source', { length: 32 }),
+  /** 清零前持仓数量 */
+  quantity: int('quantity').default(0),
+  /** 清零前成本价 */
+  costPrice: decimal('cost_price', { precision: 10, scale: 3 }),
+  /** 清零前最新价 */
+  latestPrice: decimal('latest_price', { precision: 10, scale: 3 }),
+  /** 清零前市值 */
+  marketValue: decimal('market_value', { precision: 14, scale: 2 }),
+  /** 清零前成本总额 */
+  totalCost: decimal('total_cost', { precision: 14, scale: 2 }),
+  /** 清零前未实现盈亏 */
+  unrealizedPnl: decimal('unrealized_pnl', { precision: 14, scale: 2 }),
+  /** 清零前盈亏率(%) */
+  pnlRatio: decimal('pnl_ratio', { precision: 8, scale: 2 }),
+  /** 本轮最高盈利 */
+  highestProfit: decimal('highest_profit', { precision: 14, scale: 2 }),
+  /** 当前跌落(%) */
+  currentDrawdown: decimal('current_drawdown', { precision: 8, scale: 2 }),
+  /** 清零前轮次号（stock_pool.version，历史回填无法恢复时为空） */
+  roundNumber: int('round_number'),
+  /** 清零时间（快照上传/批次删除时间） */
+  closeDate: datetime('close_date').notNull(),
+  /** 触发清零的批次ID */
+  batchId: varchar('batch_id', { length: 20 }),
+  /** 清零原因：UPLOAD_NOT_INCLUDED-上传未包含 / BATCH_DELETED-批次删除 */
+  reason: varchar('reason', { length: 32 }).notNull(),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
@@ -429,6 +477,8 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   stockStatus: varchar('stock_status', { length: 16 }),
   /** DK状态（上传快照时从 stock_pool 快照，数据字典：dk_status） */
   dkStatus: varchar('dk_status', { length: 16 }),
+  /** BOLL指标（上传快照时从 stock_pool 快照，数据字典：boll_status） */
+  bollStatus: varchar('boll_status', { length: 16 }),
   /** 危险等级 */
   dangerLevel: varchar('danger_level', { length: 16 }),
   /** 批次标题（可选，上传时填写） */
@@ -620,6 +670,8 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   /** DK状态（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：dk_status） */
   dkStatus: varchar('dk_status', { length: 16 }),
+  /** BOLL指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：boll_status） */
+  bollStatus: varchar('boll_status', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });

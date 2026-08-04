@@ -178,6 +178,7 @@ export class StockPoolService {
     if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;
     if (data.dkStatus !== undefined) updateData.dkStatus = data.dkStatus || null;
+    if (data.bollStatus !== undefined) updateData.bollStatus = data.bollStatus || null;
     if (data.industry !== undefined) updateData.industry = data.industry;
     if (data.note !== undefined) updateData.note = data.note;
     if (data.stockSource !== undefined) updateData.stockSource = data.stockSource;

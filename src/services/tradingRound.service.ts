@@ -1,7 +1,7 @@
-import { eq, and, desc, isNull, sql } from 'drizzle-orm';
+import { eq, and, desc, isNull, sql, between } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { tradingRounds, trades } from '../db/schema.js';
+import { tradingRounds, trades, reviewHoldings, reviewRecords } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { TradingRound, RoundDetail } from '../types/index.js';
 
@@ -16,10 +16,16 @@ export class TradingRoundService {
    * @param stockCode 股票代码
    * @param stockName 股票名称
    * @param openDate 开仓时间
+   * @param stockSource 股票来源（开仓时从 stock_pool 同步，用于按来源统计历史轮次盈亏）
    */
-  async getOrCreateActiveRound(stockCode: string, stockName: string, openDate: Date): Promise<TradingRound> {
+  async getOrCreateActiveRound(
+    stockCode: string,
+    stockName: string,
+    openDate: Date,
+    stockSource?: string,
+  ): Promise<TradingRound> {
     const db = getDb();
-    
+
     // 查询当前活跃轮次
     const activeRound = await db
       .select()
@@ -32,12 +38,20 @@ export class TradingRoundService {
         )
       )
       .limit(1);
-    
+
     if (activeRound.length > 0) {
-      // 已有活跃轮次，直接返回
-      return this.formatRound(activeRound[0]);
+      const round = this.formatRound(activeRound[0]);
+      // 回填：已有活跃轮次但 stockSource 为空，且当前传入了 stockSource，则补写
+      if (!round.stockSource && stockSource) {
+        await db
+          .update(tradingRounds)
+          .set({ stockSource, updatedAt: new Date() })
+          .where(eq(tradingRounds.id, round.id));
+        round.stockSource = stockSource;
+      }
+      return round;
     }
-    
+
     // 无活跃轮次，查询当前最大轮次号
     const maxRoundResult = await db
       .select({ maxRound: sql<number>`MAX(${tradingRounds.roundNumber})` })
@@ -48,16 +62,17 @@ export class TradingRoundService {
           isNull(tradingRounds.deletedAt)
         )
       );
-    
+
     const nextRoundNumber = (maxRoundResult[0]?.maxRound || 0) + 1;
-    
-    // 创建新轮次
+
+    // 创建新轮次，写入 stockSource
     const result = await db
       .insert(tradingRounds)
       .values({
         uuid: generateUuid(),
         stockCode,
         stockName,
+        stockSource: stockSource || null,
         roundNumber: nextRoundNumber,
         status: 'ACTIVE',
         openDate,
@@ -201,7 +216,59 @@ export class TradingRoundService {
         createdAt: t.createdAt.toISOString(),
         updatedAt: t.updatedAt.toISOString(),
       })),
+      reviewHoldings: await this.getRoundReviewHoldings(round),
     };
+  }
+
+  /**
+   * 获取轮次期间该股票的复盘持股记录
+   * 通过时间范围关联：reviewTime 在 [openDate, closeDate 或当前时间] 之间
+   * @param round 轮次记录（数据库原始行，含 stockCode/openDate/closeDate）
+   */
+  private async getRoundReviewHoldings(round: any): Promise<RoundDetail['reviewHoldings']> {
+    const db = getDb();
+    // 已结束轮次取平仓时间，进行中轮次取当前时间
+    const endTime = round.closeDate ? new Date(round.closeDate) : new Date();
+
+    const holdingsResult = await db
+      .select({
+        reviewTime: reviewRecords.reviewTime,
+        reviewTitle: reviewRecords.title,
+        quantity: reviewHoldings.quantity,
+        costPrice: reviewHoldings.costPrice,
+        latestPrice: reviewHoldings.latestPrice,
+        marketValue: reviewHoldings.marketValue,
+        unrealizedPnl: reviewHoldings.unrealizedPnl,
+        pnlRatio: reviewHoldings.pnlRatio,
+        personalNote: reviewHoldings.personalNote,
+        aiAnalysis: reviewHoldings.aiAnalysis,
+        aiSuggestion: reviewHoldings.aiSuggestion,
+      })
+      .from(reviewHoldings)
+      .innerJoin(reviewRecords, eq(reviewHoldings.reviewId, reviewRecords.id))
+      .where(
+        and(
+          eq(reviewHoldings.stockCode, round.stockCode),
+          between(reviewRecords.reviewTime, round.openDate, endTime),
+          isNull(reviewRecords.deletedAt)
+        )
+      )
+      .orderBy(desc(reviewRecords.reviewTime));
+
+    // decimal 字段转换为数字
+    return holdingsResult.map(h => ({
+      reviewTime: h.reviewTime.toISOString(),
+      reviewTitle: h.reviewTitle,
+      quantity: h.quantity,
+      costPrice: h.costPrice != null ? parseFloat(h.costPrice as any) : null,
+      latestPrice: h.latestPrice != null ? parseFloat(h.latestPrice as any) : null,
+      marketValue: h.marketValue != null ? parseFloat(h.marketValue as any) : null,
+      unrealizedPnl: h.unrealizedPnl != null ? parseFloat(h.unrealizedPnl as any) : null,
+      pnlRatio: h.pnlRatio != null ? parseFloat(h.pnlRatio as any) : null,
+      personalNote: h.personalNote,
+      aiAnalysis: h.aiAnalysis,
+      aiSuggestion: h.aiSuggestion,
+    }));
   }
   
   /**
@@ -213,6 +280,7 @@ export class TradingRoundService {
       id: round.id,
       stockCode: round.stockCode,
       stockName: round.stockName,
+      stockSource: round.stockSource || undefined,
       roundNumber: round.roundNumber,
       status: round.status,
       openDate: round.openDate.toISOString(),

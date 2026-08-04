@@ -1,7 +1,7 @@
 import { eq, and, like, gte, lte, desc, asc, count, isNull, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { trades } from '../db/schema.js';
+import { trades, stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { tradingRoundService } from './tradingRound.service.js';
 import type { CreateTradeDto, UpdateTradeDto } from '../types/index.js';
@@ -22,13 +22,23 @@ export class TradeService {
 
     // 买入操作：获取或创建活跃轮次
     if (data.direction === 'BUY') {
+      // 从 stock_pool 查询当前股票的 stockSource，传给轮次用于按来源统计历史盈亏
+      let stockSource: string | undefined;
+      const [poolRecord] = await db
+        .select({ stockSource: stockPool.stockSource })
+        .from(stockPool)
+        .where(and(eq(stockPool.stockCode, data.stockCode), isNull(stockPool.deletedAt)))
+        .limit(1);
+      stockSource = poolRecord?.stockSource || undefined;
+
       const round = await tradingRoundService.getOrCreateActiveRound(
         data.stockCode,
         data.stockName || '',
-        new Date(data.tradeDate)
+        new Date(data.tradeDate),
+        stockSource,
       );
       roundId = round.id;
-      logger.info(`买入交易关联轮次: ${data.stockCode} 轮次ID=${roundId}, 第${round.roundNumber}轮`);
+      logger.info(`买入交易关联轮次: ${data.stockCode} 轮次ID=${roundId}, 第${round.roundNumber}轮, 来源=${stockSource || '未知'}`);
     }
 
     const result = await db

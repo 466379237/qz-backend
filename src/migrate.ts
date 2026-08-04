@@ -349,6 +349,17 @@ async function runMigrations() {
       logger.warn('062 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行 BOLL 指标迁移（data_dicts 新增 boll_status 字典 + 三张表新增 boll_status 字段）
+    try {
+      const bollStatements = parseSqlFile(join(__dirname, '..', 'migrations', '065AddBollStatus.sql'));
+      for (const stmt of bollStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('065AddBollStatus.sql 迁移完成（BOLL 指标：boll_status 字典 + 三张表字段）');
+    } catch (error: any) {
+      logger.warn('065 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

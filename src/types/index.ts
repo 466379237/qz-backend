@@ -150,6 +150,8 @@ export interface TradingRound {
   id: number;
   stockCode: string;
   stockName: string;
+  /** 股票来源（数据字典：stock_source，开仓时从 stock_pool 同步） */
+  stockSource?: string;
   roundNumber: number;
   status: 'ACTIVE' | 'CLOSED';
   openDate: string;
@@ -159,9 +161,56 @@ export interface TradingRound {
   updatedAt: string;
 }
 
-/** 轮次详情（含关联交易） */
+/** 按来源聚合的盈亏统计项（本轮 + 历史结束轮） */
+export interface SourceStatsItem {
+  stockSource: string;
+  /** 本轮（当前持仓）股票数量 */
+  count: number;
+  /** 本轮未实现盈亏 */
+  currentPnl: number;
+  /** 本轮总成本（用于计算盈亏率） */
+  currentCost: number;
+  /** 历史已结束轮次数 */
+  closedRoundCount: number;
+  /** 历史已结束轮次累计盈亏 */
+  closedPnl: number;
+  /** 累计盈亏 = currentPnl + closedPnl */
+  totalPnl: number;
+  /** 累计盈亏率（基于本轮总成本） */
+  totalPnlRatio: number;
+}
+
+/** 轮次期间某次复盘中的持股明细（历史记录模块的复盘数据） */
+export interface ReviewHoldingInfo {
+  /** 复盘时间 */
+  reviewTime: string;
+  /** 复盘标题 */
+  reviewTitle: string;
+  /** 持仓数量 */
+  quantity: number | null;
+  /** 成本价 */
+  costPrice: number | null;
+  /** 现价 */
+  latestPrice: number | null;
+  /** 市值 */
+  marketValue: number | null;
+  /** 盈亏 */
+  unrealizedPnl: number | null;
+  /** 盈亏率 */
+  pnlRatio: number | null;
+  /** 个人复盘笔记 */
+  personalNote: string | null;
+  /** AI复盘分析 */
+  aiAnalysis: string | null;
+  /** AI建议 */
+  aiSuggestion: string | null;
+}
+
+/** 轮次详情（含关联交易 + 轮次期间的复盘数据） */
 export interface RoundDetail extends TradingRound {
   trades: Trade[];
+  /** 轮次时间范围内的复盘持股记录 */
+  reviewHoldings: ReviewHoldingInfo[];
 }
 
 // --- 止损配置模块 ---
@@ -869,6 +918,8 @@ export interface StockPoolItem {
   stockStatus?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
+  /** BOLL指标（上区/下区/持续突破/持续下跌，数据字典：boll_status） */
+  bollStatus?: string;
   dangerLevel?: string;
   industry?: string;
   note?: string | null;
@@ -905,6 +956,8 @@ export interface SaveStockPoolDto {
   stockStatus?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
+  /** BOLL指标（上区/下区/持续突破/持续下跌，数据字典：boll_status） */
+  bollStatus?: string;
   industry?: string;
   note?: string;
   /** 股票来源（数据字典：stock_source） */
