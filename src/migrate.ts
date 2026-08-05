@@ -360,6 +360,28 @@ async function runMigrations() {
       logger.warn('065 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行渠道商价格字段迁移（stock_pool 新增调入区间/止损区间/仓位）
+    try {
+      const channelStatements = parseSqlFile(join(__dirname, '..', 'migrations', '066AddChannelRangeFields.sql'));
+      for (const stmt of channelStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('066AddChannelRangeFields.sql 迁移完成（stock_pool 新增渠道商调入区间/止损区间/仓位字段）');
+    } catch (error: any) {
+      logger.warn('066 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 执行股票方案数据字典迁移（盈利模式固利/创高，亏本模式静待/做T/即将放弃）
+    try {
+      const stockPlanStatements = parseSqlFile(join(__dirname, '..', 'migrations', '067AddStockPlanDict.sql'));
+      for (const stmt of stockPlanStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('067AddStockPlanDict.sql 迁移完成（股票方案：stock_plan_profit / stock_plan_loss）');
+    } catch (error: any) {
+      logger.warn('067 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

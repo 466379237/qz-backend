@@ -152,6 +152,9 @@ export class StockPoolService {
         industry: data.industry || null,
         note: data.note || null,
         stockSource: data.stockSource || null,
+        channelBuyRange: data.channelBuyRange || null,
+        channelStopLossRange: data.channelStopLossRange || null,
+        channelPosition: data.channelPosition || null,
         gridTrading: data.gridTrading || null,
         tradingStrategy: data.tradingStrategy || null,
         stockLock: data.stockLock ?? null,
@@ -182,6 +185,9 @@ export class StockPoolService {
     if (data.industry !== undefined) updateData.industry = data.industry;
     if (data.note !== undefined) updateData.note = data.note;
     if (data.stockSource !== undefined) updateData.stockSource = data.stockSource;
+    if (data.channelBuyRange !== undefined) updateData.channelBuyRange = data.channelBuyRange;
+    if (data.channelStopLossRange !== undefined) updateData.channelStopLossRange = data.channelStopLossRange;
+    if (data.channelPosition !== undefined) updateData.channelPosition = data.channelPosition;
     if (data.gridTrading !== undefined) updateData.gridTrading = data.gridTrading;
     if (data.tradingStrategy !== undefined) updateData.tradingStrategy = data.tradingStrategy;
     if (data.stockLock !== undefined) updateData.stockLock = data.stockLock;

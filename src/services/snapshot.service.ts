@@ -431,7 +431,7 @@ export class SnapshotService {
         costPrice: stockPool.costPrice,
         latestPrice: stockPool.latestPrice,
         marketValue: stockPool.marketValue,
-        totalCost: stockPool.totalCost,
+        // stock_pool 无 totalCost 列，成本总额由 quantity × costPrice 计算
         unrealizedPnl: stockPool.unrealizedPnl,
         pnlRatio: stockPool.pnlRatio,
         highestProfit: stockPool.highestProfit,
@@ -464,7 +464,10 @@ export class SnapshotService {
         costPrice: stock.costPrice?.toString() ?? null,
         latestPrice: stock.latestPrice?.toString() ?? null,
         marketValue: stock.marketValue?.toString() ?? null,
-        totalCost: stock.totalCost?.toString() ?? null,
+        // stock_pool 无 totalCost 列，成本总额由 quantity × costPrice 就地计算
+        totalCost: stock.quantity && stock.costPrice
+          ? (Math.round(stock.quantity * Number(stock.costPrice) * 100) / 100).toString()
+          : null,
         unrealizedPnl: stock.unrealizedPnl?.toString() ?? null,
         pnlRatio: stock.pnlRatio?.toString() ?? null,
         highestProfit: stock.highestProfit?.toString() ?? null,
