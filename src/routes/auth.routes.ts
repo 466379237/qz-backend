@@ -6,6 +6,7 @@ import { authController } from '../controllers/auth.controller.js';
  * POST /api/auth/login — 登录（免JWT）
  * POST /api/auth/logout — 登出
  * GET /api/auth/profile — 获取当前用户信息
+ * PUT /api/auth/password — 修改自己的密码
  */
 export function registerAuthRoutes(app: Hono) {
   const auth = new Hono();
@@ -18,6 +19,9 @@ export function registerAuthRoutes(app: Hono) {
 
   // GET /api/auth/profile - 获取用户信息
   auth.get('/profile', (c) => authController.getProfile(c));
+
+  // PUT /api/auth/password - 修改自己的密码
+  auth.put('/password', (c) => authController.changePassword(c));
 
   app.route('/api/v1/auth', auth);
 }

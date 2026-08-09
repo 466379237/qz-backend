@@ -1,4 +1,5 @@
 import { Context } from 'hono';
+import { getCurrentUserId } from '../utils/auth.js';
 import { tradeService } from '../services/trade.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
@@ -7,14 +8,11 @@ import { logger } from '../utils/logger.js';
  * 交易记录控制器
  */
 export const tradeController = {
-  /**
-   * GET /api/trades
-   * 查询交易记录列表（分页+筛选）
-   */
   async getTrades(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const query = c.req.query();
-      const result = await tradeService.getTrades({
+      const result = await tradeService.getTrades(userId, {
         page: query.page ? parseInt(query.page) : 1,
         pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
         stockCode: query.stockCode,
@@ -31,12 +29,9 @@ export const tradeController = {
     }
   },
 
-  /**
-   * POST /api/trades
-   * 手动创建交易记录
-   */
   async createTrade(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const body = await c.req.json();
       const { stockCode, stockName, direction, quantity, price, tradeDate, note, sourceSmsId } = body;
 
@@ -47,7 +42,7 @@ export const tradeController = {
       if (!price || price <= 0) return c.json(fail(1001, 'price 必须为正数'));
       if (!tradeDate) return c.json(fail(1001, 'tradeDate 不能为空'));
 
-      const result = await tradeService.createTrade({
+      const result = await tradeService.createTrade(userId, {
         stockCode,
         stockName,
         direction,
@@ -66,21 +61,18 @@ export const tradeController = {
     }
   },
 
-  /**
-   * PUT /api/trades/:id
-   * 修改交易记录
-   */
   async updateTrade(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const id = parseInt(c.req.param('id'));
       const body = await c.req.json();
 
-      const existing = await tradeService.getTradeById(id);
+      const existing = await tradeService.getTradeById(userId, id);
       if (!existing) {
         return c.json(fail(1005, '交易记录不存在'));
       }
 
-      const result = await tradeService.updateTrade(id, body);
+      const result = await tradeService.updateTrade(userId, id, body);
       return c.json(success(result, '更新成功'));
     } catch (error: any) {
       logger.error('更新交易记录失败:', error.message);
@@ -88,14 +80,11 @@ export const tradeController = {
     }
   },
 
-  /**
-   * DELETE /api/trades/:id
-   * 逻辑删除交易记录
-   */
   async deleteTrade(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const id = parseInt(c.req.param('id'));
-      const result = await tradeService.deleteTrade(id);
+      const result = await tradeService.deleteTrade(userId, id);
       return c.json(success(result, '删除成功'));
     } catch (error: any) {
       logger.error('删除交易记录失败:', error.message);

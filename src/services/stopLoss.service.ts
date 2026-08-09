@@ -12,21 +12,18 @@ import { dataDictService } from './dataDict.service.js';
 export class StopLossService {
   /**
    * 创建或更新止损配置（直写 stock_pool）
-   * @param data 止损配置数据
    */
-  async saveConfig(data: SaveStopLossDto): Promise<StopLossConfig> {
+  async saveConfig(userId: number, data: SaveStopLossDto): Promise<StopLossConfig> {
     const db = getDb();
     const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
 
-    // 查询 stock_pool 是否已存在该股票
     const existing = await db
       .select()
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, data.stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, data.stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     if (existing.length > 0) {
-      // 更新
       const updateData: Record<string, any> = { updatedAt: new Date() };
       if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
       else updateData.warningLine = pullbackDefaults.warningLine;
@@ -37,25 +34,23 @@ export class StopLossService {
       await db
         .update(stockPool)
         .set(updateData)
-        .where(eq(stockPool.id, existing[0].id));
+        .where(and(eq(stockPool.id, existing[0].id), eq(stockPool.userId, userId)));
 
       logger.info(`止损配置已保存（stock_pool）: ${data.stockCode}`);
 
       const updated = await db
         .select()
         .from(stockPool)
-        .where(eq(stockPool.id, existing[0].id))
+        .where(and(eq(stockPool.id, existing[0].id), eq(stockPool.userId, userId)))
         .limit(1);
 
       return this.formatConfig(updated[0]);
     } else {
-      // stock_pool 没有该股票记录 → 只写入有值字段
       const updateData: Record<string, any> = { updatedAt: new Date() };
       if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
       if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
       if (data.holdingStatus !== undefined) updateData.stockStatus = data.holdingStatus;
 
-      // 如果没有任何字段可写，直接返回空配置
       if (Object.keys(updateData).length <= 1) {
         return {
           stockCode: data.stockCode,
@@ -69,7 +64,7 @@ export class StopLossService {
       await db
         .update(stockPool)
         .set(updateData)
-        .where(eq(stockPool.stockCode, data.stockCode));
+        .where(and(eq(stockPool.stockCode, data.stockCode), eq(stockPool.userId, userId)));
 
       logger.info(`止损配置已保存（无股票记录，仅更新字段）: ${data.stockCode}`);
 
@@ -79,15 +74,14 @@ export class StopLossService {
 
   /**
    * 获取止损配置（从 stock_pool 读取）
-   * @param stockCode 股票代码
    */
-  async getConfig(stockCode: string): Promise<StopLossConfig | null> {
+  async getConfig(userId: number, stockCode: string): Promise<StopLossConfig | null> {
     const db = getDb();
 
     const result = await db
       .select()
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     if (result.length === 0) {
@@ -99,9 +93,8 @@ export class StopLossService {
 
   /**
    * 清除止损配置（清空 stock_pool 中的相关字段）
-   * @param stockCode 股票代码
    */
-  async deleteConfig(stockCode: string): Promise<void> {
+  async deleteConfig(userId: number, stockCode: string): Promise<void> {
     const db = getDb();
 
     await db
@@ -112,15 +105,11 @@ export class StopLossService {
         stockStatus: '持有',
         updatedAt: new Date(),
       } as any)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)));
 
     logger.info(`止损配置已清除: ${stockCode}`);
   }
 
-  /**
-   * 检查是否触发止损（已废弃，始终返回 false）
-   * 固定止损/比例止损/追踪止损功能已移除
-   */
   async checkStopLossTrigger(
     _stockCode: string,
     _currentPrice: number,
@@ -130,16 +119,10 @@ export class StopLossService {
     return { triggered: false };
   }
 
-  /**
-   * 计算追踪止损价（已废弃，保留方法签名）
-   */
   calculateTrailingStopPrice(_highestPrice: number, _trailingStopRatio: number): number {
     return 0;
   }
 
-  /**
-   * 格式化止损配置数据
-   */
   private formatConfig(config: any): StopLossConfig {
     return {
       stockCode: config.stockCode,

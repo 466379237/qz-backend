@@ -7,6 +7,7 @@ import { logger } from '../utils/logger.js';
 import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem } from '../types/index.js';
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
+import { stockKlineService } from './stockKline.service.js';
 
 /** 使用本地时区格式化日期为 YYYY-MM-DD */
 function formatLocalDate(d: Date): string {
@@ -56,7 +57,7 @@ export class SnapshotService {
    * @param content data.md 文本内容
    * @returns 上传结果
    */
-  async uploadSnapshot(content: string, snapshotDateStr?: string, title?: string): Promise<UploadSnapshotResult> {
+  async uploadSnapshot(userId: number, content: string, snapshotDateStr?: string, title?: string): Promise<UploadSnapshotResult> {
     const db = getDb();
     const rows = parseMdTable(content);
 
@@ -73,48 +74,79 @@ export class SnapshotService {
 
     // ★ 1. 对比已持有股票，处理未上传的股票
     const uploadedStockCodes = rows.map(r => r.stockCode);
-    await this.handleUnuploadedStocks(uploadedStockCodes, batchId, snapshotDate);
+    await this.handleUnuploadedStocks(userId, uploadedStockCodes, batchId, snapshotDate);
+
+    // 读取日资金持有成本费率（万分之）
+    const holdingCostRate = await this.resolveHoldingCostRate();
+    // 快照业务日（YYYY-MM-DD），用于取官方收盘价
+    const tradeDateStr = formatLocalDate(snapshotDate);
 
     for (const row of rows) {
-      // 2. 计算衍生指标
-      const marketValue = Math.round(row.quantity * row.latestPrice * 100) / 100;
-      const totalCost = Math.round(row.quantity * row.costPrice * 100) / 100;
-      const unrealizedPnl = Math.round((marketValue - totalCost) * 100) / 100;
-      const pnlRatio = totalCost > 0
-        ? Math.round(((marketValue - totalCost) / totalCost) * 10000) / 100
+      // ★ 现价权威源：腾讯日K收盘价；禁止采信上传文本中的现价列
+      const closeQuote = await stockKlineService.getClosePrice(row.stockCode, tradeDateStr);
+      if (!closeQuote) {
+        throw new Error(
+          `无法获取 ${row.stockCode}（${row.stockName}）在 ${tradeDateStr} 的官方收盘价，已中止上传。请稍后重试，勿使用文本现价凑数。`
+        );
+      }
+      if (Number(row.latestPrice) > 0 && Math.abs(Number(row.latestPrice) - closeQuote.close) > 0.001) {
+        logger.info(
+          `忽略上传文本现价: ${row.stockCode} 文本=${row.latestPrice}, 接口收盘=${closeQuote.close}(${closeQuote.tradeDate})`
+        );
+      }
+      const latestPrice = closeQuote.close;
+
+      // 2. 计算衍生指标（券商成本仅用上传文件成本价，防利滚利；市值/盈亏按接口收盘价）
+      const marketValue = Math.round(row.quantity * latestPrice * 100) / 100;
+      const brokerTotalCost = Math.round(row.quantity * row.costPrice * 100) / 100;
+      const dailyHoldingCost = Math.round(brokerTotalCost * holdingCostRate / 10000 * 100) / 100;
+      const roundHoldingCost = await this.calcRoundHoldingCost(
+        userId, row.stockCode, snapshotDate, dailyHoldingCost
+      );
+      // 并入股票成本
+      const stockTotalCost = Math.round((brokerTotalCost + roundHoldingCost) * 100) / 100;
+      const effectiveCostPrice = row.quantity > 0
+        ? Math.round(stockTotalCost / row.quantity * 1000) / 1000
+        : 0;
+      const unrealizedPnl = Math.round((marketValue - stockTotalCost) * 100) / 100;
+      const pnlRatio = stockTotalCost > 0
+        ? Math.round(((marketValue - stockTotalCost) / stockTotalCost) * 10000) / 100
         : 0;
 
-      // ★ 3. 先计算完整指标（最高盈利、回撤、持股状态）
+      // ★ 3. 先计算完整指标（最高盈利、回撤、持股状态）— 使用摊入后成本价
       const profitMetrics = await this.calculateProfitMetrics(
-        row.stockCode, row.stockName,
-        row.quantity, row.costPrice, row.latestPrice,
+        userId, row.stockCode, row.stockName,
+        row.quantity, effectiveCostPrice, latestPrice,
         marketValue, unrealizedPnl, pnlRatio
       );
 
       // ★ 4. 试探状态逻辑：新股票/重新买入设为试探，连续3次上传后解除
       const { stockStatus: finalStatus, dangerLevel: finalDangerLevel } = await this.applyProbeLogic(
-        row.stockCode, profitMetrics.stockStatus, profitMetrics.dangerLevel
+        userId, row.stockCode, profitMetrics.stockStatus, profitMetrics.dangerLevel
       );
       profitMetrics.stockStatus = finalStatus;
       profitMetrics.dangerLevel = finalDangerLevel;
 
       // ★ 趋势分析：基于历史价格序列判断连涨/连跌/横盘
-      const trendResult = await this.analyzePriceTrend(row.stockCode, row.latestPrice);
+      const trendResult = await this.analyzePriceTrend(userId, row.stockCode, latestPrice);
 
       // ★ 5. 将完整结果保存到 holding_snapshots
       await db
         .insert(holdingSnapshots)
         .values({
           uuid: generateUuid(),
+          userId,
           batchId,
           snapshotDate,
           stockCode: row.stockCode,
           stockName: row.stockName,
           quantity: row.quantity,
-          latestPrice: row.latestPrice.toString(),
-          costPrice: row.costPrice.toString(),
+          latestPrice: latestPrice.toString(),
+          costPrice: effectiveCostPrice.toString(),
           marketValue: marketValue.toString(),
-          totalCost: totalCost.toString(),
+          totalCost: stockTotalCost.toString(),
+          dailyHoldingCost: dailyHoldingCost.toString(),
+          roundHoldingCost: roundHoldingCost.toString(),
           unrealizedPnl: unrealizedPnl.toString(),
           pnlRatio: pnlRatio.toString(),
           // ★ 新增完整指标
@@ -138,15 +170,16 @@ export class SnapshotService {
 
       // ★ 6. upsert 股池（复用相同的计算结果）
       await this.upsertStockPoolWithMetrics(
-        row.stockCode, row.stockName,
-        row.quantity, row.costPrice, row.latestPrice,
+        userId, row.stockCode, row.stockName,
+        row.quantity, effectiveCostPrice, latestPrice,
         marketValue, unrealizedPnl, pnlRatio,
         profitMetrics,
-        trendResult
+        trendResult,
+        roundHoldingCost
       );
 
       // ★ 6. 锁定检查：判断股票/金额锁定是否满足
-      await this.checkLockConstraints(row.stockCode);
+      await this.checkLockConstraints(userId, row.stockCode);
 
       insertedCount++;
     }
@@ -166,11 +199,12 @@ export class SnapshotService {
    * @param startDate 筛选起始日期 YYYY-MM-DD（可选）
    * @param endDate 筛选结束日期 YYYY-MM-DD（可选）
    */
-  async listBatches(startDate?: string, endDate?: string): Promise<SnapshotBatchItem[]> {
+  async listBatches(userId: number, startDate?: string, endDate?: string): Promise<SnapshotBatchItem[]> {
     const db = getDb();
 
     // 构建查询条件（排除空 batchId 的旧数据）
     const conditions: any[] = [
+      eq(holdingSnapshots.userId, userId),
       ne(holdingSnapshots.batchId, ''),
       /** 只统计 quantity > 0 的真实持仓，排除 handleUnuploadedStocks 插入的零值记录 */
       gt(holdingSnapshots.quantity, 0),
@@ -194,6 +228,7 @@ export class SnapshotService {
       .from(holdingSnapshots)
       .leftJoin(reviewRecords, and(
         eq(holdingSnapshots.batchId, reviewRecords.batchId),
+        eq(reviewRecords.userId, userId),
         isNull(reviewRecords.deletedAt),
       ))
       .where(and(...conditions))
@@ -219,13 +254,13 @@ export class SnapshotService {
    * 获取某批次详情
    * @param batchId 批次 ID
    */
-  async getBatchDetail(batchId: string): Promise<HoldingSnapshot[]> {
+  async getBatchDetail(userId: number, batchId: string): Promise<HoldingSnapshot[]> {
     const db = getDb();
 
     const records = await db
       .select()
       .from(holdingSnapshots)
-      .where(eq(holdingSnapshots.batchId, batchId))
+      .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, batchId)))
       .orderBy(holdingSnapshots.stockCode);
 
     return records.map(r => ({
@@ -237,6 +272,8 @@ export class SnapshotService {
       costPrice: Number(r.costPrice),
       marketValue: Number(r.marketValue),
       totalCost: Number(r.totalCost),
+      dailyHoldingCost: Number((r as any).dailyHoldingCost ?? 0),
+      roundHoldingCost: Number((r as any).roundHoldingCost ?? 0),
       unrealizedPnl: Number(r.unrealizedPnl),
       pnlRatio: Number(r.pnlRatio),
     }));
@@ -250,7 +287,7 @@ export class SnapshotService {
    * @param batchId 批次 ID
    * @returns 删除的记录数
    */
-  async deleteBatch(batchId: string): Promise<number> {
+  async deleteBatch(userId: number, batchId: string): Promise<number> {
     const db = getDb();
 
     // 1. 先查询该批次涉及的所有股票代码
@@ -259,13 +296,13 @@ export class SnapshotService {
         stockCode: holdingSnapshots.stockCode,
       })
       .from(holdingSnapshots)
-      .where(eq(holdingSnapshots.batchId, batchId))
+      .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, batchId)))
       .groupBy(holdingSnapshots.stockCode);
 
     // 2. 删除该批次的快照记录
     const result = await db
       .delete(holdingSnapshots)
-      .where(eq(holdingSnapshots.batchId, batchId));
+      .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, batchId)));
 
     const deletedCount = result.affectedRows || 0;
     logger.info(`删除快照批次: batchId=${batchId}, 影响行数=${deletedCount}`);
@@ -275,6 +312,7 @@ export class SnapshotService {
       .select({ id: reviewRecords.id })
       .from(reviewRecords)
       .where(and(
+        eq(reviewRecords.userId, userId),
         eq(reviewRecords.batchId, batchId),
         isNull(reviewRecords.deletedAt)
       ));
@@ -298,7 +336,7 @@ export class SnapshotService {
         const remaining = await db
           .select({ count: sql<number>`COUNT(*)` })
           .from(holdingSnapshots)
-          .where(eq(holdingSnapshots.stockCode, stockCode));
+          .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.stockCode, stockCode)));
 
         const remainingCount = Number(remaining[0]?.count) || 0;
         if (remainingCount === 0) {
@@ -311,6 +349,7 @@ export class SnapshotService {
             })
             .where(
               and(
+                eq(trades.userId, userId),
                 eq(trades.stockCode, stockCode),
                 isNull(trades.deletedAt)
               )
@@ -322,6 +361,7 @@ export class SnapshotService {
             .select()
             .from(stockPool)
             .where(and(
+              eq(stockPool.userId, userId),
               eq(stockPool.stockCode, stockCode),
               isNull(stockPool.deletedAt)
             ))
@@ -330,6 +370,7 @@ export class SnapshotService {
           if (poolBefore && (poolBefore.quantity || 0) > 0) {
             await db.insert(clearedHoldingsHistory).values({
               uuid: generateUuid(),
+              userId,
               stockCode: poolBefore.stockCode,
               stockName: poolBefore.stockName,
               stockSource: poolBefore.stockSource || null,
@@ -367,6 +408,7 @@ export class SnapshotService {
               updatedAt: new Date(),
             })
             .where(and(
+              eq(stockPool.userId, userId),
               eq(stockPool.stockCode, stockCode),
               isNull(stockPool.deletedAt)
             ));
@@ -376,7 +418,7 @@ export class SnapshotService {
           const latestSnapshot = await db
             .select()
             .from(holdingSnapshots)
-            .where(eq(holdingSnapshots.stockCode, stockCode))
+            .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.stockCode, stockCode)))
             .orderBy(desc(holdingSnapshots.snapshotDate))
             .limit(1);
 
@@ -397,6 +439,7 @@ export class SnapshotService {
                 updatedAt: new Date(),
               })
               .where(and(
+                eq(stockPool.userId, userId),
                 eq(stockPool.stockCode, stockCode),
                 isNull(stockPool.deletedAt)
               ));
@@ -418,7 +461,7 @@ export class SnapshotService {
    * @param batchId 当前上传批次ID
    * @param snapshotDate 当前快照日期
    */
-  private async handleUnuploadedStocks(uploadedStockCodes: string[], batchId: string, snapshotDate: Date): Promise<void> {
+  private async handleUnuploadedStocks(userId: number, uploadedStockCodes: string[], batchId: string, snapshotDate: Date): Promise<void> {
     const db = getDb();
 
     // 1. 获取当前已持有的股票列表（从 stock_pool 查询，quantity > 0）
@@ -440,6 +483,7 @@ export class SnapshotService {
       })
       .from(stockPool)
       .where(and(
+        eq(stockPool.userId, userId),
         gt(stockPool.quantity, 0),
         isNull(stockPool.deletedAt)
       ));
@@ -457,6 +501,7 @@ export class SnapshotService {
     for (const stock of unuploadedStocks) {
       await db.insert(clearedHoldingsHistory).values({
         uuid: generateUuid(),
+        userId,
         stockCode: stock.stockCode,
         stockName: stock.stockName,
         stockSource: stock.stockSource || null,
@@ -494,11 +539,17 @@ export class SnapshotService {
         marketValue: '0',
         unrealizedPnl: '0',
         pnlRatio: '0',
+        roundHoldingCost: '0',
+        // 开新轮次时清空锁定与欠缺备注，避免旧轮锁定带到下一轮
+        stockLock: null,
+        amountLock: null,
+        remark: null,
         version: sql`version + 1`,  // ★ 清仓时版本号+1，下次上传从新轮次开始
         stockSource: null,  // 清零时同时清空股票来源
         updatedAt: new Date(),
       })
       .where(and(
+        eq(stockPool.userId, userId),
         inArray(stockPool.stockCode, unuploadedCodes),
         isNull(stockPool.deletedAt)
       ));
@@ -508,6 +559,7 @@ export class SnapshotService {
     for (const stock of unuploadedStocks) {
       await db.insert(holdingSnapshots).values({
         uuid: generateUuid(),
+        userId,
         batchId,
         snapshotDate,
         stockCode: stock.stockCode,
@@ -517,6 +569,8 @@ export class SnapshotService {
         costPrice: '0',
         marketValue: '0',
         totalCost: '0',
+        dailyHoldingCost: '0',
+        roundHoldingCost: '0',
         unrealizedPnl: '0',
         pnlRatio: '0',
         highestProfit: '0',
@@ -526,6 +580,80 @@ export class SnapshotService {
     }
 
     logger.info(`未上传股票已清零: ${unuploadedCodes.join(', ')}，已写入 ${unuploadedStocks.length} 条零值快照`);
+  }
+
+  /**
+   * 读取日资金持有成本费率（万分之）
+   * 配置禁用 → 0；缺失或非法 → 默认 5
+   */
+  private async resolveHoldingCostRate(): Promise<number> {
+    const cfg = await sysConfigService.getByKey('daily_holding_cost_rate');
+    if (!cfg) return 5;
+    if (cfg.enabled === false) return 0;
+    const parsed = Number(cfg.configValue);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 5;
+  }
+
+  /**
+   * 计算本轮累计资金持有成本（含当天）
+   * 本轮起点：最近一条 quantity=0 快照之后；按自然日去重，取每日最后一次 daily_holding_cost
+   */
+  private async calcRoundHoldingCost(
+    userId: number,
+    stockCode: string,
+    snapshotDate: Date,
+    todayDailyCost: number
+  ): Promise<number> {
+    const db = getDb();
+    const todayKey = formatLocalDate(snapshotDate);
+
+    // 最近清仓快照（本轮起点）
+    const cleared = await db
+      .select({ snapshotDate: holdingSnapshots.snapshotDate })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        eq(holdingSnapshots.stockCode, stockCode),
+        eq(holdingSnapshots.quantity, 0),
+      ))
+      .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
+      .limit(1);
+
+    const conditions: any[] = [
+      eq(holdingSnapshots.userId, userId),
+      eq(holdingSnapshots.stockCode, stockCode),
+      gt(holdingSnapshots.quantity, 0),
+    ];
+    if (cleared.length > 0) {
+      conditions.push(gt(holdingSnapshots.snapshotDate, cleared[0].snapshotDate));
+    }
+
+    const history = await db
+      .select({
+        snapshotDate: holdingSnapshots.snapshotDate,
+        dailyHoldingCost: holdingSnapshots.dailyHoldingCost,
+        id: holdingSnapshots.id,
+      })
+      .from(holdingSnapshots)
+      .where(and(...conditions))
+      .orderBy(asc(holdingSnapshots.snapshotDate), asc(holdingSnapshots.id));
+
+    // 按自然日取最后一次当天成本
+    const dayMap = new Map<string, number>();
+    for (const row of history) {
+      const d = row.snapshotDate instanceof Date
+        ? formatLocalDate(row.snapshotDate)
+        : String(row.snapshotDate).slice(0, 10);
+      dayMap.set(d, Number(row.dailyHoldingCost) || 0);
+    }
+    // 覆盖/写入今天
+    dayMap.set(todayKey, todayDailyCost);
+
+    let sum = 0;
+    for (const v of dayMap.values()) {
+      sum += v;
+    }
+    return Math.round(sum * 100) / 100;
   }
 
   /**
@@ -587,12 +715,12 @@ export class SnapshotService {
    * 上传快照后调用，若锁定值大于实际值则更新 stockStatus="欠缺" 并设置 remark
    * 注意：当前状态为"试探"时跳过覆盖（试探阶段不标记欠缺）
    */
-  private async checkLockConstraints(stockCode: string): Promise<void> {
+  private async checkLockConstraints(userId: number, stockCode: string): Promise<void> {
     const db = getDb();
     const [record] = await db
       .select()
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     if (!record) return;
@@ -624,7 +752,7 @@ export class SnapshotService {
       await db
         .update(stockPool)
         .set({ stockStatus: newStatus, remark: newRemark, updatedAt: new Date() })
-        .where(eq(stockPool.id, record.id));
+        .where(and(eq(stockPool.id, record.id), eq(stockPool.userId, userId)));
       logger.info(`锁定检查: ${stockCode} → ${newRemark}`);
     } else if (record.remark) {
       // 已满足条件，清除之前的欠缺备注（不恢复 stockStatus，保留用户手动设置的状态）
@@ -641,13 +769,13 @@ export class SnapshotService {
    * @param stockCode 股票代码
    * @returns 应设为"试探"时返回 '试探'，否则返回 null
    */
-  private async checkProbeStatus(stockCode: string): Promise<string | null> {
+  private async checkProbeStatus(userId: number, stockCode: string): Promise<string | null> {
     const db = getDb();
 
     const [record] = await db
       .select({ quantity: stockPool.quantity })
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     if (!record) {
@@ -670,7 +798,7 @@ export class SnapshotService {
    * @param stockCode 股票代码
    * @returns 满足解除条件返回 true，否则返回 false
    */
-  private async checkProbeResolution(stockCode: string): Promise<boolean> {
+  private async checkProbeResolution(userId: number, stockCode: string): Promise<boolean> {
     const db = getDb();
 
     // 统计该股票不同批次的记录数（仅统计 quantity > 0 的真实持仓）
@@ -678,7 +806,7 @@ export class SnapshotService {
       .select({ batchCount: sql<number>`COUNT(DISTINCT ${holdingSnapshots.batchId})` })
       .from(holdingSnapshots)
       .where(and(
-        eq(holdingSnapshots.stockCode, stockCode),
+        eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.stockCode, stockCode),
         gt(holdingSnapshots.quantity, 0)
       ));
 
@@ -697,12 +825,13 @@ export class SnapshotService {
    * @returns 最终状态和危险等级
    */
   private async applyProbeLogic(
+    userId: number,
     stockCode: string,
     normalStatus: string,
     normalDangerLevel: string
   ): Promise<{ stockStatus: string; dangerLevel: string }> {
     // a. 检查是否应设为试探（新股票/重新买入）
-    const probeStatus = await this.checkProbeStatus(stockCode);
+    const probeStatus = await this.checkProbeStatus(userId, stockCode);
     if (probeStatus) {
       return { stockStatus: probeStatus, dangerLevel: 'safe' };
     }
@@ -712,14 +841,14 @@ export class SnapshotService {
     const [record] = await db
       .select({ stockStatus: stockPool.stockStatus })
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     const currentStatus = record?.stockStatus;
 
     // c. 若当前已是"试探"，检查是否满足解除条件
     if (currentStatus === '试探') {
-      const resolved = await this.checkProbeResolution(stockCode);
+      const resolved = await this.checkProbeResolution(userId, stockCode);
       if (!resolved) {
         // 不足3次上传 → 保持试探
         return { stockStatus: '试探', dangerLevel: 'safe' };
@@ -736,6 +865,7 @@ export class SnapshotService {
    * 一次性计算所有衍生指标，供 holding_snapshots 和 stock_pool 复用
    */
   private async calculateProfitMetrics(
+    userId: number,
     stockCode: string, stockName: string,
     quantity: number, costPrice: number, latestPrice: number,
     marketValue: number, unrealizedPnl: number, pnlRatio: number
@@ -761,7 +891,7 @@ export class SnapshotService {
     const existing = await db
       .select()
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     // 读取用户在策略配置中设置的 DK状态（上传快照时记录到 holding_snapshots 作为每日历史）
@@ -843,11 +973,11 @@ export class SnapshotService {
         withdrawalLine: withdrawalLine.toFixed(2),
         updatedAt: new Date(),
       })
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)));
 
     // ★ 10. 基于最高盈利回撤比例 + 价格从最高点跌落重新评估持股状态
     const stockStatus = await this.evaluateStockStatus(
-      stockCode, highestProfit, unrealizedPnl, warningLine, withdrawalLine, pnlRatio, currentDrawdown
+      userId, stockCode, highestProfit, unrealizedPnl, warningLine, withdrawalLine, pnlRatio, currentDrawdown
     );
 
     // 11. 计算危险等级
@@ -915,6 +1045,7 @@ export class SnapshotService {
    * @returns { trendType, trendDays }
    */
   private async analyzePriceTrend(
+    userId: number,
     stockCode: string,
     currentLatestPrice: number
   ): Promise<{ trendType: string; trendDays: number }> {
@@ -937,7 +1068,7 @@ export class SnapshotService {
     const history = await db
       .select({ latestPrice: holdingSnapshots.latestPrice, snapshotDate: holdingSnapshots.snapshotDate })
       .from(holdingSnapshots)
-      .where(eq(holdingSnapshots.stockCode, stockCode))
+      .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.stockCode, stockCode)))
       .orderBy(desc(holdingSnapshots.snapshotDate))
       .limit(29);
 
@@ -992,6 +1123,7 @@ export class SnapshotService {
    * 优先级：人工评估状态 > 盈利回撤比例 > 价格从最高点跌落比例 > 当前盈亏率 > 默认持有
    */
   private async evaluateStockStatus(
+    userId: number,
     stockCode: string,
     highestProfit: number,
     currentProfit: number,
@@ -1007,7 +1139,7 @@ export class SnapshotService {
       .select({ assessedStatus: holdingSnapshots.assessedStatus })
       .from(holdingSnapshots)
       .where(and(
-        eq(holdingSnapshots.stockCode, stockCode),
+        eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.stockCode, stockCode),
         sql`${holdingSnapshots.assessedStatus} IS NOT NULL`
       ))
       .orderBy(desc(holdingSnapshots.snapshotDate))
@@ -1061,6 +1193,7 @@ export class SnapshotService {
    * 复用 calculateProfitMetrics 的计算结果，直接更新 stock_pool
    */
   private async upsertStockPoolWithMetrics(
+    userId: number,
     stockCode: string, stockName: string,
     quantity: number, costPrice: number, latestPrice: number,
     marketValue: number, unrealizedPnl: number, pnlRatio: number,
@@ -1080,7 +1213,8 @@ export class SnapshotService {
       /** 是否盈利 */
       isProfit: boolean;
     },
-    trend: { trendType: string; trendDays: number }
+    trend: { trendType: string; trendDays: number },
+    roundHoldingCost: number = 0
   ): Promise<void> {
     const db = getDb();
     // 从数据字典读取回跌线默认值（metrics 中缺失时兜底，虽然上游已修复但保留双重保险）
@@ -1089,7 +1223,7 @@ export class SnapshotService {
     const existing = await db
       .select()
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     const poolData = {
@@ -1113,6 +1247,8 @@ export class SnapshotService {
       bollStatus: metrics.bollStatus || null,
       // 是否盈利
       isProfit: metrics.isProfit,
+      // 本轮累计资金持有成本
+      roundHoldingCost: roundHoldingCost.toString(),
       // 网格交易推荐档位（自动计算）
       gridTier: await this.calculateGridTier(costPrice, latestPrice),
       // 股价趋势（每次上传时同步更新）
@@ -1126,7 +1262,7 @@ export class SnapshotService {
       await db.update(stockPool).set(poolData).where(eq(stockPool.id, existing[0].id));
     } else {
       // INSERT: 首次创建
-      await db.insert(stockPool).values({ ...poolData, createdAt: new Date() } as any);
+      await db.insert(stockPool).values({ ...poolData, userId, createdAt: new Date() } as any);
     }
 
     logger.info(`股池 upsert: ${stockCode} ${stockName}, 最高盈利=${metrics.highestProfit}, 当前跌落=${metrics.currentDrawdown}%`);
@@ -1137,7 +1273,7 @@ export class SnapshotService {
    * @param stockCode 股票代码
    * @param pnlRatio 当前盈亏率
    */
-  private async checkWarningAndUpdateStatus(stockCode: string, pnlRatio: number): Promise<void> {
+  private async checkWarningAndUpdateStatus(userId: number, stockCode: string, pnlRatio: number): Promise<void> {
     const db = getDb();
 
     // 从 stock_pool 读取该股票当前的警戒线/撤离线/持股状态
@@ -1148,7 +1284,7 @@ export class SnapshotService {
         stockStatus: stockPool.stockStatus,
       })
       .from(stockPool)
-      .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
     if (!configs.length) {
@@ -1179,7 +1315,7 @@ export class SnapshotService {
       await db
         .update(stockPool)
         .set({ stockStatus: newStatus, updatedAt: new Date() } as any)
-        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+        .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)));
 
       logger.info(`持股状态已更新: ${stockCode} → ${newStatus} (盈亏率: ${pnlRatio}%)`);
     }
@@ -1189,13 +1325,13 @@ export class SnapshotService {
    * 获取单只股票的历史快照（按日期降序）
    * @param stockCode 股票代码
    */
-  async getHistoryByStock(stockCode: string): Promise<HoldingSnapshot[]> {
+  async getHistoryByStock(userId: number, stockCode: string): Promise<HoldingSnapshot[]> {
     const db = getDb();
 
     const records = await db
       .select()
       .from(holdingSnapshots)
-      .where(eq(holdingSnapshots.stockCode, stockCode))
+      .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.stockCode, stockCode)))
       .orderBy(desc(holdingSnapshots.snapshotDate))
       .limit(100);
 
@@ -1208,6 +1344,8 @@ export class SnapshotService {
       costPrice: Number(r.costPrice),
       marketValue: Number(r.marketValue),
       totalCost: Number(r.totalCost),
+      dailyHoldingCost: Number((r as any).dailyHoldingCost ?? 0),
+      roundHoldingCost: Number((r as any).roundHoldingCost ?? 0),
       unrealizedPnl: Number(r.unrealizedPnl),
       pnlRatio: Number(r.pnlRatio),
     }));
@@ -1219,23 +1357,33 @@ export class SnapshotService {
    * 注意：trend 也会基于最新价重新分析，确保股池趋势与最新价格同步
    */
   async recalculateHoldingMetrics(
+    userId: number,
     stockCode: string, stockName: string,
     quantity: number, costPrice: number, latestPrice: number,
     marketValue: number, unrealizedPnl: number, pnlRatio: number
   ): Promise<void> {
     const metrics = await this.calculateProfitMetrics(
-      stockCode, stockName,
+      userId, stockCode, stockName,
       quantity, costPrice, latestPrice,
       marketValue, unrealizedPnl, pnlRatio
     );
     // 重新分析趋势（基于最新价和历史快照），保证股池趋势数据同步更新
-    const trend = await this.analyzePriceTrend(stockCode, latestPrice);
+    const trend = await this.analyzePriceTrend(userId, stockCode, latestPrice);
+    // 保留股池已有本轮累计持有成本（本方法不重新计持有成本）
+    const db = getDb();
+    const poolRows = await db
+      .select({ roundHoldingCost: stockPool.roundHoldingCost })
+      .from(stockPool)
+      .where(and(eq(stockPool.userId, userId), eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)))
+      .limit(1);
+    const roundHoldingCost = poolRows[0] ? Number(poolRows[0].roundHoldingCost) || 0 : 0;
     await this.upsertStockPoolWithMetrics(
-      stockCode, stockName,
+      userId, stockCode, stockName,
       quantity, costPrice, latestPrice,
       marketValue, unrealizedPnl, pnlRatio,
       metrics,
-      trend
+      trend,
+      roundHoldingCost
     );
   }
 }

@@ -1,5 +1,6 @@
 import { Context } from 'hono';
 import { eq, and, sql, isNull } from 'drizzle-orm';
+import { getCurrentUserId } from '../utils/auth.js';
 import { holdingService } from '../services/holding.service.js';
 import { stockPriceService } from '../services/stockPrice.service.js';
 import { snapshotService } from '../services/snapshot.service.js';
@@ -14,15 +15,10 @@ import type { HoldingView, UpdateHoldingStatusDto } from '../types/index.js';
  * 持仓查询控制器
  */
 export const holdingController = {
-  /**
-   * GET /api/v1/holdings/source-stats
-   * 按股票来源聚合统计「本轮 + 历史结束轮」盈亏
-   * 本轮：stock_pool 表 quantity>0 的 unrealized_pnl / total_cost
-   * 历史：trading_rounds 表 status=CLOSED 的 total_profit
-   */
   async getSourceStats(c: Context) {
     try {
-      const stats = await holdingService.getSourceStats();
+      const userId = getCurrentUserId(c);
+      const stats = await holdingService.getSourceStats(userId);
       return c.json(success(stats));
     } catch (error: any) {
       logger.error('查询来源盈亏统计失败:', error.message);
@@ -30,18 +26,15 @@ export const holdingController = {
     }
   },
 
-  /**
-   * GET /api/holdings
-   * 查询当前持仓 — 统一从 stock_pool 表读取（唯一数据源）
-   * 过滤条件：quantity > 0 AND deletedAt IS NULL
-   */
   async getHoldings(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const db = getDb();
       const poolRecords = await db
         .select()
         .from(stockPool)
         .where(and(
+          eq(stockPool.userId, userId),
           sql`${stockPool.quantity} > 0`,
           sql`${stockPool.deletedAt} IS NULL`
         ))
@@ -67,6 +60,7 @@ export const holdingController = {
           unrealizedPnl: Number(p.unrealizedPnl) || 0,
           pnlRatio: Number(p.pnlRatio) || 0,
           currentDrawdown: Number(p.currentDrawdown) || 0,
+          roundHoldingCost: Number((p as any).roundHoldingCost) || 0,
           updatedAt: p.updatedAt
             ? new Date(p.updatedAt as any).toISOString()
             : new Date().toISOString(),
@@ -86,18 +80,16 @@ export const holdingController = {
     }
   },
 
-  /**
-   * GET /api/holdings/:stockCode
-   * 查询单只股票持仓 — 从 stock_pool 表读取
-   */
   async getHoldingByStock(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const stockCode = c.req.param('stockCode');
       const db = getDb();
       const [poolRecord] = await db
         .select()
         .from(stockPool)
         .where(and(
+          eq(stockPool.userId, userId),
           eq(stockPool.stockCode, stockCode),
           sql`${stockPool.deletedAt} IS NULL`
         ))
@@ -140,21 +132,20 @@ export const holdingController = {
     }
   },
 
-  /**
-   * GET /api/holdings/:stockCode/detail
-   * 查询持仓详情 — 只从 stock_pool 读取（唯一数据源）
-   * stock_pool 无记录时直接返回无持仓
-   */
   async getHoldingDetail(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const stockCode = c.req.param('stockCode');
       const db = getDb();
 
-      // 从 stock_pool 查询
       const poolRecord = await db
         .select()
         .from(stockPool)
-        .where(and(eq(stockPool.stockCode, stockCode), sql`${stockPool.deletedAt} IS NULL`))
+        .where(and(
+          eq(stockPool.userId, userId),
+          eq(stockPool.stockCode, stockCode),
+          sql`${stockPool.deletedAt} IS NULL`
+        ))
         .limit(1);
 
       if (poolRecord.length === 0) {
@@ -162,9 +153,8 @@ export const holdingController = {
       }
 
       const p = poolRecord[0];
-      // 获取辅助信息：交易记录、轮次信息等
-      const holding = await holdingService.getHoldingDetail(stockCode);
-      const tradesResult = await tradeService.getTrades({ stockCode, pageSize: 100 });
+      const holding = await holdingService.getHoldingDetail(userId, stockCode);
+      const tradesResult = await tradeService.getTrades(userId, { stockCode, pageSize: 100 });
 
       return c.json(success({
         ...holding,
@@ -190,34 +180,25 @@ export const holdingController = {
     }
   },
 
-  /**
-   * POST /api/holdings/sync-price
-   * 同步所有持仓股票的实时价格
-   */
   async syncPrices(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const db = getDb();
 
-      // 获取当前所有持仓
-      const holdings = await holdingService.calculateHoldings();
+      const holdings = await holdingService.calculateHoldings(userId);
       if (!holdings.length) {
         return c.json(success({ message: '无持仓股票需要同步' }));
       }
 
-      // 提取所有股票代码
       const stockCodes = holdings.map(h => h.stockCode);
-
-      // 批量获取实时价格
       const realtimePrices = await stockPriceService.getBatchRealtimePrices(stockCodes);
 
-      // 构建同步结果并保存到数据库
       const syncResults = [];
       for (const h of holdings) {
         const newPrice = realtimePrices[h.stockCode];
         const synced = !!newPrice;
 
         if (synced) {
-          // 检查是否已存在该股票的价格记录
           const existing = await db
             .select()
             .from(stockPrices)
@@ -225,11 +206,9 @@ export const holdingController = {
             .limit(1);
 
           if (existing.length > 0) {
-            // 计算本轮次最高价：取历史最高价与当前价中的较大者
             const oldHighest = Number(existing[0].highestPrice) || 0;
             const newHighest = Math.max(oldHighest, newPrice);
 
-            // 更新价格和最高价
             await db
               .update(stockPrices)
               .set({
@@ -240,7 +219,6 @@ export const holdingController = {
               })
               .where(eq(stockPrices.stockCode, h.stockCode));
           } else {
-            // 插入新价格，最高价初始化为当前价
             await db.insert(stockPrices).values({
               stockCode: h.stockCode,
               stockName: h.stockName,
@@ -263,7 +241,6 @@ export const holdingController = {
       const successCount = syncResults.filter(r => r.synced).length;
       logger.info(`股价同步完成: ${successCount}/${holdings.length} 只股票更新成功`);
 
-      // 同步价格后，重新计算每只股票的盈利指标和持股状态
       for (const h of holdings) {
         const newPrice = realtimePrices[h.stockCode] ?? h.latestPrice;
         const marketValue = h.holdingQuantity * newPrice;
@@ -271,6 +248,7 @@ export const holdingController = {
         const pnlRatio = h.totalCost > 0 ? (unrealizedPnl / h.totalCost) * 100 : 0;
 
         await snapshotService.recalculateHoldingMetrics(
+          userId,
           h.stockCode, h.stockName,
           h.holdingQuantity, h.avgCostPrice, newPrice,
           marketValue, unrealizedPnl, pnlRatio
@@ -287,12 +265,9 @@ export const holdingController = {
     }
   },
 
-  /**
-   * PATCH /api/holdings/holding-status/:stockCode
-   * 更新持股状态
-   */
   async updateHoldingStatus(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const stockCode = c.req.param('stockCode');
       const body = await c.req.json<UpdateHoldingStatusDto>();
       if (!body.holdingStatus) {
@@ -300,11 +275,14 @@ export const holdingController = {
       }
 
       const db = getDb();
-      // 直接更新 stock_pool 的持股状态
       await db
         .update(stockPool)
         .set({ stockStatus: body.holdingStatus, updatedAt: new Date() } as any)
-        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+        .where(and(
+          eq(stockPool.userId, userId),
+          eq(stockPool.stockCode, stockCode),
+          isNull(stockPool.deletedAt)
+        ));
 
       logger.info(`更新持股状态: ${stockCode} → ${body.holdingStatus}`);
       return c.json(success({ stockCode, holdingStatus: body.holdingStatus }, '更新成功'));
@@ -314,12 +292,9 @@ export const holdingController = {
     }
   },
 
-  /**
-   * PATCH /api/holdings/stock-source/:stockCode
-   * 更新股票来源（直接更新 stock_pool 表）
-   */
   async updateStockSource(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const stockCode = c.req.param('stockCode');
       const { stockSource } = await c.req.json();
       if (!stockSource) {
@@ -329,7 +304,11 @@ export const holdingController = {
       await db
         .update(stockPool)
         .set({ stockSource, updatedAt: new Date() })
-        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+        .where(and(
+          eq(stockPool.userId, userId),
+          eq(stockPool.stockCode, stockCode),
+          isNull(stockPool.deletedAt)
+        ));
       return c.json(success(null, '股票来源更新成功'));
     } catch (error: any) {
       logger.error('更新股票来源失败:', error.message);
@@ -337,12 +316,9 @@ export const holdingController = {
     }
   },
 
-  /**
-   * PATCH /api/holdings/stock-tags/:stockCode
-   * 更新股票标签（逗号分隔字符串）
-   */
   async updateStockTags(c: Context) {
     try {
+      const userId = getCurrentUserId(c);
       const stockCode = c.req.param('stockCode');
       const { stockTags } = await c.req.json();
       if (stockTags === undefined || stockTags === null) {
@@ -352,7 +328,11 @@ export const holdingController = {
       await db
         .update(stockPool)
         .set({ stockTags, updatedAt: new Date() })
-        .where(and(eq(stockPool.stockCode, stockCode), isNull(stockPool.deletedAt)));
+        .where(and(
+          eq(stockPool.userId, userId),
+          eq(stockPool.stockCode, stockCode),
+          isNull(stockPool.deletedAt)
+        ));
       logger.info(`更新股票标签: ${stockCode} → ${stockTags}`);
       return c.json(success({ stockCode, stockTags }, '股票标签更新成功'));
     } catch (error: any) {

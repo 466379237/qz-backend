@@ -13,25 +13,22 @@ export class TradeService {
 
   /**
    * 创建交易记录（集成交易轮次管理）
-   * 买入时：自动获取或创建活跃轮次，关联到交易记录
-   * 卖出时：创建交易后检查持仓是否清零，清零则自动结束当前轮次
    */
-  async createTrade(data: CreateTradeDto & { smsRecordId?: number; source?: string; parseConfidence?: number; parseStatus?: string; reason?: string }) {
+  async createTrade(userId: number, data: CreateTradeDto & { smsRecordId?: number; source?: string; parseConfidence?: number; parseStatus?: string; reason?: string }) {
     const db = getDb();
     let roundId: number | null = null;
 
-    // 买入操作：获取或创建活跃轮次
     if (data.direction === 'BUY') {
-      // 从 stock_pool 查询当前股票的 stockSource，传给轮次用于按来源统计历史盈亏
       let stockSource: string | undefined;
       const [poolRecord] = await db
         .select({ stockSource: stockPool.stockSource })
         .from(stockPool)
-        .where(and(eq(stockPool.stockCode, data.stockCode), isNull(stockPool.deletedAt)))
+        .where(and(eq(stockPool.stockCode, data.stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
         .limit(1);
       stockSource = poolRecord?.stockSource || undefined;
 
       const round = await tradingRoundService.getOrCreateActiveRound(
+        userId,
         data.stockCode,
         data.stockName || '',
         new Date(data.tradeDate),
@@ -45,6 +42,7 @@ export class TradeService {
       .insert(trades)
       .values({
         uuid: generateUuid(),
+        userId,
         smsRecordId: data.smsRecordId || null,
         stockCode: data.stockCode,
         stockName: data.stockName || '',
@@ -64,9 +62,8 @@ export class TradeService {
     const tradeId = result[0]?.id;
     logger.info(`交易记录已创建: id=${tradeId}, ${data.stockCode} ${data.direction} ${data.quantity}`);
 
-    // 卖出操作：检查持仓是否清零，清零则结束当前轮次
     if (data.direction === 'SELL') {
-      await this.checkAndCloseRound(data.stockCode, data.tradeDate);
+      await this.checkAndCloseRound(userId, data.stockCode, data.tradeDate);
     }
 
     return { id: tradeId, ...data, roundId };
@@ -74,14 +71,10 @@ export class TradeService {
 
   /**
    * 检查持仓是否清零，清零则自动结束当前交易轮次
-   * 卖出后调用：计算当前持仓数量，如果为0则结束轮次
-   * @param stockCode 股票代码
-   * @param tradeDate 交易日期
    */
-  private async checkAndCloseRound(stockCode: string, tradeDate: string): Promise<void> {
+  private async checkAndCloseRound(userId: number, stockCode: string, tradeDate: string): Promise<void> {
     const db = getDb();
 
-    // 计算当前持仓数量（买入总量 - 卖出总量）
     const holdingResult = await db
       .select({
         totalBuyQty: sql<number>`SUM(CASE WHEN trade_type = 'BUY' THEN quantity ELSE 0 END)`,
@@ -90,7 +83,7 @@ export class TradeService {
         sellAmount: sql<number>`SUM(CASE WHEN trade_type = 'SELL' THEN CAST(amount AS DECIMAL(12,2)) ELSE 0 END)`,
       })
       .from(trades)
-      .where(and(eq(trades.stockCode, stockCode), isNull(trades.deletedAt)));
+      .where(and(eq(trades.userId, userId), eq(trades.stockCode, stockCode), isNull(trades.deletedAt)));
 
     const row = holdingResult[0];
     if (!row) return;
@@ -99,12 +92,11 @@ export class TradeService {
     const totalSellQty = Number(row.totalSellQty) || 0;
     const holdingQty = totalBuyQty - totalSellQty;
 
-    // 持仓清零：结束当前轮次
     if (holdingQty <= 0) {
       const buyAmount = Number(row.buyAmount) || 0;
       const sellAmount = Number(row.sellAmount) || 0;
       const totalProfit = sellAmount - buyAmount;
-      await tradingRoundService.closeRound(stockCode, new Date(tradeDate), totalProfit);
+      await tradingRoundService.closeRound(userId, stockCode, new Date(tradeDate), totalProfit);
       logger.info(`持仓清零，已自动结束轮次: ${stockCode}, 盈亏=${totalProfit}`);
     }
   }
@@ -112,7 +104,7 @@ export class TradeService {
   /**
    * 查询交易记录（分页+筛选）
    */
-  async getTrades(params: {
+  async getTrades(userId: number, params: {
     page?: number;
     pageSize?: number;
     stockCode?: string;
@@ -127,7 +119,7 @@ export class TradeService {
     const pageSize = params.pageSize || 20;
     const offset = (page - 1) * pageSize;
 
-    const conditions = [isNull(trades.deletedAt)];
+    const conditions = [eq(trades.userId, userId), isNull(trades.deletedAt)];
     if (params.stockCode) conditions.push(eq(trades.stockCode, params.stockCode));
     if (params.direction) conditions.push(eq(trades.tradeType, params.direction as any));
     if (params.startDate) conditions.push(gte(trades.tradeTime, new Date(params.startDate)));
@@ -154,10 +146,11 @@ export class TradeService {
   /**
    * 查询当天交易记录
    */
-  async getTodayTrades() {
+  async getTodayTrades(userId: number) {
     const db = getDb();
     const today = new Date().toISOString().slice(0, 10);
     const conditions = [
+      eq(trades.userId, userId),
       isNull(trades.deletedAt),
       gte(trades.tradeTime, new Date(`${today} 00:00:00`)),
       lte(trades.tradeTime, new Date(`${today} 23:59:59`)),
@@ -173,12 +166,12 @@ export class TradeService {
   /**
    * 根据ID查询交易记录
    */
-  async getTradeById(id: number) {
+  async getTradeById(userId: number, id: number) {
     const db = getDb();
     const result = await db
       .select()
       .from(trades)
-      .where(and(eq(trades.id, id), isNull(trades.deletedAt)))
+      .where(and(eq(trades.id, id), eq(trades.userId, userId), isNull(trades.deletedAt)))
       .limit(1);
     return result[0] || null;
   }
@@ -186,7 +179,7 @@ export class TradeService {
   /**
    * 更新交易记录
    */
-  async updateTrade(id: number, data: UpdateTradeDto) {
+  async updateTrade(userId: number, id: number, data: UpdateTradeDto) {
     const db = getDb();
     const updateData: Record<string, any> = { updatedAt: new Date() };
 
@@ -196,7 +189,7 @@ export class TradeService {
     if (data.quantity) updateData.quantity = data.quantity;
     if (data.price) {
       updateData.price = data.price.toString();
-      const current = await this.getTradeById(id);
+      const current = await this.getTradeById(userId, id);
       if (current) {
         const qty = data.quantity || current.quantity;
         updateData.amount = (qty * data.price).toFixed(2);
@@ -205,20 +198,20 @@ export class TradeService {
     if (data.tradeDate) updateData.tradeTime = data.tradeDate;
     if (data.reason !== undefined) updateData.reason = data.reason;
 
-    await db.update(trades).set(updateData).where(eq(trades.id, id));
+    await db.update(trades).set(updateData).where(and(eq(trades.id, id), eq(trades.userId, userId)));
     logger.info(`交易记录已更新: id=${id}`);
-    return this.getTradeById(id);
+    return this.getTradeById(userId, id);
   }
 
   /**
    * 逻辑删除交易记录
    */
-  async deleteTrade(id: number) {
+  async deleteTrade(userId: number, id: number) {
     const db = getDb();
     await db
       .update(trades)
       .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
-      .where(eq(trades.id, id));
+      .where(and(eq(trades.id, id), eq(trades.userId, userId)));
     return { id, deletedAt: new Date().toISOString() };
   }
 }

@@ -8,6 +8,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "db:migrate": "tsx src/migrate.ts",
+    "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
     "lint": "tsc --noEmit",
     "fix:encoding": "node scripts/fix-encoding.mjs"
   },
@@ -22,7 +23,8 @@
     "jsonwebtoken": "^9.0.2",
     "mysql2": "^3.9.0",
     "ssh2": "^1.17.0",
-    "winston": "^3.13.0"
+    "winston": "^3.13.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",

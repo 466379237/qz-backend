@@ -45,14 +45,28 @@ export async function authMiddleware(c: Context, next: Next) {
 }
 
 /**
- * ADMIN 角色中间件
- * 在 authMiddleware 之后使用
+ * 要求当前用户具备指定角色之一（在 authMiddleware 之后使用）
  */
-export async function adminMiddleware(c: Context, next: Next) {
+export function requireRoles(...roles: string[]) {
+  return async (c: Context, next: Next) => {
+    const user = c.get('user');
+    if (!user || !roles.includes(user.role)) {
+      c.status(403);
+      return c.json(fail(1004, '无权限访问该资源'));
+    }
+    return next();
+  };
+}
+
+/**
+ * SUPER_ADMIN 角色中间件
+ * 在 authMiddleware 之后使用；仅最高权限可管理账号
+ */
+export async function superAdminMiddleware(c: Context, next: Next) {
   const user = c.get('user');
-  if (!user || user.role !== 'ADMIN') {
+  if (!user || user.role !== 'SUPER_ADMIN') {
     c.status(403);
-    return c.json(fail(1004, '无权限，仅管理员可操作'));
+    return c.json(fail(1004, '无权限，仅超级管理员可操作'));
   }
   return next();
 }

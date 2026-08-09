@@ -1,8 +1,26 @@
 import { eq, and, isNull } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { sysConfigs } from '../db/schema.js';
+import { sysConfigs, aiModes, aiModels } from '../db/schema.js';
 import type { SaveSysConfigDto } from '../types/index.js';
+
+/** 复盘管理选用的 AI 模式配置键（值为 ai_modes.id） */
+export const REVIEW_AI_MODE_CONFIG_KEY = 'review_ai_mode_id';
+
+/** 热点风向选用的 AI 模式配置键（值为 ai_modes.id） */
+export const HOTSPOT_AI_MODE_CONFIG_KEY = 'hotspot_ai_mode_id';
+
+/** 热点风向选用的大模型配置键（值为 ai_models.id；空=全局默认） */
+export const HOTSPOT_AI_MODEL_CONFIG_KEY = 'hotspot_ai_model_id';
+
+/** 股票测评选用的 AI 模式配置键（值为 ai_modes.id） */
+export const STOCK_EVAL_AI_MODE_CONFIG_KEY = 'stock_eval_ai_mode_id';
+
+/** 股票测评选用的大模型配置键（值为 ai_models.id；空=全局默认） */
+export const STOCK_EVAL_AI_MODEL_CONFIG_KEY = 'stock_eval_ai_model_id';
+
+/** 股票 AI 模式（复盘 / 测评共用，值为 ai_modes.id） */
+export const STOCK_AI_MODE_CONFIG_KEY = 'stock_ai_mode_id';
 
 /**
  * 系统配置服务
@@ -26,8 +44,77 @@ export class SysConfigService {
     return result[0] || null;
   }
 
+  /**
+   * 校验复盘 / 热点 / 股票测评 / 共用股票 AI 模式：必须是启用中且未删除的 ai_modes.id
+   */
+  private async assertAiModeConfigValue(configKey: string | undefined, configValue: string | undefined) {
+    if (
+      configKey !== REVIEW_AI_MODE_CONFIG_KEY
+      && configKey !== HOTSPOT_AI_MODE_CONFIG_KEY
+      && configKey !== STOCK_EVAL_AI_MODE_CONFIG_KEY
+      && configKey !== STOCK_AI_MODE_CONFIG_KEY
+    ) return;
+    if (configValue === undefined) return;
+    const modeId = parseInt(String(configValue), 10);
+    if (!Number.isFinite(modeId) || modeId <= 0) {
+      const label = configKey === HOTSPOT_AI_MODE_CONFIG_KEY
+        ? '热点风向'
+        : configKey === STOCK_AI_MODE_CONFIG_KEY
+          ? '股票AI（复盘/测评共用）'
+          : configKey === STOCK_EVAL_AI_MODE_CONFIG_KEY
+            ? '股票测评'
+            : '复盘';
+      throw new Error(`请选择有效的${label}AI模式`);
+    }
+    const db = getDb();
+    const [mode] = await db
+      .select({ id: aiModes.id, enabled: aiModes.enabled })
+      .from(aiModes)
+      .where(and(eq(aiModes.id, modeId), isNull(aiModes.deletedAt)))
+      .limit(1);
+    if (!mode) {
+      throw new Error('所选AI模式不存在或已删除');
+    }
+    if (!mode.enabled) {
+      throw new Error('只能选择启用状态的AI模式');
+    }
+  }
+
+  /**
+   * 校验热点 / 股票测评 AI 模型：可空（用全局默认）；非空须为启用中的 ai_models.id
+   */
+  private async assertOptionalAiModelValue(configKey: string | undefined, configValue: string | undefined) {
+    if (configKey !== HOTSPOT_AI_MODEL_CONFIG_KEY && configKey !== STOCK_EVAL_AI_MODEL_CONFIG_KEY) return;
+    if (configValue === undefined) return;
+    const raw = String(configValue).trim();
+    if (!raw) return;
+    const modelId = parseInt(raw, 10);
+    const label = configKey === STOCK_EVAL_AI_MODEL_CONFIG_KEY ? '股票测评' : '热点风向';
+    if (!Number.isFinite(modelId) || modelId <= 0) {
+      throw new Error(`请选择有效的${label}AI模型，或留空使用全局默认`);
+    }
+    const db = getDb();
+    const [model] = await db
+      .select({ id: aiModels.id, enabled: aiModels.enabled })
+      .from(aiModels)
+      .where(and(eq(aiModels.id, modelId), isNull(aiModels.deletedAt)))
+      .limit(1);
+    if (!model) {
+      throw new Error('所选AI模型不存在或已删除');
+    }
+    if (!model.enabled) {
+      throw new Error('只能选择启用状态的AI模型');
+    }
+  }
+
+  private async assertSpecialConfigValues(configKey: string | undefined, configValue: string | undefined) {
+    await this.assertAiModeConfigValue(configKey, configValue);
+    await this.assertOptionalAiModelValue(configKey, configValue);
+  }
+
   /** 创建配置 */
   async create(data: SaveSysConfigDto) {
+    await this.assertSpecialConfigValues(data.configKey, data.configValue);
     const db = getDb();
     await db.insert(sysConfigs).values({
       uuid: generateUuid(),
@@ -43,6 +130,14 @@ export class SysConfigService {
   /** 更新配置 */
   async update(id: number, data: Partial<SaveSysConfigDto>) {
     const db = getDb();
+    const existing = await db.select().from(sysConfigs).where(eq(sysConfigs.id, id)).limit(1);
+    if (!existing[0]) throw new Error('配置不存在');
+
+    const effectiveKey = data.configKey ?? existing[0].configKey;
+    if (data.configValue !== undefined) {
+      await this.assertSpecialConfigValues(effectiveKey, data.configValue);
+    }
+
     const updateData: Record<string, any> = { updatedAt: new Date() };
     if (data.configKey !== undefined) updateData.configKey = data.configKey;
     if (data.configValue !== undefined) updateData.configValue = data.configValue;

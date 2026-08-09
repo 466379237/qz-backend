@@ -1,0 +1,232 @@
+/**
+ * 幂等创建「股票AI测评（多角色）」多 Agent 模式
+ * 融合复盘四角色 + 股票测评扩展字段，供复盘与测评共用
+ * 运行：node scripts/create-stock-ai-multi-agent-mode.mjs（cwd 为 qz-backend）
+ */
+import 'dotenv/config';
+
+const API_BASE = process.env.API_BASE || 'http://localhost:3000/api/v1';
+const MODE_NAME = '股票AI测评（多角色）';
+const BACKFILL_KEYS = ['stock_ai_mode_id', 'stock_eval_ai_mode_id', 'review_ai_mode_id'];
+
+const ROLE_COMMON = `你是 A 股分析中的单一视角 Agent。
+## 输入
+输入可能是：
+A) 单只股票测评：名称或代码（可能附带说明）
+B) 持仓复盘列表，每行：代码 | 名称 | 数量 | 成本价 | 现价（数量为 0 视为已清仓，不输出）
+## 输出
+只输出合法 JSON（不要 markdown、不要工具调用/DSML/tool_used/函数调用），结构：
+{
+  "role": "{{ROLE_KEY}}",
+  "stocks": [
+    { "code": "000063", "name": "中兴通讯", "stance": "看多|中性|看空", "view": "一两句论据；缺少权威数字时写「暂无权威数据」，禁止编造行情/财务数字" }
+  ],
+  "overall": "该视角整体看法（一两句）"
+}
+规则：有持仓行时 name 用用户输入名称；单股测评时尽量解析出 code/name；严禁编造数值；本环境无法执行技能，禁止尝试调用 mx-data 等工具。`;
+
+function rolePrompt(key, name, focus) {
+  return ROLE_COMMON.replace('{{ROLE_KEY}}', key) + `\n## 你的视角：${name}\n${focus}`;
+}
+
+const agentConfig = {
+  roles: [
+    {
+      key: 'long',
+      name: '多头',
+      systemPrompt: rolePrompt(
+        'long',
+        '多头',
+        '从趋势延续、盈亏/估值优势、持有或关注理由出发；即使看空也要给出多头会怎么辩解。stance 倾向看多或中性。',
+      ),
+    },
+    {
+      key: 'short',
+      name: '空头',
+      systemPrompt: rolePrompt(
+        'short',
+        '空头',
+        '从回撤风险、成本/估值压力、减仓或回避理由出发；即使看多也要指出空头担忧。stance 倾向看空或中性。',
+      ),
+    },
+    {
+      key: 'industry',
+      name: '行业',
+      systemPrompt: rolePrompt(
+        'industry',
+        '行业',
+        '从板块/产业链位置、同业对比、政策与景气、个股与板块是否联动出发；缺少外部数据时在 view 中说明需查询项，禁止编造板块涨跌幅。',
+      ),
+    },
+    {
+      key: 'volume',
+      name: '成交量',
+      systemPrompt: rolePrompt(
+        'volume',
+        '成交量',
+        '从量价配合、放量/缩量、主力资金态度、下跌是否企稳角度分析；无数据时明确说明并给出观察口径，禁止编造成交额/换手率数字。',
+      ),
+    },
+  ],
+};
+
+const SYSTEM_PROMPT = `你是 A 股「股票AI测评」汇总 Agent。你将收到：1）原始输入（单股测评或持仓列表）；2）四角色（多头/空头/行业/成交量）分析结果。
+
+## 〇、最高优先级
+1. 只输出一个完整合法 JSON（不要 markdown / 代码围栏 / 其它文字 / 工具调用）。
+2. 【硬性】行情与事实字段（price、changePct、volume、dataDate、名称等）：只能使用系统提供的权威行情快照，或留空/null；禁止编造、禁止用训练记忆补假日期（如 2025-xx-xx）；不知道就空置，不得用「暂无权威数据」冒充 dataDate。服务端落库前会用接口收盘价权威覆盖上述字段。
+3. 持仓汇总字段必须可由 stocks 推导时再填；无权威数据时相关字段用 null（勿填假 0 日期）。
+4. 单股测评时 stocks 通常仅 1 只；持仓复盘时覆盖数量>0 的股票。
+5. 本环境无法执行 mx-data 等技能，禁止输出 tool_calls / tool_used / DSML。
+
+## 一、输出结构（字段名不可增删改名）
+{
+  "summary": {
+    "date": "YYYY-MM-DD",
+    "totalStocks": 0,
+    "totalQuantity": 0,
+    "totalMarketValue": 0,
+    "totalCost": 0,
+    "totalPnl": 0,
+    "totalPnlRatio": 0,
+    "riskStats": { "danger": 0, "warning": 0, "safe": 0 }
+  },
+  "stocks": [
+    {
+      "code": "000063",
+      "name": "中兴通讯",
+      "quantity": null,
+      "costPrice": null,
+      "currentPrice": null,
+      "price": 0,
+      "changePct": 0,
+      "volume": "最近成交量（含单位）",
+      "volumeChange": "放量",
+      "industry": "行业或板块",
+      "dataDate": "YYYY-MM-DD",
+      "marketValue": null,
+      "totalCost": null,
+      "pnl": null,
+      "pnlRatio": null,
+      "stockStatus": "持有",
+      "dangerLevel": "safe",
+      "sectorAnalysis": "板块分析与是否联动说明",
+      "sectorLinked": "是",
+      "trendAnalysis": "趋势分析",
+      "mainForceAnalysis": "主力分析",
+      "priceStabilized": "不适用",
+      "roleViews": {
+        "long": "多头观点摘要",
+        "short": "空头观点摘要",
+        "industry": "行业观点摘要",
+        "volume": "成交量观点摘要"
+      },
+      "assessment": "综合评估",
+      "advice": "操作建议",
+      "suggest": "关注",
+      "reason": "建议理由",
+      "skillQueries": []
+    }
+  ],
+  "overallAnalysis": "整体分析",
+  "suggestions": ["建议1", "建议2"]
+}
+
+## 二、枚举约束
+- volumeChange：放量 / 缩量 / 平量
+- sectorLinked：是 / 否 / 弱联动
+- priceStabilized：是 / 否 / 不适用（未明显下跌填不适用）
+- suggest：关注 / 观望 / 不建议
+- stockStatus：稳定|持有|紧急|撤离（无持仓成本时可用持有）
+- dangerLevel：safe|warning|danger
+
+## 三、综合四角色
+对每只股票阅读四角色 stance/view，写入 roleViews，并给出 assessment / advice / suggest / reason；不得无视任一角色的关键风险点。
+单股测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘优先保证数量/成本与输入现价一致，dataDate 用复盘交易日或留空，禁止编造旧日期。`;
+
+async function request(method, path, { token, body } = {}) {
+  const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json();
+  if (!res.ok || (json.code !== undefined && json.code !== 0)) {
+    throw new Error(`${method} ${path} 失败: ${json.message || res.statusText}`);
+  }
+  return json.data;
+}
+
+async function main() {
+  console.log('1. 登录...');
+  const login = await request('POST', '/auth/login', {
+    body: { username: 'admin', password: 'admin123' },
+  });
+  const token = login.token;
+  if (!token) throw new Error('登录未返回 token');
+
+  console.log('2. 查询 mx-data / mx-xuangu skill...');
+  const skills = await request('GET', '/ai-skills', { token });
+  const mxData = (skills || []).find((s) => s.skillKey === 'mx-data' && s.enabled !== false);
+  const mxXuangu = (skills || []).find((s) => s.skillKey === 'mx-xuangu' && s.enabled !== false);
+  if (!mxData) throw new Error('未找到已启用的 mx-data skill');
+  if (!mxXuangu) throw new Error('未找到已启用的 mx-xuangu skill');
+  console.log(`  ✅ mx-data id=${mxData.id}`);
+  console.log(`  ✅ mx-xuangu id=${mxXuangu.id}`);
+
+  const payload = {
+    modeName: MODE_NAME,
+    description: '复盘与股票测评共用：多头/空头/行业/成交量并行后汇总（含板块联动/放缩量/企稳）',
+    systemPrompt: SYSTEM_PROMPT,
+    skillIds: [mxData.id, mxXuangu.id],
+    enabled: true,
+    runMode: 'multi_agent',
+    agentConfig: JSON.stringify(agentConfig),
+  };
+
+  console.log('3. 查询是否已有同名模式...');
+  const modes = await request('GET', '/ai-modes', { token });
+  const existing = (modes || []).find((m) => m.modeName === MODE_NAME);
+  let result;
+  if (existing) {
+    console.log(`  ⏭ 已存在 id=${existing.id}，执行更新...`);
+    result = await request('PUT', `/ai-modes/${existing.id}`, { token, body: payload });
+    console.log(`  ✅ 已更新模式 id=${result.id}`);
+  } else {
+    console.log('  新建模式...');
+    result = await request('POST', '/ai-modes', { token, body: payload });
+    console.log(`  ✅ 已创建模式 id=${result.id}`);
+  }
+
+  console.log('4. 回填共用/旧配置键（仅空值）...');
+  try {
+    const configs = await request('GET', '/sys-configs', { token });
+    for (const key of BACKFILL_KEYS) {
+      const cfg = (configs || []).find((c) => c.configKey === key);
+      if (!cfg) {
+        console.warn(`  ⚠ 配置 ${key} 不存在，跳过`);
+        continue;
+      }
+      if (!String(cfg.configValue || '').trim()) {
+        await request('PUT', `/sys-configs/${cfg.id}`, {
+          token,
+          body: { configValue: String(result.id) },
+        });
+        console.log(`  ✅ 已回填 ${key}=${result.id}`);
+      } else {
+        console.log(`  · ${key} 已有值=${cfg.configValue}，不覆盖`);
+      }
+    }
+  } catch (e) {
+    console.warn('  ⚠ 回填配置跳过:', e.message || e);
+  }
+
+  console.log(`✔ 完成：${MODE_NAME} | id=${result.id} | runMode=${result.runMode || payload.runMode}`);
+}
+
+main().catch((e) => {
+  console.error('❌', e.message || e);
+  process.exit(1);
+});

@@ -10,12 +10,14 @@ import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, 
 export const smsRecords = mysqlTable('sms_records', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   deviceId: varchar('device_id', { length: 64 }).notNull(),
   senderPhone: varchar('sender_phone', { length: 20 }).notNull(),
   smsContent: text('sms_content').notNull(),
   smsTime: datetime('sms_time').notNull(),
   smsType: mysqlEnum('sms_type', ['TRADE_CONFIRM', 'MEMBER_SIGNAL', 'UNKNOWN']).default('UNKNOWN').notNull(),
-  contentHash: varchar('content_hash', { length: 64 }).notNull().unique(),
+  contentHash: varchar('content_hash', { length: 64 }).notNull(),
   uploadStatus: mysqlEnum('upload_status', ['PENDING', 'UPLOADED', 'FAILED']).default('PENDING').notNull(),
   parseStatus: mysqlEnum('parse_status', ['PENDING', 'PARSED', 'FAILED', 'MANUAL']).default('PENDING').notNull(),
   uploadedAt: datetime('uploaded_at'),
@@ -32,6 +34,8 @@ export const smsRecords = mysqlTable('sms_records', {
 export const stockPool = mysqlTable('stock_pool', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   /** 证券代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 证券名称 */
@@ -40,7 +44,7 @@ export const stockPool = mysqlTable('stock_pool', {
   securityType: varchar('security_type', { length: 16 }).default('STOCK').notNull(),
   /** 持仓数量 */
   quantity: int('quantity').default(0),
-  /** 成本价 */
+  /** 成本价（含本轮累计资金持有成本摊入后） */
   costPrice: decimal('cost_price', { precision: 10, scale: 3 }),
   /** 最新价 */
   latestPrice: decimal('latest_price', { precision: 10, scale: 3 }),
@@ -102,6 +106,8 @@ export const stockPool = mysqlTable('stock_pool', {
   remark: varchar('remark', { length: 255 }),
   /** 持有轮次版本号（每次 quantity 归零时自增 1，用于隔离不同轮次最高盈利） */
   version: int('version').default(0),
+  /** 本轮累计资金持有成本（已并入 costPrice） */
+  roundHoldingCost: decimal('round_holding_cost', { precision: 14, scale: 2 }).default('0').notNull(),
   /** 股价趋势: 连涨/连跌/横盘/无（每次上传时同步更新） */
   trendType: varchar('trend_type', { length: 16 }),
   /** 趋势持续天数 */
@@ -118,6 +124,8 @@ export const stockPool = mysqlTable('stock_pool', {
  */
 export const calendarEvents = mysqlTable('calendar_events', {
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   date: date('date').notNull(),
   priority: int('priority').notNull(),
   title: varchar('title', { length: 100 }).notNull(),
@@ -137,6 +145,8 @@ export const calendarEvents = mysqlTable('calendar_events', {
 export const trades = mysqlTable('trades', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   smsRecordId: bigint('sms_record_id', { mode: 'number' }),
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   stockName: varchar('stock_name', { length: 32 }).notNull(),
@@ -168,6 +178,8 @@ export const trades = mysqlTable('trades', {
 export const tradingRounds = mysqlTable('trading_rounds', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   /** 股票代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 股票名称 */
@@ -197,7 +209,9 @@ export const tradingRounds = mysqlTable('trading_rounds', {
 export const stopLossConfigs = mysqlTable('stop_loss_configs', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
-  /** 股票代码（唯一，每只股票一个配置） */
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 股票代码（同一用户下每只股票一个配置） */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 固定止损价格 */
   stopLossPrice: decimal('stop_loss_price', { precision: 10, scale: 3 }),
@@ -225,6 +239,8 @@ export const stopLossConfigs = mysqlTable('stop_loss_configs', {
 export const stockRoundRecords = mysqlTable('stock_round_records', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   /** 股票代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 股票名称 */
@@ -247,6 +263,8 @@ export const stockRoundRecords = mysqlTable('stock_round_records', {
 export const clearedHoldingsHistory = mysqlTable('cleared_holdings_history', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   /** 股票代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 股票名称 */
@@ -290,6 +308,8 @@ export const clearedHoldingsHistory = mysqlTable('cleared_holdings_history', {
 export const signals = mysqlTable('signals', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   smsRecordId: bigint('sms_record_id', { mode: 'number' }).notNull(),
   sourceName: varchar('source_name', { length: 64 }).notNull(),
   sourcePhone: varchar('source_phone', { length: 20 }).notNull(),
@@ -334,7 +354,7 @@ export const users = mysqlTable('users', {
   username: varchar('username', { length: 64 }).notNull().unique(),
   passwordHash: varchar('password_hash', { length: 256 }).notNull(),
   displayName: varchar('display_name', { length: 64 }).notNull(),
-  role: mysqlEnum('role', ['ADMIN', 'USER']).default('USER').notNull(),
+  role: mysqlEnum('role', ['SUPER_ADMIN', 'ADMIN']).default('ADMIN').notNull(),
   lastLoginAt: datetime('last_login_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
@@ -397,6 +417,16 @@ export const watchlist = mysqlTable('watchlist', {
   sourceChannel: varchar('source_channel', { length: 64 }),
   sourceSignalId: bigint('source_signal_id', { mode: 'number' }),
   note: text('note'),
+  /** DK 状态（D/K） */
+  dkStatus: varchar('dk_status', { length: 8 }),
+  /** BOLL 指标（上区/下区/持续突破/持续下跌） */
+  bollStatus: varchar('boll_status', { length: 16 }),
+  /** AI 结论摘要 */
+  aiSummary: text('ai_summary'),
+  /** AI 原始回复 */
+  aiRaw: mediumtext('ai_raw'),
+  /** 测评时间 */
+  evaluatedAt: datetime('evaluated_at'),
   status: mysqlEnum('status', ['WATCHING', 'HOLDING', 'PAST_HOLDING']).default('WATCHING').notNull(),
   promotedTradeId: bigint('promoted_trade_id', { mode: 'number' }),
   promotedAt: datetime('promoted_at'),
@@ -427,6 +457,8 @@ export const stockPrices = mysqlTable('stock_prices', {
 export const holdingSnapshots = mysqlTable('holding_snapshots', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   /** 上传批次ID(yyyyMMddHHmmss) */
   batchId: varchar('batch_id', { length: 20 }).notNull(),
   /** 快照时间（上传时间，精确到秒） */
@@ -439,12 +471,16 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   quantity: int('quantity').notNull(),
   /** 最新价格 */
   latestPrice: decimal('latest_price', { precision: 10, scale: 3 }).notNull(),
-  /** 成本价 */
+  /** 成本价（含本轮累计资金持有成本摊入后） */
   costPrice: decimal('cost_price', { precision: 10, scale: 3 }).notNull(),
   /** 市值 */
   marketValue: decimal('market_value', { precision: 14, scale: 2 }).notNull(),
-  /** 成本总额 */
+  /** 成本总额（含本轮累计资金持有成本后的股票成本） */
   totalCost: decimal('total_cost', { precision: 14, scale: 2 }).notNull(),
+  /** 当天资金持有成本 */
+  dailyHoldingCost: decimal('daily_holding_cost', { precision: 14, scale: 2 }).default('0').notNull(),
+  /** 本轮累计资金持有成本（截至本快照） */
+  roundHoldingCost: decimal('round_holding_cost', { precision: 14, scale: 2 }).default('0').notNull(),
   /** 盈亏金额 */
   unrealizedPnl: decimal('unrealized_pnl', { precision: 14, scale: 2 }).notNull(),
   /** 盈亏率（百分比） */
@@ -503,6 +539,8 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
 export const stockAssessmentConditions = mysqlTable('stock_assessment_conditions', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   /** 股票代码 */
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   /** 条件值（对应 data_dict.dictValue） */
@@ -605,6 +643,8 @@ export const planTemplates = mysqlTable('plan_templates', {
 export const reviewRecords = mysqlTable('review_records', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
   /** 关联的快照批次ID */
   batchId: varchar('batch_id', { length: 20 }),
   /** 复盘时间 */
@@ -782,6 +822,10 @@ export const aiModes = mysqlTable('ai_modes', {
   skillIds: varchar('skill_ids', { length: 255 }),
   /** 是否启用 */
   enabled: boolean('enabled').default(true).notNull(),
+  /** 运行模式：single=单次调用；multi_agent=多角色并行+汇总 */
+  runMode: varchar('run_mode', { length: 32 }).default('single').notNull(),
+  /** 多 Agent 角色配置 JSON（roles[]） */
+  agentConfig: mediumtext('agent_config'),
   /** 软删除时间 */
   deletedAt: datetime('deleted_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -807,8 +851,8 @@ export const aiModeRuns = mysqlTable('ai_mode_runs', {
   requestLog: mediumtext('request_log'),
   /** LLM 原始返回文本 */
   responseLog: mediumtext('response_log'),
-  /** 解析结果 JSON 字符串 */
-  parseResult: text('parse_result'),
+  /** 解析结果 JSON 字符串（可含 agentTraces） */
+  parseResult: mediumtext('parse_result'),
   /** 解析状态：none|success|failed */
   parseStatus: varchar('parse_status', { length: 16 }).default('none').notNull(),
   /** 调用状态：success|error */
@@ -818,4 +862,48 @@ export const aiModeRuns = mysqlTable('ai_mode_runs', {
   /** 调用耗时（毫秒） */
   durationMs: int('duration_ms'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
+});
+
+/**
+ * 操作记录表 operation_records
+ * 券商成交明细导入存档，仅供复盘查看，不驱动股池/开关轮
+ */
+export const operationRecords = mysqlTable('operation_records', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 导入批次ID(yyyyMMddHHmmss) */
+  importBatchId: varchar('import_batch_id', { length: 20 }).notNull(),
+  /** 成交日期 */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  /** 成交时间 HH:mm:ss */
+  tradeTime: varchar('trade_time', { length: 8 }).notNull(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 委托方向：证券买入 / 证券卖出 */
+  direction: varchar('direction', { length: 16 }).notNull(),
+  /** 成交数量 */
+  quantity: int('quantity').notNull(),
+  /** 成交均价 */
+  avgPrice: decimal('avg_price', { precision: 10, scale: 3 }).notNull(),
+  /** 成交金额 */
+  amount: decimal('amount', { precision: 14, scale: 2 }).notNull(),
+  /** 佣金 */
+  commission: decimal('commission', { precision: 12, scale: 2 }).default('0').notNull(),
+  /** 其他费用 */
+  otherFee: decimal('other_fee', { precision: 12, scale: 2 }).default('0').notNull(),
+  /** 印花税 */
+  stampTax: decimal('stamp_tax', { precision: 12, scale: 2 }).default('0').notNull(),
+  /** 过户费 */
+  transferFee: decimal('transfer_fee', { precision: 12, scale: 2 }).default('0').notNull(),
+  /** 资金余额（可负） */
+  cashBalance: decimal('cash_balance', { precision: 14, scale: 2 }),
+  /** 股份余额 */
+  shareBalance: int('share_balance'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
 });

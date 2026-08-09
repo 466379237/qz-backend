@@ -8,6 +8,7 @@ import { registerConfigRoutes } from './config.routes.js';
 
 // 导入 v1.1 增量路由注册函数
 import { registerAuthRoutes } from './auth.routes.js';
+import { registerUserRoutes } from './user.routes.js';
 import { registerWeeklyPlanRoutes } from './weeklyPlan.routes.js';
 import { registerDashboardRoutes } from './dashboard.routes.js';
 
@@ -42,6 +43,15 @@ import { registerAiModelsRoutes } from './aiModel.routes.js';
 // 导入 AI 模式路由注册函数
 import { registerAiModesRoutes } from './aiMode.routes.js';
 
+// 导入操作记录路由注册函数
+import { registerOperationRecordRoutes } from './operationRecord.routes.js';
+
+// 导入热点风向路由注册函数
+import { registerHotspotRoutes } from './hotspot.routes.js';
+
+// 导入股票测评路由注册函数
+import { registerStockEvalRoutes } from './stockEval.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -58,6 +68,7 @@ export function registerRoutes(app: Hono) {
 
   // v1.1 增量模块路由
   registerAuthRoutes(app);
+  registerUserRoutes(app);
   registerWeeklyPlanRoutes(app);
   registerDashboardRoutes(app);
 
@@ -91,4 +102,13 @@ export function registerRoutes(app: Hono) {
 
   // AI 模式（大模型 + Skills 调试台）
   registerAiModesRoutes(app);
+
+  // 操作记录（券商成交明细导入存档）
+  registerOperationRecordRoutes(app);
+
+  // 热点风向
+  registerHotspotRoutes(app);
+
+  // 股票测评（关注股票）
+  registerStockEvalRoutes(app);
 }

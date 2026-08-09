@@ -4,7 +4,7 @@ import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 
 /**
- * 股票K线控制器 — 东方财富日K数据
+ * 股票K线控制器 — 腾讯行情日K数据（前复权）
  */
 export const stockKlineController = {
   /**

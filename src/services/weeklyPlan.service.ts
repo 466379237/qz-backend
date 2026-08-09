@@ -36,7 +36,7 @@ export class WeeklyPlanService {
   /**
    * 查询周计划列表（支持按月/按周查询）
    */
-  async getWeeklyPlans(params: {
+  async getWeeklyPlans(userId: number, params: {
     page?: number;
     pageSize?: number;
     weekYear?: number;
@@ -52,7 +52,7 @@ export class WeeklyPlanService {
     const pageSize = params.pageSize || 100;
     const offset = (page - 1) * pageSize;
 
-    const conditions = [isNull(weeklyPlans.deletedAt)];
+    const conditions = [eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)];
 
     if (params.planYear && params.planMonth) {
       conditions.push(eq(weeklyPlans.planYear, params.planYear));
@@ -86,13 +86,13 @@ export class WeeklyPlanService {
   /**
    * 创建周计划（支持单日/按月计划/多天计划组）
    */
-  async createWeeklyPlan(data: CreateWeeklyPlanDto) {
+  async createWeeklyPlan(userId: number, data: CreateWeeklyPlanDto) {
     const db = getDb();
     let weekInfo = this.getWeekInfo(new Date());
 
     const insertData: Record<string, any> = {
       uuid: generateUuid(),
-      userId: 1,
+      userId,
       // 股票字段兜底为空字符串，便于「无具体股票」计划（如整体仓位控制）
       stockCode: data.stockCode || '',
       stockName: data.stockName || '',
@@ -158,13 +158,13 @@ export class WeeklyPlanService {
 
     const planId = result[0]?.id;
     logger.info(`计划已创建: id=${planId}, ${data.stockCode || '(无股票)'} ${data.action}`);
-    return this.getWeeklyPlanById(planId);
+    return this.getWeeklyPlanById(userId, planId);
   }
 
   /**
    * 更新周计划
    */
-  async updateWeeklyPlan(id: number, data: UpdateWeeklyPlanDto) {
+  async updateWeeklyPlan(userId: number, id: number, data: UpdateWeeklyPlanDto) {
     const db = getDb();
     const updateData: Record<string, any> = { updatedAt: new Date() };
 
@@ -196,21 +196,21 @@ export class WeeklyPlanService {
     await db
       .update(weeklyPlans)
       .set(updateData)
-      .where(and(eq(weeklyPlans.id, id), isNull(weeklyPlans.deletedAt)));
+      .where(and(eq(weeklyPlans.id, id), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)));
 
     logger.info(`计划已更新: id=${id}`);
-    return this.getWeeklyPlanById(id);
+    return this.getWeeklyPlanById(userId, id);
   }
 
   /**
    * 获取单条周计划
    */
-  async getWeeklyPlanById(id: number) {
+  async getWeeklyPlanById(userId: number, id: number) {
     const db = getDb();
     const result = await db
       .select()
       .from(weeklyPlans)
-      .where(and(eq(weeklyPlans.id, id), isNull(weeklyPlans.deletedAt)))
+      .where(and(eq(weeklyPlans.id, id), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)))
       .limit(1);
     return result[0] || null;
   }
@@ -218,19 +218,19 @@ export class WeeklyPlanService {
   /**
    * 删除周计划
    */
-  async deleteWeeklyPlan(id: number) {
+  async deleteWeeklyPlan(userId: number, id: number) {
     const db = getDb();
     await db
       .update(weeklyPlans)
       .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
-      .where(eq(weeklyPlans.id, id));
+      .where(and(eq(weeklyPlans.id, id), eq(weeklyPlans.userId, userId)));
     return { id, deletedAt: new Date().toISOString() };
   }
 
   /**
    * 更新周计划状态
    */
-  async updateStatus(id: number, data: UpdatePlanStatusDto) {
+  async updateStatus(userId: number, id: number, data: UpdatePlanStatusDto) {
     const db = getDb();
     const updateData: Record<string, any> = { updatedAt: new Date() };
 
@@ -245,18 +245,18 @@ export class WeeklyPlanService {
     await db
       .update(weeklyPlans)
       .set(updateData)
-      .where(and(eq(weeklyPlans.id, id), isNull(weeklyPlans.deletedAt)));
+      .where(and(eq(weeklyPlans.id, id), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)));
 
     logger.info(`计划状态已更新: id=${id}, status=${data.status}`);
-    return this.getWeeklyPlanById(id);
+    return this.getWeeklyPlanById(userId, id);
   }
 
   /**
    * 复盘计划
    */
-  async reviewPlan(id: number, data: ReviewPlanDto) {
+  async reviewPlan(userId: number, id: number, data: ReviewPlanDto) {
     const db = getDb();
-    const existing = await this.getWeeklyPlanById(id);
+    const existing = await this.getWeeklyPlanById(userId, id);
     if (!existing) {
       throw new Error('计划不存在');
     }
@@ -278,10 +278,10 @@ export class WeeklyPlanService {
     await db
       .update(weeklyPlans)
       .set(updateData)
-      .where(and(eq(weeklyPlans.id, id), isNull(weeklyPlans.deletedAt)));
+      .where(and(eq(weeklyPlans.id, id), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)));
 
     logger.info(`计划已复盘: id=${id}, targetReached=${data.targetReached}, completionRate=${data.completionRate ?? 'null'}`);
-    return this.getWeeklyPlanById(id);
+    return this.getWeeklyPlanById(userId, id);
   }
 
   // ============================================================
@@ -326,12 +326,11 @@ export class WeeklyPlanService {
    * 单日计划：planEndDate 为空 或 与 planDate 相同 → 直接走单条创建
    * 多天计划：生成 groupId，按日期范围展开为多条记录
    */
-  async createBatchPlans(data: CreateWeeklyPlanDto) {
+  async createBatchPlans(userId: number, data: CreateWeeklyPlanDto) {
     const { planDate, planEndDate } = data;
 
-    // 单日计划：planEndDate 为空 或 与 planDate 相同
     if (!planEndDate || planEndDate === planDate) {
-      return [await this.createWeeklyPlan(data)];
+      return [await this.createWeeklyPlan(userId, data)];
     }
 
     // 多天计划：生成 groupId，按日期范围展开
@@ -351,7 +350,7 @@ export class WeeklyPlanService {
         planEndDate: dateList.length > 1 && dateStr === dateList[0] ? planEndDate : undefined,
         groupId,
       };
-      const plan = await this.createWeeklyPlan(planData);
+      const plan = await this.createWeeklyPlan(userId, planData);
       if (plan) createdPlans.push(plan);
     }
 
@@ -363,14 +362,13 @@ export class WeeklyPlanService {
    * 同步更新组计划
    * 策略：按新日期范围重新展开，对同 groupId 的所有记录执行「软删除多余 + 更新共享字段 + 新建缺失」
    */
-  async updateBatchPlans(groupId: string, data: UpdateWeeklyPlanDto) {
+  async updateBatchPlans(userId: number, groupId: string, data: UpdateWeeklyPlanDto) {
     const db = getDb();
 
-    // 1. 查询当前组所有未删除计划
     const existing = await db
       .select()
       .from(weeklyPlans)
-      .where(and(eq(weeklyPlans.groupId, groupId), isNull(weeklyPlans.deletedAt)));
+      .where(and(eq(weeklyPlans.groupId, groupId), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)));
 
     if (existing.length === 0) {
       throw new Error('组计划不存在或已全部删除');
@@ -433,23 +431,22 @@ export class WeeklyPlanService {
         planType: data.planType,
         groupId,
       };
-      await this.createWeeklyPlan(planData);
+      await this.createWeeklyPlan(userId, planData);
     }
 
     logger.info(`组计划已同步更新: groupId=${groupId}, 新增 ${toCreate.length}, 删除 ${toDelete.length}, 更新 ${toUpdate.length}`);
 
-    // 7. 返回最新组计划列表
     return await db
       .select()
       .from(weeklyPlans)
-      .where(and(eq(weeklyPlans.groupId, groupId), isNull(weeklyPlans.deletedAt)))
+      .where(and(eq(weeklyPlans.groupId, groupId), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)))
       .orderBy(asc(weeklyPlans.planDate));
   }
 
   /**
    * 批量删除计划（按 groupId 或 ids）
    */
-  async deleteBatchPlans(data: DeletePlanBatchDto): Promise<DeletePlanBatchResult> {
+  async deleteBatchPlans(userId: number, data: DeletePlanBatchDto): Promise<DeletePlanBatchResult> {
     const db = getDb();
     let ids: number[] = [];
 
@@ -457,7 +454,7 @@ export class WeeklyPlanService {
       const list = await db
         .select({ id: weeklyPlans.id })
         .from(weeklyPlans)
-        .where(and(eq(weeklyPlans.groupId, data.groupId), isNull(weeklyPlans.deletedAt)));
+        .where(and(eq(weeklyPlans.groupId, data.groupId), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)));
       ids = list.map(p => p.id);
     } else if (data.ids?.length) {
       ids = data.ids;
@@ -479,12 +476,12 @@ export class WeeklyPlanService {
   /**
    * 查询组计划详情（用于编辑回显）
    */
-  async getPlansByGroup(groupId: string) {
+  async getPlansByGroup(userId: number, groupId: string) {
     const db = getDb();
     return await db
       .select()
       .from(weeklyPlans)
-      .where(and(eq(weeklyPlans.groupId, groupId), isNull(weeklyPlans.deletedAt)))
+      .where(and(eq(weeklyPlans.groupId, groupId), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)))
       .orderBy(asc(weeklyPlans.planDate));
   }
 
@@ -596,7 +593,7 @@ export class WeeklyPlanService {
    * 自动去重：同一天已有 source='SYSTEM' + stockCode='POS_CTRL' 的计划则跳过
    * @returns 新创建的计划列表
    */
-  async generateReminderPlans(year: number, month: number) {
+  async generateReminderPlans(userId: number, year: number, month: number) {
     const db = getDb();
     // 前端传过来的 month 是 1-based（1-12），JS Date 的 month 是 0-based（0-11）
     // 内部交割日计算方法使用 JS Date，故需转换为 0-based
@@ -633,6 +630,7 @@ export class WeeklyPlanService {
       .from(weeklyPlans)
       .where(
         and(
+          eq(weeklyPlans.userId, userId),
           eq(weeklyPlans.planYear, year),
           eq(weeklyPlans.planMonth, month),
           eq(weeklyPlans.source, 'SYSTEM'),
@@ -663,7 +661,7 @@ export class WeeklyPlanService {
 
       const insertData: Record<string, any> = {
         uuid: generateUuid(),
-        userId: 1,
+        userId,
         stockCode: 'POS_CTRL',
         stockName: '仓位控制',
         action: 'WATCH',
@@ -688,7 +686,7 @@ export class WeeklyPlanService {
 
       const planId = result[0]?.id;
       logger.info(`交割日提醒计划已创建: id=${planId}, date=${dateStr}, dayOffset=${info.dayOffset}`);
-      createdPlans.push(await this.getWeeklyPlanById(planId));
+      createdPlans.push(await this.getWeeklyPlanById(userId, planId));
     }
 
     return createdPlans;

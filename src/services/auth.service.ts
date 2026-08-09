@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import jwt from 'jsonwebtoken';
 import { getDb } from '../config/database.js';
 import { users } from '../db/schema.js';
-import { comparePassword } from '../utils/crypto.js';
+import { comparePassword, hashPassword } from '../utils/crypto.js';
 import { CONFIG } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 
@@ -81,6 +81,36 @@ export class AuthService {
       role: user.role,
       lastLoginAt: user.lastLoginAt?.toISOString() || null,
     };
+  }
+
+  /**
+   * 当前用户修改自己的密码
+   */
+  async changePassword(userId: number, oldPassword: string, newPassword: string) {
+    const db = getDb();
+    const userList = await db
+      .select()
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    if (userList.length === 0) {
+      throw new Error('用户不存在');
+    }
+
+    const user = userList[0];
+    const valid = await comparePassword(oldPassword, user.passwordHash);
+    if (!valid) {
+      throw new Error('原密码错误');
+    }
+
+    const passwordHash = await hashPassword(newPassword);
+    await db
+      .update(users)
+      .set({ passwordHash, updatedAt: new Date() })
+      .where(eq(users.id, userId));
+
+    return true;
   }
 
   /**

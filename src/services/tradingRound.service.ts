@@ -13,12 +13,9 @@ export class TradingRoundService {
   /**
    * 获取或创建活跃轮次
    * 买入时调用：如果有活跃轮次则返回，否则创建新轮次
-   * @param stockCode 股票代码
-   * @param stockName 股票名称
-   * @param openDate 开仓时间
-   * @param stockSource 股票来源（开仓时从 stock_pool 同步，用于按来源统计历史轮次盈亏）
    */
   async getOrCreateActiveRound(
+    userId: number,
     stockCode: string,
     stockName: string,
     openDate: Date,
@@ -26,12 +23,12 @@ export class TradingRoundService {
   ): Promise<TradingRound> {
     const db = getDb();
 
-    // 查询当前活跃轮次
     const activeRound = await db
       .select()
       .from(tradingRounds)
       .where(
         and(
+          eq(tradingRounds.userId, userId),
           eq(tradingRounds.stockCode, stockCode),
           eq(tradingRounds.status, 'ACTIVE'),
           isNull(tradingRounds.deletedAt)
@@ -41,23 +38,22 @@ export class TradingRoundService {
 
     if (activeRound.length > 0) {
       const round = this.formatRound(activeRound[0]);
-      // 回填：已有活跃轮次但 stockSource 为空，且当前传入了 stockSource，则补写
       if (!round.stockSource && stockSource) {
         await db
           .update(tradingRounds)
           .set({ stockSource, updatedAt: new Date() })
-          .where(eq(tradingRounds.id, round.id));
+          .where(and(eq(tradingRounds.id, round.id), eq(tradingRounds.userId, userId)));
         round.stockSource = stockSource;
       }
       return round;
     }
 
-    // 无活跃轮次，查询当前最大轮次号
     const maxRoundResult = await db
       .select({ maxRound: sql<number>`MAX(${tradingRounds.roundNumber})` })
       .from(tradingRounds)
       .where(
         and(
+          eq(tradingRounds.userId, userId),
           eq(tradingRounds.stockCode, stockCode),
           isNull(tradingRounds.deletedAt)
         )
@@ -65,11 +61,11 @@ export class TradingRoundService {
 
     const nextRoundNumber = (maxRoundResult[0]?.maxRound || 0) + 1;
 
-    // 创建新轮次，写入 stockSource
     const result = await db
       .insert(tradingRounds)
       .values({
         uuid: generateUuid(),
+        userId,
         stockCode,
         stockName,
         stockSource: stockSource || null,
@@ -82,11 +78,10 @@ export class TradingRoundService {
     const newRoundId = result[0]?.id;
     logger.info(`创建新交易轮次: id=${newRoundId}, ${stockCode} ${stockName} 第${nextRoundNumber}轮`);
     
-    // 返回新创建的轮次
     const newRound = await db
       .select()
       .from(tradingRounds)
-      .where(eq(tradingRounds.id, newRoundId))
+      .where(and(eq(tradingRounds.id, newRoundId), eq(tradingRounds.userId, userId)))
       .limit(1);
     
     return this.formatRound(newRound[0]);
@@ -95,19 +90,16 @@ export class TradingRoundService {
   /**
    * 结束轮次
    * 持仓清零时调用：记录平仓时间和总盈亏
-   * @param stockCode 股票代码
-   * @param closeDate 平仓时间
-   * @param totalProfit 总盈亏
    */
-  async closeRound(stockCode: string, closeDate: Date, totalProfit: number): Promise<void> {
+  async closeRound(userId: number, stockCode: string, closeDate: Date, totalProfit: number): Promise<void> {
     const db = getDb();
     
-    // 查询当前活跃轮次
     const activeRound = await db
       .select()
       .from(tradingRounds)
       .where(
         and(
+          eq(tradingRounds.userId, userId),
           eq(tradingRounds.stockCode, stockCode),
           eq(tradingRounds.status, 'ACTIVE'),
           isNull(tradingRounds.deletedAt)
@@ -122,7 +114,6 @@ export class TradingRoundService {
     
     const roundId = activeRound[0].id;
     
-    // 更新轮次状态为已结束
     await db
       .update(tradingRounds)
       .set({
@@ -131,16 +122,15 @@ export class TradingRoundService {
         totalProfit: totalProfit.toString(),
         updatedAt: new Date(),
       })
-      .where(eq(tradingRounds.id, roundId));
+      .where(and(eq(tradingRounds.id, roundId), eq(tradingRounds.userId, userId)));
     
     logger.info(`结束交易轮次: id=${roundId}, ${stockCode}, 盈亏=${totalProfit}`);
   }
   
   /**
    * 获取轮次历史列表
-   * @param stockCode 股票代码
    */
-  async getRoundHistory(stockCode: string): Promise<TradingRound[]> {
+  async getRoundHistory(userId: number, stockCode: string): Promise<TradingRound[]> {
     const db = getDb();
     
     const rounds = await db
@@ -148,6 +138,7 @@ export class TradingRoundService {
       .from(tradingRounds)
       .where(
         and(
+          eq(tradingRounds.userId, userId),
           eq(tradingRounds.stockCode, stockCode),
           isNull(tradingRounds.deletedAt)
         )
@@ -159,18 +150,17 @@ export class TradingRoundService {
   
   /**
    * 获取轮次详情（含关联交易）
-   * @param roundId 轮次ID
    */
-  async getRoundDetail(roundId: number): Promise<RoundDetail | null> {
+  async getRoundDetail(userId: number, roundId: number): Promise<RoundDetail | null> {
     const db = getDb();
     
-    // 查询轮次信息
     const roundResult = await db
       .select()
       .from(tradingRounds)
       .where(
         and(
           eq(tradingRounds.id, roundId),
+          eq(tradingRounds.userId, userId),
           isNull(tradingRounds.deletedAt)
         )
       )
@@ -182,12 +172,12 @@ export class TradingRoundService {
     
     const round = roundResult[0];
     
-    // 查询该轮次的所有交易
     const roundTrades = await db
       .select()
       .from(trades)
       .where(
         and(
+          eq(trades.userId, userId),
           eq(trades.roundId, roundId),
           isNull(trades.deletedAt)
         )
@@ -216,18 +206,15 @@ export class TradingRoundService {
         createdAt: t.createdAt.toISOString(),
         updatedAt: t.updatedAt.toISOString(),
       })),
-      reviewHoldings: await this.getRoundReviewHoldings(round),
+      reviewHoldings: await this.getRoundReviewHoldings(userId, round),
     };
   }
 
   /**
    * 获取轮次期间该股票的复盘持股记录
-   * 通过时间范围关联：reviewTime 在 [openDate, closeDate 或当前时间] 之间
-   * @param round 轮次记录（数据库原始行，含 stockCode/openDate/closeDate）
    */
-  private async getRoundReviewHoldings(round: any): Promise<RoundDetail['reviewHoldings']> {
+  private async getRoundReviewHoldings(userId: number, round: any): Promise<RoundDetail['reviewHoldings']> {
     const db = getDb();
-    // 已结束轮次取平仓时间，进行中轮次取当前时间
     const endTime = round.closeDate ? new Date(round.closeDate) : new Date();
 
     const holdingsResult = await db
@@ -248,6 +235,7 @@ export class TradingRoundService {
       .innerJoin(reviewRecords, eq(reviewHoldings.reviewId, reviewRecords.id))
       .where(
         and(
+          eq(reviewRecords.userId, userId),
           eq(reviewHoldings.stockCode, round.stockCode),
           between(reviewRecords.reviewTime, round.openDate, endTime),
           isNull(reviewRecords.deletedAt)
@@ -255,7 +243,6 @@ export class TradingRoundService {
       )
       .orderBy(desc(reviewRecords.reviewTime));
 
-    // decimal 字段转换为数字
     return holdingsResult.map(h => ({
       reviewTime: h.reviewTime.toISOString(),
       reviewTitle: h.reviewTitle,
@@ -271,9 +258,6 @@ export class TradingRoundService {
     }));
   }
   
-  /**
-   * 格式化轮次数据
-   */
   private formatRound(round: any): TradingRound {
     return {
       uuid: round.uuid,

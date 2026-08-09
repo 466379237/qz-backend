@@ -11,26 +11,26 @@ export class DashboardService {
   /**
    * 获取首页持仓数据
    */
-  async getDashboardHoldings() {
-    return holdingService.calculateHoldings();
+  async getDashboardHoldings(userId: number) {
+    return holdingService.calculateHoldings(userId);
   }
 
   /**
    * 获取当天交易记录
    */
-  async getTodayTrades() {
-    return tradeService.getTodayTrades();
+  async getTodayTrades(userId: number) {
+    return tradeService.getTodayTrades(userId);
   }
 
   /**
    * 获取首页当前周计划
    */
-  async getDashboardWeeklyPlans() {
+  async getDashboardWeeklyPlans(userId: number) {
     const now = new Date();
     const weekYear = now.getFullYear();
     const weekNumber = this.getWeekNumber(now);
 
-    const result = await weeklyPlanService.getWeeklyPlans({
+    const result = await weeklyPlanService.getWeeklyPlans(userId, {
       weekYear,
       weekNumber,
       pageSize: 50,
@@ -42,10 +42,10 @@ export class DashboardService {
   /**
    * 获取仪表盘聚合数据
    */
-  async getDashboardSummary() {
+  async getDashboardSummary(userId: number) {
     const [holdings, todayTrades] = await Promise.all([
-      this.getDashboardHoldings(),
-      this.getTodayTrades(),
+      this.getDashboardHoldings(userId),
+      this.getTodayTrades(userId),
     ]);
 
     return {
@@ -56,9 +56,6 @@ export class DashboardService {
     };
   }
 
-  /**
-   * 获取ISO周数
-   */
   private getWeekNumber(date: Date): number {
     const oneJan = new Date(date.getFullYear(), 0, 1);
     const daysSinceJan1 = Math.floor((date.getTime() - oneJan.getTime()) / 86400000);

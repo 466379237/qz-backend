@@ -62,4 +62,32 @@ export const authController = {
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
+
+  /**
+   * PUT /api/auth/password
+   * 当前用户修改自己的密码
+   */
+  async changePassword(c: Context) {
+    try {
+      const user = c.get('user');
+      const body = await c.req.json();
+      const { oldPassword, newPassword } = body;
+
+      if (!oldPassword || !newPassword) {
+        return c.json(fail(1001, '原密码和新密码不能为空'));
+      }
+      if (String(newPassword).length < 6) {
+        return c.json(fail(1001, '新密码长度不能少于 6 位'));
+      }
+
+      await authService.changePassword(user.id, String(oldPassword), String(newPassword));
+      return c.json(success(null, '密码修改成功'));
+    } catch (error: any) {
+      if (error.message === '原密码错误' || error.message === '用户不存在') {
+        return c.json(fail(error.message === '用户不存在' ? 1005 : 1001, error.message));
+      }
+      logger.error('修改密码失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
 };

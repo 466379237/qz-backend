@@ -382,6 +382,105 @@ async function runMigrations() {
       logger.warn('067 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 执行用户角色升级迁移（SUPER_ADMIN / ADMIN，ljc 升为最高权限）
+    try {
+      const userRoleStatements = parseSqlFile(join(__dirname, '..', 'migrations', '069UserRolesAndSuperAdmin.sql'));
+      for (const stmt of userRoleStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('069UserRolesAndSuperAdmin.sql 迁移完成（角色：SUPER_ADMIN / ADMIN）');
+    } catch (error: any) {
+      logger.warn('069 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 日资金持有成本 + 本轮累计（快照/股池字段 + 常用配置）
+    try {
+      const holdingCostStatements = parseSqlFile(join(__dirname, '..', 'migrations', '070AddDailyHoldingCost.sql'));
+      for (const stmt of holdingCostStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('070AddDailyHoldingCost.sql 迁移完成（日/本轮持有成本 + daily_holding_cost_rate）');
+    } catch (error: any) {
+      logger.warn('070 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 复盘管理默认 AI 模式（sys_configs.review_ai_mode_id）
+    try {
+      const reviewAiModeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '071AddReviewAiModeConfig.sql'));
+      for (const stmt of reviewAiModeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('071AddReviewAiModeConfig.sql 迁移完成（复盘AI模式配置 review_ai_mode_id）');
+    } catch (error: any) {
+      logger.warn('071 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 真多 Agent 模式字段（run_mode / agent_config）；种子数据请运行 scripts/run-072-migration.mjs
+    try {
+      const multiAgentStatements = parseSqlFile(join(__dirname, '..', 'migrations', '072AddMultiAgentAiMode.sql'));
+      for (const stmt of multiAgentStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('072AddMultiAgentAiMode.sql 迁移完成（run_mode/agent_config；种子请跑 run-072-migration.mjs）');
+    } catch (error: any) {
+      logger.warn('072 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 操作记录表（券商成交明细导入存档）
+    try {
+      const operationRecordsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '073AddOperationRecords.sql'));
+      for (const stmt of operationRecordsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('073AddOperationRecords.sql 迁移完成（operation_records 操作记录表）');
+    } catch (error: any) {
+      logger.warn('073 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 热点风向 AI 模式 / 大模型常用配置
+    try {
+      const hotspotAiStatements = parseSqlFile(join(__dirname, '..', 'migrations', '074AddHotspotAiConfig.sql'));
+      for (const stmt of hotspotAiStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('074AddHotspotAiConfig.sql 迁移完成（hotspot_ai_mode_id / hotspot_ai_model_id）');
+    } catch (error: any) {
+      logger.warn('074 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 关注列表测评字段（DK/BOLL/AI 结论）
+    try {
+      const watchlistEvalStatements = parseSqlFile(join(__dirname, '..', 'migrations', '075AddWatchlistEvalFields.sql'));
+      for (const stmt of watchlistEvalStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('075AddWatchlistEvalFields.sql 迁移完成（watchlist dk/boll/ai 字段）');
+    } catch (error: any) {
+      logger.warn('075 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 股票测评 AI 模式 / 大模型常用配置
+    try {
+      const stockEvalAiStatements = parseSqlFile(join(__dirname, '..', 'migrations', '076AddStockEvalAiConfig.sql'));
+      for (const stmt of stockEvalAiStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('076AddStockEvalAiConfig.sql 迁移完成（stock_eval_ai_mode_id / stock_eval_ai_model_id）');
+    } catch (error: any) {
+      logger.warn('076 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 股票 AI 模式（复盘 / 测评共用）
+    try {
+      const stockAiStatements = parseSqlFile(join(__dirname, '..', 'migrations', '077AddStockAiModeConfig.sql'));
+      for (const stmt of stockAiStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('077AddStockAiModeConfig.sql 迁移完成（stock_ai_mode_id）');
+    } catch (error: any) {
+      logger.warn('077 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

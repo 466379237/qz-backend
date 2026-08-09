@@ -254,6 +254,8 @@ export interface HoldingDetail extends HoldingView {
   roundCount: number;
   /** 当前轮次的原因和备注记录 */
   currentRoundRecords: StockRoundRecord[];
+  /** 该股最新一条个人复盘（笔记 + AI 分析/建议） */
+  latestReviewHolding?: ReviewHoldingInfo;
 }
 
 // --- 持仓模块 ---
@@ -273,6 +275,8 @@ export interface HoldingView {
   unrealizedPnl: number;
   pnlRatio: number;
   updatedAt: string;
+  /** 本轮累计资金持有成本 */
+  roundHoldingCost?: number;
   /** 警戒线（扩展字段，来自 stop_loss_configs） */
   warningLine?: number;
   /** 撤离线（百分比） */
@@ -305,7 +309,12 @@ export interface HoldingSnapshot {
   latestPrice: number;
   costPrice: number;
   marketValue: number;
+  /** 成本总额（含本轮累计资金持有成本后的股票成本） */
   totalCost: number;
+  /** 当天资金持有成本 */
+  dailyHoldingCost?: number;
+  /** 本轮累计资金持有成本（截至本快照） */
+  roundHoldingCost?: number;
   unrealizedPnl: number;
   pnlRatio: number;
   /** AI评估评分 */
@@ -608,6 +617,11 @@ export interface WatchlistItem {
   sourceChannel: string | null;
   sourceSignalId: number | null;
   note: string | null;
+  dkStatus: string | null;
+  bollStatus: string | null;
+  aiSummary: string | null;
+  aiRaw: string | null;
+  evaluatedAt: string | null;
   status: 'WATCHING' | 'HOLDING' | 'PAST_HOLDING';
   promotedTradeId: number | null;
   promotedAt: string | null;
@@ -623,6 +637,11 @@ export interface CreateWatchlistDto {
   sourceChannel?: string;
   sourceSignalId?: number;
   note?: string;
+  dkStatus?: string;
+  bollStatus?: string;
+  aiSummary?: string;
+  aiRaw?: string;
+  evaluatedAt?: string;
 }
 
 /** 更新关注列表请求 */
@@ -630,6 +649,11 @@ export interface UpdateWatchlistDto {
   stockName?: string;
   note?: string;
   status?: 'WATCHING' | 'HOLDING' | 'PAST_HOLDING';
+  dkStatus?: string;
+  bollStatus?: string;
+  aiSummary?: string;
+  aiRaw?: string;
+  evaluatedAt?: string;
 }
 
 /** 关注转持有请求 */
@@ -784,11 +808,15 @@ export interface SaveAiModelDto {
 export interface SaveAiModeDto {
   modeName?: string;
   description?: string;
-  /** 自定义系统提示词（可空，技能内容自动追加在后） */
+  /** 自定义系统提示词（可空，技能内容自动追加在后；multi_agent 时为汇总 Agent 提示词） */
   systemPrompt?: string;
   /** 绑定技能 ID 列表 */
   skillIds?: number[];
   enabled?: boolean;
+  /** 运行模式：single | multi_agent */
+  runMode?: 'single' | 'multi_agent';
+  /** 多 Agent 角色配置 JSON 字符串 */
+  agentConfig?: string | null;
 }
 
 /** AI 模式调试运行请求 */
@@ -815,6 +843,8 @@ export interface AiModeRunResult {
   parseResult: Record<string, any> | null;
   /** 解析状态：success|failed|none */
   parseStatus: string;
+  /** 调用/解析失败时的可读错误（如汇总截断） */
+  errorMessage?: string | null;
 }
 
 // --- 数据字典模块 ---
@@ -941,6 +971,8 @@ export interface StockPoolItem {
   stockLock?: number;
   /** 金额锁定（与股票锁定二选一） */
   amountLock?: number;
+  /** 本轮累计资金持有成本 */
+  roundHoldingCost?: number;
   /** 欠缺备注（上传后自动生成） */
   remark?: string | null;
   /** 股价趋势: 连涨/连跌/横盘/无 */

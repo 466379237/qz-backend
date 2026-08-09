@@ -13,10 +13,8 @@ export class CalendarEventService {
 
   /**
    * 按月查询日历事件
-   * @param year 年份（如 2026）
-   * @param month 月份（如 7）
    */
-  async getCalendarEvents(year: number, month: number) {
+  async getCalendarEvents(userId: number, year: number, month: number) {
     const db = getDb();
     const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
     const endDate = `${year}-${String(month).padStart(2, '0')}-31`;
@@ -26,6 +24,7 @@ export class CalendarEventService {
       .from(calendarEvents)
       .where(
         and(
+          eq(calendarEvents.userId, userId),
           gte(calendarEvents.date, startDate),
           lte(calendarEvents.date, endDate),
           isNull(calendarEvents.deletedAt),
@@ -39,13 +38,14 @@ export class CalendarEventService {
   /**
    * 创建日历事件
    */
-  async createCalendarEvent(data: CreateCalendarEventDto) {
+  async createCalendarEvent(userId: number, data: CreateCalendarEventDto) {
     const db = getDb();
 
     const result = await db
       .insert(calendarEvents)
       .values({
         uuid: generateUuid(),
+        userId,
         date: data.date,
         priority: data.priority,
         title: data.title,
@@ -64,7 +64,7 @@ export class CalendarEventService {
   /**
    * 更新日历事件
    */
-  async updateCalendarEvent(id: number, data: UpdateCalendarEventDto) {
+  async updateCalendarEvent(userId: number, id: number, data: UpdateCalendarEventDto) {
     const db = getDb();
     const updateData: Record<string, any> = { updatedAt: new Date() };
 
@@ -78,21 +78,21 @@ export class CalendarEventService {
     await db
       .update(calendarEvents)
       .set(updateData)
-      .where(and(eq(calendarEvents.id, id), isNull(calendarEvents.deletedAt)));
+      .where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, userId), isNull(calendarEvents.deletedAt)));
 
     logger.info(`日历事件已更新: id=${id}`);
-    return this.getCalendarEventById(id);
+    return this.getCalendarEventById(userId, id);
   }
 
   /**
    * 获取单个日历事件
    */
-  async getCalendarEventById(id: number) {
+  async getCalendarEventById(userId: number, id: number) {
     const db = getDb();
     const result = await db
       .select()
       .from(calendarEvents)
-      .where(and(eq(calendarEvents.id, id), isNull(calendarEvents.deletedAt)))
+      .where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, userId), isNull(calendarEvents.deletedAt)))
       .limit(1);
     return result[0] || null;
   }
@@ -100,12 +100,12 @@ export class CalendarEventService {
   /**
    * 删除日历事件（软删除）
    */
-  async deleteCalendarEvent(id: number) {
+  async deleteCalendarEvent(userId: number, id: number) {
     const db = getDb();
     await db
       .update(calendarEvents)
       .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
-      .where(eq(calendarEvents.id, id));
+      .where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, userId)));
     return { id, deletedAt: new Date().toISOString() };
   }
 }

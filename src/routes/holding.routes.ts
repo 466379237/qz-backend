@@ -23,7 +23,7 @@ export function registerHoldingRoutes(app: Hono) {
   holding.get('/snapshot-batches/:batchId', (c) => snapshotController.getBatchDetail(c));
   // DELETE /api/v1/holdings/snapshot-batches/:batchId - 删除某批次所有记录
   holding.delete('/snapshot-batches/:batchId', (c) => snapshotController.deleteBatch(c));
-  // GET /api/v1/holdings/kline/:stockCode - 获取股票历史K线（东方财富日K OHLC）
+  // GET /api/v1/holdings/kline/:stockCode - 获取股票历史K线（腾讯日K OHLC）
   holding.get('/kline/:stockCode', (c) => stockKlineController.getKline(c));
 
   // GET /api/holdings - 查询当前持仓

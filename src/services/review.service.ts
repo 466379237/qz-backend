@@ -5,10 +5,55 @@ import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes } from '../db/
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
+import {
+  REVIEW_AI_MODE_CONFIG_KEY,
+  STOCK_AI_MODE_CONFIG_KEY,
+  sysConfigService,
+} from './sysConfig.service.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../types/index.js';
+import { stockKlineService } from './stockKline.service.js';
 
-/** AI 复盘使用的 AI 模式名称（按名称查找，避免硬编码 id） */
-const AI_REVIEW_MODE_NAME = '持仓智能分析（妙想金融）';
+/** 归一化为 YYYY-MM-DD */
+function toDateStr(d: string | Date | null | undefined): string {
+  if (!d) return '';
+  if (d instanceof Date) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+  return String(d).slice(0, 10);
+}
+
+/** 成交量格式化为可读文案（股 → 万手/手） */
+function formatVolumeText(volumeShares: number | null | undefined): string {
+  if (volumeShares == null || !Number.isFinite(volumeShares) || volumeShares <= 0) return '';
+  if (volumeShares >= 1_000_000) return `${(volumeShares / 1_000_000).toFixed(2)}万手`;
+  if (volumeShares >= 100) return `${(volumeShares / 100).toFixed(0)}手`;
+  return `${volumeShares}股`;
+}
+
+/** 兼容回退：配置为空时按名称查找的旧默认模式名 */
+const LEGACY_AI_REVIEW_MODE_NAME = '持仓智能分析（妙想金融）';
+/** 复盘/测评共用多 Agent 模式名 */
+const SHARED_STOCK_AI_MODE_NAME = '股票AI测评（多角色）';
+
+/** AI 复盘实际使用的模式摘要（列表展示 / 历史快照） */
+type UsedAiModeSummary = { id: number; modeName: string };
+
+/** 单步 AI（总览或单股）最大尝试次数（含首次） */
+const AI_STEP_MAX_ATTEMPTS = 20;
+
+/** AI 进度快照（落在 aiReviewResult.progress） */
+type AiReviewProgress = {
+  phase: 'overall' | 'stock' | 'done' | 'failed';
+  currentCode?: string | null;
+  currentIndex?: number;
+  total?: number;
+  attempt?: number;
+  maxAttempts?: number;
+  message?: string;
+};
 
 /**
  * 复盘服务 — CRUD + 持股数据上传 + 个人复盘 + AI复盘
@@ -16,9 +61,83 @@ const AI_REVIEW_MODE_NAME = '持仓智能分析（妙想金融）';
 export class ReviewService {
 
   /**
+   * 解析复盘 AI 模式：
+   * stock_ai_mode_id（共用）→ review_ai_mode_id →「股票AI测评（多角色）」→ 旧「持仓智能分析」
+   */
+  private async resolveAiReviewMode(options?: { requireEnabled?: boolean }): Promise<(UsedAiModeSummary & { enabled?: boolean }) | null> {
+    const requireEnabled = options?.requireEnabled !== false;
+    const db = getDb();
+
+    const tryConfigKey = async (configKey: string) => {
+      const cfg = await sysConfigService.getByKey(configKey);
+      if (!cfg || cfg.deletedAt || cfg.enabled === false || !cfg.configValue) return null;
+      const modeId = parseInt(String(cfg.configValue), 10);
+      if (!Number.isFinite(modeId) || modeId <= 0) return null;
+      const [mode] = await db
+        .select({ id: aiModes.id, modeName: aiModes.modeName, enabled: aiModes.enabled })
+        .from(aiModes)
+        .where(and(eq(aiModes.id, modeId), isNull(aiModes.deletedAt)))
+        .limit(1);
+      if (!mode) return null;
+      if (requireEnabled && !mode.enabled) {
+        throw new Error(`复盘AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+      }
+      return mode;
+    };
+
+    const shared = await tryConfigKey(STOCK_AI_MODE_CONFIG_KEY);
+    if (shared) return shared;
+    const reviewCfg = await tryConfigKey(REVIEW_AI_MODE_CONFIG_KEY);
+    if (reviewCfg) return reviewCfg;
+
+    for (const modeName of [SHARED_STOCK_AI_MODE_NAME, LEGACY_AI_REVIEW_MODE_NAME]) {
+      const [legacy] = await db
+        .select({ id: aiModes.id, modeName: aiModes.modeName, enabled: aiModes.enabled })
+        .from(aiModes)
+        .where(and(eq(aiModes.modeName, modeName), isNull(aiModes.deletedAt)))
+        .limit(1);
+      if (!legacy) continue;
+      if (requireEnabled && !legacy.enabled) {
+        throw new Error(`复盘AI模式「${legacy.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+      }
+      return legacy;
+    }
+    return null;
+  }
+
+  /**
+   * 为复盘列表/详情补齐 usedAiMode：仅使用 aiReviewResult 内历史快照
+   * 无快照则返回 null（不回退到当前常用设置，避免列表显示「当前配置」而非「当时使用」）
+   */
+  private async attachUsedAiMode<T extends { aiReviewResult?: any }>(
+    rows: T[],
+  ): Promise<(T & { usedAiMode: UsedAiModeSummary | null })[]> {
+    return rows.map((r) => {
+      const fromResult = r.aiReviewResult?.usedAiMode;
+      const usedAiMode =
+        fromResult?.id && fromResult?.modeName
+          ? { id: fromResult.id, modeName: fromResult.modeName }
+          : null;
+      return { ...r, usedAiMode };
+    });
+  }
+
+  /** 校验持股明细是否属于当前用户 */
+  private async verifyHoldingOwnership(userId: number, holdingId: number): Promise<boolean> {
+    const db = getDb();
+    const result = await db
+      .select({ id: reviewHoldings.id })
+      .from(reviewHoldings)
+      .innerJoin(reviewRecords, eq(reviewHoldings.reviewId, reviewRecords.id))
+      .where(and(eq(reviewHoldings.id, holdingId), eq(reviewRecords.userId, userId), isNull(reviewRecords.deletedAt)))
+      .limit(1);
+    return result.length > 0;
+  }
+
+  /**
    * 查询复盘记录列表
    */
-  async getReviewList(params: {
+  async getReviewList(userId: number, params: {
     page?: number;
     pageSize?: number;
     status?: string;
@@ -28,7 +147,7 @@ export class ReviewService {
     const pageSize = params.pageSize || 20;
     const offset = (page - 1) * pageSize;
 
-    const conditions = [isNull(reviewRecords.deletedAt)];
+    const conditions = [eq(reviewRecords.userId, userId), isNull(reviewRecords.deletedAt)];
 
     if (params.status) {
       conditions.push(eq(reviewRecords.status, params.status as any));
@@ -46,18 +165,20 @@ export class ReviewService {
       .limit(pageSize)
       .offset(offset);
 
-    return { list, total, page, pageSize };
+    // 列表补齐 usedAiMode，供前端展示「使用了哪个 AI 模式」
+    const listWithMode = await this.attachUsedAiMode(list);
+    return { list: listWithMode, total, page, pageSize };
   }
 
   /**
    * 获取复盘详情（包含持股明细）
    */
-  async getReviewById(id: number) {
+  async getReviewById(userId: number, id: number) {
     const db = getDb();
     const result = await db
       .select()
       .from(reviewRecords)
-      .where(and(eq(reviewRecords.id, id), isNull(reviewRecords.deletedAt)))
+      .where(and(eq(reviewRecords.id, id), eq(reviewRecords.userId, userId), isNull(reviewRecords.deletedAt)))
       .limit(1);
 
     const review = result[0];
@@ -69,13 +190,14 @@ export class ReviewService {
       .where(eq(reviewHoldings.reviewId, id))
       .orderBy(reviewHoldings.stockCode);
 
-    return { ...review, holdings };
+    const [withMode] = await this.attachUsedAiMode([{ ...review, holdings }]);
+    return withMode;
   }
 
   /**
    * 查询某只股票的上一条复盘记录（排除当前复盘）
    */
-  async getPreviousHoldingReview(stockCode: string, excludeReviewId: number) {
+  async getPreviousHoldingReview(userId: number, stockCode: string, excludeReviewId: number) {
     const db = getDb();
     const result = await db
       .select({
@@ -89,6 +211,7 @@ export class ReviewService {
       .innerJoin(reviewRecords, eq(reviewHoldings.reviewId, reviewRecords.id))
       .where(
         and(
+          eq(reviewRecords.userId, userId),
           eq(reviewHoldings.stockCode, stockCode),
           ne(reviewHoldings.reviewId, excludeReviewId),
           isNotNull(reviewHoldings.personalNote),
@@ -106,7 +229,7 @@ export class ReviewService {
    * 查询某只股票的全部历史复盘记录列表（排除当前复盘，按复盘时间倒序）
    * 供个人复盘页「上一条记录」的时间下拉切换使用
    */
-  async getPreviousHoldingReviewList(stockCode: string, excludeReviewId: number) {
+  async getPreviousHoldingReviewList(userId: number, stockCode: string, excludeReviewId: number) {
     const db = getDb();
     const result = await db
       .select({
@@ -121,6 +244,7 @@ export class ReviewService {
       .innerJoin(reviewRecords, eq(reviewHoldings.reviewId, reviewRecords.id))
       .where(
         and(
+          eq(reviewRecords.userId, userId),
           eq(reviewHoldings.stockCode, stockCode),
           ne(reviewHoldings.reviewId, excludeReviewId),
           isNotNull(reviewHoldings.personalNote),
@@ -137,7 +261,7 @@ export class ReviewService {
    * 创建复盘记录
    * 通过 batchId 从 holding_snapshots 读取快照数据，写入 review_holdings
    */
-  async createReview(data: CreateReviewDto) {
+  async createReview(userId: number, data: CreateReviewDto) {
     const db = getDb();
     const reviewTime = data.reviewTime ? new Date(data.reviewTime) : new Date();
 
@@ -148,13 +272,14 @@ export class ReviewService {
     const snapshots = await db
       .select()
       .from(holdingSnapshots)
-      .where(eq(holdingSnapshots.batchId, data.batchId));
+      .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, data.batchId)));
     if (!snapshots.length) {
       throw new Error(`快照批次 ${data.batchId} 不存在，请重新上传`);
     }
 
     const insertData: Record<string, any> = {
       uuid: generateUuid(),
+      userId,
       title: data.title,
       batchId: data.batchId,
       reviewTime: reviewTime,
@@ -174,8 +299,30 @@ export class ReviewService {
     logger.info(`复盘记录已创建: id=${reviewId}, title=${data.title}, batchId=${data.batchId}`);
 
     // 从 holding_snapshots 读取数据写入 review_holdings（只取 quantity > 0 的真实持仓）
+    // 现价再次以腾讯日K收盘价为准（防止旧快照仍是文本价），并重算市值/盈亏
     const validSnapshots = snapshots.filter(s => Number(s.quantity) > 0);
+    const tradeDateHint = toDateStr(reviewTime)
+      || toDateStr(validSnapshots[0]?.snapshotDate as any);
     for (const snap of validSnapshots) {
+      const qty = Number(snap.quantity) || 0;
+      const costPrice = Number(snap.costPrice) || 0;
+      const closeQuote = await stockKlineService.getClosePrice(snap.stockCode, tradeDateHint);
+      if (!closeQuote) {
+        throw new Error(
+          `无法获取 ${snap.stockCode} 在 ${tradeDateHint || '复盘日'} 的官方收盘价，已中止创建复盘`
+        );
+      }
+      const latestPrice = closeQuote.close;
+      const marketValue = Math.round(qty * latestPrice * 100) / 100;
+      // 优先用快照已摊入的 totalCost，否则退回 成本×数量
+      const totalCost = Number(snap.totalCost) > 0
+        ? Number(snap.totalCost)
+        : Math.round(qty * costPrice * 100) / 100;
+      const unrealizedPnl = Math.round((marketValue - totalCost) * 100) / 100;
+      const pnlRatio = totalCost > 0
+        ? Math.round(((marketValue - totalCost) / totalCost) * 10000) / 100
+        : 0;
+
       await db.insert(reviewHoldings).values({
         uuid: generateUuid(),
         reviewId,
@@ -183,10 +330,10 @@ export class ReviewService {
         stockName: snap.stockName,
         quantity: snap.quantity,
         costPrice: snap.costPrice,
-        latestPrice: snap.latestPrice,
-        marketValue: snap.marketValue,
-        unrealizedPnl: snap.unrealizedPnl,
-        pnlRatio: snap.pnlRatio,
+        latestPrice: latestPrice.toString(),
+        marketValue: marketValue.toString(),
+        unrealizedPnl: unrealizedPnl.toString(),
+        pnlRatio: pnlRatio.toString(),
         // 复制上传时的股价趋势快照
         trendType: snap.trendType,
         trendDays: snap.trendDays,
@@ -202,20 +349,20 @@ export class ReviewService {
     // 同步执行 AI 复盘（大模型），失败不阻断创建；aiStatus 标记结果供前端提示
     let aiStatus: 'success' | 'failed' = 'failed';
     try {
-      await this.runAiAnalysis(reviewId);
+      await this.runAiAnalysis(userId, reviewId);
       aiStatus = 'success';
     } catch (error: any) {
       logger.warn(`创建复盘后AI分析失败(不阻断): reviewId=${reviewId}, error=${error.message}`);
     }
 
-    const detail = await this.getReviewById(reviewId);
+    const detail = await this.getReviewById(userId, reviewId);
     return { ...detail, aiStatus };
   }
 
   /**
    * 更新复盘记录
    */
-  async updateReview(id: number, data: UpdateReviewDto) {
+  async updateReview(userId: number, id: number, data: UpdateReviewDto) {
     const db = getDb();
     const updateData: Record<string, any> = { updatedAt: new Date() };
 
@@ -233,15 +380,15 @@ export class ReviewService {
       .where(and(eq(reviewRecords.id, id), isNull(reviewRecords.deletedAt)));
 
     logger.info(`复盘记录已更新: id=${id}`);
-    return this.getReviewById(id);
+    return this.getReviewById(userId, id);
   }
 
   /**
    * 完成个人复盘，保存所有笔记并标记状态为PERSONAL_REVIEWED
    */
-  async completePersonalReview(id: number, data: SavePersonalReviewsDto) {
+  async completePersonalReview(userId: number, id: number, data: SavePersonalReviewsDto) {
     const db = getDb();
-    const review = await this.getReviewById(id);
+    const review = await this.getReviewById(userId, id);
     if (!review) {
       throw new Error('复盘记录不存在');
     }
@@ -262,14 +409,18 @@ export class ReviewService {
       .where(and(eq(reviewRecords.id, id), isNull(reviewRecords.deletedAt)));
 
     logger.info(`个人复盘已完成: id=${id}`);
-    return this.getReviewById(id);
+    return this.getReviewById(userId, id);
   }
 
   /**
    * 更新持股明细的个人笔记
    */
-  async updateHoldingNote(holdingId: number, personalNote: string) {
+  async updateHoldingNote(userId: number, holdingId: number, personalNote: string) {
     const db = getDb();
+    const owned = await this.verifyHoldingOwnership(userId, holdingId);
+    if (!owned) {
+      throw new Error('持股记录不存在');
+    }
     await db
       .update(reviewHoldings)
       .set({ personalNote, updatedAt: new Date() })
@@ -287,28 +438,28 @@ export class ReviewService {
   /**
    * 删除复盘记录
    */
-  async deleteReview(id: number) {
+  async deleteReview(userId: number, id: number) {
     const db = getDb();
 
     // 1. 查询该复盘关联的 batchId（用于级联清理快照）
     const [review] = await db
       .select({ batchId: reviewRecords.batchId })
       .from(reviewRecords)
-      .where(eq(reviewRecords.id, id))
+      .where(and(eq(reviewRecords.id, id), eq(reviewRecords.userId, userId)))
       .limit(1);
 
     // 2. 软删除复盘记录
     await db
       .update(reviewRecords)
       .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
-      .where(eq(reviewRecords.id, id));
+      .where(and(eq(reviewRecords.id, id), eq(reviewRecords.userId, userId)));
 
     // 3. 级联硬删除关联的持仓快照（holding_snapshots 无 deletedAt，硬删除）
     //    避免图表 getHistoryByStock 查出脏数据
     if (review?.batchId) {
       const snapshotResult = await db
         .delete(holdingSnapshots)
-        .where(eq(holdingSnapshots.batchId, review.batchId));
+        .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, review.batchId)));
       const deletedCount = snapshotResult.affectedRows || 0;
       logger.info(`删除复盘 id=${id} 级联清理快照: batchId=${review.batchId}, 影响行数=${deletedCount}`);
     }
@@ -318,85 +469,401 @@ export class ReviewService {
   }
 
   /**
-   * 执行 AI 复盘（调用大模型「持仓智能分析（妙想金融）」AI 模式）
-   * 仅写入 AI 结果（aiReviewResult + 每股 aiAnalysis/aiSuggestion），不改变复盘状态
-   * @param reviewId 复盘记录 ID
-   * @returns AI 解析结果 JSON
+   * 用腾讯日K收盘价强制覆盖 AI 结果中的行情事实字段
+   * 取不到则置空/null，禁止保留模型编造值（如假 dataDate）
    */
-  private async runAiAnalysis(reviewId: number) {
+  private async applyAuthoritativeQuotesToAiResult(
+    parseResult: Record<string, any>,
+    holdings: Array<{ stockCode?: string | null; latestPrice?: any; stockName?: string | null }>,
+    tradeDateHint: string,
+  ) {
+    const stockList: any[] = Array.isArray(parseResult.stocks) ? parseResult.stocks : [];
+    if (!stockList.length) return;
+
+    for (const stock of stockList) {
+      const code = String(stock?.code || '').trim();
+      if (!code) continue;
+      const holding = holdings.find(h => String(h.stockCode) === code);
+      const quote = await stockKlineService.getClosePrice(code, tradeDateHint);
+
+      if (!quote) {
+        // 不知则空置，清除可能的编造值
+        stock.price = holding?.latestPrice != null ? Number(holding.latestPrice) : null;
+        stock.currentPrice = stock.price;
+        stock.changePct = null;
+        stock.volume = null;
+        stock.dataDate = null;
+        logger.warn(`AI复盘权威行情缺失，已清空编造字段: ${code}`);
+        continue;
+      }
+
+      stock.price = quote.close;
+      stock.currentPrice = quote.close;
+      stock.changePct = quote.changePct;
+      stock.volume = formatVolumeText(quote.volume) || null;
+      stock.dataDate = quote.tradeDate;
+      if (holding?.stockName && !stock.name) {
+        stock.name = holding.stockName;
+      }
+    }
+
+    // summary.date 若存在，对齐复盘交易日（有权威日则用权威日）
+    if (parseResult.summary && typeof parseResult.summary === 'object') {
+      const firstDate = stockList.find(s => s.dataDate)?.dataDate;
+      if (firstDate) {
+        parseResult.summary.date = firstDate;
+      } else if (tradeDateHint) {
+        parseResult.summary.date = tradeDateHint;
+      } else {
+        parseResult.summary.date = null;
+      }
+    }
+  }
+
+  /**
+   * 与个人复盘页一致的持股排序：未编辑 → 草稿 → 已完成；同档按 id 升序
+   */
+  private sortHoldingsForAi<T extends { personalReviewStatus?: string | null; id?: number }>(
+    holdings: T[],
+  ): T[] {
+    const order: Record<string, number> = { COMPLETED: 2, DRAFT: 1 };
+    return [...holdings].sort((a, b) => {
+      const aOrder = a.personalReviewStatus ? (order[a.personalReviewStatus] ?? 0) : 0;
+      const bOrder = b.personalReviewStatus ? (order[b.personalReviewStatus] ?? 0) : 0;
+      if (aOrder !== bOrder) return aOrder - bOrder;
+      return (Number(a.id) || 0) - (Number(b.id) || 0);
+    });
+  }
+
+  /** 组装持仓权威行情行（禁止模型编造行情） */
+  private buildHoldingAuthorityLine(h: {
+    stockCode?: string | null;
+    stockName?: string | null;
+    quantity?: any;
+    costPrice?: any;
+    latestPrice?: any;
+  }): string {
+    return `${h.stockCode} | ${h.stockName} | ${h.quantity} | ${h.costPrice} | ${h.latestPrice}`;
+  }
+
+  /** 落库 aiReviewResult（含 progress），边跑边写 */
+  private async persistAiReviewResult(
+    userId: number,
+    reviewId: number,
+    aiReviewResult: Record<string, any>,
+  ) {
     const db = getDb();
-    const review = await this.getReviewById(reviewId);
-    if (!review) {
-      throw new Error('复盘记录不存在');
-    }
-
-    // 1. 按模式名查找 AI 模式（不硬编码 id），未找到给出明确提示
-    const [mode] = await db
-      .select()
-      .from(aiModes)
-      .where(and(eq(aiModes.modeName, AI_REVIEW_MODE_NAME), isNull(aiModes.deletedAt)))
-      .limit(1);
-    if (!mode) {
-      throw new Error(`未找到「${AI_REVIEW_MODE_NAME}」AI模式，请先在AI模式页配置`);
-    }
-
-    // 2. 获取默认启用的大模型
-    const model = await aiModelService.getDefaultEnabled();
-    if (!model) {
-      throw new Error('未配置可用的AI模型，请先在AI模型页配置');
-    }
-
-    // 3. 组装持仓数据输入（与 AI 模式输入格式对齐：代码 | 名称 | 数量 | 成本价 | 现价）
-    const input = (review.holdings || [])
-      .map(h => `${h.stockCode} | ${h.stockName} | ${h.quantity} | ${h.costPrice} | ${h.latestPrice}`)
-      .join('\n');
-
-    // 4. 调用大模型 AI 模式（LLM 调用耗时可长达 60s+，createReview 同步等待）
-    const result = await aiModeService.run(mode.id, { modelId: model.id, input });
-    if (result.parseStatus !== 'success' || !result.parseResult) {
-      throw new Error('AI分析结果解析失败，请重试');
-    }
-    const parseResult = result.parseResult;
-
-    // 5. 落库：AI 复盘总览 JSON
-    // 使用 Record<string, any> 绕开 drizzle 0.38 的表字段类型推断局限（项目既有约定，同 saveHoldingReview）
     const aiUpdateData: Record<string, any> = {
-      aiReviewResult: parseResult,
+      aiReviewResult,
       updatedAt: new Date(),
     };
     await db
       .update(reviewRecords)
       .set(aiUpdateData)
-      .where(and(eq(reviewRecords.id, reviewId), isNull(reviewRecords.deletedAt)));
-
-    // 6. 逐股映射：assessment → aiAnalysis，advice → aiSuggestion（按 code 匹配，未匹配保留 NULL）
-    const stockList: any[] = parseResult.stocks || [];
-    for (const h of review.holdings || []) {
-      if (!h.id) continue;
-      const matched = stockList.find(s => String(s.code) === String(h.stockCode));
-      if (!matched) continue;
-      const holdingUpdateData: Record<string, any> = {
-        aiAnalysis: matched.assessment ?? null,
-        aiSuggestion: matched.advice ?? null,
-        updatedAt: new Date(),
-      };
-      await db
-        .update(reviewHoldings)
-        .set(holdingUpdateData)
-        .where(eq(reviewHoldings.id, h.id));
-    }
-
-    logger.info(`AI复盘完成: reviewId=${reviewId}, 逐股映射 ${(review.holdings || []).length} 条`);
-    return parseResult;
+      .where(
+        and(
+          eq(reviewRecords.id, reviewId),
+          eq(reviewRecords.userId, userId),
+          isNull(reviewRecords.deletedAt),
+        ),
+      );
   }
 
   /**
-   * 重新生成/重试 AI 复盘
-   * 仅重写 AI 数据，不改变复盘状态、不覆盖 content
+   * 单步带重试（最多 AI_STEP_MAX_ATTEMPTS 次，含首次）
    */
-  async completeReview(id: number) {
-    await this.runAiAnalysis(id);
-    return this.getReviewById(id);
+  private async runAiStepWithRetry<T>(
+    label: string,
+    onAttempt: (attempt: number) => Promise<T>,
+  ): Promise<T> {
+    let lastError = '未知错误';
+    for (let attempt = 1; attempt <= AI_STEP_MAX_ATTEMPTS; attempt++) {
+      try {
+        return await onAttempt(attempt);
+      } catch (error: any) {
+        lastError = error?.message || String(error);
+        logger.warn(
+          `AI复盘步骤失败将重试: ${label}, attempt=${attempt}/${AI_STEP_MAX_ATTEMPTS}, error=${lastError}`,
+        );
+      }
+    }
+    throw new Error(
+      `AI复盘失败：${label} 已重试 ${AI_STEP_MAX_ATTEMPTS} 次仍失败（${lastError}）`,
+    );
+  }
+
+  /**
+   * 执行 AI 复盘：先总览，再按个人复盘顺序逐股串行；每步最多重试 20 次
+   * 边跑边落库；已有总览/个股 AI 时续跑跳过（completeReview 默认续跑）
+   */
+  private async runAiAnalysis(userId: number, reviewId: number) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) {
+      throw new Error('复盘记录不存在');
+    }
+
+    const mode = await this.resolveAiReviewMode({ requireEnabled: true });
+    if (!mode) {
+      throw new Error('未配置复盘AI模式，请先在常用设置中选择启用中的AI模式');
+    }
+
+    const model = await aiModelService.getDefaultEnabled();
+    if (!model) {
+      throw new Error('未配置可用的AI模型，请先在AI模型页配置');
+    }
+
+    const tradeDateHint = toDateStr(review.reviewTime);
+    const holdings = this.sortHoldingsForAi(review.holdings || []);
+    const usedAiMode: UsedAiModeSummary = { id: mode.id, modeName: mode.modeName };
+
+    const existing = (review.aiReviewResult && typeof review.aiReviewResult === 'object')
+      ? (review.aiReviewResult as Record<string, any>)
+      : {};
+
+    let summary = existing.summary || null;
+    let overallAnalysis = existing.overallAnalysis || null;
+    let suggestions = Array.isArray(existing.suggestions) ? existing.suggestions : [];
+    const stocks: any[] = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
+
+    const buildResult = (progress: AiReviewProgress) => ({
+      summary,
+      overallAnalysis,
+      suggestions,
+      stocks,
+      usedAiMode,
+      progress,
+    });
+
+    try {
+      // ---------- 步骤 0：总览（已有 summary 则跳过） ----------
+      if (!summary) {
+        await this.persistAiReviewResult(
+          userId,
+          reviewId,
+          buildResult({
+            phase: 'overall',
+            currentCode: null,
+            currentIndex: 0,
+            total: holdings.length,
+            attempt: 1,
+            maxAttempts: AI_STEP_MAX_ATTEMPTS,
+            message: '正在进行 AI 总览复盘…',
+          }),
+        );
+
+        const overallParsed = await this.runAiStepWithRetry('总览复盘', async (attempt) => {
+          await this.persistAiReviewResult(
+            userId,
+            reviewId,
+            buildResult({
+              phase: 'overall',
+              currentCode: null,
+              currentIndex: 0,
+              total: holdings.length,
+              attempt,
+              maxAttempts: AI_STEP_MAX_ATTEMPTS,
+              message: `正在进行 AI 总览复盘（第 ${attempt}/${AI_STEP_MAX_ATTEMPTS} 次）`,
+            }),
+          );
+
+          const input = [
+            '【任务】持仓总览复盘。只输出总览，不要逐股长文。',
+            '【输出 JSON 顶层字段】summary、overallAnalysis、suggestions；stocks 必须为 []。',
+            '【权威行情｜price/changePct/volume/dataDate 禁止编造假日期】',
+            '代码 | 名称 | 数量 | 成本价 | 现价',
+            ...holdings.map((h) => this.buildHoldingAuthorityLine(h)),
+            tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
+          ].filter(Boolean).join('\n');
+
+          const result = await aiModeService.run(mode.id, { modelId: model.id, input });
+          if (result.parseStatus !== 'success' || !result.parseResult) {
+            throw new Error(result.errorMessage || '总览解析失败');
+          }
+          if (!result.parseResult.summary || typeof result.parseResult.summary !== 'object') {
+            throw new Error('总览结果缺少 summary');
+          }
+          return result.parseResult;
+        });
+
+        // 总览无 stocks 时行情覆盖会早退；在此对齐 summary.date
+        await this.applyAuthoritativeQuotesToAiResult(overallParsed, holdings, tradeDateHint);
+        summary = overallParsed.summary;
+        if (summary && typeof summary === 'object') {
+          if (tradeDateHint) summary.date = tradeDateHint;
+          summary.totalStocks = holdings.length;
+        }
+        overallAnalysis = overallParsed.overallAnalysis ?? null;
+        suggestions = Array.isArray(overallParsed.suggestions) ? overallParsed.suggestions : [];
+
+        await this.persistAiReviewResult(
+          userId,
+          reviewId,
+          buildResult({
+            phase: 'stock',
+            currentCode: null,
+            currentIndex: 0,
+            total: holdings.length,
+            attempt: 0,
+            maxAttempts: AI_STEP_MAX_ATTEMPTS,
+            message: '总览已完成，开始逐股复盘…',
+          }),
+        );
+        logger.info(`AI总览复盘完成: reviewId=${reviewId}`);
+      }
+
+      // ---------- 步骤 1..N：逐股串行（已有 aiAnalysis 则跳过） ----------
+      const summaryHint = typeof overallAnalysis === 'string'
+        ? overallAnalysis.slice(0, 200)
+        : JSON.stringify(summary || {}).slice(0, 200);
+
+      for (let i = 0; i < holdings.length; i++) {
+        const h = holdings[i];
+        const code = String(h.stockCode || '');
+        if (!code || !h.id) continue;
+
+        // 续跑：已有个股 AI 分析则跳过（必要时补齐 stocks 供前端展示）
+        if (h.aiAnalysis && String(h.aiAnalysis).trim()) {
+          if (!stocks.some((s) => String(s?.code) === code)) {
+            stocks.push({
+              code,
+              name: h.stockName,
+              assessment: h.aiAnalysis,
+              advice: h.aiSuggestion ?? null,
+            });
+          }
+          continue;
+        }
+
+        const stockParsed = await this.runAiStepWithRetry(`个股 ${code}`, async (attempt) => {
+          await this.persistAiReviewResult(
+            userId,
+            reviewId,
+            buildResult({
+              phase: 'stock',
+              currentCode: code,
+              currentIndex: i + 1,
+              total: holdings.length,
+              attempt,
+              maxAttempts: AI_STEP_MAX_ATTEMPTS,
+              message: `正在复盘 ${code}（第 ${attempt}/${AI_STEP_MAX_ATTEMPTS} 次）`,
+            }),
+          );
+
+          const input = [
+            `【任务】仅复盘单只股票 ${code}（${h.stockName}）。`,
+            '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该股。',
+            'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate。',
+            'assessment/advice/reason 各不超过 80 字；禁止编造行情数字。',
+            `【总览摘要】${summaryHint || '无'}`,
+            '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
+            this.buildHoldingAuthorityLine(h),
+            tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
+          ].filter(Boolean).join('\n');
+
+          const result = await aiModeService.run(mode.id, { modelId: model.id, input });
+          if (result.parseStatus !== 'success' || !result.parseResult) {
+            throw new Error(result.errorMessage || '个股解析失败');
+          }
+          const list = Array.isArray(result.parseResult.stocks) ? result.parseResult.stocks : [];
+          const matched = list.find((s: any) => String(s?.code) === code) || list[0];
+          if (!matched) {
+            throw new Error(`个股结果缺少 stocks 项（期望 ${code}）`);
+          }
+          // 强制对齐代码，避免模型写错 code
+          matched.code = code;
+          if (!matched.name) matched.name = h.stockName;
+          return { ...result.parseResult, stocks: [matched] };
+        });
+
+        await this.applyAuthoritativeQuotesToAiResult(stockParsed, [h], tradeDateHint);
+        const matched = stockParsed.stocks[0];
+
+        // 更新内存 stocks 列表（同 code 覆盖）
+        const idx = stocks.findIndex((s) => String(s?.code) === code);
+        if (idx >= 0) stocks[idx] = matched;
+        else stocks.push(matched);
+
+        // 立刻写入该股 AI 字段
+        const holdingUpdateData: Record<string, any> = {
+          aiAnalysis: matched.assessment ?? null,
+          aiSuggestion: matched.advice ?? null,
+          updatedAt: new Date(),
+        };
+        const db = getDb();
+        await db
+          .update(reviewHoldings)
+          .set(holdingUpdateData)
+          .where(eq(reviewHoldings.id, h.id));
+
+        await this.persistAiReviewResult(
+          userId,
+          reviewId,
+          buildResult({
+            phase: 'stock',
+            currentCode: code,
+            currentIndex: i + 1,
+            total: holdings.length,
+            attempt: 0,
+            maxAttempts: AI_STEP_MAX_ATTEMPTS,
+            message: `已完成 ${code}（${i + 1}/${holdings.length}）`,
+          }),
+        );
+        h.aiAnalysis = matched.assessment ?? null;
+        h.aiSuggestion = matched.advice ?? null;
+      }
+
+      const finalResult = buildResult({
+        phase: 'done',
+        currentCode: null,
+        currentIndex: holdings.length,
+        total: holdings.length,
+        attempt: 0,
+        maxAttempts: AI_STEP_MAX_ATTEMPTS,
+        message: 'AI复盘全部完成',
+      });
+      // summary.date 对齐
+      if (finalResult.summary && typeof finalResult.summary === 'object') {
+        const firstDate = stocks.find((s) => s.dataDate)?.dataDate;
+        if (firstDate) finalResult.summary.date = firstDate;
+        else if (tradeDateHint) finalResult.summary.date = tradeDateHint;
+      }
+      if (finalResult.summary && typeof finalResult.summary === 'object') {
+        finalResult.summary.totalStocks = holdings.length;
+      }
+
+      await this.persistAiReviewResult(userId, reviewId, finalResult);
+      logger.info(`AI复盘完成: reviewId=${reviewId}, 逐股 ${stocks.length}/${holdings.length}`);
+      return finalResult;
+    } catch (error: any) {
+      const errMsg = error?.message || String(error);
+      try {
+        await this.persistAiReviewResult(
+          userId,
+          reviewId,
+          buildResult({
+            phase: 'failed',
+            currentCode: null,
+            currentIndex: stocks.length,
+            total: holdings.length,
+            attempt: AI_STEP_MAX_ATTEMPTS,
+            maxAttempts: AI_STEP_MAX_ATTEMPTS,
+            message: errMsg,
+          }),
+        );
+      } catch (_) {
+        /* 失败态落库失败不掩盖原错误 */
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * 重新生成/续跑 AI 复盘
+   * 默认续跑：跳过已有总览与已有 aiAnalysis 的股票
+   */
+  async completeReview(userId: number, id: number) {
+    await this.runAiAnalysis(userId, id);
+    return this.getReviewById(userId, id);
   }
 
   /**
@@ -407,6 +874,7 @@ export class ReviewService {
    * @param metrics 风控指标快照（gridTier / warningPrice / withdrawalPrice），从 stock_pool 实时数据固化
    */
   async saveHoldingReview(
+    userId: number,
     holdingId: number,
     personalNote: string,
     metrics?: { gridTier?: string; warningPrice?: number; withdrawalPrice?: number; dkStatus?: string; bollStatus?: string }
@@ -434,6 +902,11 @@ export class ReviewService {
       if (metrics.bollStatus !== undefined) updateData.bollStatus = metrics.bollStatus || null;
     }
 
+    const owned = await this.verifyHoldingOwnership(userId, holdingId);
+    if (!owned) {
+      throw new Error('持股记录不存在');
+    }
+
     await db
       .update(reviewHoldings)
       .set(updateData)
@@ -457,9 +930,9 @@ export class ReviewService {
    * 批量完成所有持股复盘
    * 校验每只持股的 personalNote 不为空，然后将所有 DRAFT → COMPLETED
    */
-  async batchCompleteHoldings(reviewId: number) {
+  async batchCompleteHoldings(userId: number, reviewId: number) {
     const db = getDb();
-    const review = await this.getReviewById(reviewId);
+    const review = await this.getReviewById(userId, reviewId);
     if (!review) {
       throw new Error('复盘记录不存在');
     }
@@ -503,7 +976,7 @@ export class ReviewService {
       .where(and(eq(reviewRecords.id, reviewId), isNull(reviewRecords.deletedAt)));
 
     logger.info(`持股复盘批量完成: reviewId=${reviewId}, 共 ${holdingIds.length} 只`);
-    return this.getReviewById(reviewId);
+    return this.getReviewById(userId, reviewId);
   }
 }
 

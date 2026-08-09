@@ -13,7 +13,7 @@ export class AssessmentConditionService {
   /**
    * 获取某只股票的所有评估条件，按符合/不符合分组
    */
-  async getConditions(stockCode: string): Promise<{
+  async getConditions(userId: number, stockCode: string): Promise<{
     met: { conditionValue: string }[]
     unmatched: { conditionValue: string }[]
   }> {
@@ -21,7 +21,7 @@ export class AssessmentConditionService {
     const rows = await db
       .select()
       .from(stockAssessmentConditions)
-      .where(eq(stockAssessmentConditions.stockCode, stockCode))
+      .where(and(eq(stockAssessmentConditions.userId, userId), eq(stockAssessmentConditions.stockCode, stockCode)))
       .orderBy(stockAssessmentConditions.id);
 
     const met = rows
@@ -38,21 +38,21 @@ export class AssessmentConditionService {
    * 保存某只股票的评估条件（全量替换：先删后插）
    */
   async saveConditions(
+    userId: number,
     stockCode: string,
     conditions: AssessmentConditionItem[]
   ): Promise<void> {
     const db = getDb();
 
-    // 删除该股票所有旧条件
     await db
       .delete(stockAssessmentConditions)
-      .where(eq(stockAssessmentConditions.stockCode, stockCode));
+      .where(and(eq(stockAssessmentConditions.userId, userId), eq(stockAssessmentConditions.stockCode, stockCode)));
 
-    // 插入新条件
     if (conditions.length > 0) {
       await db.insert(stockAssessmentConditions).values(
         conditions.map(c => ({
           uuid: generateUuid(),
+          userId,
           stockCode,
           conditionValue: c.conditionValue,
           isMet: c.isMet,
