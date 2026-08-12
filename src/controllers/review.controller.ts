@@ -198,7 +198,7 @@ export const reviewController = {
       const userId = getCurrentUserId(c);
       const holdingId = parseInt(c.req.param('holdingId'));
       const body = await c.req.json();
-      const { personalNote, gridTier, warningPrice, withdrawalPrice, dkStatus, bollStatus } = body;
+      const { personalNote, gridTier, warningPrice, withdrawalPrice, dkStatus, bollStatus, skdjStatus, macdStatus } = body;
 
       const metrics = {
         gridTier,
@@ -206,6 +206,8 @@ export const reviewController = {
         withdrawalPrice: withdrawalPrice != null ? Number(withdrawalPrice) : undefined,
         dkStatus,
         bollStatus,
+        skdjStatus,
+        macdStatus,
       };
 
       const result = await reviewService.saveHoldingReview(userId, holdingId, personalNote || '', metrics);
@@ -269,6 +271,52 @@ export const reviewController = {
     } catch (error: any) {
       logger.error('查询历史复盘记录列表失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  async getWatchlistPurchaseCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const result = await reviewService.getWatchlistPurchaseCheck(userId, id);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('获取关注股购入检查失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  async runWatchlistPurchaseCheckAi(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const result = await reviewService.runWatchlistPurchaseCheckAi(userId, id);
+      return c.json(success(result, '关注股购入检查 AI 已完成'));
+    } catch (error: any) {
+      logger.error('关注股购入检查 AI 失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  async saveWatchlistPurchaseCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const body = await c.req.json();
+      const result = await reviewService.saveWatchlistPurchaseCheckDecisions(userId, id, body || {});
+      return c.json(success(result, '已保存'));
+    } catch (error: any) {
+      logger.error('保存关注股购入检查失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },
 };

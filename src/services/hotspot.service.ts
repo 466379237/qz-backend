@@ -8,9 +8,27 @@ import {
   HOTSPOT_AI_MODEL_CONFIG_KEY,
   sysConfigService,
 } from './sysConfig.service.js';
+import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
+import { hotspotFetchService } from './hotspotFetch.service.js';
+import { hotspotPoolSyncService } from './hotspotPoolSync.service.js';
+import { stockPriceService } from './stockPrice.service.js';
+import { logger } from '../utils/logger.js';
+import type { AiModeRunResult } from '../types/index.js';
 
 /** 配置为空时按名称回退的热点模式名 */
 const LEGACY_HOTSPOT_MODE_NAME = '热点风向查询';
+
+/** 单股投资价值判断系统提示（覆盖模式默认提示，仍走常用设置的模式 id / 模型） */
+const STOCK_ANALYSIS_SYSTEM_PROMPT = `你是热点推荐股投资价值判断助手。
+根据用户给出的板块与股票行情字段，判断该股当前是否值得投资。
+硬性约束：
+1. 输出 1～3 句中文白话，首句必须给出明确结论，且只能是以下三者之一：「值得投资」「观望」「暂不值得投资」。
+2. 禁止复述板块整体涨幅、禁止写「领涨板块」「资金关注度较高」等同板块套话。
+3. 必须结合该股自身字段（涨跌幅、现价、成交量、数据日期等）给出 1 个差异化理由；不同股票理由不得雷同。
+4. 禁止编造现价、涨跌幅、成交量、数据日期；只能使用用户消息中的数字；缺项写「暂无法确认」。
+5. 只点评这一只股票，不要扩写其它标的或编造成分股。
+6. 只给参考，不替用户做最终买卖决定。
+7. 优先输出 JSON：{"analysis":"值得投资。理由：..."}；若无法 JSON，则只输出点评正文。`;
 
 export type HotspotPeriod = 'today' | 'week' | 'month';
 
@@ -21,7 +39,7 @@ export interface HotspotAiQueryDto {
 
 /**
  * 热点风向 AI 查询服务
- * 读取常用配置中的模式 / 模型，调用 aiModeService.run
+ * 读取常用配置中的模式 / 模型，查询前实时拉最新行情，再调用 aiModeService.run
  */
 export class HotspotService {
   /** 解析热点风向 AI 模式 */
@@ -90,32 +108,217 @@ export class HotspotService {
     return fallback;
   }
 
-  /** 构造用户提问 */
-  buildUserInput(dto: HotspotAiQueryDto): string {
+  /** 构造用户提问（附带权威快照，保证条数与涨跌幅与落盘数据一致） */
+  buildUserInput(
+    dto: HotspotAiQueryDto,
+    options?: { dataSource?: 'live' | 'stale_snapshot'; liveError?: string },
+  ): string {
     const period = dto.period || 'today';
     const periodLabel = period === 'week' ? '本周' : period === 'month' ? '本月' : '今天';
-    if (dto.question && String(dto.question).trim()) {
-      return `周期：${periodLabel}（${period}）\n用户问题：${String(dto.question).trim()}`;
-    }
-    return [
-      `请按「${periodLabel}」周期完成热点风向查询：`,
-      '1. 给出涨幅前10个板块（名称+涨跌幅），说明排名口径；',
-      '2. 对涨幅前4个板块，各推荐约5只股票与约3只相关ETF（代码、名称、涨跌幅）；',
-      '3. 中文回复，并在末尾尽量附上约定结构的 JSON。',
-    ].join('\n');
+    const question = dto.question && String(dto.question).trim()
+      ? `周期：${periodLabel}（${period}）\n用户问题：${String(dto.question).trim()}`
+      : [
+          `请按「${periodLabel}」周期完成热点风向查询：`,
+          '1. 给出涨幅前10个板块（名称+涨跌幅），说明排名口径；条数以【权威行情数据】为准；',
+          '2. 对涨幅前4个板块，各推荐股票与相关ETF（代码、名称、涨跌幅）；条数以快照为准，缺 ETF 勿编造；',
+          '3. 若快照已有 stocks[].analysis，可引用，勿改写行情数字；',
+          '4. 中文回复，并在末尾尽量附上约定结构的 JSON。',
+        ].join('\n');
+    return hotspotSnapshotService.enrichUserInput(question, period, options);
   }
 
-  /** 执行热点风向 AI 查询 */
-  async query(dto: HotspotAiQueryDto) {
+  /** 拉取权威实时行情字段，失败时对应项写 null */
+  private async buildStockQuoteLines(stockCode: string): Promise<string[]> {
+    try {
+      const quote = await stockPriceService.getRealtimeQuote(stockCode);
+      return [
+        '【权威实时行情】',
+        `现价：${quote.price}`,
+        `涨跌幅：${quote.changePct}%`,
+        `成交量：${quote.volumeText || quote.volume || 'null'}`,
+        `数据日期：${quote.dataDate || 'null'}`,
+      ];
+    } catch (e: any) {
+      logger.warn(`[hotspot:stockAnalysis] 实时行情获取失败 ${stockCode}: ${e?.message || e}`);
+      return [
+        '【权威实时行情】',
+        '现价：null',
+        '涨跌幅：null',
+        '成交量：null',
+        '数据日期：null',
+      ];
+    }
+  }
+
+  /** 从 AI 运行结果抽取短评文本 */
+  private extractStockAnalysis(result: AiModeRunResult): string | null {
+    const runStatus = result?.run?.status;
+    if (runStatus === 'error' || result.errorMessage) {
+      return null;
+    }
+    const parsed = result.parseResult;
+    if (parsed && typeof parsed === 'object') {
+      for (const key of ['analysis', 'summary', 'assessment', '点评', '分析']) {
+        const v = (parsed as Record<string, unknown>)[key];
+        if (typeof v === 'string' && v.trim()) return v.trim();
+      }
+    }
+    let text = String(result.responseLog || '').trim();
+    if (!text) return null;
+    // 去掉围栏，取纯文本
+    text = text
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    try {
+      const obj = JSON.parse(text);
+      if (obj && typeof obj.analysis === 'string' && obj.analysis.trim()) {
+        return obj.analysis.trim();
+      }
+    } catch {
+      // 非 JSON，当作正文
+    }
+    return text || null;
+  }
+
+  /**
+   * 行情推荐落盘后：按常用设置中的热点模式/模型，对推荐股票逐只串行写 analysis
+   */
+  async enrichRecommendAnalysis(period: HotspotPeriod): Promise<{
+    analyzed: number;
+    failed: number;
+    usedAiMode: { id: number; modeName: string };
+    usedAiModel: { id: number; modelName: string };
+  }> {
     const mode = await this.resolveHotspotAiMode({ requireEnabled: true });
     const model = await this.resolveHotspotAiModel();
-    const input = this.buildUserInput(dto);
+    const bundle = hotspotFetchService.readRecommendBundle();
+    if (!bundle) {
+      throw new Error('推荐快照不存在，无法进行股票分析');
+    }
+
+    const periodLabel = period === 'week' ? '本周' : period === 'month' ? '本月' : '今天';
+    const items = hotspotFetchService.normalizePeriodRecommends(bundle[period]);
+    let analyzed = 0;
+    let failed = 0;
+
+    for (const sector of items) {
+      for (const stock of sector.stocks) {
+        logger.info(
+          `[hotspot:stockAnalysis] 串行分析 ${period} ${sector.sectorName}(${sector.sectorCode || '-'}) ${stock.code} ${stock.name}`,
+        );
+        const quoteLines = await this.buildStockQuoteLines(stock.code);
+        const pctText = stock.changePct == null ? 'null' : `${stock.changePct}%`;
+        const input = [
+          `周期：${periodLabel}（${period}）`,
+          `请判断以下一只热点推荐股票当前是否值得投资（仅此一只）：`,
+          `板块：${sector.sectorName}${sector.sectorCode ? ` ${sector.sectorCode}` : ''}`,
+          `股票代码：${stock.code}`,
+          `股票名称：${stock.name}`,
+          `推荐涨跌幅：${pctText}`,
+          ...quoteLines,
+          '要求：首句给出「值得投资/观望/暂不值得投资」结论；只依据上述字段；禁止编造其它行情数字；禁止写板块套话；输出 JSON {"analysis":"..."} 或纯点评正文。',
+        ].join('\n');
+
+        try {
+          const result = await aiModeService.run(mode.id, {
+            modelId: model.id,
+            input,
+            skillIds: [],
+            systemPrompt: STOCK_ANALYSIS_SYSTEM_PROMPT,
+            skipSnapshotEnrich: true,
+          });
+          const analysis = this.extractStockAnalysis(result);
+          stock.analysis = analysis;
+          if (analysis) analyzed += 1;
+          else failed += 1;
+        } catch (e: any) {
+          failed += 1;
+          stock.analysis = null;
+          logger.warn(
+            `[hotspot:stockAnalysis] 失败 ${stock.code}: ${e?.message || e}`,
+          );
+        }
+
+        // 每只写盘，便于长任务中断后保留部分结果
+        const nextBundle = {
+          ...bundle,
+          [period]: items,
+          fetchedAt: bundle.fetchedAt,
+          source: bundle.source || 'mx-xuangu+mx-data',
+        };
+        hotspotFetchService.writeRecommendBundle(nextBundle);
+      }
+    }
+
+    logger.info(
+      `[hotspot:stockAnalysis] 完成 ${period} analyzed=${analyzed} failed=${failed} mode=${mode.modeName} model=${model.modelName}`,
+    );
+    return {
+      analyzed,
+      failed,
+      usedAiMode: { id: mode.id, modeName: mode.modeName },
+      usedAiModel: { id: model.id, modelName: model.modelName },
+    };
+  }
+
+  /** 执行热点风向 AI 查询（先实时拉当前周期，串行分析推荐股，自动落库股池，再注入权威块） */
+  async query(userId: number, dto: HotspotAiQueryDto) {
+    const period = dto.period || 'today';
+    const mode = await this.resolveHotspotAiMode({ requireEnabled: true });
+    const model = await this.resolveHotspotAiModel();
+
+    const refresh = await hotspotFetchService.refreshForAiQuery(period);
+
+    let stockAnalysis: {
+      analyzed: number;
+      failed: number;
+    } | null = null;
+    try {
+      const enrich = await this.enrichRecommendAnalysis(period);
+      stockAnalysis = { analyzed: enrich.analyzed, failed: enrich.failed };
+    } catch (e: any) {
+      logger.warn(`推荐股串行分析跳过/失败: ${e?.message || e}`);
+    }
+
+    let poolSync = null;
+    try {
+      poolSync = await hotspotPoolSyncService.syncPeriodRecommends(userId, period);
+    } catch (e: any) {
+      logger.warn(`热点推荐落库股池失败: ${e?.message || e}`);
+      poolSync = {
+        conceptsCreated: 0,
+        conceptsUpdated: 0,
+        conceptStocksAdded: 0,
+        poolStocksCreated: 0,
+        poolEtfsCreated: 0,
+        poolSkipped: 0,
+        errors: [e?.message || String(e)],
+      };
+    }
+
+    const input = this.buildUserInput(dto, {
+      dataSource: refresh.dataSource,
+      liveError: refresh.liveError,
+    });
     const result = await aiModeService.run(mode.id, {
       modelId: model.id,
       input,
     });
+
+    const recommendBundle = hotspotFetchService.readRecommendBundle();
+    const recommends = hotspotFetchService.normalizePeriodRecommends(
+      recommendBundle?.[period],
+    );
+
     return {
-      period: dto.period || 'today',
+      period,
+      dataFetchedAt: refresh.dataFetchedAt,
+      dataSource: refresh.dataSource,
+      liveError: refresh.liveError || null,
+      stockAnalysis,
+      poolSync,
+      recommends,
       usedAiMode: { id: mode.id, modeName: mode.modeName },
       usedAiModel: { id: model.id, modelName: model.modelName },
       result,

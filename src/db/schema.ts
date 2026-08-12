@@ -72,8 +72,12 @@ export const stockPool = mysqlTable('stock_pool', {
   stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
   /** DK状态（D/K，用户在策略配置中手动设置，数据字典：dk_status） */
   dkStatus: varchar('dk_status', { length: 16 }),
-  /** BOLL指标（上区/下区/持续突破/持续下跌，用户在股票指标中手动设置，数据字典：boll_status） */
+  /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：boll_status） */
   bollStatus: varchar('boll_status', { length: 16 }),
+  /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：skdj_status） */
+  skdjStatus: varchar('skdj_status', { length: 16 }),
+  /** MACD指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：macd_status） */
+  macdStatus: varchar('macd_status', { length: 16 }),
   /** 是否盈利（highestProfit >= profit_buffer_threshold 时为 true） */
   isProfit: boolean('is_profit').default(false).notNull(),
   /** 危险等级：safe/warning/danger */
@@ -384,6 +388,8 @@ export const weeklyPlans = mysqlTable('weekly_plans', {
   color: varchar('color', { length: 10 }).default('#409eff').notNull(),
   status: mysqlEnum('status', ['PENDING', 'EXECUTED', 'CANCELLED', 'SKIPPED', 'REVIEWED']).default('PENDING').notNull(),
   source: varchar('source', { length: 32 }).default('MANUAL').notNull(),
+  /** 来源定时规则 ID（scheduled_plans.id） */
+  scheduledPlanId: bigint('scheduled_plan_id', { mode: 'number' }),
   /** 模板类型标识（关联 plan_templates.type） */
   planType: varchar('plan_type', { length: 32 }),
   /** 多天计划组ID（UUID），单日计划为NULL */
@@ -521,6 +527,10 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   dkStatus: varchar('dk_status', { length: 16 }),
   /** BOLL指标（上传快照时从 stock_pool 快照，数据字典：boll_status） */
   bollStatus: varchar('boll_status', { length: 16 }),
+  /** SKDJ指标（上传快照时从 stock_pool 快照，数据字典：skdj_status） */
+  skdjStatus: varchar('skdj_status', { length: 16 }),
+  /** MACD指标（上传快照时从 stock_pool 快照，数据字典：macd_status） */
+  macdStatus: varchar('macd_status', { length: 16 }),
   /** 危险等级 */
   dangerLevel: varchar('danger_level', { length: 16 }),
   /** 批次标题（可选，上传时填写） */
@@ -637,6 +647,42 @@ export const planTemplates = mysqlTable('plan_templates', {
 });
 
 /**
+ * 定时计划规则表 scheduled_plans
+ * 周期性规则到期后写入 weekly_plans（意图待办）
+ */
+export const scheduledPlans = mysqlTable('scheduled_plans', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  name: varchar('name', { length: 64 }).notNull(),
+  enabled: boolean('enabled').default(true).notNull(),
+  /** PLAN=写周计划；HOTSPOT_REFRESH=刷新热点风向 */
+  taskType: varchar('task_type', { length: 32 }).default('PLAN').notNull(),
+  /** WEEKLY / MONTHLY / DELIVERY / WORKDAY */
+  recurType: varchar('recur_type', { length: 16 }).notNull(),
+  /** WEEKLY: "1,3,5"；MONTHLY: "15"；DELIVERY: ""；HOTSPOT: today/week/month/all */
+  recurValue: varchar('recur_value', { length: 64 }).default('').notNull(),
+  /** 执行时刻 HH:mm，可空（空=到期日任意时刻） */
+  runTime: varchar('run_time', { length: 5 }),
+  action: mysqlEnum('action', ['BUY', 'SELL', 'WATCH']).default('WATCH').notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).default('').notNull(),
+  stockName: varchar('stock_name', { length: 32 }).default('').notNull(),
+  content: text('content'),
+  priority: int('priority').default(2).notNull(),
+  color: varchar('color', { length: 10 }).default('#409eff').notNull(),
+  note: text('note'),
+  lastRunDate: date('last_run_date'),
+  /** PENDING=未执行 DONE=已执行（仅控制当日定时触发） */
+  runStatus: varchar('run_status', { length: 16 }).default('PENDING').notNull(),
+  /** 状态所属自然日；跨日懒重置 */
+  statusDate: date('status_date'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
  * 复盘记录表 review_records
  * 存储每次股票复盘的记录，包含上传的持股数据和AI复盘内容
  */
@@ -657,6 +703,8 @@ export const reviewRecords = mysqlTable('review_records', {
   holdingData: json('holding_data'),
   /** AI逐行复盘结果（JSON格式） */
   aiReviewResult: json('ai_review_result'),
+  /** 关注股购入检查结果（AI建议 + 人工确认，JSON） */
+  watchlistPurchaseCheck: json('watchlist_purchase_check'),
   /** 复盘状态：PENDING-待个人复盘, PERSONAL_REVIEWED-个人复盘完成待AI, COMPLETED-AI复盘完成, FAILED-失败 */
   status: mysqlEnum('status', ['PENDING', 'PERSONAL_REVIEWED', 'COMPLETED', 'FAILED']).default('PENDING').notNull(),
   /** 备注 */
@@ -718,6 +766,10 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   dkStatus: varchar('dk_status', { length: 16 }),
   /** BOLL指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：boll_status） */
   bollStatus: varchar('boll_status', { length: 16 }),
+  /** SKDJ指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：skdj_status） */
+  skdjStatus: varchar('skdj_status', { length: 16 }),
+  /** MACD指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：macd_status） */
+  macdStatus: varchar('macd_status', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });
@@ -904,6 +956,85 @@ export const operationRecords = mysqlTable('operation_records', {
   /** 股份余额 */
   shareBalance: int('share_balance'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 概念板块表 concept_boards
+ * 独立概念知识库（非持仓标的），用户隔离 + 软删
+ */
+export const conceptBoards = mysqlTable('concept_boards', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 概念名称 */
+  name: varchar('name', { length: 64 }).notNull(),
+  /** 东财板块码（如 BK1408），可空 */
+  boardCode: varchar('board_code', { length: 16 }),
+  /** 备注 */
+  remark: text('remark'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 概念板块成分股表 concept_board_stocks
+ * 仅存代码/名称/备注，不强制已在股池中，不做行情权威字段
+ */
+export const conceptBoardStocks = mysqlTable('concept_board_stocks', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 概念板块ID */
+  conceptId: bigint('concept_id', { mode: 'number' }).notNull(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 备注 */
+  note: text('note'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * 投资关注事件表 investment_events
+ * 用户对宏观/行业/公司事件的关注与 AI 影响评估
+ */
+export const investmentEvents = mysqlTable('investment_events', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 事件标题 */
+  title: varchar('title', { length: 200 }).notNull(),
+  /** 事件详情 */
+  content: text('content'),
+  /** 事件发生时间 */
+  occurredAt: datetime('occurred_at').notNull(),
+  /** 关注时间 */
+  followedAt: datetime('followed_at').notNull(),
+  /** 等级：高/中/低 */
+  level: mysqlEnum('level', ['HIGH', 'MEDIUM', 'LOW']).default('MEDIUM').notNull(),
+  /** 业务状态：关注/紧急/忽略/押后 */
+  status: mysqlEnum('status', ['FOLLOWING', 'URGENT', 'IGNORED', 'DEFERRED']).default('FOLLOWING').notNull(),
+  /** AI 评估状态 */
+  aiEvalStatus: mysqlEnum('ai_eval_status', ['PENDING', 'AI_RUNNING', 'AI_DONE', 'AI_ERROR']).default('PENDING').notNull(),
+  /** AI 建议摘要（列表展示） */
+  aiSuggest: varchar('ai_suggest', { length: 500 }),
+  /** AI 完整结构化结果 */
+  aiRaw: mediumtext('ai_raw'),
+  /** AI 评估完成时间 */
+  evaluatedAt: datetime('evaluated_at'),
+  /** 用户备注 */
+  note: text('note'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
 });

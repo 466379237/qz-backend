@@ -9,6 +9,8 @@ import {
   STOCK_AI_MODE_CONFIG_KEY,
   STOCK_EVAL_AI_MODE_CONFIG_KEY,
   STOCK_EVAL_AI_MODEL_CONFIG_KEY,
+  WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY,
+  WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY,
   sysConfigService,
 } from './sysConfig.service.js';
 
@@ -20,6 +22,13 @@ const LEGACY_STOCK_EVAL_MODE_NAME = '股票测评查询';
 /** 固定建议枚举 */
 export const STOCK_EVAL_SUGGEST_VALUES = ['关注', '观望', '不建议'] as const;
 export type StockEvalSuggest = (typeof STOCK_EVAL_SUGGEST_VALUES)[number];
+
+/** 关注股购入检查建议枚举 */
+export const WATCHLIST_PURCHASE_SUGGEST_VALUES = ['建议购入', '观望', '不购入'] as const;
+export type WatchlistPurchaseSuggest = (typeof WATCHLIST_PURCHASE_SUGGEST_VALUES)[number];
+
+/** 购入检查专用模式名 */
+export const WATCHLIST_PURCHASE_AI_MODE_NAME = '关注股购入检查';
 
 export const STOCK_EVAL_VOLUME_CHANGE_VALUES = ['放量', '缩量', '平量'] as const;
 export const STOCK_EVAL_STABILIZED_VALUES = ['是', '否', '不适用'] as const;
@@ -152,6 +161,59 @@ export class StockEvalService {
       throw new Error('未配置可用的AI大模型，请先在 AI 设置中添加并启用默认模型');
     }
     return fallback;
+  }
+
+  /**
+   * 解析关注股购入检查 AI 模式：
+   * watchlist_purchase_ai_mode_id → stock_ai_mode_id →「关注股购入检查」→「股票AI测评（多角色）」
+   */
+  async resolveWatchlistPurchaseAiMode(options?: { requireEnabled?: boolean }) {
+    const purchaseCfg = await this.resolveModeByConfigKey(WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY, options);
+    if (purchaseCfg) return purchaseCfg;
+    const shared = await this.resolveModeByConfigKey(STOCK_AI_MODE_CONFIG_KEY, options);
+    if (shared) return shared;
+    const purchaseName = await this.resolveModeByName(WATCHLIST_PURCHASE_AI_MODE_NAME, options);
+    if (purchaseName) return purchaseName;
+    const sharedName = await this.resolveModeByName(SHARED_STOCK_AI_MODE_NAME, options);
+    if (sharedName) return sharedName;
+    throw new Error('未配置关注股购入检查AI模式，请在常用设置中配置或先运行种子脚本');
+  }
+
+  /** 解析关注股购入检查模型：专用键 → 测评模型键 → 全局默认 */
+  async resolveWatchlistPurchaseAiModel() {
+    const db = getDb();
+    const cfg = await sysConfigService.getByKey(WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY);
+    if (cfg && !cfg.deletedAt && cfg.enabled !== false && String(cfg.configValue || '').trim()) {
+      const modelId = parseInt(String(cfg.configValue), 10);
+      if (Number.isFinite(modelId) && modelId > 0) {
+        const [model] = await db
+          .select()
+          .from(aiModels)
+          .where(and(eq(aiModels.id, modelId), isNull(aiModels.deletedAt)))
+          .limit(1);
+        if (!model) {
+          throw new Error('关注股购入检查AI模型不存在或已删除，请在常用设置中重新选择');
+        }
+        if (!model.enabled) {
+          throw new Error(`关注股购入检查AI模型「${model.modelName}」已停用，请在常用设置中切换`);
+        }
+        return model;
+      }
+    }
+    return this.resolveStockEvalAiModel();
+  }
+
+  /** 将测评/模型输出归一为购入检查枚举 */
+  normalizePurchaseSuggest(value: string): WatchlistPurchaseSuggest | '' {
+    const s = String(value || '').trim();
+    if (!s) return '';
+    if ((WATCHLIST_PURCHASE_SUGGEST_VALUES as readonly string[]).includes(s)) {
+      return s as WatchlistPurchaseSuggest;
+    }
+    if (/不购入|不建议|回避|卖出|减持/.test(s)) return '不购入';
+    if (/观望|中性|持有观察|谨慎/.test(s)) return '观望';
+    if (/建议购入|购入|关注|买入|看好|增持/.test(s)) return '建议购入';
+    return '';
   }
 
   /** 从关键词解析 6 位代码 */
@@ -519,8 +581,47 @@ export class StockEvalService {
     }
     const mode = await this.resolveStockEvalAiMode({ requireEnabled: true });
     const model = await this.resolveStockEvalAiModel();
+    return this.runEval(keyword, mode, model);
+  }
+
+  /**
+   * 关注股购入检查：按专用模式跑 AI，并将 suggest 归一为 建议购入/观望/不购入
+   */
+  async queryWatchlistPurchase(keyword: string) {
+    const kw = String(keyword || '').trim();
+    if (!kw) {
+      throw new Error('请输入股票名称或代码');
+    }
+    const mode = await this.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
+    const model = await this.resolveWatchlistPurchaseAiModel();
+    const result = await this.runEval(kw, mode, model, {
+      extraLines: [
+        '【任务】评估该关注股当前是否有购入必要。',
+        'suggest 只能是：建议购入 / 观望 / 不购入（不要输出「关注/不建议」）。',
+        '最终是否购入由用户确认，你只给 suggest 与 reason。',
+      ],
+    });
+    if (result.parsed) {
+      const mapped = this.normalizePurchaseSuggest(
+        String(result.parsed.suggest || result.parsed.advice || ''),
+      );
+      result.parsed.suggest = mapped || result.parsed.suggest;
+    }
+    return result;
+  }
+
+  /** 核心测评执行：指定模式/模型 + 权威行情覆盖 */
+  private async runEval(
+    keyword: string,
+    mode: { id: number; modeName: string },
+    model: { id: number; modelName: string },
+    options?: { extraLines?: string[] },
+  ) {
     const market = await this.resolveMarketSnapshot(keyword);
-    const input = this.buildUserInput({ keyword }, market);
+    let input = this.buildUserInput({ keyword }, market);
+    if (options?.extraLines?.length) {
+      input = `${input}\n${options.extraLines.join('\n')}`;
+    }
     const result = await aiModeService.run(mode.id, {
       modelId: model.id,
       input,
@@ -529,7 +630,6 @@ export class StockEvalService {
     const fromParse = result?.parseResult && typeof result.parseResult === 'object'
       ? (result.parseResult as Record<string, any>)
       : null;
-    // multi_agent 失败时 parseResult 可能只有 agentTraces
     const fromText = this.extractJsonObject(result?.responseLog || '');
     const rawRoot = (fromParse && Array.isArray(fromParse.stocks)) ? fromParse : (fromText || fromParse);
     const { bundle: rawBundle, stockRaw } = this.extractBundleAndStock(rawRoot, keyword);

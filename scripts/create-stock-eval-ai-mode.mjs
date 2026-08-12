@@ -7,7 +7,22 @@ import 'dotenv/config';
 const API_BASE = process.env.API_BASE || 'http://localhost:3000/api/v1';
 const MODE_NAME = '股票测评查询';
 const BACKFILL_CONFIG_KEY = 'stock_eval_ai_mode_id';
-const SYSTEM_PROMPT = `你是「股票测评」助手。根据用户输入的股票名称或代码，查询权威数据并输出固定 JSON。
+const AI_ROLE = '个股测评白话顾问';
+const EXPERTISE = '板块联动、趋势与主力、关注建议';
+const DESCRIPTION = `角色：${AI_ROLE}｜擅长：${EXPERTISE}｜关注股票测评：固定 JSON（板块联动/放缩量/企稳）与关注建议`;
+
+const PLAIN_LANG = `【表达-小白可读】（仅作用于 summary / reason / sectorAnalysis / trendAnalysis / mainForceAnalysis 等中文字段）
+- 先结论，再一两句白话原因；
+- 专业词首次出现用括号解释（如「放量（成交比平时明显增多）」）；
+- 少堆黑话；缺数据说「暂无法确认」并点明缺什么；
+- 只给参考，不替用户做最终买卖决定。
+- 仍只输出合法 JSON，不得增删字段名或改枚举。`;
+
+const SYSTEM_PROMPT = `【AI角色】${AI_ROLE}
+【擅长领域】${EXPERTISE}
+${PLAIN_LANG}
+
+你是「股票测评」助手。根据用户输入的股票名称或代码，查询权威数据并输出固定 JSON。
 
 硬性要求：
 1. 严格遵循绑定的 mx-data、mx-xuangu 技能说明，禁止编造行情与财务数据。
@@ -22,14 +37,14 @@ const SYSTEM_PROMPT = `你是「股票测评」助手。根据用户输入的股
   "volumeChange": "放量",
   "industry": "行业或板块",
   "dataDate": "YYYY-MM-DD",
-  "summary": "一句话摘要",
-  "sectorAnalysis": "板块分析：所属板块近期走势，个股与板块是否联动及原因",
+  "summary": "一句话摘要（白话，先结论）",
+  "sectorAnalysis": "板块分析：所属板块近期走势，个股与板块是否联动及原因（白话，术语带括号）",
   "sectorLinked": "是",
-  "trendAnalysis": "趋势分析",
-  "mainForceAnalysis": "主力资金/主力动向分析",
+  "trendAnalysis": "趋势分析（白话）",
+  "mainForceAnalysis": "主力资金/主力动向分析（白话，如「主力（大资金）在买还是在卖」）",
   "priceStabilized": "不适用",
   "suggest": "关注",
-  "reason": "建议理由"
+  "reason": "建议理由（白话，先结论再原因）"
 }
 4. 枚举约束：
    - volumeChange 只能是：放量 / 缩量 / 平量（相对近几日或近5日均量判断）
@@ -40,7 +55,7 @@ const SYSTEM_PROMPT = `你是「股票测评」助手。根据用户输入的股
      · 下跌中仍破位或重心下移 → 填「否」
    - suggest 只能是：关注 / 观望 / 不建议
 5. price / changePct 为数字，未知填 null；其余字符串字段未知填空字符串。
-6. sectorAnalysis、trendAnalysis、mainForceAnalysis 各 1～3 句，基于权威数据。
+6. sectorAnalysis、trendAnalysis、mainForceAnalysis 各 1～3 句，基于权威数据，面向股市小白可读。
 7. 最终是否加入关注由用户判断；你只给 suggest。`;
 
 async function request(method, path, { token, body } = {}) {
@@ -77,7 +92,7 @@ async function main() {
 
   const payload = {
     modeName: MODE_NAME,
-    description: '关注股票测评：固定 JSON（板块联动/放缩量/企稳）与关注建议',
+    description: DESCRIPTION,
     systemPrompt: SYSTEM_PROMPT,
     skillIds: [mxData.id, mxXuangu.id],
     enabled: true,

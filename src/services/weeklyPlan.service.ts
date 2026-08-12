@@ -102,8 +102,11 @@ export class WeeklyPlanService {
       priority: data.priority || 2,
       content: data.content || null,
       color: data.color || '#409eff',
-      source: 'MANUAL',
+      source: data.source || 'MANUAL',
     };
+
+    // 定时规则溯源
+    if (data.scheduledPlanId != null) insertData.scheduledPlanId = data.scheduledPlanId;
 
     // planType 处理
     if (data.planType) insertData.planType = data.planType;

@@ -22,6 +22,18 @@ export const STOCK_EVAL_AI_MODEL_CONFIG_KEY = 'stock_eval_ai_model_id';
 /** 股票 AI 模式（复盘 / 测评共用，值为 ai_modes.id） */
 export const STOCK_AI_MODE_CONFIG_KEY = 'stock_ai_mode_id';
 
+/** 关注股购入检查 AI 模式（值为 ai_modes.id） */
+export const WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY = 'watchlist_purchase_ai_mode_id';
+
+/** 关注股购入检查 AI 模型（值为 ai_models.id；空=全局默认） */
+export const WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY = 'watchlist_purchase_ai_model_id';
+
+/** 关注事件 AI 模式（值为 ai_modes.id） */
+export const EVENT_AI_MODE_CONFIG_KEY = 'event_ai_mode_id';
+
+/** 关注事件 AI 模型（值为 ai_models.id；空=全局默认） */
+export const EVENT_AI_MODEL_CONFIG_KEY = 'event_ai_model_id';
+
 /**
  * 系统配置服务
  * 管理系统运行参数（如同步频率、通知开关等）
@@ -53,6 +65,8 @@ export class SysConfigService {
       && configKey !== HOTSPOT_AI_MODE_CONFIG_KEY
       && configKey !== STOCK_EVAL_AI_MODE_CONFIG_KEY
       && configKey !== STOCK_AI_MODE_CONFIG_KEY
+      && configKey !== WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
+      && configKey !== EVENT_AI_MODE_CONFIG_KEY
     ) return;
     if (configValue === undefined) return;
     const modeId = parseInt(String(configValue), 10);
@@ -63,7 +77,11 @@ export class SysConfigService {
           ? '股票AI（复盘/测评共用）'
           : configKey === STOCK_EVAL_AI_MODE_CONFIG_KEY
             ? '股票测评'
-            : '复盘';
+            : configKey === WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
+              ? '关注股购入检查'
+              : configKey === EVENT_AI_MODE_CONFIG_KEY
+                ? '关注事件'
+                : '复盘';
       throw new Error(`请选择有效的${label}AI模式`);
     }
     const db = getDb();
@@ -84,12 +102,23 @@ export class SysConfigService {
    * 校验热点 / 股票测评 AI 模型：可空（用全局默认）；非空须为启用中的 ai_models.id
    */
   private async assertOptionalAiModelValue(configKey: string | undefined, configValue: string | undefined) {
-    if (configKey !== HOTSPOT_AI_MODEL_CONFIG_KEY && configKey !== STOCK_EVAL_AI_MODEL_CONFIG_KEY) return;
+    if (
+      configKey !== HOTSPOT_AI_MODEL_CONFIG_KEY
+      && configKey !== STOCK_EVAL_AI_MODEL_CONFIG_KEY
+      && configKey !== WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
+      && configKey !== EVENT_AI_MODEL_CONFIG_KEY
+    ) return;
     if (configValue === undefined) return;
     const raw = String(configValue).trim();
     if (!raw) return;
     const modelId = parseInt(raw, 10);
-    const label = configKey === STOCK_EVAL_AI_MODEL_CONFIG_KEY ? '股票测评' : '热点风向';
+    const label = configKey === STOCK_EVAL_AI_MODEL_CONFIG_KEY
+      ? '股票测评'
+      : configKey === WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
+        ? '关注股购入检查'
+        : configKey === EVENT_AI_MODEL_CONFIG_KEY
+          ? '关注事件'
+          : '热点风向';
     if (!Number.isFinite(modelId) || modelId <= 0) {
       throw new Error(`请选择有效的${label}AI模型，或留空使用全局默认`);
     }

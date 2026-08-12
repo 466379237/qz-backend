@@ -5,6 +5,7 @@ import { getDb } from '../config/database.js';
 import { aiModes, aiModeRuns, aiSkills } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModelService } from './aiModel.service.js';
+import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
 import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../types/index.js';
 
 /** 多 Agent 角色配置 */
@@ -169,9 +170,14 @@ export class AiModeService {
     const skills = await this.resolveSkills(mode, dto);
     const systemPrompt = (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '';
     const systemContent = this.buildSystemContent(systemPrompt, skills);
+    // 热点风向：管线不执行 mx 脚本，注入落盘权威快照，避免模型用过期知识编造条数/涨跌幅
+    const userInput = !dto.skipSnapshotEnrich
+      && hotspotSnapshotService.isHotspotMode(mode.modeName)
+      ? hotspotSnapshotService.enrichUserInput(dto.input)
+      : dto.input;
     const messages: { role: string; content: string }[] = [];
     if (systemContent.trim()) messages.push({ role: 'system', content: systemContent });
-    messages.push({ role: 'user', content: dto.input });
+    messages.push({ role: 'user', content: userInput });
 
     const timeout = Math.min(model.timeout || 60000, 120000);
     const requestLog = JSON.stringify(
@@ -431,9 +437,11 @@ export class AiModeService {
   /** 解析绑定技能（调试覆盖优先） */
   private async resolveSkills(mode: any, dto: RunAiModeDto) {
     const db = getDb();
-    const skillIds = dto.skillIds && dto.skillIds.length
-      ? dto.skillIds
-      : (mode.skillIds || '').split(',').filter(Boolean).map(Number);
+    // skillIds 显式传入（含空数组）表示覆盖模式绑定；未传则用模式默认
+    const skillIds =
+      dto.skillIds !== undefined
+        ? dto.skillIds
+        : (mode.skillIds || '').split(',').filter(Boolean).map(Number);
     if (!skillIds.length) return [];
     return db.select().from(aiSkills).where(inArray(aiSkills.id, skillIds));
   }

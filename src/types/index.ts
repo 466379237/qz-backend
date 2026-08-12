@@ -511,6 +511,8 @@ export interface WeeklyPlan {
   color: string;
   status: WeeklyPlanStatus;
   source: string;
+  /** 来源定时规则 ID */
+  scheduledPlanId?: number | null;
   /** 模板类型标识 */
   planType?: string;
   /** 多天计划组ID（UUID），单日计划为 NULL */
@@ -549,6 +551,10 @@ export interface CreateWeeklyPlanDto {
   content?: string;
   color?: string;
   status?: string;
+  /** 来源（MANUAL / SCHEDULE / SYSTEM） */
+  source?: string;
+  /** 来源定时规则 ID */
+  scheduledPlanId?: number;
   /** 模板类型标识 */
   planType?: string;
   /** 组ID（编辑组计划时传入，新建多天计划时后端自动生成） */
@@ -829,6 +835,8 @@ export interface RunAiModeDto {
   skillIds?: number[];
   /** 临时覆盖系统提示词（缺省用模式配置） */
   systemPrompt?: string;
+  /** 为 true 时跳过热点的权威快照注入（用于个股分析，避免兄弟股 analysis 污染） */
+  skipSnapshotEnrich?: boolean;
 }
 
 /** AI 模式调试运行结果 */
@@ -948,8 +956,12 @@ export interface StockPoolItem {
   stockStatus?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
-  /** BOLL指标（上区/下区/持续突破/持续下跌，数据字典：boll_status） */
+  /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，数据字典：boll_status） */
   bollStatus?: string;
+  /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：skdj_status） */
+  skdjStatus?: string;
+  /** MACD指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：macd_status） */
+  macdStatus?: string;
   dangerLevel?: string;
   industry?: string;
   note?: string | null;
@@ -994,8 +1006,12 @@ export interface SaveStockPoolDto {
   stockStatus?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
-  /** BOLL指标（上区/下区/持续突破/持续下跌，数据字典：boll_status） */
+  /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，数据字典：boll_status） */
   bollStatus?: string;
+  /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：skdj_status） */
+  skdjStatus?: string;
+  /** MACD指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：macd_status） */
+  macdStatus?: string;
   industry?: string;
   note?: string;
   /** 股票来源（数据字典：stock_source） */
@@ -1137,4 +1153,187 @@ export interface UploadHoldingDataDto {
   content: string
   title?: string
   reviewTime?: string
+}
+
+/** 定时计划周期类型 */
+export type ScheduledRecurType = 'WEEKLY' | 'MONTHLY' | 'DELIVERY' | 'WORKDAY';
+
+/** 定时计划任务类型 */
+export type ScheduledTaskType = 'PLAN' | 'HOTSPOT_REFRESH';
+
+/** 定时计划当日执行状态（仅控制自动调度，手动执行不影响） */
+export type ScheduledRunStatus = 'PENDING' | 'DONE';
+
+/** 定时计划规则 */
+export interface ScheduledPlan {
+  id: number;
+  uuid: string;
+  userId: number;
+  name: string;
+  enabled: boolean;
+  taskType: ScheduledTaskType;
+  recurType: ScheduledRecurType;
+  recurValue: string;
+  runTime: string | null;
+  action: 'BUY' | 'SELL' | 'WATCH';
+  stockCode: string;
+  stockName: string;
+  content: string | null;
+  priority: number;
+  color: string;
+  note: string | null;
+  lastRunDate: string | null;
+  runStatus: ScheduledRunStatus;
+  statusDate: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 创建定时计划 */
+export interface CreateScheduledPlanDto {
+  name: string;
+  enabled?: boolean;
+  taskType?: ScheduledTaskType;
+  recurType: ScheduledRecurType;
+  recurValue?: string;
+  runTime?: string | null;
+  action?: 'BUY' | 'SELL' | 'WATCH';
+  stockCode?: string;
+  stockName?: string;
+  content?: string;
+  priority?: 1 | 2 | 3;
+  color?: string;
+  note?: string;
+}
+
+/** 更新定时计划 */
+export interface UpdateScheduledPlanDto {
+  name?: string;
+  enabled?: boolean;
+  taskType?: ScheduledTaskType;
+  recurType?: ScheduledRecurType;
+  recurValue?: string;
+  runTime?: string | null;
+  action?: 'BUY' | 'SELL' | 'WATCH';
+  stockCode?: string;
+  stockName?: string;
+  content?: string;
+  priority?: 1 | 2 | 3;
+  color?: string;
+  note?: string;
+}
+
+// --- 概念板块库模块 ---
+
+/** 概念板块列表/详情项 */
+export interface ConceptBoardItem {
+  id: number;
+  uuid: string;
+  name: string;
+  remark?: string | null;
+  /** 成分股数量 */
+  stockCount: number;
+  createdAt: string | Date;
+  updatedAt: string | Date;
+}
+
+/** 概念板块成分股 */
+export interface ConceptBoardStockItem {
+  id: number;
+  uuid: string;
+  conceptId: number;
+  stockCode: string;
+  stockName: string;
+  note?: string | null;
+  createdAt: string | Date;
+  updatedAt: string | Date;
+}
+
+/** 创建概念板块 */
+export interface CreateConceptBoardDto {
+  name: string;
+  /** 东财板块码，如 BK1408 */
+  boardCode?: string | null;
+  remark?: string;
+}
+
+/** 更新概念板块 */
+export interface UpdateConceptBoardDto {
+  name?: string;
+  boardCode?: string | null;
+  remark?: string;
+}
+
+/** 添加/更新单条成分股 */
+export interface SaveConceptBoardStockDto {
+  stockCode: string;
+  stockName: string;
+  note?: string;
+}
+
+/** 整表替换成分股 */
+export interface ReplaceConceptBoardStocksDto {
+  stocks: SaveConceptBoardStockDto[];
+}
+
+// --- 投资关注事件 ---
+
+export type InvestmentEventLevel = 'HIGH' | 'MEDIUM' | 'LOW';
+export type InvestmentEventStatus = 'FOLLOWING' | 'URGENT' | 'IGNORED' | 'DEFERRED';
+export type InvestmentEventAiEvalStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'AI_ERROR';
+
+export interface InvestmentEventItem {
+  id: number;
+  uuid: string;
+  title: string;
+  content?: string | null;
+  occurredAt: string;
+  followedAt: string;
+  level: InvestmentEventLevel;
+  status: InvestmentEventStatus;
+  aiEvalStatus: InvestmentEventAiEvalStatus;
+  aiSuggest?: string | null;
+  aiRaw?: string | null;
+  evaluatedAt?: string | null;
+  note?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateInvestmentEventDto {
+  title: string;
+  content?: string;
+  occurredAt: string;
+  level?: InvestmentEventLevel;
+  status?: InvestmentEventStatus;
+  note?: string;
+}
+
+export interface UpdateInvestmentEventDto {
+  title?: string;
+  content?: string;
+  occurredAt?: string;
+  level?: InvestmentEventLevel;
+  status?: InvestmentEventStatus;
+  note?: string;
+}
+
+export interface InvestmentEventListQuery {
+  page?: number;
+  pageSize?: number;
+  keyword?: string;
+  status?: InvestmentEventStatus;
+  level?: InvestmentEventLevel;
+  aiEvalStatus?: InvestmentEventAiEvalStatus;
+}
+
+export interface BatchCreateInvestmentEventsDto {
+  items: CreateInvestmentEventDto[];
+}
+
+export interface BatchCreateInvestmentEventsResult {
+  successCount: number;
+  failCount: number;
+  errors: Array<{ index: number; title?: string; message: string }>;
+  items: InvestmentEventItem[];
 }

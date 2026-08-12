@@ -163,6 +163,10 @@ export class SnapshotService {
           dkStatus: profitMetrics.dkStatus,
           // BOLL指标：从 stock_pool 读取用户配置的值，作为每日历史记录
           bollStatus: profitMetrics.bollStatus,
+          // SKDJ指标：从 stock_pool 读取用户配置的值，作为每日历史记录
+          skdjStatus: profitMetrics.skdjStatus,
+          // MACD指标：从 stock_pool 读取用户配置的值，作为每日历史记录
+          macdStatus: profitMetrics.macdStatus,
           trendType: trendResult.trendType,
           trendDays: trendResult.trendDays,
           title: title || '',
@@ -882,6 +886,10 @@ export class SnapshotService {
     dkStatus: string | null;
     /** BOLL指标（上区/下区/持续突破/持续下跌，从 stock_pool 读取用户配置的值） */
     bollStatus: string | null;
+    /** SKDJ指标（金叉/趋势向上/死叉/趋势向下，从 stock_pool 读取用户配置的值） */
+    skdjStatus: string | null;
+    /** MACD指标（金叉/趋势向上/死叉/趋势向下，从 stock_pool 读取用户配置的值） */
+    macdStatus: string | null;
     /** 是否盈利（highestProfit >= profit_buffer_threshold 且 highestProfit > 0） */
     isProfit: boolean;
   }> {
@@ -898,6 +906,10 @@ export class SnapshotService {
     const dkStatus = existing.length > 0 ? (existing[0].dkStatus as string | null) : null;
     // 读取用户在股票指标中设置的 BOLL指标（上传快照时记录到 holding_snapshots 作为每日历史）
     const bollStatus = existing.length > 0 ? (existing[0].bollStatus as string | null) : null;
+    // 读取用户在股票指标中设置的 SKDJ指标（上传快照时记录到 holding_snapshots 作为每日历史）
+    const skdjStatus = existing.length > 0 ? (existing[0].skdjStatus as string | null) : null;
+    // 读取用户在股票指标中设置的 MACD指标（上传快照时记录到 holding_snapshots 作为每日历史）
+    const macdStatus = existing.length > 0 ? (existing[0].macdStatus as string | null) : null;
 
     // 2. 读取 stock_prices 表的最高价
     const priceRecord = await db
@@ -1032,6 +1044,8 @@ export class SnapshotService {
       dangerLevel,
       dkStatus,
       bollStatus,
+      skdjStatus,
+      macdStatus,
       isProfit,
     };
   }
@@ -1210,6 +1224,10 @@ export class SnapshotService {
       dkStatus: string | null;
       /** BOLL指标 */
       bollStatus: string | null;
+      /** SKDJ指标 */
+      skdjStatus: string | null;
+      /** MACD指标 */
+      macdStatus: string | null;
       /** 是否盈利 */
       isProfit: boolean;
     },
@@ -1245,6 +1263,10 @@ export class SnapshotService {
       dkStatus: metrics.dkStatus || null,
       // BOLL指标
       bollStatus: metrics.bollStatus || null,
+      // SKDJ指标
+      skdjStatus: metrics.skdjStatus || null,
+      // MACD指标
+      macdStatus: metrics.macdStatus || null,
       // 是否盈利
       isProfit: metrics.isProfit,
       // 本轮累计资金持有成本

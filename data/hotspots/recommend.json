@@ -1,0 +1,472 @@
+{
+  "fetchedAt": "2026-08-12 15:58:18",
+  "source": "mx-xuangu+mx-data",
+  "today": [
+    {
+      "sectorName": "房地产",
+      "sectorCode": "BK1202",
+      "stocks": [
+        {
+          "code": "002146",
+          "name": "荣盛发展",
+          "changePct": 10.43,
+          "analysis": "值得投资。理由：该股现价1.27元，当日涨跌幅达10.43%，且成交量放大至401.57万手，显示自身交投活跃且价格动能强劲，但需注意高位波动风险，仅供参考。"
+        },
+        {
+          "code": "600604",
+          "name": "市北高新",
+          "changePct": 10.11,
+          "analysis": "值得投资。理由：该股现价5.01元，当日涨跌幅达10.11%且成交量37.19万手，量价齐升显示自身动能强劲，但需注意高位追涨风险，建议结合后续量能持续性再作决策。"
+        },
+        {
+          "code": "002244",
+          "name": "滨江集团",
+          "changePct": 10.05,
+          "analysis": "值得投资。理由：该股现价9.53元，当日涨跌幅达10.05%且成交量59.42万手，量价齐升显示自身动能强劲，但需注意数据日期为2026-08-12，时效性暂无法确认，建议结合最新盘面谨慎参考。"
+        },
+        {
+          "code": "600266",
+          "name": "城建发展",
+          "changePct": 10.05,
+          "analysis": "值得投资。理由：该股现价4.6元，当日涨跌幅达10.05%封涨停，且成交量107.59万手，显示买盘活跃，短期动能强劲，但需注意高位追涨风险，仅供参考。"
+        },
+        {
+          "code": "601155",
+          "name": "新城控股",
+          "changePct": 10.04,
+          "analysis": "值得投资。理由：该股现价12.17元，当日涨跌幅达10.04%封涨停，成交量46.74万手，量价配合显示买盘强劲，短期动能充足。但需注意涨停后追高风险，建议结合后续量能持续性再作决策。"
+        }
+      ],
+      "etfs": [
+        {
+          "code": "512200",
+          "name": "南方中证全指房地产交易型开放式指数证券投资基金",
+          "changePct": -0.05799
+        }
+      ]
+    },
+    {
+      "sectorName": "通信",
+      "sectorCode": "BK1215",
+      "stocks": [
+        {
+          "code": "688635",
+          "name": "长进光子",
+          "changePct": 20,
+          "analysis": "值得投资。理由：该股现价300.02元，涨跌幅达20%，成交量4.51万手，显示当日交投活跃且价格强势封板，短期动能充足，但需注意高位波动风险。"
+        },
+        {
+          "code": "300615",
+          "name": "欣天科技",
+          "changePct": 13.7,
+          "analysis": "值得投资。理由：该股现价19元，当日涨跌幅达13.7%，且成交量48.89万手，显示个股自身交投活跃，短期动能较强，但需注意高位波动风险。"
+        },
+        {
+          "code": "688143",
+          "name": "长盈通",
+          "changePct": 13.06,
+          "analysis": "值得投资。理由：该股现价117.99元，当日涨跌幅达13.06%，且成交量19.74万手，量价配合显示市场对该股有较强承接力，短期动能充足。但需注意高位波动风险，建议结合自身仓位决策。"
+        },
+        {
+          "code": "688182",
+          "name": "灿勤科技",
+          "changePct": 11.67,
+          "analysis": "值得投资。理由：该股现价29.1元，当日涨跌幅达11.67%，且成交量11.71万手，量价配合显示短线资金活跃，但需注意高位波动风险，建议结合自身仓位决策。"
+        },
+        {
+          "code": "600105",
+          "name": "永鼎股份",
+          "changePct": 10.01,
+          "analysis": "值得投资。理由：该股现价41.21元，涨跌幅达10.01%且成交量203.85万手，量价齐升显示自身动能强劲，但需注意高位追涨风险，建议结合后续量能持续性再作决策。"
+        }
+      ],
+      "etfs": [
+        {
+          "code": "515880",
+          "name": "国泰中证全指通信设备交易型开放式指数证券投资基金",
+          "changePct": 0.04959
+        }
+      ]
+    },
+    {
+      "sectorName": "光伏设备",
+      "sectorCode": "BK1031",
+      "stocks": [
+        {
+          "code": "603396",
+          "name": "金辰股份",
+          "changePct": 9.98,
+          "analysis": "值得投资。理由：该股现价27.54元，涨跌幅达9.98%，接近涨停，且成交量5.94万手，显示当日买盘活跃，短期动能较强，但需注意高位波动风险。"
+        },
+        {
+          "code": "300051",
+          "name": "琏升科技",
+          "changePct": 9.97,
+          "analysis": "值得投资。理由：该股现价9.82元，当日涨跌幅达9.97%，接近涨停，且成交量78.50万手，显示自身交投活跃，短期动能较强；但需注意数据日期为2026-08-12，时效性请自行核实。仅供参考，不构成买卖建议。"
+        },
+        {
+          "code": "300842",
+          "name": "帝科股份",
+          "changePct": 7.09,
+          "analysis": "值得投资。理由：该股现价61.92元，当日涨跌幅达7.09%，且成交量5.38万手，量价配合显示短线动能较强，但需注意数据日期为2026-08-12，时效性暂无法确认，建议结合最新盘面谨慎参考。"
+        },
+        {
+          "code": "300345",
+          "name": "华民股份",
+          "changePct": 6.9,
+          "analysis": "值得投资。理由：该股现价7.28元，当日涨跌幅达6.9%，且成交量61.60万手，显示个股自身交投活跃，短期动能较强，但需注意高位波动风险，仅供参考。"
+        },
+        {
+          "code": "300827",
+          "name": "上能电气",
+          "changePct": 5.6,
+          "analysis": "值得投资。理由：该股现价27.54元，当日涨跌幅达5.6%，且成交量38.09万手，量价配合显示自身交投活跃，短期动能较强，但需注意追高风险。"
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "半导体",
+      "sectorCode": "BK1036",
+      "stocks": [
+        {
+          "code": "920138",
+          "name": "N杰理",
+          "changePct": 182.4,
+          "analysis": "观望。该股上市首日现价53.26元，涨幅高达182.4%，但成交量仅28.54万手，换手活跃度与高位承接力暂无法确认，追高风险较大。建议等待后续量价配合及回调企稳信号再作决策。"
+        },
+        {
+          "code": "688167",
+          "name": "炬光科技",
+          "changePct": 20,
+          "analysis": "值得投资。理由：该股现价245.52元，涨跌幅达20%且成交量8.61万手，量价齐升显示自身动能强劲，但需注意高位追涨风险，建议结合后续量能持续性判断。"
+        },
+        {
+          "code": "301129",
+          "name": "瑞纳智能",
+          "changePct": 17.25,
+          "analysis": "值得投资。理由：该股现价24.88元，当日涨跌幅达17.25%，且成交量7.87万手，显示个股自身交投活跃且价格动能强劲，但需注意高位波动风险，建议结合后续量能变化谨慎参考。"
+        },
+        {
+          "code": "688182",
+          "name": "灿勤科技",
+          "changePct": 11.67,
+          "analysis": "值得投资。理由：该股现价29.1元，当日涨跌幅达11.67%，且成交量11.71万手，量价配合显示短线资金活跃，但需注意高位波动风险，建议结合自身仓位决策。"
+        },
+        {
+          "code": "688392",
+          "name": "骄成超声",
+          "changePct": 10.67,
+          "analysis": "值得投资。理由：该股现价165元，当日涨跌幅达10.67%，且成交量9.07万手，量价配合显示短线资金活跃，但需注意高位波动风险，建议结合自身仓位决策。"
+        }
+      ],
+      "etfs": [
+        {
+          "code": "512480",
+          "name": "国联安中证全指半导体产品与设备交易型开放式指数证券投资基金",
+          "changePct": -1.095
+        }
+      ]
+    }
+  ],
+  "week": [
+    {
+      "sectorName": "电子",
+      "sectorCode": "BK1201",
+      "stocks": [
+        {
+          "code": "301717",
+          "name": "N超纯",
+          "changePct": 662.24,
+          "analysis": null
+        },
+        {
+          "code": "301566",
+          "name": "达利凯普",
+          "changePct": 13.21,
+          "analysis": null
+        },
+        {
+          "code": "002859",
+          "name": "洁美科技",
+          "changePct": 10,
+          "analysis": null
+        },
+        {
+          "code": "688449",
+          "name": "联芸科技",
+          "changePct": 9.99,
+          "analysis": null
+        },
+        {
+          "code": "688469",
+          "name": "芯联集成-U",
+          "changePct": 8.14,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "半导体",
+      "sectorCode": "BK1036",
+      "stocks": [
+        {
+          "code": "301717",
+          "name": "N超纯",
+          "changePct": 662.24,
+          "analysis": null
+        },
+        {
+          "code": "920510",
+          "name": "丰光精密",
+          "changePct": 13.93,
+          "analysis": null
+        },
+        {
+          "code": "301566",
+          "name": "达利凯普",
+          "changePct": 13.21,
+          "analysis": null
+        },
+        {
+          "code": "600667",
+          "name": "太极实业",
+          "changePct": 10.02,
+          "analysis": null
+        },
+        {
+          "code": "688449",
+          "name": "联芸科技",
+          "changePct": 9.99,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "建筑材料",
+      "sectorCode": "BK1208",
+      "stocks": [
+        {
+          "code": "603038",
+          "name": "华立股份",
+          "changePct": 5.05,
+          "analysis": null
+        },
+        {
+          "code": "301526",
+          "name": "国际复材",
+          "changePct": 3.33,
+          "analysis": null
+        },
+        {
+          "code": "002205",
+          "name": "国统股份",
+          "changePct": 2.17,
+          "analysis": null
+        },
+        {
+          "code": "600668",
+          "name": "尖峰集团",
+          "changePct": 2.11,
+          "analysis": null
+        },
+        {
+          "code": "601636",
+          "name": "旗滨集团",
+          "changePct": 1.65,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "消费电子",
+      "sectorCode": "BK1037",
+      "stocks": [
+        {
+          "code": "300461",
+          "name": "田中精机",
+          "changePct": 10.92,
+          "analysis": null
+        },
+        {
+          "code": "002585",
+          "name": "双星新材",
+          "changePct": 10.04,
+          "analysis": null
+        },
+        {
+          "code": "002859",
+          "name": "洁美科技",
+          "changePct": 10,
+          "analysis": null
+        },
+        {
+          "code": "603758",
+          "name": "秦安股份",
+          "changePct": 9.97,
+          "analysis": null
+        },
+        {
+          "code": "688469",
+          "name": "芯联集成-U",
+          "changePct": 8.14,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    }
+  ],
+  "month": [
+    {
+      "sectorName": "有色金属",
+      "sectorCode": "BK0478",
+      "stocks": [
+        {
+          "code": "688190",
+          "name": "云路股份",
+          "changePct": 5.09,
+          "analysis": null
+        },
+        {
+          "code": "300811",
+          "name": "铂科新材",
+          "changePct": 3.01,
+          "analysis": null
+        },
+        {
+          "code": "300835",
+          "name": "龙磁科技",
+          "changePct": 2.99,
+          "analysis": null
+        },
+        {
+          "code": "002716",
+          "name": "湖南白银",
+          "changePct": 2.02,
+          "analysis": null
+        },
+        {
+          "code": "603132",
+          "name": "金徽股份",
+          "changePct": 1.06,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "美容护理",
+      "sectorCode": "BK1035",
+      "stocks": [
+        {
+          "code": "920165",
+          "name": "N珈凯",
+          "changePct": 138.53,
+          "analysis": null
+        },
+        {
+          "code": "300849",
+          "name": "锦盛新材",
+          "changePct": 3.55,
+          "analysis": null
+        },
+        {
+          "code": "603193",
+          "name": "润本股份",
+          "changePct": 2.46,
+          "analysis": null
+        },
+        {
+          "code": "920982",
+          "name": "锦波生物",
+          "changePct": 2.22,
+          "analysis": null
+        },
+        {
+          "code": "300955",
+          "name": "嘉亨家化",
+          "changePct": 1,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "石油石化",
+      "sectorCode": "BK0464",
+      "stocks": [
+        {
+          "code": "600759",
+          "name": "ST洲际",
+          "changePct": 9.87,
+          "analysis": null
+        },
+        {
+          "code": "300164",
+          "name": "通源石油",
+          "changePct": 8.97,
+          "analysis": null
+        },
+        {
+          "code": "920088",
+          "name": "科力股份",
+          "changePct": 8.46,
+          "analysis": null
+        },
+        {
+          "code": "600938",
+          "name": "中国海油",
+          "changePct": 5.31,
+          "analysis": null
+        },
+        {
+          "code": "002207",
+          "name": "*ST准油",
+          "changePct": 2.95,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "商贸零售",
+      "sectorCode": "BK1213",
+      "stocks": [
+        {
+          "code": "600605",
+          "name": "汇通能源",
+          "changePct": 8.06,
+          "analysis": null
+        },
+        {
+          "code": "002416",
+          "name": "爱施德",
+          "changePct": 6.41,
+          "analysis": null
+        },
+        {
+          "code": "003010",
+          "name": "若羽臣",
+          "changePct": 5.82,
+          "analysis": null
+        },
+        {
+          "code": "002251",
+          "name": "步步高",
+          "changePct": 3.73,
+          "analysis": null
+        },
+        {
+          "code": "000829",
+          "name": "天音控股",
+          "changePct": 3.08,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    }
+  ]
+}

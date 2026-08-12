@@ -6,6 +6,7 @@ import { hotspotController } from '../controllers/hotspot.controller.js';
  */
 export function registerHotspotRoutes(app: Hono) {
   const router = new Hono();
+  router.get('/snapshot', (c) => hotspotController.snapshot(c));
   router.post('/ai-query', (c) => hotspotController.aiQuery(c));
   app.route('/api/v1/investment/hotspots', router);
 }

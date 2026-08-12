@@ -1,7 +1,7 @@
 import { eq, and, desc, count, isNull, gt, ne, isNotNull } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes } from '../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
@@ -12,6 +12,24 @@ import {
 } from './sysConfig.service.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../types/index.js';
 import { stockKlineService } from './stockKline.service.js';
+import { stockPoolService } from './stockPool.service.js';
+import {
+  stockEvalService,
+  WATCHLIST_PURCHASE_SUGGEST_VALUES,
+  type WatchlistPurchaseSuggest,
+} from './stockEval.service.js';
+
+/** 复盘持股行（用于权威 summary 汇总） */
+type SummaryHoldingRow = {
+  stockCode?: string | null;
+  quantity?: any;
+  costPrice?: any;
+  marketValue?: any;
+  unrealizedPnl?: any;
+  pnlRatio?: any;
+};
+
+type DangerLevel = 'danger' | 'warning' | 'safe';
 
 /** 归一化为 YYYY-MM-DD */
 function toDateStr(d: string | Date | null | undefined): string {
@@ -53,6 +71,33 @@ type AiReviewProgress = {
   attempt?: number;
   maxAttempts?: number;
   message?: string;
+};
+
+/** 关注股购入检查状态 */
+export type WatchlistPurchaseCheckStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'CONFIRMED';
+
+/** 关注股购入检查单条 */
+export type WatchlistPurchaseCheckItem = {
+  watchlistId: number;
+  stockCode: string;
+  stockName: string;
+  dkStatus?: string | null;
+  bollStatus?: string | null;
+  price?: number | null;
+  changePct?: number | null;
+  dataDate?: string | null;
+  aiSuggest?: WatchlistPurchaseSuggest | '' | null;
+  aiReason?: string | null;
+  aiAssessment?: Record<string, any> | null;
+  manualDecision?: WatchlistPurchaseSuggest | '' | null;
+  manualNote?: string | null;
+};
+
+/** 关注股购入检查整体 */
+export type WatchlistPurchaseCheck = {
+  status: WatchlistPurchaseCheckStatus;
+  updatedAt: string;
+  items: WatchlistPurchaseCheckItem[];
 };
 
 /**
@@ -191,7 +236,10 @@ export class ReviewService {
       .orderBy(reviewHoldings.stockCode);
 
     const [withMode] = await this.attachUsedAiMode([{ ...review, holdings }]);
-    return withMode;
+
+    // 自愈：历史 summary 财务/风险统计为 0 时，从 review_holdings + stock_pool 权威重算并回写
+    const healed = await this.healAiReviewSummaryIfNeeded(userId, id, withMode, holdings);
+    return healed;
   }
 
   /**
@@ -341,6 +389,10 @@ export class ReviewService {
         dkStatus: snap.dkStatus,
         // 复制上传时的 BOLL指标快照
         bollStatus: snap.bollStatus,
+        // 复制上传时的 SKDJ指标快照
+        skdjStatus: snap.skdjStatus,
+        // 复制上传时的 MACD指标快照
+        macdStatus: snap.macdStatus,
       } as any);
     }
 
@@ -466,6 +518,186 @@ export class ReviewService {
 
     logger.info(`复盘记录已删除: id=${id}`);
     return { id, deletedAt: new Date().toISOString() };
+  }
+
+  /** 盈亏率兜底映射 dangerLevel（与 snapshot.service / AI 模式 prompt 一致） */
+  private resolveDangerLevelFromPnlRatio(pnlRatio: number): DangerLevel {
+    if (pnlRatio <= -10) return 'danger';
+    if (pnlRatio <= -5) return 'warning';
+    return 'safe';
+  }
+
+  /** 归一化 dangerLevel 枚举 */
+  private normalizeDangerLevel(level: string | null | undefined): DangerLevel {
+    const s = String(level || '').toLowerCase();
+    if (s === 'danger') return 'danger';
+    if (s === 'warning') return 'warning';
+    return 'safe';
+  }
+
+  /**
+   * 从 review_holdings + stock_pool 构建权威 summary 数值
+   * 财务字段来自持股明细；风险统计优先股池 dangerLevel，其次 AI 逐股结果，最后 pnlRatio 兜底
+   */
+  private async buildAuthoritativeAiSummary(
+    userId: number,
+    holdings: Array<SummaryHoldingRow & Record<string, unknown>>,
+    tradeDateHint: string,
+    aiStocks: any[] = [],
+  ): Promise<Record<string, any>> {
+    const validHoldings = holdings.filter((h) => Number(h.quantity) > 0);
+
+    let totalMarketValue = 0;
+    let totalCost = 0;
+    let totalPnl = 0;
+    let totalQuantity = 0;
+
+    for (const h of validHoldings) {
+      const qty = Number(h.quantity) || 0;
+      const marketValue = Number(h.marketValue) || 0;
+      const unrealizedPnlRaw = Number(h.unrealizedPnl);
+      const costPrice = Number(h.costPrice) || 0;
+
+      let lineCost = 0;
+      if (Number.isFinite(unrealizedPnlRaw) && marketValue > 0) {
+        lineCost = marketValue - unrealizedPnlRaw;
+      } else if (qty > 0 && costPrice > 0) {
+        lineCost = Math.round(qty * costPrice * 100) / 100;
+      }
+
+      const linePnl = Number.isFinite(unrealizedPnlRaw)
+        ? unrealizedPnlRaw
+        : Math.round((marketValue - lineCost) * 100) / 100;
+
+      totalMarketValue += marketValue;
+      totalCost += lineCost;
+      totalPnl += linePnl;
+      totalQuantity += qty;
+    }
+
+    totalMarketValue = Math.round(totalMarketValue * 100) / 100;
+    totalCost = Math.round(totalCost * 100) / 100;
+    totalPnl = Math.round(totalPnl * 100) / 100;
+    const totalPnlRatio = totalCost > 0
+      ? Math.round((totalPnl / totalCost) * 10000) / 100
+      : 0;
+
+    const codes = validHoldings
+      .map((h) => String(h.stockCode || '').trim())
+      .filter(Boolean);
+    const poolRecords = codes.length
+      ? await stockPoolService.getByStockCodes(userId, codes)
+      : [];
+    const poolDangerMap = new Map(poolRecords.map((p) => [p.stockCode, p.dangerLevel]));
+
+    const aiDangerMap = new Map(
+      (aiStocks || [])
+        .filter((s) => s?.code)
+        .map((s) => [String(s.code), s.dangerLevel]),
+    );
+
+    const riskStats = { danger: 0, warning: 0, safe: 0 };
+    for (const h of validHoldings) {
+      const code = String(h.stockCode || '').trim();
+      let level: DangerLevel;
+      const poolLevel = poolDangerMap.get(code);
+      if (poolLevel) {
+        level = this.normalizeDangerLevel(poolLevel);
+      } else if (aiDangerMap.has(code)) {
+        level = this.normalizeDangerLevel(aiDangerMap.get(code));
+      } else {
+        level = this.resolveDangerLevelFromPnlRatio(Number(h.pnlRatio) || 0);
+      }
+      riskStats[level] += 1;
+    }
+
+    const firstAiDate = (aiStocks || []).find((s) => s?.dataDate)?.dataDate;
+
+    return {
+      date: tradeDateHint || firstAiDate || null,
+      totalStocks: validHoldings.length,
+      totalQuantity,
+      totalMarketValue,
+      totalCost,
+      totalPnl,
+      totalPnlRatio,
+      riskStats,
+    };
+  }
+
+  /** 合并权威 summary 数值，保留 AI 生成的其他字段 */
+  private mergeAuthoritativeSummary(
+    existing: Record<string, any> | null | undefined,
+    authoritative: Record<string, any>,
+  ): Record<string, any> {
+    return { ...(existing && typeof existing === 'object' ? existing : {}), ...authoritative };
+  }
+
+  /** 判断 summary 是否需要从权威持仓重算（市值为 0 或风险统计全 0） */
+  private summaryNeedsHeal(
+    summary: Record<string, any> | null | undefined,
+    holdings: SummaryHoldingRow[],
+  ): boolean {
+    if (!summary || typeof summary !== 'object') return false;
+    const validHoldings = holdings.filter((h) => Number(h.quantity) > 0);
+    if (!validHoldings.length) return false;
+
+    const expectedMarketValue = validHoldings.reduce(
+      (sum, h) => sum + (Number(h.marketValue) || 0),
+      0,
+    );
+    if (expectedMarketValue <= 0) return false;
+
+    const currentMarketValue = Number(summary.totalMarketValue) || 0;
+    if (currentMarketValue <= 0) return true;
+
+    const rs = summary.riskStats;
+    if (rs && typeof rs === 'object') {
+      const riskSum = (Number(rs.danger) || 0) + (Number(rs.warning) || 0) + (Number(rs.safe) || 0);
+      if (riskSum === 0) return true;
+    } else {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * 读取详情时自愈 aiReviewResult.summary（历史占位 0 值）
+   * 检测到需修正时同步回写 DB，后续 GET 不再重复写库
+   */
+  private async healAiReviewSummaryIfNeeded(
+    userId: number,
+    reviewId: number,
+    review: Record<string, any>,
+    holdings: SummaryHoldingRow[],
+  ) {
+    const aiResult = review.aiReviewResult;
+    if (!aiResult || typeof aiResult !== 'object') return review;
+    if (!this.summaryNeedsHeal(aiResult.summary, holdings)) return review;
+
+    const tradeDateHint = toDateStr(review.reviewTime);
+    const authoritative = await this.buildAuthoritativeAiSummary(
+      userId,
+      holdings,
+      tradeDateHint,
+      Array.isArray(aiResult.stocks) ? aiResult.stocks : [],
+    );
+    aiResult.summary = this.mergeAuthoritativeSummary(aiResult.summary, authoritative);
+
+    const db = getDb();
+    await db
+      .update(reviewRecords)
+      .set({ aiReviewResult: aiResult, updatedAt: new Date() })
+      .where(
+        and(
+          eq(reviewRecords.id, reviewId),
+          eq(reviewRecords.userId, userId),
+          isNull(reviewRecords.deletedAt),
+        ),
+      );
+    logger.info(`AI复盘 summary 已自愈: reviewId=${reviewId}`);
+    return review;
   }
 
   /**
@@ -685,13 +917,15 @@ export class ReviewService {
           return result.parseResult;
         });
 
-        // 总览无 stocks 时行情覆盖会早退；在此对齐 summary.date
+        // 总览无 stocks 时行情覆盖会早退；在此对齐 summary.date，并用权威持仓重算财务/风险统计
         await this.applyAuthoritativeQuotesToAiResult(overallParsed, holdings, tradeDateHint);
-        summary = overallParsed.summary;
-        if (summary && typeof summary === 'object') {
-          if (tradeDateHint) summary.date = tradeDateHint;
-          summary.totalStocks = holdings.length;
-        }
+        const authoritativeAfterOverall = await this.buildAuthoritativeAiSummary(
+          userId,
+          holdings,
+          tradeDateHint,
+          [],
+        );
+        summary = this.mergeAuthoritativeSummary(overallParsed.summary, authoritativeAfterOverall);
         overallAnalysis = overallParsed.overallAnalysis ?? null;
         suggestions = Array.isArray(overallParsed.suggestions) ? overallParsed.suggestions : [];
 
@@ -821,14 +1055,20 @@ export class ReviewService {
         maxAttempts: AI_STEP_MAX_ATTEMPTS,
         message: 'AI复盘全部完成',
       });
-      // summary.date 对齐
+      // 用权威持仓 + 逐股 AI 结果重算 summary 数值（覆盖大模型占位 0）
+      const authoritativeFinal = await this.buildAuthoritativeAiSummary(
+        userId,
+        holdings,
+        tradeDateHint,
+        stocks,
+      );
       if (finalResult.summary && typeof finalResult.summary === 'object') {
+        finalResult.summary = this.mergeAuthoritativeSummary(finalResult.summary, authoritativeFinal);
         const firstDate = stocks.find((s) => s.dataDate)?.dataDate;
         if (firstDate) finalResult.summary.date = firstDate;
         else if (tradeDateHint) finalResult.summary.date = tradeDateHint;
-      }
-      if (finalResult.summary && typeof finalResult.summary === 'object') {
-        finalResult.summary.totalStocks = holdings.length;
+      } else {
+        finalResult.summary = authoritativeFinal;
       }
 
       await this.persistAiReviewResult(userId, reviewId, finalResult);
@@ -877,7 +1117,15 @@ export class ReviewService {
     userId: number,
     holdingId: number,
     personalNote: string,
-    metrics?: { gridTier?: string; warningPrice?: number; withdrawalPrice?: number; dkStatus?: string; bollStatus?: string }
+    metrics?: {
+      gridTier?: string;
+      warningPrice?: number;
+      withdrawalPrice?: number;
+      dkStatus?: string;
+      bollStatus?: string;
+      skdjStatus?: string;
+      macdStatus?: string;
+    }
   ) {
     const db = getDb();
     const note = personalNote?.trim() || '';
@@ -900,6 +1148,10 @@ export class ReviewService {
       if (metrics.dkStatus !== undefined) updateData.dkStatus = metrics.dkStatus || null;
       // BOLL指标固化（从 stock_pool 实时数据快照）
       if (metrics.bollStatus !== undefined) updateData.bollStatus = metrics.bollStatus || null;
+      // SKDJ指标固化（从 stock_pool 实时数据快照）
+      if (metrics.skdjStatus !== undefined) updateData.skdjStatus = metrics.skdjStatus || null;
+      // MACD指标固化（从 stock_pool 实时数据快照）
+      if (metrics.macdStatus !== undefined) updateData.macdStatus = metrics.macdStatus || null;
     }
 
     const owned = await this.verifyHoldingOwnership(userId, holdingId);
@@ -977,6 +1229,305 @@ export class ReviewService {
 
     logger.info(`持股复盘批量完成: reviewId=${reviewId}, 共 ${holdingIds.length} 只`);
     return this.getReviewById(userId, reviewId);
+  }
+
+  // ---------- 关注股购入检查 ----------
+
+  private nowIso() {
+    return new Date().toISOString();
+  }
+
+  private asPurchaseCheck(raw: unknown): WatchlistPurchaseCheck | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, any>;
+    if (!Array.isArray(obj.items)) return null;
+    return {
+      status: (obj.status as WatchlistPurchaseCheckStatus) || 'PENDING',
+      updatedAt: String(obj.updatedAt || ''),
+      items: obj.items as WatchlistPurchaseCheckItem[],
+    };
+  }
+
+  /** 校验购入建议枚举 */
+  private assertPurchaseSuggest(value: string | null | undefined, label: string): WatchlistPurchaseSuggest | '' {
+    const s = String(value || '').trim();
+    if (!s) return '';
+    if (!(WATCHLIST_PURCHASE_SUGGEST_VALUES as readonly string[]).includes(s)) {
+      throw new Error(`${label}须为：${WATCHLIST_PURCHASE_SUGGEST_VALUES.join(' / ')}`);
+    }
+    return s as WatchlistPurchaseSuggest;
+  }
+
+  /** 从当前 WATCHING 关注股生成候选（排除本复盘已持仓） */
+  private async buildWatchlistPurchaseCandidates(
+    userId: number,
+    review: { holdings?: Array<{ stockCode?: string | null }> },
+  ): Promise<WatchlistPurchaseCheckItem[]> {
+    const db = getDb();
+    const holdingCodes = new Set(
+      (review.holdings || [])
+        .map((h) => String(h.stockCode || '').trim())
+        .filter(Boolean),
+    );
+
+    const rows = await db
+      .select()
+      .from(watchlist)
+      .where(and(
+        eq(watchlist.userId, userId),
+        eq(watchlist.status, 'WATCHING'),
+        isNull(watchlist.deletedAt),
+      ))
+      .orderBy(desc(watchlist.createdAt));
+
+    return rows
+      .filter((row) => !holdingCodes.has(String(row.stockCode || '').trim()))
+      .map((row) => ({
+        watchlistId: row.id,
+        stockCode: row.stockCode,
+        stockName: row.stockName,
+        dkStatus: row.dkStatus,
+        bollStatus: row.bollStatus,
+        price: null,
+        changePct: null,
+        dataDate: null,
+        aiSuggest: '',
+        aiReason: '',
+        aiAssessment: null,
+        manualDecision: '',
+        manualNote: '',
+      }));
+  }
+
+  /** 持久化购入检查 JSON */
+  private async saveWatchlistPurchaseCheck(
+    reviewId: number,
+    check: WatchlistPurchaseCheck,
+  ) {
+    const db = getDb();
+    const payload: WatchlistPurchaseCheck = {
+      ...check,
+      updatedAt: this.nowIso(),
+    };
+    await db
+      .update(reviewRecords)
+      .set({
+        watchlistPurchaseCheck: payload,
+        updatedAt: new Date(),
+      } as Record<string, unknown>)
+      .where(and(eq(reviewRecords.id, reviewId), isNull(reviewRecords.deletedAt)));
+    return payload;
+  }
+
+  /**
+   * 获取关注股购入检查：已有则返回；否则按当前关注列表生成骨架并落库
+   * 无候选时直接 CONFIRMED，便于完成门禁放行
+   */
+  async getWatchlistPurchaseCheck(userId: number, reviewId: number) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) throw new Error('复盘记录不存在');
+
+    const existing = this.asPurchaseCheck(review.watchlistPurchaseCheck);
+    if (existing) {
+      // 已确认或 AI 进行中：直接返回；PENDING 且空列表时仍可刷新候选
+      if (existing.status === 'CONFIRMED' || existing.status === 'AI_RUNNING' || existing.status === 'AI_DONE') {
+        return existing;
+      }
+      if (existing.items.length > 0) return existing;
+    }
+
+    const items = await this.buildWatchlistPurchaseCandidates(userId, review);
+    const check: WatchlistPurchaseCheck = {
+      status: items.length === 0 ? 'CONFIRMED' : 'PENDING',
+      updatedAt: this.nowIso(),
+      items,
+    };
+    return this.saveWatchlistPurchaseCheck(reviewId, check);
+  }
+
+  /** 对候选股串行跑 AI 购入建议 */
+  async runWatchlistPurchaseCheckAi(userId: number, reviewId: number) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) throw new Error('复盘记录不存在');
+
+    let check = this.asPurchaseCheck(review.watchlistPurchaseCheck);
+    if (!check || check.status === 'PENDING' || !check.items.length) {
+      check = await this.getWatchlistPurchaseCheck(userId, reviewId);
+    }
+    if (!check.items.length) {
+      return check;
+    }
+    if (check.status === 'AI_RUNNING') {
+      throw new Error('关注股购入检查 AI 正在运行中，请稍候');
+    }
+
+    check = await this.saveWatchlistPurchaseCheck(reviewId, {
+      ...check,
+      status: 'AI_RUNNING',
+    });
+
+    const items = [...check.items];
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        try {
+          const evalResult = await stockEvalService.queryWatchlistPurchase(item.stockCode);
+          const parsed = evalResult.parsed;
+          const aiSuggest = stockEvalService.normalizePurchaseSuggest(
+            String(parsed?.suggest || ''),
+          );
+          items[i] = {
+            ...item,
+            stockName: parsed?.name || item.stockName,
+            price: parsed?.price ?? null,
+            changePct: parsed?.changePct ?? null,
+            dataDate: parsed?.dataDate || null,
+            aiSuggest: aiSuggest || '',
+            aiReason: parsed?.reason || parsed?.advice || '',
+            aiAssessment: parsed ? { ...parsed } : null,
+            // 保留已有人工决策
+            manualDecision: item.manualDecision || '',
+            manualNote: item.manualNote || '',
+          };
+        } catch (err: any) {
+          logger.warn(
+            `关注股购入检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
+          );
+          items[i] = {
+            ...item,
+            price: null,
+            changePct: null,
+            dataDate: null,
+            aiSuggest: '',
+            aiReason: err?.message || 'AI 分析失败',
+            aiAssessment: null,
+          };
+        }
+        // 边跑边写，便于前端轮询进度
+        await this.saveWatchlistPurchaseCheck(reviewId, {
+          status: 'AI_RUNNING',
+          updatedAt: this.nowIso(),
+          items: [...items],
+        });
+      }
+
+      return this.saveWatchlistPurchaseCheck(reviewId, {
+        status: 'AI_DONE',
+        updatedAt: this.nowIso(),
+        items,
+      });
+    } catch (err: any) {
+      await this.saveWatchlistPurchaseCheck(reviewId, {
+        status: 'AI_DONE',
+        updatedAt: this.nowIso(),
+        items,
+      });
+      throw err;
+    }
+  }
+
+  /** 保存人工决策；全部确认后 status=CONFIRMED */
+  async saveWatchlistPurchaseCheckDecisions(
+    userId: number,
+    reviewId: number,
+    body: {
+      items?: Array<{
+        watchlistId: number;
+        stockCode?: string;
+        manualDecision?: string;
+        manualNote?: string;
+      }>;
+      confirm?: boolean;
+    },
+  ) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) throw new Error('复盘记录不存在');
+
+    let check = this.asPurchaseCheck(review.watchlistPurchaseCheck);
+    if (!check) {
+      check = await this.getWatchlistPurchaseCheck(userId, reviewId);
+    }
+
+    const incoming = Array.isArray(body?.items) ? body.items : [];
+    const byId = new Map(incoming.map((it) => [Number(it.watchlistId), it]));
+
+    const items: WatchlistPurchaseCheckItem[] = check.items.map((item) => {
+      const patch = byId.get(Number(item.watchlistId));
+      if (!patch) return item;
+      const manualDecision = this.assertPurchaseSuggest(patch.manualDecision, '人工决策');
+      const next: WatchlistPurchaseCheckItem = {
+        ...item,
+        manualDecision: manualDecision || item.manualDecision || '',
+        manualNote: patch.manualNote != null ? String(patch.manualNote) : (item.manualNote || ''),
+      };
+      return next;
+    });
+
+    if (items.length === 0) {
+      return this.saveWatchlistPurchaseCheck(reviewId, {
+        status: 'CONFIRMED',
+        updatedAt: this.nowIso(),
+        items,
+      });
+    }
+
+    const allDecided = items.every((it) => Boolean(String(it.manualDecision || '').trim()));
+    const wantConfirm = body?.confirm === true;
+
+    if (wantConfirm) {
+      if (check.status !== 'AI_DONE' && check.status !== 'CONFIRMED') {
+        throw new Error('请先完成关注股购入检查的 AI 分析后再确认');
+      }
+      const undecided = items.filter((it) => !String(it.manualDecision || '').trim());
+      if (undecided.length > 0) {
+        const names = undecided.map((it) => `${it.stockName}(${it.stockCode})`).join('、');
+        throw new Error(`以下关注股尚未确认购入决策：${names}`);
+      }
+      return this.saveWatchlistPurchaseCheck(reviewId, {
+        status: 'CONFIRMED',
+        updatedAt: this.nowIso(),
+        items,
+      });
+    }
+
+    // 未显式 confirm：仅保存草稿决策；若已全部决策且 AI 已完成则升为 CONFIRMED
+    let nextStatus = check.status;
+    if (check.status === 'AI_RUNNING') {
+      nextStatus = 'AI_RUNNING';
+    } else if (allDecided && (check.status === 'AI_DONE' || check.status === 'CONFIRMED')) {
+      nextStatus = 'CONFIRMED';
+    } else if (check.status === 'CONFIRMED' && !allDecided) {
+      nextStatus = 'AI_DONE';
+    }
+
+    return this.saveWatchlistPurchaseCheck(reviewId, {
+      status: nextStatus,
+      updatedAt: this.nowIso(),
+      items,
+    });
+  }
+
+  /** 完成复盘前门禁 */
+  private async assertWatchlistPurchaseCheckConfirmed(
+    userId: number,
+    reviewId: number,
+    review: { holdings?: Array<{ stockCode?: string | null }>; watchlistPurchaseCheck?: unknown },
+  ) {
+    let check = this.asPurchaseCheck(review.watchlistPurchaseCheck);
+    if (!check) {
+      // 尚未打开过检查面板：现场生成候选
+      const items = await this.buildWatchlistPurchaseCandidates(userId, review);
+      if (items.length === 0) return;
+      throw new Error('请先完成关注股票购入检查后再提交个人复盘');
+    }
+    if (check.items.length === 0) return;
+    if (check.status !== 'CONFIRMED') {
+      throw new Error('请先完成关注股票购入检查（AI 分析并人工确认）后再提交个人复盘');
+    }
+    const undecided = check.items.filter((it) => !String(it.manualDecision || '').trim());
+    if (undecided.length > 0) {
+      throw new Error('关注股票购入检查尚有未确认项，请确认后再提交');
+    }
   }
 }
 

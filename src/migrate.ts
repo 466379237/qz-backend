@@ -481,6 +481,105 @@ async function runMigrations() {
       logger.warn('077 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // SKDJ 指标（data_dicts 新增 skdj_status 字典 + 三张表新增 skdj_status 字段）
+    try {
+      const skdjStatements = parseSqlFile(join(__dirname, '..', 'migrations', '078AddSkdjStatus.sql'));
+      for (const stmt of skdjStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('078AddSkdjStatus.sql 迁移完成（SKDJ 指标：skdj_status 字典 + 三张表字段）');
+    } catch (error: any) {
+      logger.warn('078 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // MACD 指标（data_dicts 新增 macd_status 字典 + 三张表新增 macd_status 字段）
+    try {
+      const macdStatements = parseSqlFile(join(__dirname, '..', 'migrations', '080AddMacdStatus.sql'));
+      for (const stmt of macdStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('080AddMacdStatus.sql 迁移完成（MACD 指标：macd_status 字典 + 三张表字段）');
+    } catch (error: any) {
+      logger.warn('080 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 股票来源历史别名归一化（东方财富自选 → SELF_SELECT 等）
+    try {
+      const normalizeSourceStatements = parseSqlFile(join(__dirname, '..', 'migrations', '081NormalizeStockSource.sql'));
+      for (const stmt of normalizeSourceStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('081NormalizeStockSource.sql 迁移完成（股票来源别名归一化）');
+    } catch (error: any) {
+      logger.warn('081 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 指标状态字典：BOLL 精简上区/下区 + 三字典新增上涨迟滞/下跌企稳
+    try {
+      const indicatorStatusStatements = parseSqlFile(join(__dirname, '..', 'migrations', '082AdjustIndicatorStatusDicts.sql'));
+      for (const stmt of indicatorStatusStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('082AdjustIndicatorStatusDicts.sql 迁移完成（指标状态字典调整）');
+    } catch (error: any) {
+      logger.warn('082 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 定时计划表 + weekly_plans.scheduled_plan_id
+    try {
+      const scheduledStatements = parseSqlFile(join(__dirname, '..', 'migrations', '083AddScheduledPlans.sql'));
+      for (const stmt of scheduledStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('083AddScheduledPlans.sql 迁移完成（定时计划）');
+    } catch (error: any) {
+      logger.warn('083 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 概念板块库
+    try {
+      const conceptStatements = parseSqlFile(join(__dirname, '..', 'migrations', '084CreateConceptBoards.sql'));
+      for (const stmt of conceptStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('084CreateConceptBoards.sql 迁移完成（概念板块库）');
+    } catch (error: any) {
+      logger.warn('084 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 定时计划：任务类型 + 执行时刻
+    try {
+      const scheduledTaskStatements = parseSqlFile(join(__dirname, '..', 'migrations', '085AddScheduledPlanTaskType.sql'));
+      for (const stmt of scheduledTaskStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('085AddScheduledPlanTaskType.sql 迁移完成（定时计划任务类型）');
+    } catch (error: any) {
+      logger.warn('085 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 概念板块增加东财 BK 码
+    try {
+      const boardCodeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '086AddConceptBoardCode.sql'));
+      for (const stmt of boardCodeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('086AddConceptBoardCode.sql 迁移完成（概念板块 board_code）');
+    } catch (error: any) {
+      logger.warn('086 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 定时计划：今日执行状态
+    try {
+      const runStatusStatements = parseSqlFile(join(__dirname, '..', 'migrations', '087AddScheduledPlanRunStatus.sql'));
+      for (const stmt of runStatusStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('087AddScheduledPlanRunStatus.sql 迁移完成（定时计划执行状态）');
+    } catch (error: any) {
+      logger.warn('087 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

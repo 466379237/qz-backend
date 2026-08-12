@@ -184,6 +184,8 @@ export class StockPoolService {
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;
     if (data.dkStatus !== undefined) updateData.dkStatus = data.dkStatus || null;
     if (data.bollStatus !== undefined) updateData.bollStatus = data.bollStatus || null;
+    if (data.skdjStatus !== undefined) updateData.skdjStatus = data.skdjStatus || null;
+    if (data.macdStatus !== undefined) updateData.macdStatus = data.macdStatus || null;
     if (data.industry !== undefined) updateData.industry = data.industry;
     if (data.note !== undefined) updateData.note = data.note;
     if (data.stockSource !== undefined) updateData.stockSource = data.stockSource;
@@ -350,6 +352,55 @@ export class StockPoolService {
       .set({ deletedAt: new Date(), updatedAt: new Date() })
       .where(and(eq(stockRoundRecords.id, id), eq(stockRoundRecords.userId, userId)));
     logger.info(`轮次记录删除: id=${id}`);
+  }
+
+  /**
+   * 热点风向落库：按代码幂等写入股池；已存在则仅补名称/来源，不覆盖用户风控字段
+   */
+  async ensureFromHotspot(
+    userId: number,
+    data: {
+      stockCode: string;
+      stockName: string;
+      securityType: 'STOCK' | 'ETF' | 'CB';
+      note?: string | null;
+    },
+  ): Promise<{ created: boolean; id: number }> {
+    const stockCode = String(data.stockCode || '').trim();
+    const stockName = String(data.stockName || '').trim();
+    if (!stockCode || !stockName) {
+      throw new Error('证券代码和名称不能为空');
+    }
+
+    const existing = await this.getByStockCode(userId, stockCode);
+    if (existing) {
+      const patch: SaveStockPoolDto = {
+        stockCode,
+        stockName,
+      };
+      // 仅当来源为空时写热点来源，避免覆盖用户手工来源
+      if (!existing.stockSource) {
+        patch.stockSource = '热点风向';
+      }
+      if (data.note && !existing.note) {
+        patch.note = data.note;
+      }
+      // securityType 若原为空/默认且目标为 ETF，可纠正
+      if (data.securityType === 'ETF' && existing.securityType !== 'ETF') {
+        patch.securityType = 'ETF';
+      }
+      await this.update(userId, existing.id, patch);
+      return { created: false, id: existing.id };
+    }
+
+    const created = await this.create(userId, {
+      stockCode,
+      stockName,
+      securityType: data.securityType,
+      stockSource: '热点风向',
+      note: data.note || '热点风向自动入库',
+    });
+    return { created: true, id: created.id };
   }
 
   /** 格式化轮次记录 */

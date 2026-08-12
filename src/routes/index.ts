@@ -31,6 +31,9 @@ import { registerReviewRoutes } from './review.routes.js';
 // 导入计划模板路由注册函数
 import { registerPlanTemplateRoutes } from './planTemplate.routes.js';
 
+// 导入定时计划路由注册函数
+import { registerScheduledPlanRoutes } from './scheduledPlan.routes.js';
+
 // 导入关注列表路由注册函数
 import { registerWatchlistRoutes } from './watchlist.routes.js';
 
@@ -51,6 +54,12 @@ import { registerHotspotRoutes } from './hotspot.routes.js';
 
 // 导入股票测评路由注册函数
 import { registerStockEvalRoutes } from './stockEval.routes.js';
+
+// 导入概念板块路由注册函数
+import { registerConceptBoardRoutes } from './conceptBoard.routes.js';
+
+// 导入投资关注事件路由注册函数
+import { registerInvestmentEventRoutes } from './investmentEvent.routes.js';
 
 /**
  * 路由汇总注册
@@ -91,6 +100,9 @@ export function registerRoutes(app: Hono) {
   // 计划模板管理
   registerPlanTemplateRoutes(app);
 
+  // 定时计划
+  registerScheduledPlanRoutes(app);
+
   // 关注列表管理
   registerWatchlistRoutes(app);
 
@@ -111,4 +123,10 @@ export function registerRoutes(app: Hono) {
 
   // 股票测评（关注股票）
   registerStockEvalRoutes(app);
+
+  // 概念板块库
+  registerConceptBoardRoutes(app);
+
+  // 投资关注事件
+  registerInvestmentEventRoutes(app);
 }
