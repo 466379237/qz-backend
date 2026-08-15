@@ -1,4 +1,4 @@
-import { eq, sql, and, desc, asc, isNull, inArray } from 'drizzle-orm';
+import { eq, sql, and, desc, asc, isNull, inArray, gt } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { trades, stockPrices, holdingSnapshots, tradingRounds, stockPool, clearedHoldingsHistory, reviewHoldings, reviewRecords } from '../db/schema.js';
 import { tradingRoundService } from './tradingRound.service.js';
@@ -83,7 +83,10 @@ export class HoldingService {
       .select()
       .from(holdingSnapshots)
       .where(eq(holdingSnapshots.userId, userId))
-      .orderBy(asc(holdingSnapshots.stockCode), desc(holdingSnapshots.snapshotDate));
+      // 按上传顺序（id）取每只股票最新快照：snapshot_date 是业务日期，
+      // 可能被指定为过去日期，导致清零记录（上传时刻）晚于后续重新入池记录，
+      // 误判当前持仓状态；id 单调递增，天然代表「最近一次上传」
+      .orderBy(asc(holdingSnapshots.stockCode), desc(holdingSnapshots.id));
 
     const latestMap = new Map<string, typeof allRecords[0]>();
     for (const record of allRecords) {
@@ -187,11 +190,36 @@ export class HoldingService {
 
     const highestPrice = Number(priceRecord[0]?.highestPrice) || await this.getRoundHighestPrice(userId, stockCode);
 
+    // trading_rounds 为遗留交易口径，仅保留已结束轮次作只读历史，不再参与轮回统计
     const roundHistory = await tradingRoundService.getRoundHistory(userId, stockCode);
-    const currentRound = roundHistory.find(r => r.status === 'ACTIVE');
-
     const closedRounds = roundHistory.filter(r => r.status === 'CLOSED');
-    const roundCount = closedRounds.length + 1;
+
+    // ★ 轮回次数以上传驱动权威轮为准（股池/快照口径）：
+    // 清仓次数（cleared_holdings_history） + 当前轮 = 总轮次；当前轮号与股池 version 对齐
+    const [pool] = await db
+      .select({ version: stockPool.version })
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
+      .limit(1);
+    const clearedCountResult = await db
+      .select({ c: sql<number>`COUNT(*)` })
+      .from(clearedHoldingsHistory)
+      .where(and(eq(clearedHoldingsHistory.userId, userId), eq(clearedHoldingsHistory.stockCode, stockCode)));
+    const clearedCount = Number(clearedCountResult[0]?.c) || 0;
+
+    // 历史已结束轮累计盈亏：清仓历史（清零前未实现盈亏）之和
+    const clearedPnlResult = await db
+      .select({ pnl: sql<number>`COALESCE(SUM(CAST(${clearedHoldingsHistory.unrealizedPnl} AS DECIMAL(14,2))), 0)` })
+      .from(clearedHoldingsHistory)
+      .where(and(eq(clearedHoldingsHistory.userId, userId), eq(clearedHoldingsHistory.stockCode, stockCode)));
+    const clearedPnl = Number(clearedPnlResult[0]?.pnl) || 0;
+    const roundNumber = Math.max(clearedCount + 1, Number(pool?.version) || 1);
+
+    // 当前轮开仓时间：最近一次清仓后第一条正持仓快照的业务日期
+    const openDate = await this.getCurrentRoundStartDate(userId, stockCode);
+    const currentRound = openDate
+      ? { roundNumber, openDate: openDate.toISOString(), status: 'ACTIVE' as const }
+      : undefined;
 
     const currentRoundRecords = await stockPoolService.getLatestRoundRecords(userId, stockCode);
     const latestReviewHolding = await this.getLatestReviewHolding(userId, stockCode);
@@ -201,10 +229,51 @@ export class HoldingService {
       highestPrice: highestPrice || undefined,
       currentRound,
       roundHistory: closedRounds,
-      roundCount,
+      roundCount: roundNumber,
+      clearedPnl,
       currentRoundRecords: currentRoundRecords || [],
       latestReviewHolding: latestReviewHolding || undefined,
     };
+  }
+
+  /**
+   * 推导当前轮开仓时间：按上传顺序（id）取「最近一条 quantity=0 快照」之后
+   * 第一条 quantity > 0 快照的业务日期；从未清仓时取最早一条正持仓快照日期。
+   * @returns 快照的 snapshot_date；无正持仓快照时返回 null
+   * 公开方法：快照接口等外部流程复用同一轮次口径，保证图表/表格与详情页一致
+   */
+  async getCurrentRoundStartDate(userId: number, stockCode: string): Promise<Date | null> {
+    const db = getDb();
+
+    // 最近一次清仓快照（按上传顺序取最后一条 quantity=0 记录）
+    const cleared = await db
+      .select({ id: holdingSnapshots.id })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        eq(holdingSnapshots.stockCode, stockCode),
+        eq(holdingSnapshots.quantity, 0)
+      ))
+      .orderBy(desc(holdingSnapshots.id))
+      .limit(1);
+
+    const conditions: any[] = [
+      eq(holdingSnapshots.userId, userId),
+      eq(holdingSnapshots.stockCode, stockCode),
+      gt(holdingSnapshots.quantity, 0),
+    ];
+    if (cleared.length > 0) {
+      conditions.push(gt(holdingSnapshots.id, cleared[0].id));
+    }
+
+    const firstOfRound = await db
+      .select({ snapshotDate: holdingSnapshots.snapshotDate })
+      .from(holdingSnapshots)
+      .where(and(...conditions))
+      .orderBy(asc(holdingSnapshots.id))
+      .limit(1);
+
+    return firstOfRound[0]?.snapshotDate ?? null;
   }
 
   /**

@@ -58,7 +58,7 @@ export class StockPoolService {
   }) {
     const db = getDb();
     const page = params.page || 1;
-    const pageSize = params.pageSize || 20;
+    const pageSize = params.pageSize || 10;
     const offset = (page - 1) * pageSize;
 
     const conditions: any[] = [eq(stockPool.userId, userId), isNull(stockPool.deletedAt)];
@@ -161,6 +161,11 @@ export class StockPoolService {
         tradingStrategy: data.tradingStrategy || null,
         stockLock: data.stockLock ?? null,
         amountLock: data.amountLock ? data.amountLock.toString() : null,
+        stopProfitLoss: data.stopProfitLoss || null,
+        pullbackSellPeak: data.pullbackSellPeak ?? null,
+        pullbackSellCumulative: data.pullbackSellCumulative ?? null,
+        bounceBuyLow: data.bounceBuyLow ?? null,
+        bounceBuyCumulative: data.bounceBuyCumulative ?? null,
       } as any)
       .$returningId();
 
@@ -196,6 +201,11 @@ export class StockPoolService {
     if (data.tradingStrategy !== undefined) updateData.tradingStrategy = data.tradingStrategy;
     if (data.stockLock !== undefined) updateData.stockLock = data.stockLock;
     if (data.amountLock !== undefined) updateData.amountLock = data.amountLock ? data.amountLock.toString() : null;
+    if (data.stopProfitLoss !== undefined) updateData.stopProfitLoss = data.stopProfitLoss;
+    if (data.pullbackSellPeak !== undefined) updateData.pullbackSellPeak = data.pullbackSellPeak;
+    if (data.pullbackSellCumulative !== undefined) updateData.pullbackSellCumulative = data.pullbackSellCumulative;
+    if (data.bounceBuyLow !== undefined) updateData.bounceBuyLow = data.bounceBuyLow;
+    if (data.bounceBuyCumulative !== undefined) updateData.bounceBuyCumulative = data.bounceBuyCumulative;
     if (data.remark !== undefined) updateData.remark = data.remark;
 
     await db
@@ -242,6 +252,19 @@ export class StockPoolService {
       // drizzle 返回 camelCase；勿用 amount_lock 覆盖导致锁定丢失
       amountLock: item.amountLock != null && item.amountLock !== ''
         ? Number(item.amountLock)
+        : undefined,
+      // 条件交易字段（DECIMAL 转 number，空串/空值置 undefined）
+      pullbackSellPeak: item.pullbackSellPeak != null && item.pullbackSellPeak !== ''
+        ? Number(item.pullbackSellPeak)
+        : undefined,
+      pullbackSellCumulative: item.pullbackSellCumulative != null && item.pullbackSellCumulative !== ''
+        ? Number(item.pullbackSellCumulative)
+        : undefined,
+      bounceBuyLow: item.bounceBuyLow != null && item.bounceBuyLow !== ''
+        ? Number(item.bounceBuyLow)
+        : undefined,
+      bounceBuyCumulative: item.bounceBuyCumulative != null && item.bounceBuyCumulative !== ''
+        ? Number(item.bounceBuyCumulative)
         : undefined,
       isProfit: Boolean(item.isProfit),
     };

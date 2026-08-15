@@ -580,6 +580,39 @@ async function runMigrations() {
       logger.warn('087 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 条件交易：止盈止损数据字典 + stock_pool 新增条件交易字段
+    try {
+      const conditionStatements = parseSqlFile(join(__dirname, '..', 'migrations', '088AddConditionTrading.sql'));
+      for (const stmt of conditionStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('088AddConditionTrading.sql 迁移完成（条件交易字段 + 止盈止损字典）');
+    } catch (error: any) {
+      logger.warn('088 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // ETF / 可转债复盘 AI 模式配置（etf_ai_mode_id / cb_ai_mode_id，空值由脚本回填）
+    try {
+      const typeAiModeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '089AddTypeAiModeConfig.sql'));
+      for (const stmt of typeAiModeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('089AddTypeAiModeConfig.sql 迁移完成（ETF/可转债复盘AI模式配置）');
+    } catch (error: any) {
+      logger.warn('089 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 关注事件-股票关联表（手动 + AI 自动同步）
+    try {
+      const eventStockStatements = parseSqlFile(join(__dirname, '..', 'migrations', '090AddInvestmentEventStocks.sql'));
+      for (const stmt of eventStockStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('090AddInvestmentEventStocks.sql 迁移完成（关注事件-股票关联表）');
+    } catch (error: any) {
+      logger.warn('090 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

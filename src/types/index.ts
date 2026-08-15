@@ -246,12 +246,18 @@ export interface SaveStopLossDto {
 export interface HoldingDetail extends HoldingView {
   /** 本轮次最高价 */
   highestPrice?: number;
-  /** 当前轮次 */
-  currentRound?: TradingRound;
+  /** 当前轮次（上传驱动权威轮：轮号 + 开仓时间；不再依赖交易驱动的 trading_rounds） */
+  currentRound?: {
+    roundNumber: number;
+    openDate: string;
+    status: string;
+  };
   /** 历史轮次 */
   roundHistory?: TradingRound[];
   /** 总轮回次数 */
   roundCount: number;
+  /** 历史已结束轮次累计盈亏（清仓历史 unrealizedPnl 之和，不含当前轮浮动盈亏） */
+  clearedPnl?: number;
   /** 当前轮次的原因和备注记录 */
   currentRoundRecords: StockRoundRecord[];
   /** 该股最新一条个人复盘（笔记 + AI 分析/建议） */
@@ -363,6 +369,8 @@ export interface UploadSnapshotDto {
   content: string;
   snapshotDate?: string;
   title?: string;
+  /** 是否覆盖同日期已有快照（true=先清理同日旧批次再上传） */
+  overwrite?: boolean;
 }
 
 /** 上传快照响应 */
@@ -372,6 +380,22 @@ export interface UploadSnapshotResult {
   batchId: string;
   count: number;
   title?: string;
+}
+
+/** 上传快照同日预检结果（一个日期只能有一个快照） */
+export interface SnapshotDateCheckResult {
+  /** 该日期是否已存在快照批次 */
+  exists: boolean;
+  /** 已有批次 ID（exists 为 true 时返回） */
+  batchId?: string;
+  /** 快照日期 YYYY-MM-DD */
+  snapshotDate?: string;
+  /** 已有批次记录数 */
+  stockCount?: number;
+  /** 已有批次标题 */
+  title?: string;
+  /** 已有批次是否已关联复盘（未软删），覆盖后复盘将被删除 */
+  reviewExists?: boolean;
 }
 
 /** 上传批次（列表用） */
@@ -983,6 +1007,16 @@ export interface StockPoolItem {
   stockLock?: number;
   /** 金额锁定（与股票锁定二选一） */
   amountLock?: number;
+  /** 止盈止损（数据字典：stop_profit_loss，ON=开启/OFF=关闭） */
+  stopProfitLoss?: string;
+  /** 回落卖出-顶点价 */
+  pullbackSellPeak?: number;
+  /** 回落卖出-累计回落百分比 */
+  pullbackSellCumulative?: number;
+  /** 反弹买入-低点价 */
+  bounceBuyLow?: number;
+  /** 反弹买入-累计反弹百分比 */
+  bounceBuyCumulative?: number;
   /** 本轮累计资金持有成本 */
   roundHoldingCost?: number;
   /** 欠缺备注（上传后自动生成） */
@@ -1032,6 +1066,16 @@ export interface SaveStockPoolDto {
   stockLock?: number;
   /** 金额锁定（与股票锁定二选一） */
   amountLock?: number;
+  /** 止盈止损（数据字典：stop_profit_loss，ON=开启/OFF=关闭） */
+  stopProfitLoss?: string;
+  /** 回落卖出-顶点价 */
+  pullbackSellPeak?: number;
+  /** 回落卖出-累计回落百分比 */
+  pullbackSellCumulative?: number;
+  /** 反弹买入-低点价 */
+  bounceBuyLow?: number;
+  /** 反弹买入-累计反弹百分比 */
+  bounceBuyCumulative?: number;
   /** 欠缺备注（上传后自动生成） */
   remark?: string;
 }
@@ -1282,6 +1326,37 @@ export type InvestmentEventLevel = 'HIGH' | 'MEDIUM' | 'LOW';
 export type InvestmentEventStatus = 'FOLLOWING' | 'URGENT' | 'IGNORED' | 'DEFERRED';
 export type InvestmentEventAiEvalStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'AI_ERROR';
 
+/** 事件-股票关联来源：MANUAL 手动 / AI 自动 */
+export type InvestmentEventStockSource = 'MANUAL' | 'AI';
+
+/** 关注事件关联股票条目 */
+export interface InvestmentEventStock {
+  id: number;
+  eventId: number;
+  stockCode: string;
+  stockName?: string;
+  /** 影响方向：利好/利空/中性 */
+  impact?: string;
+  /** 关联理由 */
+  reason?: string | null;
+  /** 来源：MANUAL手动 / AI自动 */
+  source: InvestmentEventStockSource;
+}
+
+/** 创建/更新事件时提交的关联股票 */
+export interface InvestmentEventStockInput {
+  stockCode: string;
+  stockName?: string;
+}
+
+/** 按股票代码查询关联事件（个人复盘展示用）：事件字段 + 关联方向/来源 */
+export interface InvestmentEventByStockItem extends InvestmentEventItem {
+  /** 该股在此事件中的影响方向：利好/利空/中性 */
+  impact?: string;
+  /** 关联来源：MANUAL手动 / AI自动 */
+  linkSource?: InvestmentEventStockSource;
+}
+
 export interface InvestmentEventItem {
   id: number;
   uuid: string;
@@ -1298,6 +1373,8 @@ export interface InvestmentEventItem {
   note?: string | null;
   createdAt: string;
   updatedAt: string;
+  /** 关联股票列表（手动 + AI 自动） */
+  stocks?: InvestmentEventStock[];
 }
 
 export interface CreateInvestmentEventDto {
@@ -1307,6 +1384,8 @@ export interface CreateInvestmentEventDto {
   level?: InvestmentEventLevel;
   status?: InvestmentEventStatus;
   note?: string;
+  /** 手动关联股票（选填） */
+  stockCodes?: InvestmentEventStockInput[];
 }
 
 export interface UpdateInvestmentEventDto {
@@ -1316,6 +1395,8 @@ export interface UpdateInvestmentEventDto {
   level?: InvestmentEventLevel;
   status?: InvestmentEventStatus;
   note?: string;
+  /** 手动关联股票（传空数组表示清空手动关联） */
+  stockCodes?: InvestmentEventStockInput[];
 }
 
 export interface InvestmentEventListQuery {

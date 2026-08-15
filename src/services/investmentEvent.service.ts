@@ -1,7 +1,7 @@
-import { eq, and, isNull, like, desc, count, or } from 'drizzle-orm';
+import { eq, and, isNull, like, desc, count, or, inArray, notInArray } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { investmentEvents, aiModes, aiModels } from '../db/schema.js';
+import { investmentEvents, investmentEventStocks, aiModes, aiModels } from '../db/schema.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
 import { stockPriceService } from './stockPrice.service.js';
@@ -16,6 +16,9 @@ import type {
   UpdateInvestmentEventDto,
   InvestmentEventListQuery,
   InvestmentEventAiEvalStatus,
+  InvestmentEventItem,
+  InvestmentEventStock,
+  InvestmentEventStockSource,
 } from '../types/index.js';
 
 /** 配置为空时按名称回退的模式名 */
@@ -139,8 +142,11 @@ export class InvestmentEventService {
       .limit(pageSize)
       .offset(offset);
 
+    // 附带关联股票（手动 + AI 自动）
+    const listWithStocks = await this.attachStocks(rows as InvestmentEventItem[]);
+
     return {
-      list: rows,
+      list: listWithStocks,
       total: totalRow?.total ?? 0,
       page,
       pageSize,
@@ -159,7 +165,9 @@ export class InvestmentEventService {
         isNull(investmentEvents.deletedAt),
       ))
       .limit(1);
-    return row || null;
+    if (!row) return null;
+    const [withStocks] = await this.attachStocks([row as InvestmentEventItem]);
+    return withStocks;
   }
 
   /** 创建事件并异步触发 AI 评估 */
@@ -188,6 +196,11 @@ export class InvestmentEventService {
 
     const id = result[0]?.id;
     if (!id) throw new Error('创建关注事件失败');
+
+    // 手动关联股票（MANUAL source，全量覆盖式保存）
+    if (Array.isArray(data.stockCodes) && data.stockCodes.length > 0) {
+      await this.syncEventStocks(userId, id, data.stockCodes, 'MANUAL');
+    }
 
     logger.info(`关注事件已创建: id=${id}, title=${title}`);
     void this.triggerAiEval(id, userId).catch((err) => {
@@ -254,6 +267,11 @@ export class InvestmentEventService {
       .set(updateData)
       .where(and(eq(investmentEvents.id, id), eq(investmentEvents.userId, userId)));
 
+    // 手动关联股票全量覆盖（传空数组表示清空手动关联）
+    if (data.stockCodes !== undefined) {
+      await this.syncEventStocks(userId, id, data.stockCodes, 'MANUAL');
+    }
+
     return this.getById(userId, id);
   }
 
@@ -267,6 +285,140 @@ export class InvestmentEventService {
       .update(investmentEvents)
       .set({ deletedAt: new Date(), updatedAt: new Date() })
       .where(and(eq(investmentEvents.id, id), eq(investmentEvents.userId, userId)));
+  }
+
+  /**
+   * 按股票代码查询关联事件（个人复盘展示「事件最新进展」用）
+   * 返回事件主表字段 + 该股在此事件中的影响方向/来源，按关注时间倒序
+   */
+  async getEventsByStock(userId: number, stockCode: string) {
+    const db = getDb();
+    const code = this.normalizeStockCode(String(stockCode || ''));
+    if (!code) return [];
+
+    const rows = await db
+      .select({
+        event: investmentEvents,
+        impact: investmentEventStocks.impact,
+        linkSource: investmentEventStocks.source,
+      })
+      .from(investmentEventStocks)
+      .innerJoin(investmentEvents, eq(investmentEventStocks.eventId, investmentEvents.id))
+      .where(and(
+        eq(investmentEventStocks.userId, userId),
+        eq(investmentEventStocks.stockCode, code),
+        isNull(investmentEvents.deletedAt),
+      ))
+      .orderBy(desc(investmentEvents.followedAt), desc(investmentEvents.id));
+
+    return rows.map((r) => ({
+      ...r.event,
+      impact: r.impact || undefined,
+      linkSource: r.linkSource,
+    }));
+  }
+
+  /**
+   * 关联股票全量覆盖/合并保存
+   * 合并策略（对齐需求「AI 自动同步不删除手动关联」）：
+   * - 同一 source 全量覆盖：删除该 source 下已不在新列表中的记录；
+   * - 不同 source 追加：已存在（任意 source）的股票不重复插入，AI 同步不覆盖手动关联；
+   * - 空列表表示清空该 source 的全部关联。
+   */
+  async syncEventStocks(
+    userId: number,
+    eventId: number,
+    stocks: Array<{ stockCode: string; stockName?: string; impact?: string; reason?: string }>,
+    source: InvestmentEventStockSource,
+  ) {
+    const db = getDb();
+    const valid = (stocks || [])
+      .map((s) => ({
+        stockCode: this.normalizeStockCode(String(s?.stockCode || '')),
+        stockName: String(s?.stockName || '').trim(),
+        impact: String(s?.impact || '').trim(),
+        reason: String(s?.reason || '').trim(),
+      }))
+      .filter((s) => s.stockCode);
+    const codes = Array.from(new Set(valid.map((s) => s.stockCode)));
+
+    // 删除该 source 下已不在新列表中的旧关联
+    if (codes.length > 0) {
+      const notIn = notInArray(investmentEventStocks.stockCode, codes);
+      await db
+        .delete(investmentEventStocks)
+        .where(and(
+          eq(investmentEventStocks.eventId, eventId),
+          eq(investmentEventStocks.userId, userId),
+          eq(investmentEventStocks.source, source),
+          notIn,
+        ));
+    } else {
+      await db
+        .delete(investmentEventStocks)
+        .where(and(
+          eq(investmentEventStocks.eventId, eventId),
+          eq(investmentEventStocks.userId, userId),
+          eq(investmentEventStocks.source, source),
+        ));
+    }
+
+    if (codes.length === 0) return;
+
+    // 已存在的关联（任意 source）不再重复插入，避免同事件同股票多行
+    const existingRows = await db
+      .select({ stockCode: investmentEventStocks.stockCode })
+      .from(investmentEventStocks)
+      .where(and(
+        eq(investmentEventStocks.eventId, eventId),
+        eq(investmentEventStocks.userId, userId),
+        inArray(investmentEventStocks.stockCode, codes),
+      ));
+    const existingSet = new Set(existingRows.map((r) => r.stockCode));
+
+    const toInsert = valid
+      .filter((s) => !existingSet.has(s.stockCode))
+      .filter((s, idx, arr) => arr.findIndex((x) => x.stockCode === s.stockCode) === idx);
+
+    if (toInsert.length > 0) {
+      await db.insert(investmentEventStocks).values(toInsert.map((s) => ({
+        uuid: generateUuid(),
+        eventId,
+        userId,
+        stockCode: s.stockCode,
+        stockName: s.stockName || '',
+        impact: s.impact || null,
+        reason: s.reason || null,
+        source,
+      })));
+    }
+  }
+
+  /** 为事件列表/详情批量附带关联股票 */
+  private async attachStocks(rows: InvestmentEventItem[]): Promise<InvestmentEventItem[]> {
+    if (!rows.length) return rows;
+    const ids = rows.map((r) => r.id);
+    const db = getDb();
+    const stockRows = await db
+      .select()
+      .from(investmentEventStocks)
+      .where(inArray(investmentEventStocks.eventId, ids))
+      .orderBy(investmentEventStocks.createdAt);
+    const map = new Map<number, InvestmentEventStock[]>();
+    for (const s of stockRows) {
+      const arr = map.get(s.eventId) || [];
+      arr.push({
+        id: s.id,
+        eventId: s.eventId,
+        stockCode: s.stockCode,
+        stockName: s.stockName || undefined,
+        impact: s.impact || undefined,
+        reason: s.reason,
+        source: s.source as InvestmentEventStockSource,
+      });
+      map.set(s.eventId, arr);
+    }
+    return rows.map((r) => ({ ...r, stocks: map.get(r.id) || [] }));
   }
 
   /** 触发 AI 评估（默认异步，不阻塞 HTTP） */
@@ -329,6 +481,19 @@ export class InvestmentEventService {
           updatedAt: new Date(),
         })
         .where(and(eq(investmentEvents.id, eventId), eq(investmentEvents.userId, userId)));
+
+      // AI 评估完成后自动同步受影响股票为关联（AI source，追加不覆盖手动关联）
+      const affectedStocks = (parsed.affectedStocks || [])
+        .filter((s) => this.normalizeStockCode(String(s?.code || '')))
+        .map((s) => ({
+          stockCode: String(s.code),
+          stockName: s.name || '',
+          impact: s.impact || '',
+          reason: s.reason || '',
+        }));
+      if (affectedStocks.length > 0) {
+        await this.syncEventStocks(userId, eventId, affectedStocks, 'AI');
+      }
 
       logger.info(`关注事件 AI 评估完成: id=${eventId}`);
       return this.getById(userId, eventId);

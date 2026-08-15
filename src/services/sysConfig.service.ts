@@ -13,6 +13,12 @@ export const HOTSPOT_AI_MODE_CONFIG_KEY = 'hotspot_ai_mode_id';
 /** 热点风向选用的大模型配置键（值为 ai_models.id；空=全局默认） */
 export const HOTSPOT_AI_MODEL_CONFIG_KEY = 'hotspot_ai_model_id';
 
+/** 周分析选用的 AI 模式配置键（值为 ai_modes.id） */
+export const WEEKLY_ANALYSIS_AI_MODE_CONFIG_KEY = 'weekly_analysis_ai_mode_id';
+
+/** 周分析选用的大模型配置键（值为 ai_models.id；空=全局默认） */
+export const WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY = 'weekly_analysis_ai_model_id';
+
 /** 股票测评选用的 AI 模式配置键（值为 ai_modes.id） */
 export const STOCK_EVAL_AI_MODE_CONFIG_KEY = 'stock_eval_ai_mode_id';
 
@@ -21,6 +27,12 @@ export const STOCK_EVAL_AI_MODEL_CONFIG_KEY = 'stock_eval_ai_model_id';
 
 /** 股票 AI 模式（复盘 / 测评共用，值为 ai_modes.id） */
 export const STOCK_AI_MODE_CONFIG_KEY = 'stock_ai_mode_id';
+
+/** ETF 复盘 AI 模式（值为 ai_modes.id；空则回退股票AI模式） */
+export const ETF_AI_MODE_CONFIG_KEY = 'etf_ai_mode_id';
+
+/** 可转债复盘 AI 模式（值为 ai_modes.id；空则回退股票AI模式） */
+export const CB_AI_MODE_CONFIG_KEY = 'cb_ai_mode_id';
 
 /** 关注股购入检查 AI 模式（值为 ai_modes.id） */
 export const WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY = 'watchlist_purchase_ai_mode_id';
@@ -63,6 +75,7 @@ export class SysConfigService {
     if (
       configKey !== REVIEW_AI_MODE_CONFIG_KEY
       && configKey !== HOTSPOT_AI_MODE_CONFIG_KEY
+      && configKey !== WEEKLY_ANALYSIS_AI_MODE_CONFIG_KEY
       && configKey !== STOCK_EVAL_AI_MODE_CONFIG_KEY
       && configKey !== STOCK_AI_MODE_CONFIG_KEY
       && configKey !== WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
@@ -73,15 +86,17 @@ export class SysConfigService {
     if (!Number.isFinite(modeId) || modeId <= 0) {
       const label = configKey === HOTSPOT_AI_MODE_CONFIG_KEY
         ? '热点风向'
-        : configKey === STOCK_AI_MODE_CONFIG_KEY
-          ? '股票AI（复盘/测评共用）'
-          : configKey === STOCK_EVAL_AI_MODE_CONFIG_KEY
-            ? '股票测评'
-            : configKey === WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
-              ? '关注股购入检查'
-              : configKey === EVENT_AI_MODE_CONFIG_KEY
-                ? '关注事件'
-                : '复盘';
+        : configKey === WEEKLY_ANALYSIS_AI_MODE_CONFIG_KEY
+          ? '周分析'
+          : configKey === STOCK_AI_MODE_CONFIG_KEY
+            ? '股票AI（复盘/测评共用）'
+            : configKey === STOCK_EVAL_AI_MODE_CONFIG_KEY
+              ? '股票测评'
+              : configKey === WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
+                ? '关注股购入检查'
+                : configKey === EVENT_AI_MODE_CONFIG_KEY
+                  ? '关注事件'
+                  : '复盘';
       throw new Error(`请选择有效的${label}AI模式`);
     }
     const db = getDb();
@@ -104,6 +119,7 @@ export class SysConfigService {
   private async assertOptionalAiModelValue(configKey: string | undefined, configValue: string | undefined) {
     if (
       configKey !== HOTSPOT_AI_MODEL_CONFIG_KEY
+      && configKey !== WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY
       && configKey !== STOCK_EVAL_AI_MODEL_CONFIG_KEY
       && configKey !== WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
       && configKey !== EVENT_AI_MODEL_CONFIG_KEY
@@ -114,11 +130,13 @@ export class SysConfigService {
     const modelId = parseInt(raw, 10);
     const label = configKey === STOCK_EVAL_AI_MODEL_CONFIG_KEY
       ? '股票测评'
-      : configKey === WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
-        ? '关注股购入检查'
-        : configKey === EVENT_AI_MODEL_CONFIG_KEY
-          ? '关注事件'
-          : '热点风向';
+      : configKey === WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY
+        ? '周分析'
+        : configKey === WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
+          ? '关注股购入检查'
+          : configKey === EVENT_AI_MODEL_CONFIG_KEY
+            ? '关注事件'
+            : '热点风向';
     if (!Number.isFinite(modelId) || modelId <= 0) {
       throw new Error(`请选择有效的${label}AI模型，或留空使用全局默认`);
     }

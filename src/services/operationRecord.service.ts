@@ -295,7 +295,7 @@ export class OperationRecordService {
   ) {
     const db = getDb();
     const page = params.page && params.page > 0 ? params.page : 1;
-    const pageSize = params.pageSize && params.pageSize > 0 ? Math.min(params.pageSize, 200) : 20;
+    const pageSize = params.pageSize && params.pageSize > 0 ? Math.min(params.pageSize, 200) : 10;
     const offset = (page - 1) * pageSize;
 
     const conditions = [eq(operationRecords.userId, userId), isNull(operationRecords.deletedAt)];
@@ -828,11 +828,13 @@ export class OperationRecordService {
 
   /**
    * 按成交日与上一复盘持仓混合成本后，走完整 uploadSnapshot
+   * @param overwrite 透传 uploadSnapshot：true=覆盖同日旧批次；false=同日存在则抛 4092；undefined=不校验
    */
   async uploadSnapshotFromTradeDate(
     userId: number,
     tradeDate: string,
     title?: string,
+    overwrite?: boolean,
   ): Promise<UploadSnapshotResult> {
     const preview = await this.buildOpsMergePreview(userId, tradeDate);
 
@@ -866,7 +868,7 @@ export class OperationRecordService {
         `carry=${preview.holdings.filter((h) => h.source === 'carry').length}`,
     );
 
-    return snapshotService.uploadSnapshot(userId, content, tradeDate, title);
+    return snapshotService.uploadSnapshot(userId, content, tradeDate, title, overwrite);
   }
 }
 

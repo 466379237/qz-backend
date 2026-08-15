@@ -14,7 +14,7 @@ export const conceptBoardController = {
       const query = c.req.query();
       const result = await conceptBoardService.getList(userId, {
         page: query.page ? parseInt(query.page) : 1,
-        pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
+        pageSize: query.pageSize ? parseInt(query.pageSize) : 10,
         name: query.name,
         remark: query.remark,
       });

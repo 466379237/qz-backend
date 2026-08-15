@@ -831,9 +831,70 @@
 | GET | `/api/v1/dashboard/weeklyPlans` | JWT | 首页周计划 | v1.1 |
 | GET | `/api/v1/dashboard/summary` | JWT | 仪表盘聚合 | v1.1 |
 | GET | `/api/v1/channels/grouped` | JWT | 频道分组 | v1.1 |
+| GET | `/api/v1/investment/events` | JWT | 关注事件列表（含关联股票 stocks） | v1.x |
+| POST | `/api/v1/investment/events` | JWT | 创建关注事件（支持 stockCodes 手动关联） | v1.x |
+| GET | `/api/v1/investment/events/:id` | JWT | 关注事件详情（含关联股票 stocks） | v1.x |
+| PUT | `/api/v1/investment/events/:id` | JWT | 更新关注事件（支持 stockCodes 手动关联） | v1.x |
+| DELETE | `/api/v1/investment/events/:id` | JWT | 删除关注事件 | v1.x |
+| POST | `/api/v1/investment/events/:id/ai-eval` | JWT | 触发事件 AI 评估（完成后自动同步受影响股票为关联） | v1.x |
+| GET | `/api/v1/investment/events/by-stock/:stockCode` | JWT | 按股票代码查关联事件（个人复盘展示事件最新进展） | v1.x |
 | GET | `/api/health` | 无 | 健康检查 | v1.0 |
 
 ---
 
-> **共计 34 个 API 端点**（1个免认证 + 1个device_id + 32个JWT认证）
+## 13. 投资关注事件模块（v1.x）
+
+> 事件与股票（含 ETF/可转债）建立持久化关联：手动选择（`stockCodes`）+ AI 评估自动同步（`affectedStocks`）。
+> 关联表 `investment_event_stocks`（source：MANUAL 手动 / AI 自动）。
+
+### 13.1 GET /api/v1/investment/events — 关注事件分页列表
+
+查询参数：`page` / `pageSize` / `keyword` / `status` / `level` / `aiEvalStatus`
+响应 `list[]` 每项额外含 `stocks`（关联股票数组：`stockCode` / `stockName` / `impact` / `reason` / `source`）。
+
+### 13.2 POST /api/v1/investment/events — 创建关注事件
+
+```json
+{
+  "title": "事件标题（必填）",
+  "occurredAt": "2026-08-14 09:30:00（必填）",
+  "level": "HIGH|MEDIUM|LOW",
+  "content": "事件详情（选填）",
+  "note": "备注（选填）",
+  "stockCodes": [{ "stockCode": "600519", "stockName": "贵州茅台" }]
+}
+```
+创建后自动异步触发 AI 评估。
+
+### 13.3 PUT /api/v1/investment/events/:id — 更新关注事件
+
+字段同创建；`stockCodes` 传**完整手动关联列表**（全量覆盖 MANUAL 关联，传 `[]` 表示清空手动关联；AI 关联不受影响）。
+
+### 13.4 POST /api/v1/investment/events/:id/ai-eval — 触发 AI 评估
+
+评估完成后自动将 `affectedStocks` 同步为事件关联（source=AI，追加不覆盖手动关联）。
+
+### 13.5 GET /api/v1/investment/events/by-stock/:stockCode — 按股票代码查关联事件
+
+> 个人复盘「每股关联事件卡片 / 总览区」数据源，须登录，路径参数为 6 位证券代码（股票/ETF/可转债均可）。
+
+```json
+[
+  {
+    "id": 1,
+    "title": "事件标题",
+    "level": "HIGH",
+    "status": "FOLLOWING",
+    "aiEvalStatus": "AI_DONE",
+    "aiSuggest": "AI 建议摘要",
+    "evaluatedAt": "2026-08-14T10:00:00.000Z",
+    "followedAt": "2026-08-14T09:00:00.000Z",
+    "impact": "利好",
+    "linkSource": "MANUAL"
+  }
+]
+```
+
+---
+
 > **默认登录账号**：`admin` / `admin123`

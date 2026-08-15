@@ -14,7 +14,7 @@ export const operationRecordController = {
       const userId = getCurrentUserId(c);
       const query = c.req.query();
       const page = query.page ? parseInt(query.page, 10) : 1;
-      const pageSize = query.pageSize ? parseInt(query.pageSize, 10) : 20;
+      const pageSize = query.pageSize ? parseInt(query.pageSize, 10) : 10;
 
       const result = await operationRecordService.list(userId, {
         tradeDate: query.tradeDate,
@@ -23,7 +23,7 @@ export const operationRecordController = {
         stockCode: query.stockCode,
         direction: query.direction,
         page: Number.isFinite(page) ? page : 1,
-        pageSize: Number.isFinite(pageSize) ? pageSize : 20,
+        pageSize: Number.isFinite(pageSize) ? pageSize : 10,
       });
       return c.json(success(result));
     } catch (error: any) {
@@ -110,6 +110,7 @@ export const operationRecordController = {
       const body = await c.req.json().catch(() => ({}));
       const tradeDate = typeof body?.tradeDate === 'string' ? body.tradeDate.trim() : '';
       const title = typeof body?.title === 'string' ? body.title.trim() : undefined;
+      const overwrite = typeof body?.overwrite === 'boolean' ? body.overwrite : undefined;
 
       if (!tradeDate) {
         return c.json(fail(1001, '成交日期 tradeDate 不能为空'));
@@ -122,11 +123,16 @@ export const operationRecordController = {
         userId,
         tradeDate,
         title || undefined,
+        overwrite,
       );
       return c.json(success(result, '操作记录已混合成本并上传快照'));
     } catch (error: any) {
       logger.error('操作记录上传快照失败: ' + (error.message || '') + (error.stack ? '\n' + error.stack : ''));
       const msg = error.message || '服务器内部错误';
+      // 同日已有快照（code 4092）→ 返回业务错误码，前端据此提示是否覆盖
+      if (typeof error?.code === 'number' && error.code === 4092) {
+        return c.json(fail(4092, msg));
+      }
       if (
         msg.includes('成交日期') ||
         msg.includes('操作记录') ||

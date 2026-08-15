@@ -61,6 +61,9 @@ import { registerConceptBoardRoutes } from './conceptBoard.routes.js';
 // 导入投资关注事件路由注册函数
 import { registerInvestmentEventRoutes } from './investmentEvent.routes.js';
 
+// 导入首页聚合数据路由注册函数
+import { registerHomeRoutes } from './home.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -129,4 +132,7 @@ export function registerRoutes(app: Hono) {
 
   // 投资关注事件
   registerInvestmentEventRoutes(app);
+
+  // 首页聚合数据
+  registerHomeRoutes(app);
 }

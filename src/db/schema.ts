@@ -106,6 +106,16 @@ export const stockPool = mysqlTable('stock_pool', {
   stockLock: int('stock_lock'),
   /** 金额锁定（与股票锁定二选一） */
   amountLock: decimal('amount_lock', { precision: 14, scale: 2 }),
+  /** 止盈止损（数据字典：stop_profit_loss，ON=开启/OFF=关闭） */
+  stopProfitLoss: varchar('stop_profit_loss', { length: 16 }),
+  /** 回落卖出-顶点价 */
+  pullbackSellPeak: decimal('pullback_sell_peak', { precision: 10, scale: 3 }),
+  /** 回落卖出-累计回落百分比 */
+  pullbackSellCumulative: decimal('pullback_sell_cumulative', { precision: 10, scale: 2 }),
+  /** 反弹买入-低点价 */
+  bounceBuyLow: decimal('bounce_buy_low', { precision: 10, scale: 3 }),
+  /** 反弹买入-累计反弹百分比 */
+  bounceBuyCumulative: decimal('bounce_buy_cumulative', { precision: 10, scale: 2 }),
   /** 欠缺备注（锁定检查后自动生成） */
   remark: varchar('remark', { length: 255 }),
   /** 持有轮次版本号（每次 quantity 归零时自增 1，用于隔离不同轮次最高盈利） */
@@ -1037,4 +1047,30 @@ export const investmentEvents = mysqlTable('investment_events', {
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 关注事件-股票关联表 investment_event_stocks
+ * 事件与股票（含 ETF/可转债）的持久化关联，source 区分 MANUAL 手动 / AI 自动
+ * AI 评估完成后自动同步受影响股票为关联；手动关联由用户维护
+ */
+export const investmentEventStocks = mysqlTable('investment_event_stocks', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 关联 investment_events.id */
+  eventId: bigint('event_id', { mode: 'number' }).notNull(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 证券代码（股票/ETF/可转债统一6位） */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull().default(''),
+  /** 影响方向：利好/利空/中性 */
+  impact: varchar('impact', { length: 16 }).default(''),
+  /** 关联理由 */
+  reason: text('reason'),
+  /** 来源：MANUAL手动 / AI自动 */
+  source: varchar('source', { length: 16 }).default('MANUAL').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });

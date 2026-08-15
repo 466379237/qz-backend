@@ -6,6 +6,8 @@ import { aiModelService } from './aiModel.service.js';
 import {
   HOTSPOT_AI_MODE_CONFIG_KEY,
   HOTSPOT_AI_MODEL_CONFIG_KEY,
+  WEEKLY_ANALYSIS_AI_MODE_CONFIG_KEY,
+  WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY,
   sysConfigService,
 } from './sysConfig.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
@@ -17,6 +19,58 @@ import type { AiModeRunResult } from '../types/index.js';
 
 /** 配置为空时按名称回退的热点模式名 */
 const LEGACY_HOTSPOT_MODE_NAME = '热点风向查询';
+
+/** 配置为空时按名称回退的周分析模式名 */
+const LEGACY_WEEKLY_ANALYSIS_MODE_NAME = '周分析';
+
+/**
+ * 周分析固定输出 JSON 结构（前端按此模板渲染，字段缺失显示「暂无法确认」）
+ * 说明：所有字段尽量给出值；无数据时字符串写 ""、数字数组写 []，禁止编造行情数字。
+ */
+const WEEKLY_ANALYSIS_JSON_SCHEMA = `{
+  "reportDate": "2026-08-13",
+  "decisionSummary": {
+    "direction": "看多|看空|震荡",
+    "riskLevel": "高|中|低",
+    "suggestedPosition": "50%",
+    "coreRange": "上证 3200~3280",
+    "leadingSector": "领涨方向",
+    "avoidSector": "回避方向"
+  },
+  "fiveDimensions": {
+    "marketOverview": "市场概览（指数涨跌/成交额/涨跌比等，缺失写暂无法确认）",
+    "weeklyTech": "周线技术（周K/均线/MACD/KDJ/板块轮动）",
+    "policyNews": "政策与事件",
+    "capitalSentiment": "资金情绪（北向/主力/融资）"
+  },
+  "bullBearDebate": {
+    "bullReasons": ["多头理由1", "多头理由2"],
+    "bearReasons": ["空头理由1", "空头理由2"],
+    "verdict": "研究主管判决（方向+核心区间）"
+  },
+  "riskAssessment": {
+    "aggressive": "激进派观点",
+    "conservative": "保守派观点",
+    "neutral": "中性派观点",
+    "verdict": "风险主管裁决（综合风险等级+建议仓位）"
+  },
+  "stockAnalysis": [
+    { "code": "000063", "name": "中兴通讯", "tags": "龙头,长期", "priority": "高优",
+      "weeklyChange": "+5.2%", "trend": "技术面", "capital": "资金面",
+      "catalyst": "催化事件", "judgment": "多空判断", "suggestion": "操作建议" }
+  ],
+  "stockScores": [
+    { "code": "000063", "name": "中兴通讯",
+      "trend": 7.0, "valuation": 6.5, "capital": 7.5, "catalyst": 6.0, "risk": 6.5,
+      "total": 6.75, "rating": "积极关注" }
+  ],
+  "nextWeekStrategy": {
+    "positionRatio": "持仓比例",
+    "attackDirection": "进攻方向",
+    "defenseDirection": "防御方向",
+    "keyObservations": ["关键观察点1", "关键观察点2"]
+  }
+}`;
 
 /** 单股投资价值判断系统提示（覆盖模式默认提示，仍走常用设置的模式 id / 模型） */
 const STOCK_ANALYSIS_SYSTEM_PROMPT = `你是热点推荐股投资价值判断助手。
@@ -106,6 +160,130 @@ export class HotspotService {
       throw new Error('未配置可用的AI大模型，请先在 AI 设置中添加并启用默认模型');
     }
     return fallback;
+  }
+
+  /** 解析周分析 AI 模式：配置优先，否则按名称回退 */
+  async resolveWeeklyAnalysisAiMode(options?: { requireEnabled?: boolean }) {
+    const requireEnabled = options?.requireEnabled !== false;
+    const db = getDb();
+
+    const cfg = await sysConfigService.getByKey(WEEKLY_ANALYSIS_AI_MODE_CONFIG_KEY);
+    if (cfg && !cfg.deletedAt && cfg.enabled !== false && cfg.configValue) {
+      const modeId = parseInt(String(cfg.configValue), 10);
+      if (Number.isFinite(modeId) && modeId > 0) {
+        const [mode] = await db
+          .select({ id: aiModes.id, modeName: aiModes.modeName, enabled: aiModes.enabled })
+          .from(aiModes)
+          .where(and(eq(aiModes.id, modeId), isNull(aiModes.deletedAt)))
+          .limit(1);
+        if (mode) {
+          if (requireEnabled && !mode.enabled) {
+            throw new Error(`周分析AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+          }
+          return mode;
+        }
+      }
+    }
+
+    const [legacy] = await db
+      .select({ id: aiModes.id, modeName: aiModes.modeName, enabled: aiModes.enabled })
+      .from(aiModes)
+      .where(and(eq(aiModes.modeName, LEGACY_WEEKLY_ANALYSIS_MODE_NAME), isNull(aiModes.deletedAt)))
+      .limit(1);
+    if (!legacy) {
+      throw new Error('未配置周分析AI模式，请在常用设置中选择，或先创建「周分析」模式');
+    }
+    if (requireEnabled && !legacy.enabled) {
+      throw new Error(`周分析AI模式「${legacy.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+    }
+    return legacy;
+  }
+
+  /** 解析周分析大模型：配置优先，否则全局默认启用模型 */
+  async resolveWeeklyAnalysisAiModel() {
+    const db = getDb();
+    const cfg = await sysConfigService.getByKey(WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY);
+    if (cfg && !cfg.deletedAt && cfg.enabled !== false && String(cfg.configValue || '').trim()) {
+      const modelId = parseInt(String(cfg.configValue), 10);
+      if (Number.isFinite(modelId) && modelId > 0) {
+        const [model] = await db
+          .select()
+          .from(aiModels)
+          .where(and(eq(aiModels.id, modelId), isNull(aiModels.deletedAt)))
+          .limit(1);
+        if (!model) {
+          throw new Error('周分析AI模型不存在或已删除，请在常用设置中重新选择');
+        }
+        if (!model.enabled) {
+          throw new Error(`周分析AI模型「${model.modelName}」已停用，请在常用设置中切换`);
+        }
+        return model;
+      }
+    }
+
+    const fallback = await aiModelService.getDefaultEnabled();
+    if (!fallback) {
+      throw new Error('未配置可用的AI大模型，请先在 AI 设置中添加并启用默认模型');
+    }
+    return fallback;
+  }
+
+  /** 构造周分析用户提问（附带周度权威快照，强制固定 JSON 输出，保证前端固定模板可渲染） */
+  buildWeeklyAnalysisUserInput(
+    dto: HotspotAiQueryDto,
+    options?: { dataSource?: 'live' | 'stale_snapshot'; liveError?: string },
+  ): string {
+    const question = dto.question && String(dto.question).trim()
+      ? `用户补充问题：${String(dto.question).trim()}`
+      : '';
+    const instruction = [
+      '请基于以上【权威行情数据】完成本周 A 股周度复盘与下周策略报告（交易团队模式），只输出一个合法 JSON 对象：',
+      '1. 决策摘要：下周方向（看多/看空/震荡）+ 风险等级（高/中/低）+ 建议仓位 + 核心区间 + 领涨/回避方向；',
+      '2. 五维数据速览：市场概览 / 周线技术 / 政策与事件 / 资金情绪（以权威块字段为准，缺失写「暂无法确认」）；',
+      '3. 市场多空辩论：多头理由列表 / 空头理由列表 / 研究主管判决；',
+      '4. 风险评估：激进派 / 保守派 / 中性派 + 风险主管裁决（综合风险等级+建议仓位）；',
+      '5. 个股深度分析：对权威块中的推荐股票逐只给出 技术面→资金面→催化事件→多空判断→操作建议，标注标签/优先级；',
+      '6. 个股综合评分：5 维得分（趋势25%/估值20%/资金20%/催化15%/风险20%）+ 加权总分（合格线 6.0）+ 评级；',
+      '7. 下周操作策略：持仓比例、进攻方向、防御方向、关键观察点列表。',
+      '输出要求：',
+      '- 严格按以下 JSON 结构输出（含全部字段，缺失写空字符串或空数组）：',
+      WEEKLY_ANALYSIS_JSON_SCHEMA,
+      '- 禁止输出 Markdown、禁止在 JSON 前后附加任何文字或代码块围栏，必须只输出一个合法 JSON 对象；',
+      '- 行情数字严格以权威块为准，禁止编造；条数一律以权威区块为准，不得凑数补齐虚构标的；',
+      '- 回复使用简体中文；行情须标注权威区块中的快照/拉取时间（写入 reportDate 或相应字段）；',
+      '- 免责声明「仅供参考，不构成投资建议」不必写入 JSON，前端固定展示。',
+    ].join('\n');
+    return hotspotSnapshotService.enrichUserInput(
+      [instruction, question].filter(Boolean).join('\n\n'),
+      'week',
+      options,
+    );
+  }
+
+  /** 执行周分析 AI 查询（刷新周度数据 → 注入权威块 → 调周分析模式） */
+  async queryWeeklyAnalysis(userId: number, dto: HotspotAiQueryDto) {
+    const mode = await this.resolveWeeklyAnalysisAiMode({ requireEnabled: true });
+    const model = await this.resolveWeeklyAnalysisAiModel();
+
+    const refresh = await hotspotFetchService.refreshForAiQuery('week');
+    const input = this.buildWeeklyAnalysisUserInput(dto, {
+      dataSource: refresh.dataSource,
+      liveError: refresh.liveError,
+    });
+    const result = await aiModeService.run(mode.id, {
+      modelId: model.id,
+      input,
+    });
+
+    return {
+      period: 'week',
+      dataFetchedAt: refresh.dataFetchedAt,
+      dataSource: refresh.dataSource,
+      liveError: refresh.liveError || null,
+      usedAiMode: { id: mode.id, modeName: mode.modeName },
+      usedAiModel: { id: model.id, modelName: model.modelName },
+      result,
+    };
   }
 
   /** 构造用户提问（附带权威快照，保证条数与涨跌幅与落盘数据一致） */

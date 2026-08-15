@@ -33,14 +33,14 @@ ${PLAIN_LANG}
 1. 本环境不会执行 mx-search / mx-xuangu / mx-data 脚本；请基于事件文本做逻辑推演，勿假装已查实时行情。
 2. 输出「主题预判」（themes）与「受影响板块」（affectedSectors）、「受影响个股」（affectedStocks）。
 3. 个股须尽量给出 6 位代码；不确定代码可只写名称并在 reason 说明。
-4. impact 方向用：利好 / 利空 / 中性（或同义中文）。
+4. impact 方向只能用：利好 / 利空 / 中性（统一枚举，勿用其他同义词；该字段将自动同步为事件的股票关联）。
 5. suggest 用：关注 / 观望 / 忽略 等可操作中文建议；summary 为一两句白话结论。
 6. 回复使用中文；请在末尾附加 JSON 代码块，结构如下：
 {
   "summary": "",
   "suggest": "",
   "themes": [{ "name": "", "reason": "" }],
-  "affectedStocks": [{ "code": "", "name": "", "impact": "", "reason": "" }],
+  "affectedStocks": [{ "code": "", "name": "", "impact": "利好|利空|中性", "reason": "" }],
   "affectedSectors": [{ "name": "", "reason": "" }]
 }
 7. 事件信息不足时明确说明缺口，不要编造具体数据或日期。`;

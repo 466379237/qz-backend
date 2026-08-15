@@ -64,6 +64,22 @@ export const investmentEventController = {
     }
   },
 
+  /** GET /api/v1/investment/events/by-stock/:stockCode */
+  async getByStock(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const stockCode = c.req.param('stockCode');
+      if (!stockCode || !/^\d{6}$/.test(stockCode)) {
+        return c.json(fail(1001, 'stockCode 参数无效（需6位证券代码）'));
+      }
+      const list = await investmentEventService.getEventsByStock(userId, stockCode);
+      return c.json(success(list));
+    } catch (error: any) {
+      logger.error('按股票查询关联事件失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
   /** GET /api/v1/investment/events/:id */
   async getById(c: Context) {
     try {

@@ -26,6 +26,26 @@ export const hotspotController = {
     }
   },
 
+  /** POST /api/v1/investment/hotspots/weekly-analysis */
+  async weeklyAnalysis(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json().catch(() => ({}));
+      const data = await hotspotService.queryWeeklyAnalysis(userId, {
+        question: body?.question,
+      });
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('周分析 AI 查询失败:', error.message);
+      const msg = error?.message || '服务器内部错误';
+      // 业务配置类错误用 4001，便于前端展示
+      const code = /未配置|已停用|不存在|请在常用|请先|MX_APIKEY|无可用快照|实时拉取/.test(msg)
+        ? 4001
+        : 5000;
+      return c.json(fail(code, msg));
+    }
+  },
+
   /** POST /api/v1/investment/hotspots/ai-query */
   async aiQuery(c: Context) {
     try {

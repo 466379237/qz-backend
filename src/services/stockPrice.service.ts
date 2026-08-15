@@ -16,8 +16,9 @@ export interface StockRealtimeQuote {
   dataTime: string;
 }
 
-/** 市场前缀：6/5 沪，0/3/1 深，其余北交所 */
+/** 市场前缀：6/5 沪，0/3/1 深，其余北交所；沪市可转债（110/111/113/118）单独归 sh */
 function getMarketPrefix(stockCode: string): string {
+  if (/^11[0138]/.test(stockCode)) return 'sh';
   if (/^[56]/.test(stockCode)) return 'sh';
   if (/^[013]/.test(stockCode)) return 'sz';
   return 'bj';

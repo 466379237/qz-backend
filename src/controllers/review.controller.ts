@@ -33,7 +33,7 @@ export const reviewController = {
       const query = c.req.query();
       const result = await reviewService.getReviewList(userId, {
         page: query.page ? parseInt(query.page) : 1,
-        pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
+        pageSize: query.pageSize ? parseInt(query.pageSize) : 10,
         status: query.status,
       });
       return c.json(success(result));

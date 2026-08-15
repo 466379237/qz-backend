@@ -4,7 +4,7 @@ import { getDb, mysql } from '../config/database.js';
 import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs, clearedHoldingsHistory } from '../db/schema.js';
 import { parseMdTable } from '../utils/mdParser.js';
 import { logger } from '../utils/logger.js';
-import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem } from '../types/index.js';
+import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem, SnapshotDateCheckResult } from '../types/index.js';
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { stockKlineService } from './stockKline.service.js';
@@ -55,9 +55,10 @@ export class SnapshotService {
    * 5. 写入 holding_snapshots 表（包含完整指标）
    * 6. 写入/更新 stock_pool 表（复用计算指标）
    * @param content data.md 文本内容
+   * @param overwrite 三态：true=先清理同日旧批次再上传；false=同日已存在时抛业务错误（前端预检后的兜底）；undefined（不传）=不校验直接上传（保持历史行为）
    * @returns 上传结果
    */
-  async uploadSnapshot(userId: number, content: string, snapshotDateStr?: string, title?: string): Promise<UploadSnapshotResult> {
+  async uploadSnapshot(userId: number, content: string, snapshotDateStr?: string, title?: string, overwrite?: boolean): Promise<UploadSnapshotResult> {
     const db = getDb();
     const rows = parseMdTable(content);
 
@@ -72,23 +73,59 @@ export class SnapshotService {
       : new Date();
     let insertedCount = 0;
 
-    // ★ 1. 对比已持有股票，处理未上传的股票
-    const uploadedStockCodes = rows.map(r => r.stockCode);
-    await this.handleUnuploadedStocks(userId, uploadedStockCodes, batchId, snapshotDate);
-
-    // 读取日资金持有成本费率（万分之）
-    const holdingCostRate = await this.resolveHoldingCostRate();
     // 快照业务日（YYYY-MM-DD），用于取官方收盘价
     const tradeDateStr = formatLocalDate(snapshotDate);
 
+    // ★ 0. 预取全部官方收盘价（腾讯日K），任一只缺失即整体中止，避免半写状态
+    const closeQuoteMap = new Map<string, NonNullable<Awaited<ReturnType<typeof stockKlineService.getClosePrice>>>>();
     for (const row of rows) {
-      // ★ 现价权威源：腾讯日K收盘价；禁止采信上传文本中的现价列
       const closeQuote = await stockKlineService.getClosePrice(row.stockCode, tradeDateStr);
       if (!closeQuote) {
         throw new Error(
           `无法获取 ${row.stockCode}（${row.stockName}）在 ${tradeDateStr} 的官方收盘价，已中止上传。请稍后重试，勿使用文本现价凑数。`
         );
       }
+      closeQuoteMap.set(row.stockCode, closeQuote);
+    }
+
+    // ★ 0.5 同日唯一快照校验：一个日期只能有一个快照
+    // 价格预取成功后才执行（避免价格获取失败时旧数据已被清理）
+    // - overwrite=true → 先清理同日旧批次再上传
+    // - overwrite=false → 同日已有旧批次时抛业务错误（code 4092），由前端提示是否覆盖
+    const existingDateBatches = await this.findBatchesByDate(userId, tradeDateStr);
+    if (existingDateBatches.length > 0) {
+      logger.info(
+        `[uploadSnapshot] userId=${userId}, date=${tradeDateStr} 检测到 ${existingDateBatches.length} 个同日旧批次: ` +
+        existingDateBatches.map(b => `${b.batchId}(条数=${b.stockCount}, 标题=${b.title || '无'})`).join(' | ') +
+        `, overwrite=${overwrite}`
+      );
+      if (overwrite === true) {
+        // 覆盖：先清理同日旧批次再上传
+        logger.info(`[uploadSnapshot] userId=${userId}, date=${tradeDateStr} overwrite=true → 开始清理同日旧批次`);
+        const clearedCount = await this.deleteBatchesByDate(userId, tradeDateStr);
+        logger.info(`[uploadSnapshot] userId=${userId}, date=${tradeDateStr} 同日旧批次清理完成，共清理 ${clearedCount} 条记录，开始写入新批次 batchId=${batchId}`);
+      } else if (overwrite === false) {
+        // 校验兜底：前端已预检过仍冲突（如并发）→ 抛业务错误
+        logger.info(`[uploadSnapshot] userId=${userId}, date=${tradeDateStr} overwrite=false → 抛出 code=4092，中止上传`);
+        throw this.buildSnapshotDateExistsError(tradeDateStr, existingDateBatches);
+      } else {
+        // undefined（不传）：不校验直接上传，保持历史行为（该入口未接入同日唯一约束）
+        logger.info(`[uploadSnapshot] userId=${userId}, date=${tradeDateStr} overwrite=undefined（未传）→ 不校验同日批次，直接上传（batchId=${batchId}）`);
+      }
+    } else {
+      logger.info(`[uploadSnapshot] userId=${userId}, date=${tradeDateStr} 无同日旧批次，直接上传（batchId=${batchId}）`);
+    }
+
+    // ★ 1. 对比已持有股票，处理未上传的股票（价格校验通过后才写库）
+    const uploadedStockCodes = rows.map(r => r.stockCode);
+    await this.handleUnuploadedStocks(userId, uploadedStockCodes, batchId, snapshotDate);
+
+    // 读取日资金持有成本费率（万分之）
+    const holdingCostRate = await this.resolveHoldingCostRate();
+
+    for (const row of rows) {
+      // ★ 现价权威源：腾讯日K收盘价（预取缓存）；禁止采信上传文本中的现价列
+      const closeQuote = closeQuoteMap.get(row.stockCode)!;
       if (Number(row.latestPrice) > 0 && Math.abs(Number(row.latestPrice) - closeQuote.close) > 0.001) {
         logger.info(
           `忽略上传文本现价: ${row.stockCode} 文本=${row.latestPrice}, 接口收盘=${closeQuote.close}(${closeQuote.tradeDate})`
@@ -284,14 +321,23 @@ export class SnapshotService {
   }
 
   /**
-   * 删除某批次所有记录，并清理关联交易记录
+   * 删除某批次所有记录，并清理关联交易记录（对外入口）
+   * @param batchId 批次 ID
+   * @returns 删除的记录数
+   */
+  async deleteBatch(userId: number, batchId: string): Promise<number> {
+    return this.deleteBatchInternal(userId, batchId);
+  }
+
+  /**
+   * 删除批次内部实现（deleteBatch 与「覆盖上传」共用）
    * 1. 删除 holding_snapshots 中该 batchId 的所有快照
    * 2. 对该批次涉及的股票，检查是否还有其他批次快照
    * 3. 如无任何快照剩余，软删除 trades 表中该股票的交易记录
    * @param batchId 批次 ID
    * @returns 删除的记录数
    */
-  async deleteBatch(userId: number, batchId: string): Promise<number> {
+  private async deleteBatchInternal(userId: number, batchId: string): Promise<number> {
     const db = getDb();
 
     // 1. 先查询该批次涉及的所有股票代码
@@ -454,6 +500,120 @@ export class SnapshotService {
     }
 
     return deletedCount;
+  }
+
+  /**
+   * 查询指定日期（YYYY-MM-DD）已存在的快照批次（同用户）
+   * 仅统计 quantity > 0 的真实持仓记录，排除 handleUnuploadedStocks 写入的零值记录
+   * @param dateStr 快照日期 YYYY-MM-DD
+   */
+  private async findBatchesByDate(userId: number, dateStr: string) {
+    const db = getDb();
+    const results = await db
+      .select({
+        batchId: holdingSnapshots.batchId,
+        snapshotDate: holdingSnapshots.snapshotDate,
+        stockCount: sql<number>`COUNT(*)`,
+        title: sql<string>`MAX(${holdingSnapshots.title})`,
+      })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        ne(holdingSnapshots.batchId, ''),
+        gt(holdingSnapshots.quantity, 0),
+        gte(holdingSnapshots.snapshotDate, new Date(`${dateStr}T00:00:00`)),
+        lte(holdingSnapshots.snapshotDate, new Date(`${dateStr}T23:59:59`)),
+      ))
+      .groupBy(holdingSnapshots.batchId, holdingSnapshots.snapshotDate)
+      .orderBy(desc(holdingSnapshots.snapshotDate));
+    return results;
+  }
+
+  /**
+   * 上传快照同日预检：一个日期只能有一个快照
+   * 返回该日期是否已有批次、最新批次信息及是否已关联复盘（覆盖后复盘将被删除）
+   * @param dateStr 快照日期 YYYY-MM-DD
+   */
+  async checkSnapshotDate(userId: number, dateStr: string): Promise<SnapshotDateCheckResult> {
+    logger.info(`[checkSnapshotDate] userId=${userId}, date=${dateStr} 开始同日预检`);
+    const batches = await this.findBatchesByDate(userId, dateStr);
+    if (batches.length === 0) {
+      logger.info(`[checkSnapshotDate] userId=${userId}, date=${dateStr} 无同日快照，返回 exists=false`);
+      return { exists: false, snapshotDate: dateStr };
+    }
+    logger.info(
+      `[checkSnapshotDate] userId=${userId}, date=${dateStr} 命中 ${batches.length} 个批次: ` +
+      batches.map(b => `${b.batchId}(条数=${b.stockCount}, 标题=${b.title || '无'})`).join(' | ')
+    );
+    const latest = batches[0];
+    // 检查最新批次是否已关联复盘（未软删）
+    const db = getDb();
+    const reviews = await db
+      .select({ id: reviewRecords.id })
+      .from(reviewRecords)
+      .where(and(
+        eq(reviewRecords.userId, userId),
+        eq(reviewRecords.batchId, latest.batchId),
+        isNull(reviewRecords.deletedAt),
+      ))
+      .limit(1);
+    const result: SnapshotDateCheckResult = {
+      exists: true,
+      batchId: latest.batchId,
+      snapshotDate: dateStr,
+      stockCount: Number(latest.stockCount) || 0,
+      title: latest.title || '',
+      reviewExists: reviews.length > 0,
+    };
+    logger.info(
+      `[checkSnapshotDate] userId=${userId}, date=${dateStr} 返回 exists=true, batchId=${result.batchId}, ` +
+      `stockCount=${result.stockCount}, title=${result.title || '无'}, reviewExists=${result.reviewExists}`
+    );
+    return result;
+  }
+
+  /**
+   * 删除指定日期（YYYY-MM-DD）的所有快照批次（覆盖上传前清理旧数据）
+   * @param dateStr 快照日期 YYYY-MM-DD
+   * @returns 清理的记录数
+   */
+  private async deleteBatchesByDate(userId: number, dateStr: string): Promise<number> {
+    const db = getDb();
+    const batches = await db
+      .select({ batchId: holdingSnapshots.batchId })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        ne(holdingSnapshots.batchId, ''),
+        gte(holdingSnapshots.snapshotDate, new Date(`${dateStr}T00:00:00`)),
+        lte(holdingSnapshots.snapshotDate, new Date(`${dateStr}T23:59:59`)),
+      ))
+      .groupBy(holdingSnapshots.batchId);
+
+    logger.info(
+      `[deleteBatchesByDate] userId=${userId}, date=${dateStr} 待清理批次列表: ` +
+      (batches.length ? batches.map(b => b.batchId).join(' | ') : '（无）')
+    );
+
+    let clearedCount = 0;
+    for (const { batchId } of batches) {
+      logger.info(`[deleteBatchesByDate] userId=${userId}, date=${dateStr} 开始删除批次 ${batchId}`);
+      const deleted = await this.deleteBatchInternal(userId, batchId);
+      clearedCount += deleted;
+      logger.info(`[deleteBatchesByDate] userId=${userId}, date=${dateStr} 批次 ${batchId} 删除完成，删除 ${deleted} 条`);
+    }
+    logger.info(`[deleteBatchesByDate] userId=${userId}, date=${dateStr} 全部清理完成，累计删除 ${clearedCount} 条`);
+    return clearedCount;
+  }
+
+  /**
+   * 构建「该日期已有快照」业务错误（code 4092），供控制器返回给前端识别并提示覆盖
+   */
+  private buildSnapshotDateExistsError(dateStr: string, batches: Array<{ batchId: string; stockCount: number | string; title: string | null }>): Error & { code: number } {
+    const latest = batches[0];
+    const title = latest.title ? `（标题：${latest.title}）` : '';
+    const message = `快照日期 ${dateStr} 已存在 ${batches.length} 个批次${title}，请确认是否覆盖后再上传。`;
+    return Object.assign(new Error(message), { code: 4092 });
   }
 
   /**

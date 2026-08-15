@@ -61,14 +61,23 @@ npm run dev
 
 ### 关键表（概览）
 
-表结构以 [`src/db/schema.ts`](./src/db/schema.ts) 为准（当前约 26 张表），勿沿用过时「15 张表」描述。
+表结构以 [`src/db/schema.ts`](./src/db/schema.ts) 为准（当前 31 张表），勿沿用过时「26 张表 / 15 张表」描述。
 
-| 域 | 主要表 |
-|----|--------|
-| 持仓 | `stock_pool`, `holding_snapshots`, `cleared_holdings_history` |
-| 轮次 | `trading_rounds`, `stock_round_records`, `stock_pool.version`（目标收敛为唯一上传驱动轮） |
-| 复盘 / 计划 | `review_records`, `review_holdings`, `weekly_plans`, `plan_templates` |
-| 遗留 | `trades`（非主路径） |
+| 域 | 主要表 | 规划注意点 |
+|----|--------|-----------|
+| 持仓主路径 | `stock_pool`, `holding_snapshots`, `cleared_holdings_history` | 列表读股池；快照由上传写入 |
+| 轮次 | `trading_rounds`, `stock_round_records`, `stock_pool.version` | **目标唯一轮**；现状分裂见 `domain-context.md` |
+| 遗留交易 | `trades` | 非产品主路径；BUY 语义有误 |
+| 计划复盘 | `weekly_plans`, `plan_templates`, `review_records`, `review_holdings` | 复盘依赖 `batchId`；`scheduled_plans` 到期写周计划 |
+| 定时计划 | `scheduled_plans` | `task_type`：PLAN（写周计划）/ HOTSPOT_REFRESH（刷新热点）；`recur_type`：WEEKLY/MONTHLY/DELIVERY/WORKDAY；`run_status` + `status_date` 跨日懒重置 |
+| 关注 / 日历 | `watchlist`, `calendar_events` | 与成交无关；watchlist 含 AI 测评字段（ai_summary/ai_raw/evaluated_at） |
+| 概念板块 | `concept_boards`, `concept_board_stocks` | 独立知识库，非持仓标的；成分股仅代码/名称/备注，不做行情权威字段 |
+| 投资关注事件 | `investment_events` | 宏观/行业/公司事件关注 + AI 影响评估（aiEvalStatus 状态机） |
+| 操作记录 | `operation_records` | 券商成交明细 Excel 导入存档，**不驱动股池/开关轮**；可汇总成交日走 upload-snapshot |
+| 股票测评 | `stock_assessment_conditions`, `stock_prices` | 评估条件判断；实时价/最高价由外部行情同步 |
+| 配置用户 | `users`, `sys_configs`, `data_dicts`, `stop_loss_configs` | `sys_configs` 存 AI 功能级模式/模型键；数据字典统一 `dictKey` |
+| AI | `ai_skills`, `ai_skill_versions`, `ai_models`, `ai_modes`, `ai_mode_runs` | 多模型+默认；模式可绑定技能与多 Agent；调试运行全量落库 |
+| 短信/信号（遗留/不完整） | `sms_records`, `signals`, `signal_sources` | Web 无对应页面；不得规划成交易闭环 |
 
 ---
 

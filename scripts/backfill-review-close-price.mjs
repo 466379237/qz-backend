@@ -24,6 +24,8 @@ function toDateStr(d) {
 }
 
 function getMarketPrefix(stockCode) {
+  // 沪市可转债（110/111/113/118）归 sh；深市可转债（123/127/128）仍为 sz
+  if (/^11[0138]/.test(stockCode)) return 'sh';
   if (/^[56]/.test(stockCode)) return 'sh';
   if (/^[013]/.test(stockCode)) return 'sz';
   return 'bj';

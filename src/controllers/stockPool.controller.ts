@@ -15,7 +15,7 @@ export const stockPoolController = {
       const query = c.req.query();
       const result = await stockPoolService.getList(userId, {
         page: query.page ? parseInt(query.page) : 1,
-        pageSize: query.pageSize ? parseInt(query.pageSize) : 20,
+        pageSize: query.pageSize ? parseInt(query.pageSize) : 10,
         stockCode: query.stockCode,
         stockName: query.stockName,
         securityType: query.securityType,

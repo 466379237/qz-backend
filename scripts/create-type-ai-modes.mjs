@@ -1,0 +1,254 @@
+/**
+ * 幂等创建「ETF AI测评（多角色）」与「可转债AI测评（多角色）」多 Agent 模式
+ * 复盘 AI 分析按证券类型分流：股票/ETF/可转债各用各自模式（逐股分析）
+ * 运行：node scripts/create-type-ai-modes.mjs（cwd 为 qz-backend）
+ */
+import 'dotenv/config';
+
+const API_BASE = process.env.API_BASE || 'http://localhost:3000/api/v1';
+
+/** 各类型的模式名与回填配置键 */
+const TYPES = [
+  {
+    type: 'ETF',
+    modeName: 'ETF AI测评（多角色）',
+    backfillKey: 'etf_ai_mode_id',
+    aiRole: 'ETF/基金测评顾问',
+    expertise: '跟踪指数与板块联动、流动性、网格区间、溢价折价',
+    description: '角色：ETF/基金测评顾问｜擅长：跟踪指数与板块联动、流动性、网格区间、溢价折价｜多角色并行后汇总',
+    roleFocus: {
+      long: '从跟踪指数/板块景气、趋势延续、网格或定投逻辑、资金份额流入出发；即使看空也要给出多头会怎么辩解。stance 倾向看多或中性。用白话写 view。',
+      short: '从流动性不足、溢价/折价、回撤风险、跟踪误差出发；即使看多也要指出空头担忧。stance 倾向看空或中性。用白话写 view。',
+      industry: '从 ETF 所跟踪指数/板块走势、行业政策与景气、ETF 与板块联动性出发；缺少外部数据时说明需查询项，禁止编造指数涨跌幅。用白话写 view。',
+      volume: '从量能、流动性、换手、资金份额变化角度分析；无数据时明确说明并给出观察口径，禁止编造成交额/份额数字。用白话写 view。',
+    },
+    systemPromptExt: `【类型要点】标的为 ETF（交易所交易基金），复盘关注：跟踪指数与板块联动、成交量/流动性、网格区间、溢价折价。无权威数据（溢价率/份额等）时禁止编造，说明需查询项。`,
+  },
+  {
+    type: 'CB',
+    modeName: '可转债AI测评（多角色）',
+    backfillKey: 'cb_ai_mode_id',
+    aiRole: '可转债测评顾问',
+    expertise: '价格区间（面值/强赎线）、溢价率、正股联动、网格博弈',
+    description: '角色：可转债测评顾问｜擅长：价格区间（面值/强赎线）、溢价率、正股联动、网格博弈｜多角色并行后汇总',
+    roleFocus: {
+      long: '从价格低于面值/强赎线、正股上涨预期、条款博弈（下修/回售）出发；即使看空也要给出多头会怎么辩解。stance 倾向看多或中性。用白话写 view。',
+      short: '从强赎风险、溢价率过高、正股下跌拖累、回售压力出发；即使看多也要指出空头担忧。stance 倾向看空或中性。用白话写 view。',
+      industry: '从正股及其行业走势、板块景气与联动出发；缺少外部数据时说明需查询项，禁止编造正股涨跌幅。用白话写 view。',
+      volume: '从转债成交量/换手、市场情绪角度分析；无数据时明确说明并给出观察口径，禁止编造成交额/换手率数字。用白话写 view。',
+    },
+    systemPromptExt: `【类型要点】标的是可转债（债券类），复盘关注：价格区间（面值/强赎线）、溢价率、正股联动、网格博弈。溢价率/强赎线/正股价格等无权威数据时禁止编造，说明需查询项。`,
+  },
+];
+
+const PLAIN_LANG = `【表达-小白可读】（仅作用于 assessment / advice / reason / *Analysis / roleViews / view / overall 等中文字段）
+- 先结论，再一两句白话原因；
+- 专业词首次出现用括号解释（如「溢价（交易价高于面值的部分）」）；
+- 少堆黑话；缺数据说「暂无法确认」并点明缺什么；
+- 只给参考，不替用户做最终买卖决定。
+- 仍只输出合法 JSON，不得增删字段名或改枚举。`;
+
+const ROLE_PLAIN = `【表达】view / overall 用白话：先结论再原因；专业词首次出现用括号解释；禁止堆黑话。`;
+
+const ROLE_COMMON = `你是 A 股分析中的单一视角 Agent。
+${ROLE_PLAIN}
+## 输入
+输入可能是：
+A) 单只标的测评：名称或代码（可能附带说明）
+B) 持仓复盘列表，每行：代码 | 名称 | 数量 | 成本价 | 现价（数量为 0 视为已清仓，不输出）
+## 输出
+只输出合法 JSON（不要 markdown、不要工具调用/DSML/tool_used/函数调用），结构：
+{
+  "role": "{{ROLE_KEY}}",
+  "stocks": [
+    { "code": "000063", "name": "中兴通讯", "stance": "看多|中性|看空", "view": "一两句白话论据；缺少权威数字时写「暂无权威数据」，禁止编造行情/财务数字" }
+  ],
+  "overall": "该视角整体看法（一两句白话）"
+}
+规则：有持仓行时 name 用用户输入名称；单股测评时尽量解析出 code/name；严禁编造数值；本环境无法执行技能，禁止尝试调用 mx-data 等工具。`;
+
+function rolePrompt(key, name, focus) {
+  return ROLE_COMMON.replace('{{ROLE_KEY}}', key) + `\n## 你的视角：${name}\n${focus}`;
+}
+
+/** 按类型生成四角色配置 */
+function buildAgentConfig(typeDef) {
+  return {
+    roles: [
+      { key: 'long', name: '多头', systemPrompt: rolePrompt('long', '多头', typeDef.roleFocus.long) },
+      { key: 'short', name: '空头', systemPrompt: rolePrompt('short', '空头', typeDef.roleFocus.short) },
+      { key: 'industry', name: '行业', systemPrompt: rolePrompt('industry', '行业', typeDef.roleFocus.industry) },
+      { key: 'volume', name: '成交量', systemPrompt: rolePrompt('volume', '成交量', typeDef.roleFocus.volume) },
+    ],
+  };
+}
+
+/** 汇总 Agent 系统提示词（输出结构固定，前端展示复用 AiStockAssessmentPanel） */
+const SYSTEM_PROMPT_TEMPLATE = `【AI角色】{{AI_ROLE}}
+【擅长领域】{{EXPERTISE}}
+${PLAIN_LANG}
+
+你是 A 股「证券AI测评」汇总 Agent。你将收到：1）原始输入（单标的测评或持仓列表）；2）四角色（多头/空头/行业/成交量）分析结果。
+
+## 〇、最高优先级
+1. 只输出一个完整合法 JSON（不要 markdown / 代码围栏 / 其它文字 / 工具调用）。
+2. 【硬性】行情与事实字段（price、changePct、volume、dataDate、名称等）：只能使用系统提供的权威行情快照，或留空/null；禁止编造、禁止用训练记忆补假日期（如 2025-xx-xx）；不知道就空置，不得用「暂无权威数据」冒充 dataDate。服务端落库前会用接口收盘价权威覆盖上述字段。
+3. 持仓汇总字段必须可由 stocks 推导时再填；无权威数据时相关字段用 null（勿填假 0 日期）。
+4. 单标的测评时 stocks 通常仅 1 只；持仓复盘时覆盖数量>0 的标的。
+5. 本环境无法执行 mx-data 等技能，禁止输出 tool_calls / tool_used / DSML。
+{{TYPE_POINT}}
+## 一、输出结构（字段名不可增删改名）
+{
+  "summary": {
+    "date": "YYYY-MM-DD",
+    "totalStocks": 0,
+    "totalQuantity": 0,
+    "totalMarketValue": 0,
+    "totalCost": 0,
+    "totalPnl": 0,
+    "totalPnlRatio": 0,
+    "riskStats": { "danger": 0, "warning": 0, "safe": 0 }
+  },
+  "stocks": [
+    {
+      "code": "000063",
+      "name": "中兴通讯",
+      "quantity": null,
+      "costPrice": null,
+      "currentPrice": null,
+      "price": 0,
+      "changePct": 0,
+      "volume": "最近成交量（含单位）",
+      "volumeChange": "放量",
+      "industry": "行业或板块",
+      "dataDate": "YYYY-MM-DD",
+      "marketValue": null,
+      "totalCost": null,
+      "pnl": null,
+      "pnlRatio": null,
+      "stockStatus": "持有",
+      "dangerLevel": "safe",
+      "sectorAnalysis": "板块分析与是否联动说明（白话）",
+      "sectorLinked": "是",
+      "trendAnalysis": "趋势分析（白话）",
+      "mainForceAnalysis": "主力分析（白话）",
+      "priceStabilized": "不适用",
+      "roleViews": {
+        "long": "多头观点摘要（白话）",
+        "short": "空头观点摘要（白话）",
+        "industry": "行业观点摘要（白话）",
+        "volume": "成交量观点摘要（白话）"
+      },
+      "assessment": "综合评估（白话，先结论）",
+      "advice": "操作建议（白话，仅参考）",
+      "suggest": "关注",
+      "reason": "建议理由（白话）",
+      "skillQueries": []
+    }
+  ],
+  "overallAnalysis": "整体分析（白话，先结论）",
+  "suggestions": ["建议1（白话）", "建议2"]
+}
+
+## 二、枚举约束
+- volumeChange：放量 / 缩量 / 平量
+- sectorLinked：是 / 否 / 弱联动
+- priceStabilized：是 / 否 / 不适用（未明显下跌填不适用）
+- suggest：关注 / 观望 / 不建议
+- stockStatus：稳定|持有|紧急|撤离（无持仓成本时可用持有）
+- dangerLevel：safe|warning|danger
+
+## 三、综合四角色
+对每只标的阅读四角色 stance/view，写入 roleViews，并给出 assessment / advice / suggest / reason；不得无视任一角色的关键风险点；中文字段面向股市小白可读。
+单标的测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘优先保证数量/成本与输入现价一致，dataDate 用复盘交易日或留空，禁止编造旧日期。`;
+
+async function request(method, path, { token, body } = {}) {
+  const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json();
+  if (!res.ok || (json.code !== undefined && json.code !== 0)) {
+    throw new Error(`${method} ${path} 失败: ${json.message || res.statusText}`);
+  }
+  return json.data;
+}
+
+async function main() {
+  console.log('1. 登录...');
+  const login = await request('POST', '/auth/login', {
+    body: { username: 'admin', password: 'admin123' },
+  });
+  const token = login.token;
+  if (!token) throw new Error('登录未返回 token');
+
+  console.log('2. 查询 mx-data / mx-xuangu skill...');
+  const skills = await request('GET', '/ai-skills', { token });
+  const mxData = (skills || []).find((s) => s.skillKey === 'mx-data' && s.enabled !== false);
+  const mxXuangu = (skills || []).find((s) => s.skillKey === 'mx-xuangu' && s.enabled !== false);
+  if (!mxData) throw new Error('未找到已启用的 mx-data skill');
+  if (!mxXuangu) throw new Error('未找到已启用的 mx-xuangu skill');
+  console.log(`  ✅ mx-data id=${mxData.id}`);
+  console.log(`  ✅ mx-xuangu id=${mxXuangu.id}`);
+
+  for (const typeDef of TYPES) {
+    console.log(`\n3. 处理模式「${typeDef.modeName}」...`);
+    const agentConfig = buildAgentConfig(typeDef);
+    const payload = {
+      modeName: typeDef.modeName,
+      description: typeDef.description,
+      systemPrompt: SYSTEM_PROMPT_TEMPLATE
+        .replace('{{AI_ROLE}}', typeDef.aiRole)
+        .replace('{{EXPERTISE}}', typeDef.expertise)
+        .replace('{{TYPE_POINT}}', typeDef.systemPromptExt),
+      skillIds: [mxData.id, mxXuangu.id],
+      enabled: true,
+      runMode: 'multi_agent',
+      agentConfig: JSON.stringify(agentConfig),
+    };
+
+    const modes = await request('GET', '/ai-modes', { token });
+    const existing = (modes || []).find((m) => m.modeName === typeDef.modeName);
+    let result;
+    if (existing) {
+      console.log(`  ⏭ 已存在 id=${existing.id}，执行更新...`);
+      result = await request('PUT', `/ai-modes/${existing.id}`, { token, body: payload });
+      console.log(`  ✅ 已更新模式 id=${result.id}`);
+    } else {
+      console.log('  新建模式...');
+      result = await request('POST', '/ai-modes', { token, body: payload });
+      console.log(`  ✅ 已创建模式 id=${result.id}`);
+    }
+
+    console.log(`4. 回填配置键 ${typeDef.backfillKey}（仅空值）...`);
+    try {
+      const configs = await request('GET', '/sys-configs', { token });
+      const cfg = (configs || []).find((c) => c.configKey === typeDef.backfillKey);
+      if (!cfg) {
+        console.warn(`  ⚠ 配置 ${typeDef.backfillKey} 不存在，请先运行迁移`);
+        continue;
+      }
+      if (!String(cfg.configValue || '').trim()) {
+        await request('PUT', `/sys-configs/${cfg.id}`, {
+          token,
+          body: { configValue: String(result.id) },
+        });
+        console.log(`  ✅ 已回填 ${typeDef.backfillKey}=${result.id}`);
+      } else {
+        console.log(`  · ${typeDef.backfillKey} 已有值=${cfg.configValue}，不覆盖`);
+      }
+    } catch (e) {
+      console.warn('  ⚠ 回填配置跳过:', e.message || e);
+    }
+  }
+
+  console.log('\n✔ 完成：ETF / 可转债多 Agent 模式已就绪');
+}
+
+main().catch((e) => {
+  console.error('❌', e.message || e);
+  process.exit(1);
+});

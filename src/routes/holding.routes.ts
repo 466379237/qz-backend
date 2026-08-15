@@ -15,6 +15,8 @@ export function registerHoldingRoutes(app: Hono) {
   // 快照路由（先注册，避免被 :stockCode 吞掉）
   // POST /api/v1/holdings/upload-snapshot - 上传快照数据
   holding.post('/upload-snapshot', (c) => snapshotController.uploadSnapshot(c));
+  // POST /api/v1/holdings/upload-snapshot/check - 上传快照同日预检（一个日期只能有一个快照）
+  holding.post('/upload-snapshot/check', (c) => snapshotController.checkSnapshotDate(c));
   // GET /api/v1/holdings/snapshot-history/:stockCode - 获取单只股票历史快照
   holding.get('/snapshot-history/:stockCode', (c) => snapshotController.getSnapshotHistory(c));
   // GET /api/v1/holdings/snapshot-batches - 获取上传批次列表

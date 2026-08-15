@@ -8,8 +8,15 @@ import { aiModelService } from './aiModel.service.js';
 import {
   REVIEW_AI_MODE_CONFIG_KEY,
   STOCK_AI_MODE_CONFIG_KEY,
+  ETF_AI_MODE_CONFIG_KEY,
+  CB_AI_MODE_CONFIG_KEY,
   sysConfigService,
 } from './sysConfig.service.js';
+import {
+  classifySecurityType,
+  SECURITY_TYPE_LABEL,
+  SECURITY_TYPE_FOCUS,
+} from '../utils/securityType.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../types/index.js';
 import { stockKlineService } from './stockKline.service.js';
 import { stockPoolService } from './stockPool.service.js';
@@ -18,6 +25,7 @@ import {
   WATCHLIST_PURCHASE_SUGGEST_VALUES,
   type WatchlistPurchaseSuggest,
 } from './stockEval.service.js';
+import { investmentEventService } from './investmentEvent.service.js';
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {
@@ -106,14 +114,19 @@ export type WatchlistPurchaseCheck = {
 export class ReviewService {
 
   /**
-   * 解析复盘 AI 模式：
-   * stock_ai_mode_id（共用）→ review_ai_mode_id →「股票AI测评（多角色）」→ 旧「持仓智能分析」
+   * 解析复盘 AI 模式（按证券类型）：
+   * - STOCK：stock_ai_mode_id（共用）→ review_ai_mode_id →「股票AI测评（多角色）」→ 旧「持仓智能分析」
+   * - ETF：etf_ai_mode_id → 回退股票链
+   * - CB：cb_ai_mode_id → 回退股票链
    */
-  private async resolveAiReviewMode(options?: { requireEnabled?: boolean }): Promise<(UsedAiModeSummary & { enabled?: boolean }) | null> {
+  private async resolveAiReviewModeByType(
+    type: 'STOCK' | 'ETF' | 'CB' = 'STOCK',
+    options?: { requireEnabled?: boolean },
+  ): Promise<(UsedAiModeSummary & { enabled?: boolean }) | null> {
     const requireEnabled = options?.requireEnabled !== false;
     const db = getDb();
 
-    const tryConfigKey = async (configKey: string) => {
+    const tryConfigKey = async (configKey: string, errorHint: string) => {
       const cfg = await sysConfigService.getByKey(configKey);
       if (!cfg || cfg.deletedAt || cfg.enabled === false || !cfg.configValue) return null;
       const modeId = parseInt(String(cfg.configValue), 10);
@@ -125,14 +138,25 @@ export class ReviewService {
         .limit(1);
       if (!mode) return null;
       if (requireEnabled && !mode.enabled) {
-        throw new Error(`复盘AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+        throw new Error(`${errorHint}「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
       }
       return mode;
     };
 
-    const shared = await tryConfigKey(STOCK_AI_MODE_CONFIG_KEY);
+    // 类型专属配置（ETF/可转债），未配置时回退股票链
+    if (type === 'ETF') {
+      const etfMode = await tryConfigKey(ETF_AI_MODE_CONFIG_KEY, 'ETF复盘AI模式');
+      if (etfMode) return etfMode;
+    }
+    if (type === 'CB') {
+      const cbMode = await tryConfigKey(CB_AI_MODE_CONFIG_KEY, '可转债复盘AI模式');
+      if (cbMode) return cbMode;
+    }
+
+    // 股票链：stock_ai_mode_id → review_ai_mode_id → 名称回退
+    const shared = await tryConfigKey(STOCK_AI_MODE_CONFIG_KEY, '复盘AI模式');
     if (shared) return shared;
-    const reviewCfg = await tryConfigKey(REVIEW_AI_MODE_CONFIG_KEY);
+    const reviewCfg = await tryConfigKey(REVIEW_AI_MODE_CONFIG_KEY, '复盘AI模式');
     if (reviewCfg) return reviewCfg;
 
     for (const modeName of [SHARED_STOCK_AI_MODE_NAME, LEGACY_AI_REVIEW_MODE_NAME]) {
@@ -151,19 +175,22 @@ export class ReviewService {
   }
 
   /**
-   * 为复盘列表/详情补齐 usedAiMode：仅使用 aiReviewResult 内历史快照
+   * 为复盘列表/详情补齐 usedAiMode / usedAiModes：仅使用 aiReviewResult 内历史快照
    * 无快照则返回 null（不回退到当前常用设置，避免列表显示「当前配置」而非「当时使用」）
    */
   private async attachUsedAiMode<T extends { aiReviewResult?: any }>(
     rows: T[],
-  ): Promise<(T & { usedAiMode: UsedAiModeSummary | null })[]> {
+  ): Promise<(T & { usedAiMode: UsedAiModeSummary | null; usedAiModes?: Array<{ type: 'STOCK' | 'ETF' | 'CB'; id: number; modeName: string }> })[]> {
     return rows.map((r) => {
       const fromResult = r.aiReviewResult?.usedAiMode;
       const usedAiMode =
         fromResult?.id && fromResult?.modeName
           ? { id: fromResult.id, modeName: fromResult.modeName }
           : null;
-      return { ...r, usedAiMode };
+      const usedAiModes = Array.isArray(r.aiReviewResult?.usedAiModes)
+        ? r.aiReviewResult.usedAiModes
+        : undefined;
+      return { ...r, usedAiMode, ...(usedAiModes ? { usedAiModes } : {}) };
     });
   }
 
@@ -189,7 +216,7 @@ export class ReviewService {
   }) {
     const db = getDb();
     const page = params.page || 1;
-    const pageSize = params.pageSize || 20;
+    const pageSize = params.pageSize || 10;
     const offset = (page - 1) * pageSize;
 
     const conditions = [eq(reviewRecords.userId, userId), isNull(reviewRecords.deletedAt)];
@@ -385,14 +412,7 @@ export class ReviewService {
         // 复制上传时的股价趋势快照
         trendType: snap.trendType,
         trendDays: snap.trendDays,
-        // 复制上传时的 DK状态快照
-        dkStatus: snap.dkStatus,
-        // 复制上传时的 BOLL指标快照
-        bollStatus: snap.bollStatus,
-        // 复制上传时的 SKDJ指标快照
-        skdjStatus: snap.skdjStatus,
-        // 复制上传时的 MACD指标快照
-        macdStatus: snap.macdStatus,
+        // 股票指标字段不再随快照复制：新复盘指标默认空，由用户在个人复盘中填写（续填时从 review_holdings 恢复）
       } as any);
     }
 
@@ -778,6 +798,32 @@ export class ReviewService {
     return `${h.stockCode} | ${h.stockName} | ${h.quantity} | ${h.costPrice} | ${h.latestPrice}`;
   }
 
+  /**
+   * 构建关联事件分析上下文（复盘 AI 注入用）
+   * 仅作分析参考，模型不得编造事件详情与行情；无关联事件时返回空串
+   */
+  private async buildEventsContext(userId: number, stockCodes: string[]): Promise<string> {
+    const codes = Array.from(new Set((stockCodes || []).map((c) => String(c || '').trim()).filter(Boolean)));
+    if (!codes.length) return '';
+    const lines: string[] = [];
+    for (const code of codes) {
+      const events = await investmentEventService.getEventsByStock(userId, code);
+      if (!events.length) continue;
+      for (const e of events) {
+        const evaluated = e.evaluatedAt ? toDateStr(e.evaluatedAt) : '';
+        const suggest = String(e.aiSuggest || '').trim().slice(0, 120);
+        lines.push(
+          `- 股票：${code}｜事件：${e.title}｜等级：${e.level}｜状态：${e.status}｜AI建议：${suggest || '无'}｜评估时间：${evaluated || '未评估'}`,
+        );
+      }
+    }
+    if (!lines.length) return '';
+    return [
+      '【关联事件（仅供分析参考，禁止编造其详情与行情，不得对抗服务端权威覆盖）】',
+      ...lines,
+    ].join('\n');
+  }
+
   /** 落库 aiReviewResult（含 progress），边跑边写 */
   private async persistAiReviewResult(
     userId: number,
@@ -834,7 +880,13 @@ export class ReviewService {
       throw new Error('复盘记录不存在');
     }
 
-    const mode = await this.resolveAiReviewMode({ requireEnabled: true });
+    // 按证券类型预解析 AI 模式：总览用股票模式；逐股按类型选择，未配置类型模式时回退股票模式
+    const modesByType = {
+      STOCK: await this.resolveAiReviewModeByType('STOCK', { requireEnabled: true }),
+      ETF: await this.resolveAiReviewModeByType('ETF', { requireEnabled: true }),
+      CB: await this.resolveAiReviewModeByType('CB', { requireEnabled: true }),
+    };
+    const mode = modesByType.STOCK;
     if (!mode) {
       throw new Error('未配置复盘AI模式，请先在常用设置中选择启用中的AI模式');
     }
@@ -856,6 +908,12 @@ export class ReviewService {
     let overallAnalysis = existing.overallAnalysis || null;
     let suggestions = Array.isArray(existing.suggestions) ? existing.suggestions : [];
     const stocks: any[] = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
+    /** 各证券类型实际使用的 AI 模式快照（按 type 一条，供前端展示三模式分流） */
+    let usedAiModes: Array<{ type: 'STOCK' | 'ETF' | 'CB'; id: number; modeName: string }> =
+      Array.isArray(existing.usedAiModes) ? [...existing.usedAiModes] : [];
+    if (!usedAiModes.some((u) => u.type === 'STOCK')) {
+      usedAiModes.unshift({ type: 'STOCK', id: mode.id, modeName: mode.modeName });
+    }
 
     const buildResult = (progress: AiReviewProgress) => ({
       summary,
@@ -863,6 +921,7 @@ export class ReviewService {
       suggestions,
       stocks,
       usedAiMode,
+      usedAiModes,
       progress,
     });
 
@@ -898,6 +957,12 @@ export class ReviewService {
             }),
           );
 
+          // 关联事件分析上下文（本次复盘全部持股去重）
+          const overallEventsContext = await this.buildEventsContext(
+            userId,
+            holdings.map((h) => h.stockCode),
+          );
+
           const input = [
             '【任务】持仓总览复盘。只输出总览，不要逐股长文。',
             '【输出 JSON 顶层字段】summary、overallAnalysis、suggestions；stocks 必须为 []。',
@@ -905,6 +970,7 @@ export class ReviewService {
             '代码 | 名称 | 数量 | 成本价 | 现价',
             ...holdings.map((h) => this.buildHoldingAuthorityLine(h)),
             tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
+            overallEventsContext,
           ].filter(Boolean).join('\n');
 
           const result = await aiModeService.run(mode.id, { modelId: model.id, input });
@@ -955,6 +1021,16 @@ export class ReviewService {
         const code = String(h.stockCode || '');
         if (!code || !h.id) continue;
 
+        // 按证券类型选择 AI 模式（未配置类型模式时回退股票模式），并记录实际使用模式快照
+        const type = classifySecurityType(code);
+        const typeMode = modesByType[type] || modesByType.STOCK || mode;
+        const usedIdx = usedAiModes.findIndex((u) => u.type === type);
+        if (usedIdx >= 0) {
+          usedAiModes[usedIdx] = { type, id: typeMode.id, modeName: typeMode.modeName };
+        } else {
+          usedAiModes.push({ type, id: typeMode.id, modeName: typeMode.modeName });
+        }
+
         // 续跑：已有个股 AI 分析则跳过（必要时补齐 stocks 供前端展示）
         if (h.aiAnalysis && String(h.aiAnalysis).trim()) {
           if (!stocks.some((s) => String(s?.code) === code)) {
@@ -979,22 +1055,28 @@ export class ReviewService {
               total: holdings.length,
               attempt,
               maxAttempts: AI_STEP_MAX_ATTEMPTS,
-              message: `正在复盘 ${code}（第 ${attempt}/${AI_STEP_MAX_ATTEMPTS} 次）`,
+              message: `正在复盘 ${code}（${SECURITY_TYPE_LABEL[type]}，第 ${attempt}/${AI_STEP_MAX_ATTEMPTS} 次）`,
             }),
           );
 
+          // 关联事件分析上下文（当前标的）
+          const stockEventsContext = await this.buildEventsContext(userId, [code]);
+
           const input = [
-            `【任务】仅复盘单只股票 ${code}（${h.stockName}）。`,
-            '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该股。',
+            `【任务】仅复盘单只标的 ${code}（${h.stockName}）。`,
+            `【证券类型】${SECURITY_TYPE_LABEL[type]}（${type}）`,
+            `【关注点】${SECURITY_TYPE_FOCUS[type]}`,
+            '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该标的。',
             'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate。',
             'assessment/advice/reason 各不超过 80 字；禁止编造行情数字。',
             `【总览摘要】${summaryHint || '无'}`,
             '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
             this.buildHoldingAuthorityLine(h),
             tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
+            stockEventsContext,
           ].filter(Boolean).join('\n');
 
-          const result = await aiModeService.run(mode.id, { modelId: model.id, input });
+          const result = await aiModeService.run(typeMode.id, { modelId: model.id, input });
           if (result.parseStatus !== 'success' || !result.parseResult) {
             throw new Error(result.errorMessage || '个股解析失败');
           }
