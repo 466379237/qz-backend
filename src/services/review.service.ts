@@ -19,6 +19,7 @@ import {
 } from '../utils/securityType.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../types/index.js';
 import { stockKlineService } from './stockKline.service.js';
+import { calcStockIndicators } from '../utils/techIndicators.js';
 import { stockPoolService } from './stockPool.service.js';
 import {
   stockEvalService,
@@ -798,6 +799,85 @@ export class ReviewService {
     return `${h.stockCode} | ${h.stockName} | ${h.quantity} | ${h.costPrice} | ${h.latestPrice}`;
   }
 
+  /** 取序列最后一个有效值（从后向前找首个非 null 数值），无则返回 null */
+  private lastValid(series: Array<number | null>): { value: number; index: number } | null {
+    for (let i = series.length - 1; i >= 0; i--) {
+      const v = series[i];
+      if (v != null && Number.isFinite(v)) return { value: v, index: i };
+    }
+    return null;
+  }
+
+  /**
+   * 构建单只股票的技术指标权威快照（BOLL/MACD/KDJ/SKDJ 最新有效值）
+   * 供逐股 AI 复盘注入：模型必须基于数值判断，禁止编造指标；
+   * 日K拉取失败或窗口不足返回空串（调用方注入占位，不阻断 AI）
+   * @param stockCode 证券代码
+   * @returns 指标快照文本块（含标题），不可用时返回 ''
+   */
+  private async buildIndicatorAuthorityBlock(stockCode: string): Promise<string> {
+    try {
+      const klines = await stockKlineService.getDailyKline(stockCode, 120);
+      if (!Array.isArray(klines) || klines.length < 20) return '';
+      const { boll, macd, kdj, skdj } = calcStockIndicators(klines);
+      const lines: string[] = ['【权威技术指标快照｜必须基于以下数值判断，禁止编造】'];
+
+      // BOLL(20,2)：上/中/下轨 + 收盘价所在区间
+      const upper = this.lastValid(boll.upper);
+      const mid = this.lastValid(boll.mid);
+      const lower = this.lastValid(boll.lower);
+      if (upper && mid && lower) {
+        const close = Number(klines[mid.index]?.close);
+        let zone = '中间';
+        if (Number.isFinite(close)) {
+          if (close >= upper.value) zone = '突破上轨';
+          else if (close >= mid.value) zone = '上轨与中轨之间';
+          else if (close >= lower.value) zone = '下轨与中轨之间';
+          else zone = '跌破下轨';
+        }
+        lines.push(
+          `BOLL(20,2): 上轨=${upper.value.toFixed(2)} 中轨=${mid.value.toFixed(2)} 下轨=${lower.value.toFixed(2)}，收盘价 ${Number.isFinite(close) ? close.toFixed(2) : '?'} 位于${zone}`,
+        );
+      }
+
+      // MACD(12,26,9)：DIF/DEA/柱 + 金叉/死叉状态
+      const dif = this.lastValid(macd.dif);
+      const dea = this.lastValid(macd.dea);
+      const macdBar = this.lastValid(macd.macd);
+      if (dif && dea) {
+        const cross = dif.value >= dea.value ? 'DIF>DEA，金叉状态' : 'DIF<DEA，死叉状态';
+        lines.push(
+          `MACD(12,26,9): DIF=${dif.value.toFixed(3)} DEA=${dea.value.toFixed(3)} MACD柱=${macdBar ? macdBar.value.toFixed(3) : '?'}（${cross}）`,
+        );
+      }
+
+      // KDJ(9,3,3)：K/D/J + 超买超卖提示
+      const k = this.lastValid(kdj.k);
+      const d = this.lastValid(kdj.d);
+      const j = this.lastValid(kdj.j);
+      if (k && d) {
+        const extra = j ? (j.value >= 100 ? '，J值超买' : j.value <= 0 ? '，J值超卖' : '') : '';
+        const cross = k.value >= d.value ? 'K>D，多头' : 'K<D，空头';
+        lines.push(
+          `KDJ(9,3,3): K=${k.value.toFixed(1)} D=${d.value.toFixed(1)} J=${j ? j.value.toFixed(1) : '?'}（${cross}${extra}）`,
+        );
+      }
+
+      // SKDJ(9,3)：K/D + 趋势方向
+      const sk = this.lastValid(skdj.k);
+      const sd = this.lastValid(skdj.d);
+      if (sk && sd) {
+        const cross = sk.value >= sd.value ? 'K>D，趋势向上' : 'K<D，趋势向下';
+        lines.push(`SKDJ(9,3): K=${sk.value.toFixed(1)} D=${sd.value.toFixed(1)}（${cross}）`);
+      }
+
+      return lines.length > 1 ? lines.join('\n') : '';
+    } catch (error: any) {
+      logger.warn(`构建 ${stockCode} 技术指标快照失败: ${error?.message || error}`);
+      return '';
+    }
+  }
+
   /**
    * 构建关联事件分析上下文（复盘 AI 注入用）
    * 仅作分析参考，模型不得编造事件详情与行情；无关联事件时返回空串
@@ -1061,19 +1141,23 @@ export class ReviewService {
 
           // 关联事件分析上下文（当前标的）
           const stockEventsContext = await this.buildEventsContext(userId, [code]);
+          // 技术指标权威快照（BOLL/MACD/KDJ/SKDJ，先获取日K再计算后注入，禁止模型编造指标）
+          const indicatorBlock = await this.buildIndicatorAuthorityBlock(code);
 
           const input = [
             `【任务】仅复盘单只标的 ${code}（${h.stockName}）。`,
             `【证券类型】${SECURITY_TYPE_LABEL[type]}（${type}）`,
             `【关注点】${SECURITY_TYPE_FOCUS[type]}`,
             '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该标的。',
-            'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate。',
+            'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis。',
+            'indicatorAnalysis 为对象：{ boll, macd, kdj, skdj }，每项≤40字白话；仅基于输入权威技术指标快照判断，指标快照不可用时输出 null。',
             'assessment/advice/reason 各不超过 80 字；禁止编造行情数字。',
             `【总览摘要】${summaryHint || '无'}`,
             '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
             this.buildHoldingAuthorityLine(h),
             tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
             stockEventsContext,
+            indicatorBlock || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 请输出 null。',
           ].filter(Boolean).join('\n');
 
           const result = await aiModeService.run(typeMode.id, { modelId: model.id, input });

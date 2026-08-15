@@ -93,9 +93,10 @@ ${PLAIN_LANG}
 ## 〇、最高优先级
 1. 只输出一个完整合法 JSON（不要 markdown / 代码围栏 / 其它文字 / 工具调用）。
 2. 【硬性】行情与事实字段（price、changePct、volume、dataDate、名称等）：只能使用系统提供的权威行情快照，或留空/null；禁止编造、禁止用训练记忆补假日期（如 2025-xx-xx）；不知道就空置，不得用「暂无权威数据」冒充 dataDate。服务端落库前会用接口收盘价权威覆盖上述字段。
-3. 持仓汇总字段必须可由 stocks 推导时再填；无权威数据时相关字段用 null（勿填假 0 日期）。
-4. 单标的测评时 stocks 通常仅 1 只；持仓复盘时覆盖数量>0 的标的。
-5. 本环境无法执行 mx-data 等技能，禁止输出 tool_calls / tool_used / DSML。
+3. 【硬性】技术指标字段（indicatorAnalysis 的 boll/macd/kdj/skdj）：只能基于输入中的【权威技术指标快照】判断；快照缺失或窗口不足时该项输出 null，禁止用训练记忆编造指标数值/状态。
+4. 持仓汇总字段必须可由 stocks 推导时再填；无权威数据时相关字段用 null（勿填假 0 日期）。
+5. 单标的测评时 stocks 通常仅 1 只；持仓复盘时覆盖数量>0 的标的。
+6. 本环境无法执行 mx-data 等技能，禁止输出 tool_calls / tool_used / DSML。
 {{TYPE_POINT}}
 ## 一、输出结构（字段名不可增删改名）
 {
@@ -133,6 +134,12 @@ ${PLAIN_LANG}
       "trendAnalysis": "趋势分析（白话）",
       "mainForceAnalysis": "主力分析（白话）",
       "priceStabilized": "不适用",
+      "indicatorAnalysis": {
+        "boll": "BOLL指标分析（≤40字白话，基于权威技术指标快照判断）",
+        "macd": "MACD指标分析（≤40字白话）",
+        "kdj": "KDJ指标分析（≤40字白话）",
+        "skdj": "SKDJ指标分析（≤40字白话）"
+      },
       "roleViews": {
         "long": "多头观点摘要（白话）",
         "short": "空头观点摘要（白话）",
@@ -160,7 +167,8 @@ ${PLAIN_LANG}
 
 ## 三、综合四角色
 对每只标的阅读四角色 stance/view，写入 roleViews，并给出 assessment / advice / suggest / reason；不得无视任一角色的关键风险点；中文字段面向股市小白可读。
-单标的测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘优先保证数量/成本与输入现价一致，dataDate 用复盘交易日或留空，禁止编造旧日期。`;
+单标的测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘优先保证数量/成本与输入现价一致，dataDate 用复盘交易日或留空，禁止编造旧日期。
+indicatorAnalysis：基于【权威技术指标快照】逐项判断 boll/macd/kdj/skdj 并写白话结论；快照缺失时对应项输出 null，不得自行编造。`;
 
 async function request(method, path, { token, body } = {}) {
   const headers = { 'Content-Type': 'application/json; charset=utf-8' };
