@@ -197,6 +197,25 @@ export const weeklyPlanController = {
     }
   },
 
+  /**
+   * 日历总览：本月完整计划 + 本月交割日 + 交割日前2天控制仓位计划
+   */
+  async getCalendarOverview(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const year = parseInt(c.req.query('year') || '', 10);
+      const month = parseInt(c.req.query('month') || '', 10);
+      const status = c.req.query('status') || undefined;
+      if (!year || !month) return c.json(fail(1001, 'year 和 month 不能为空'));
+
+      const result = await weeklyPlanService.getCalendarOverview(userId, year, month, status);
+      return c.json(success(result, '日历总览数据加载成功'));
+    } catch (error: any) {
+      logger.error('获取日历总览数据失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
   async reviewPlan(c: Context) {
     try {
       const userId = getCurrentUserId(c);

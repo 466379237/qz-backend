@@ -23,6 +23,7 @@ export const scheduledPlanController = {
         enabled,
         recurType: query.recurType,
         taskType: query.taskType,
+        name: query.name,
       });
       return c.json(success(result));
     } catch (error: any) {
@@ -105,6 +106,27 @@ export const scheduledPlanController = {
     } catch (error: any) {
       logger.error('删除定时计划失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /**
+   * DELETE /api/v1/scheduledPlans/by-config
+   * 批量删除同配置规则（body: { name, recurType, recurValue }）
+   */
+  async removeBatch(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json();
+      if (!body.name || !body.recurType) return c.json(fail(1001, 'name 和 recurType 不能为空'));
+      const result = await scheduledPlanService.softDeleteBatch(userId, {
+        name: String(body.name),
+        recurType: String(body.recurType),
+        recurValue: body.recurValue !== undefined ? String(body.recurValue) : undefined,
+      });
+      return c.json(success(result, `已删除 ${result.deleted} 条相同任务`));
+    } catch (error: any) {
+      logger.error('批量删除定时计划失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
     }
   },
 

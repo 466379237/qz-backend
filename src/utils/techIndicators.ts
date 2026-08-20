@@ -190,8 +190,11 @@ export function calcBoll(
 
 /**
  * 计算 SKDJ（慢速随机指标，9,3）
- * RSV = EMA((close - LLV(low,N)) / (HHV(high,N) - LLV(low,N)) * 100, M)
- * K = EMA(RSV, M)；D = MA(K, M)
+ * 官方通达信/东财公式：
+ *   LOWV := LLV(LOW,N); HIGHV := HHV(HIGH,N);
+ *   RSV  := EMA((CLOSE-LOWV)/(HIGHV-LOWV)*100, M);   // RSV 先做 M 日指数平滑
+ *   K    := EMA(RSV, M);
+ *   D    := MA(K, M);
  * @param klines 升序日K
  * @returns { k, d } 各序列与输入等长，窗口不足处为 null
  */
@@ -201,7 +204,7 @@ export function calcSkdj(
   smooth = 3,
 ): { k: Array<number | null>; d: Array<number | null> } {
   const len = klines.length;
-  const rsvSeries: Array<number | null> = new Array(len).fill(null);
+  const rawRsv: Array<number | null> = new Array(len).fill(null);
 
   for (let i = 0; i < len; i++) {
     if (i < period - 1) continue;
@@ -215,11 +218,13 @@ export function calcSkdj(
     }
     const close = Number(klines[i].close);
     if (Number.isFinite(close) && highest !== lowest) {
-      rsvSeries[i] = ((close - lowest) / (highest - lowest)) * 100;
+      rawRsv[i] = ((close - lowest) / (highest - lowest)) * 100;
     }
   }
 
-  const k = calcEma(rsvSeries, smooth);
+  // 官方公式：RSV 本身先做 M 日 EMA，再对 RSV 做 M 日 EMA 得到 K
+  const rsv = calcEma(rawRsv, smooth);
+  const k = calcEma(rsv, smooth);
   const d = calcSma(k, smooth);
   return { k, d };
 }

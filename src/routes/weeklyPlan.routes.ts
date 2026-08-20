@@ -28,8 +28,11 @@ export function registerWeeklyPlanRoutes(app: Hono) {
   // DELETE /api/weeklyPlans/batch - 批量删除计划（按 groupId 或 ids）
   wp.delete('/batch', (c) => weeklyPlanController.deleteBatchPlans(c));
 
-  // POST /api/weeklyPlans/generate-reminders - 生成交割日提醒计划（静态路由在前）
+  // POST /api/v1/weeklyPlans/generate-reminders - 生成交割日提醒计划（静态路由在前）
   wp.post('/generate-reminders', (c) => weeklyPlanController.generateReminderPlans(c));
+
+  // GET /api/v1/weeklyPlans/calendar-overview - 日历总览（计划+交割日+控制仓位计划）
+  wp.get('/calendar-overview', (c) => weeklyPlanController.getCalendarOverview(c));
 
   // GET /api/weeklyPlans/group/:groupId - 查询组计划详情（静态路由必须在 /:id 之前）
   wp.get('/group/:groupId', (c) => weeklyPlanController.getPlansByGroup(c));

@@ -1,7 +1,7 @@
 import { eq, and, desc, count, isNull, gt, ne, isNotNull } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist } from '../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
@@ -24,9 +24,13 @@ import { stockPoolService } from './stockPool.service.js';
 import {
   stockEvalService,
   WATCHLIST_PURCHASE_SUGGEST_VALUES,
+  CHANNEL_HOLDING_SUGGEST_VALUES,
   type WatchlistPurchaseSuggest,
+  type ChannelHoldingSuggest,
 } from './stockEval.service.js';
+import { channelService } from './channel.service.js';
 import { investmentEventService } from './investmentEvent.service.js';
+import { watchlistService } from './watchlist.service.js';
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {
@@ -107,6 +111,36 @@ export type WatchlistPurchaseCheck = {
   status: WatchlistPurchaseCheckStatus;
   updatedAt: string;
   items: WatchlistPurchaseCheckItem[];
+};
+
+/** 渠道商持仓检查状态 */
+export type ChannelHoldingCheckStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'CONFIRMED';
+
+/** 渠道商持仓检查单条（渠道商推荐股票，AI 建议 + 人工决策） */
+export type ChannelHoldingCheckItem = {
+  channelId: number;
+  channelName: string;
+  stockId: number;
+  stockCode: string;
+  stockName: string;
+  buyRange?: string | null;
+  stopLossRange?: string | null;
+  position?: string | null;
+  price?: number | null;
+  changePct?: number | null;
+  dataDate?: string | null;
+  aiSuggest?: ChannelHoldingSuggest | '' | null;
+  aiReason?: string | null;
+  aiAssessment?: Record<string, any> | null;
+  manualDecision?: '继续持有' | '不再持有' | '' | null;
+  manualNote?: string | null;
+};
+
+/** 渠道商持仓检查整体 */
+export type ChannelHoldingCheck = {
+  status: ChannelHoldingCheckStatus;
+  updatedAt: string;
+  items: ChannelHoldingCheckItem[];
 };
 
 /**
@@ -419,17 +453,81 @@ export class ReviewService {
 
     logger.info(`复盘持股明细已写入: reviewId=${reviewId}, 共 ${validSnapshots.length} 条`);
 
-    // 同步执行 AI 复盘（大模型），失败不阻断创建；aiStatus 标记结果供前端提示
-    let aiStatus: 'success' | 'failed' = 'failed';
-    try {
-      await this.runAiAnalysis(userId, reviewId);
-      aiStatus = 'success';
-    } catch (error: any) {
-      logger.warn(`创建复盘后AI分析失败(不阻断): reviewId=${reviewId}, error=${error.message}`);
+    // 持仓清零（quantity=0）的股票转入关注列表：清仓后仍需跟踪，
+    // 以 REVIEW 来源沉淀到 watchlist；失败不阻断复盘创建主流程
+    const zeroQtySnapshots = snapshots.filter(s => !(Number(s.quantity) > 0));
+    for (const snap of zeroQtySnapshots) {
+      try {
+        await watchlistService.createIfAbsent({
+          stockCode: snap.stockCode,
+          stockName: snap.stockName,
+          source: 'REVIEW',
+          note: `${toDateStr(reviewTime)} 复盘持仓清零自动转入`,
+        }, userId);
+      } catch (error: any) {
+        logger.warn(`清零持仓转入关注失败(不阻断): reviewId=${reviewId}, ${snap.stockCode}, error=${error.message}`);
+      }
+    }
+    if (zeroQtySnapshots.length) {
+      logger.info(`清零持仓已转入关注列表: reviewId=${reviewId}, 共 ${zeroQtySnapshots.length} 条`);
     }
 
+    // 清零股票若在股池仍有启动中的条件交易（止盈止损/回落卖出/反弹买入/网格/锁定），
+    // 返回文案提醒用户清理：条件单不随清仓自动失效，残留会导致后续策略误判；
+    // 检测口径与前端 inferActiveTypesFromData 保持一致
+    const conditionOrderReminders: string[] = [];
+    try {
+      if (zeroQtySnapshots.length) {
+        const zeroCodes = zeroQtySnapshots.map(s => s.stockCode);
+        const poolItems = await stockPoolService.getByStockCodes(userId, zeroCodes);
+        const poolMap = new Map(poolItems.map(p => [p.stockCode, p]));
+        for (const snap of zeroQtySnapshots) {
+          const pool = poolMap.get(snap.stockCode);
+          if (!pool) continue;
+          const activeTypes: string[] = [];
+          if (pool.stopProfitLoss === 'ON') activeTypes.push('止盈止损');
+          if (pool.pullbackSellPeak != null && pool.pullbackSellCumulative != null) activeTypes.push('回落卖出');
+          if (pool.bounceBuyLow != null && pool.bounceBuyCumulative != null) activeTypes.push('反弹买入');
+          if (pool.gridTrading && String(pool.gridTrading).trim()) activeTypes.push('网格交易');
+          if ((pool.stockLock && Number(pool.stockLock) > 0) || (pool.amountLock && Number(pool.amountLock) > 0)) activeTypes.push('锁定');
+          if (activeTypes.length) {
+            conditionOrderReminders.push(
+              `${snap.stockCode} ${snap.stockName}：已清仓转入关注，仍存在启动中的条件交易（${activeTypes.join('、')}），请及时清理`
+            );
+          }
+        }
+      }
+    } catch (error: any) {
+      // 提醒是辅助增强：检测失败不阻断复盘创建主流程
+      logger.warn(`清零股票条件单检测失败(不阻断): reviewId=${reviewId}, error=${error.message}`);
+    }
+
+    // 异步执行 AI 复盘：先落一条"总览进行中"初始进度让接口立即返回，
+    // 前端在个人复盘页轮询 aiReviewResult.progress 展示实时进度
+    await this.persistAiReviewResult(userId, reviewId, {
+      summary: null,
+      overallAnalysis: null,
+      suggestions: [],
+      stocks: [],
+      usedAiMode: null,
+      usedAiModes: [],
+      progress: {
+        phase: 'overall',
+        currentCode: null,
+        currentIndex: 0,
+        total: validSnapshots.length,
+        attempt: 0,
+        maxAttempts: AI_STEP_MAX_ATTEMPTS,
+        message: '正在进行 AI 总览复盘…',
+      },
+    });
+    // fire-and-forget：runAiAnalysis 内部失败会落库 phase='failed' 供前端重试，这里仅记日志
+    this.runAiAnalysis(userId, reviewId).catch((error: any) => {
+      logger.warn(`创建复盘后AI分析失败(后台): reviewId=${reviewId}, error=${error.message}`);
+    });
+
     const detail = await this.getReviewById(userId, reviewId);
-    return { ...detail, aiStatus };
+    return { ...detail, aiStatus: 'running', conditionOrderReminders };
   }
 
   /**
@@ -1266,9 +1364,33 @@ export class ReviewService {
   /**
    * 重新生成/续跑 AI 复盘
    * 默认续跑：跳过已有总览与已有 aiAnalysis 的股票
+   * 异步执行：先落"总览进行中"进度（保留已有结果）后立即返回，
+   * 前端轮询 aiReviewResult.progress 展示进度；失败态落库后可再次重试
    */
   async completeReview(userId: number, id: number) {
-    await this.runAiAnalysis(userId, id);
+    const review = await this.getReviewById(userId, id);
+    if (!review) {
+      throw new Error('复盘记录不存在');
+    }
+    const existing = (review.aiReviewResult && typeof review.aiReviewResult === 'object')
+      ? (review.aiReviewResult as Record<string, any>)
+      : {};
+    await this.persistAiReviewResult(userId, id, {
+      ...existing,
+      progress: {
+        phase: 'overall',
+        currentCode: null,
+        currentIndex: 0,
+        total: (review.holdings || []).length,
+        attempt: 0,
+        maxAttempts: AI_STEP_MAX_ATTEMPTS,
+        message: '正在进行 AI 总览复盘…',
+      },
+    });
+    // fire-and-forget：runAiAnalysis 内部失败会落库 phase='failed' 供前端重试，这里仅记日志
+    this.runAiAnalysis(userId, id).catch((error: any) => {
+      logger.warn(`续跑AI分析失败(后台): reviewId=${id}, error=${error.message}`);
+    });
     return this.getReviewById(userId, id);
   }
 
@@ -1291,6 +1413,7 @@ export class ReviewService {
       bollStatus?: string;
       skdjStatus?: string;
       macdStatus?: string;
+      volumeStatus?: string;
     }
   ) {
     const db = getDb();
@@ -1318,6 +1441,8 @@ export class ReviewService {
       if (metrics.skdjStatus !== undefined) updateData.skdjStatus = metrics.skdjStatus || null;
       // MACD指标固化（从 stock_pool 实时数据快照）
       if (metrics.macdStatus !== undefined) updateData.macdStatus = metrics.macdStatus || null;
+      // 量能状态固化（从 stock_pool 实时数据快照）
+      if (metrics.volumeStatus !== undefined) updateData.volumeStatus = metrics.volumeStatus || null;
     }
 
     const owned = await this.verifyHoldingOwnership(userId, holdingId);
@@ -1693,6 +1818,423 @@ export class ReviewService {
     const undecided = check.items.filter((it) => !String(it.manualDecision || '').trim());
     if (undecided.length > 0) {
       throw new Error('关注股票购入检查尚有未确认项，请确认后再提交');
+    }
+  }
+
+  // ---------- 渠道商持仓检查 ----------
+
+  private asChannelHoldingCheck(raw: unknown): ChannelHoldingCheck | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, any>;
+    if (!Array.isArray(obj.items)) return null;
+    return {
+      status: (obj.status as ChannelHoldingCheckStatus) || 'PENDING',
+      updatedAt: String(obj.updatedAt || ''),
+      items: obj.items as ChannelHoldingCheckItem[],
+    };
+  }
+
+  /** 校验渠道商持仓人工决策枚举（继续持有 / 不再持有） */
+  private assertChannelHoldingDecision(
+    value: string | null | undefined,
+    label: string,
+  ): '继续持有' | '不再持有' | '' {
+    const s = String(value || '').trim();
+    if (!s) return '';
+    if (s !== '继续持有' && s !== '不再持有') {
+      throw new Error(`${label}须为：继续持有 / 不再持有`);
+    }
+    return s;
+  }
+
+  /** 渠道商股票名称是否需要兜底解析：空值/等于代码/纯数字/乱码 */
+  private static needsChannelStockNameResolve(name: string, stockCode: string): boolean {
+    const s = String(name || '').trim();
+    if (!s) return true;
+    if (s === stockCode) return true;
+    if (/^\d+$/.test(s)) return true;
+    return s.includes('?') || s.includes('�');
+  }
+
+  /** 从启用渠道商及其未删股票生成候选 */
+  private async buildChannelHoldingCandidates(userId: number): Promise<ChannelHoldingCheckItem[]> {
+    const db = getDb();
+    const rows = await db
+      .select({
+        channelId: channels.id,
+        channelName: channels.name,
+        stockId: channelStocks.id,
+        stockCode: channelStocks.stockCode,
+        stockName: channelStocks.stockName,
+        buyRange: channelStocks.buyRange,
+        stopLossRange: channelStocks.stopLossRange,
+        position: channelStocks.position,
+      })
+      .from(channelStocks)
+      .innerJoin(channels, eq(channels.id, channelStocks.channelId))
+      .where(and(
+        eq(channelStocks.userId, userId),
+        isNull(channelStocks.deletedAt),
+        eq(channels.enabled, true),
+        isNull(channels.deletedAt),
+      ))
+      .orderBy(channels.id, channelStocks.id);
+
+    // 脏数据修复：stock_name 为空/等于代码/纯数字/乱码时，从 stock_prices 反查真实名称
+    // 收集需修复的 id→name 映射，生成结果后异步批量 UPDATE 回库，不阻塞返回
+    const repairMap = new Map<number, string>();
+
+    const items: ChannelHoldingCheckItem[] = await Promise.all(rows.map(async (row) => {
+      let resolvedName = row.stockName;
+      if (ReviewService.needsChannelStockNameResolve(row.stockName, row.stockCode)) {
+        const [price] = await db
+          .select({ stockName: stockPrices.stockName })
+          .from(stockPrices)
+          .where(eq(stockPrices.stockCode, row.stockCode))
+          .limit(1);
+        const nameFromPrice = String(price?.stockName || '').trim();
+        if (nameFromPrice && !ReviewService.needsChannelStockNameResolve(nameFromPrice, row.stockCode)) {
+          resolvedName = nameFromPrice;
+          repairMap.set(Number(row.stockId), nameFromPrice);
+          logger.info(
+            `渠道商持仓检查修复股票名称: stockId=${row.stockId}, code=${row.stockCode}, ` +
+            `old="${row.stockName}" -> new="${nameFromPrice}"`,
+          );
+        }
+      }
+      return {
+        channelId: row.channelId,
+        channelName: row.channelName,
+        stockId: row.stockId,
+        stockCode: row.stockCode,
+        stockName: resolvedName,
+        buyRange: row.buyRange,
+        stopLossRange: row.stopLossRange,
+        position: row.position,
+        price: null,
+        changePct: null,
+        dataDate: null,
+        aiSuggest: '',
+        aiReason: '',
+        aiAssessment: null,
+        manualDecision: '',
+        manualNote: '',
+      };
+    }));
+
+    // 异步批量回写 DB 中的脏名称（不阻塞接口返回）
+    if (repairMap.size > 0) {
+      (async () => {
+        try {
+          for (const [stockId, fixedName] of repairMap.entries()) {
+            await db
+              .update(channelStocks)
+              .set({ stockName: fixedName, updatedAt: new Date() })
+              .where(eq(channelStocks.id, stockId));
+          }
+          logger.info(`渠道商股票名称存量修复完成，共 ${repairMap.size} 条`);
+        } catch (err: any) {
+          logger.warn(`渠道商股票名称异步回写失败: ${err?.message || err}`);
+        }
+      })();
+    }
+
+    return items;
+  }
+
+  /** 持久化渠道商持仓检查 JSON */
+  private async saveChannelHoldingCheck(reviewId: number, check: ChannelHoldingCheck) {
+    const db = getDb();
+    const payload: ChannelHoldingCheck = {
+      ...check,
+      updatedAt: this.nowIso(),
+    };
+    await db
+      .update(reviewRecords)
+      .set({
+        channelHoldingCheck: payload,
+        updatedAt: new Date(),
+      } as Record<string, unknown>)
+      .where(and(eq(reviewRecords.id, reviewId), isNull(reviewRecords.deletedAt)));
+    return payload;
+  }
+
+  /**
+   * 获取渠道商持仓检查：已有则返回；否则按当前渠道商股票生成骨架并落库
+   * 无渠道商或全部无股票时直接 CONFIRMED，便于完成门禁放行
+   * refresh=true（新增股票后强制刷新）：重建候选并与旧缓存合并，
+   * 同一 stockId 保留行情/AI 建议/人工决策，候选集合变化时按内容推导状态
+   */
+  async getChannelHoldingCheck(userId: number, reviewId: number, refresh = false) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) throw new Error('复盘记录不存在');
+
+    const existing = this.asChannelHoldingCheck(review.channelHoldingCheck);
+
+    // 即使沿用缓存：若缓存中存在 stockName=代码/脏值 的历史遗留项，也强制进入 rebuild 流程
+    // 让 buildChannelHoldingCandidates 从 channel_stocks 表（结合 stock_prices 兜底）取正确名称，
+    // 同时保留原有行情/AI建议/人工决策，彻底修复复盘 JSON 里的脏名称。
+    const existingHasDirtyNames = Array.isArray(existing?.items)
+      && existing.items.some((it) => ReviewService.needsChannelStockNameResolve(it.stockName, it.stockCode));
+    const effectiveRefresh = refresh || existingHasDirtyNames;
+
+    // 非刷新模式沿用缓存逻辑（AI 进行中/已完成/已有候选直接返回）
+    if (!effectiveRefresh && existing) {
+      if (existing.status === 'CONFIRMED' || existing.status === 'AI_RUNNING' || existing.status === 'AI_DONE') {
+        return existing;
+      }
+      if (existing.items.length > 0) return existing;
+    }
+    // AI 运行中不允许刷新，避免覆盖运行状态（新增股票待本轮 AI 结束后再重跑）
+    if (existing?.status === 'AI_RUNNING') return existing;
+
+    // 重建候选并合并：同一 stockId 保留旧行情/AI 建议/人工决策
+    const candidates = await this.buildChannelHoldingCandidates(userId);
+    const prevMap = new Map((existing?.items || []).map((it) => [Number(it.stockId), it]));
+    const items = candidates.map((c) => {
+      const prev = prevMap.get(Number(c.stockId));
+      if (!prev) return c;
+      return {
+        ...c,
+        price: prev.price ?? null,
+        changePct: prev.changePct ?? null,
+        dataDate: prev.dataDate ?? null,
+        aiSuggest: prev.aiSuggest ?? '',
+        aiReason: prev.aiReason ?? '',
+        aiAssessment: prev.aiAssessment ?? null,
+        manualDecision: prev.manualDecision ?? '',
+        manualNote: prev.manualNote ?? '',
+      };
+    });
+
+    // 候选集合是否变化（有新增或移除）
+    const prevIds = new Set((existing?.items || []).map((it) => Number(it.stockId)));
+    const changed = !existing
+      || prevIds.size !== items.length
+      || items.some((it) => !prevIds.has(Number(it.stockId)));
+
+    let status: ChannelHoldingCheckStatus;
+    if (items.length === 0) {
+      status = 'CONFIRMED';
+    } else if (!changed) {
+      status = existing?.status ?? 'PENDING';
+    } else if (items.every((it) => Boolean(String(it.manualDecision || '').trim()))) {
+      // 仅移除且剩余项均有决策：维持原状态（CONFIRMED 依旧成立）
+      status = existing?.status ?? 'PENDING';
+    } else {
+      // 有新增未决策项：已有 AI 结果 → AI_DONE（可直接人工确认并重确认），否则 PENDING
+      status = items.some((it) => it.aiSuggest) ? 'AI_DONE' : 'PENDING';
+    }
+
+    return this.saveChannelHoldingCheck(reviewId, {
+      status,
+      updatedAt: this.nowIso(),
+      items,
+    });
+  }
+
+  /** 对渠道商股票串行跑 AI 持仓建议 */
+  async runChannelHoldingCheckAi(userId: number, reviewId: number) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) throw new Error('复盘记录不存在');
+
+    let check = this.asChannelHoldingCheck(review.channelHoldingCheck);
+    if (!check || check.status === 'PENDING' || !check.items.length) {
+      check = await this.getChannelHoldingCheck(userId, reviewId);
+    }
+    if (!check.items.length) {
+      return check;
+    }
+    if (check.status === 'AI_RUNNING') {
+      throw new Error('渠道商持仓检查 AI 正在运行中，请稍候');
+    }
+
+    check = await this.saveChannelHoldingCheck(reviewId, {
+      ...check,
+      status: 'AI_RUNNING',
+    });
+
+    const items = [...check.items];
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        try {
+          const evalResult = await stockEvalService.queryChannelHolding(item.stockCode, item.channelName);
+          const parsed = evalResult.parsed;
+          const aiSuggest = stockEvalService.normalizeChannelHoldingSuggest(
+            String(parsed?.suggest || ''),
+          );
+          items[i] = {
+            ...item,
+            stockName: parsed?.name || item.stockName,
+            price: parsed?.price ?? null,
+            changePct: parsed?.changePct ?? null,
+            dataDate: parsed?.dataDate || null,
+            aiSuggest: aiSuggest || '',
+            aiReason: parsed?.reason || parsed?.advice || '',
+            aiAssessment: parsed ? { ...parsed } : null,
+            // 保留已有人工决策
+            manualDecision: item.manualDecision || '',
+            manualNote: item.manualNote || '',
+          };
+        } catch (err: any) {
+          logger.warn(
+            `渠道商持仓检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
+          );
+          items[i] = {
+            ...item,
+            price: null,
+            changePct: null,
+            dataDate: null,
+            aiSuggest: '',
+            aiReason: err?.message || 'AI 分析失败',
+            aiAssessment: null,
+          };
+        }
+        // 边跑边写，便于前端轮询进度
+        await this.saveChannelHoldingCheck(reviewId, {
+          status: 'AI_RUNNING',
+          updatedAt: this.nowIso(),
+          items: [...items],
+        });
+      }
+
+      return this.saveChannelHoldingCheck(reviewId, {
+        status: 'AI_DONE',
+        updatedAt: this.nowIso(),
+        items,
+      });
+    } catch (err: any) {
+      await this.saveChannelHoldingCheck(reviewId, {
+        status: 'AI_DONE',
+        updatedAt: this.nowIso(),
+        items,
+      });
+      throw err;
+    }
+  }
+
+  /**
+   * 保存渠道商持仓检查人工决策；全部确认后 status=CONFIRMED
+   * 确认时对标记「不再持有」的股票从渠道商清单软删（复用 channelService.deleteStock）
+   */
+  async saveChannelHoldingCheckDecisions(
+    userId: number,
+    reviewId: number,
+    body: {
+      items?: Array<{
+        stockId: number;
+        channelId?: number;
+        stockCode?: string;
+        manualDecision?: string;
+        manualNote?: string;
+      }>;
+      confirm?: boolean;
+    },
+  ) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) throw new Error('复盘记录不存在');
+
+    let check = this.asChannelHoldingCheck(review.channelHoldingCheck);
+    if (!check) {
+      check = await this.getChannelHoldingCheck(userId, reviewId);
+    }
+
+    const incoming = Array.isArray(body?.items) ? body.items : [];
+    const byId = new Map(incoming.map((it) => [Number(it.stockId), it]));
+
+    const items: ChannelHoldingCheckItem[] = check.items.map((item) => {
+      const patch = byId.get(Number(item.stockId));
+      if (!patch) return item;
+      const manualDecision = this.assertChannelHoldingDecision(patch.manualDecision, '人工决策');
+      const next: ChannelHoldingCheckItem = {
+        ...item,
+        manualDecision: manualDecision || item.manualDecision || '',
+        manualNote: patch.manualNote != null ? String(patch.manualNote) : (item.manualNote || ''),
+      };
+      return next;
+    });
+
+    if (items.length === 0) {
+      return this.saveChannelHoldingCheck(reviewId, {
+        status: 'CONFIRMED',
+        updatedAt: this.nowIso(),
+        items,
+      });
+    }
+
+    const allDecided = items.every((it) => Boolean(String(it.manualDecision || '').trim()));
+    const wantConfirm = body?.confirm === true;
+
+    if (wantConfirm) {
+      if (check.status !== 'AI_DONE' && check.status !== 'CONFIRMED') {
+        throw new Error('请先完成渠道商持仓检查的 AI 分析后再确认');
+      }
+      const undecided = items.filter((it) => !String(it.manualDecision || '').trim());
+      if (undecided.length > 0) {
+        const names = undecided.map((it) => `${it.stockName}(${it.stockCode})`).join('、');
+        throw new Error(`以下渠道商股票尚未确认：${names}`);
+      }
+      // 确认时：标记「不再持有」的股票从渠道商清单软删（只增不删逻辑交给用户后续在渠道商管理维护）
+      const toRemove = items.filter((it) => String(it.manualDecision || '').trim() === '不再持有');
+      let removed = 0;
+      for (const it of toRemove) {
+        try {
+          await channelService.deleteStock(userId, it.channelId, it.stockId);
+          removed += 1;
+        } catch (err: any) {
+          logger.warn(
+            `渠道商持仓检查移除股票失败: channelId=${it.channelId}, stockId=${it.stockId}, error=${err?.message || err}`,
+          );
+        }
+      }
+      if (removed > 0) {
+        logger.info(`渠道商持仓检查确认: reviewId=${reviewId}, 移除 ${removed} 只不再持有的股票`);
+      }
+      return this.saveChannelHoldingCheck(reviewId, {
+        status: 'CONFIRMED',
+        updatedAt: this.nowIso(),
+        items,
+      });
+    }
+
+    // 未显式 confirm：仅保存草稿决策；若已全部决策且 AI 已完成则升为 CONFIRMED
+    let nextStatus = check.status;
+    if (check.status === 'AI_RUNNING') {
+      nextStatus = 'AI_RUNNING';
+    } else if (allDecided && (check.status === 'AI_DONE' || check.status === 'CONFIRMED')) {
+      nextStatus = 'CONFIRMED';
+    } else if (check.status === 'CONFIRMED' && !allDecided) {
+      nextStatus = 'AI_DONE';
+    }
+
+    return this.saveChannelHoldingCheck(reviewId, {
+      status: nextStatus,
+      updatedAt: this.nowIso(),
+      items,
+    });
+  }
+
+  /** 完成复盘前门禁（与关注股购入检查一致，由前端完成时校验） */
+  private async assertChannelHoldingCheckConfirmed(
+    userId: number,
+    reviewId: number,
+    review: { channelHoldingCheck?: unknown },
+  ) {
+    let check = this.asChannelHoldingCheck(review.channelHoldingCheck);
+    if (!check) {
+      // 尚未打开过检查面板：现场生成候选
+      const items = await this.buildChannelHoldingCandidates(userId);
+      if (items.length === 0) return;
+      throw new Error('请先完成渠道商持仓检查后再提交个人复盘');
+    }
+    if (check.items.length === 0) return;
+    if (check.status !== 'CONFIRMED') {
+      throw new Error('请先完成渠道商持仓检查（AI 分析并人工确认）后再提交个人复盘');
+    }
+    const undecided = check.items.filter((it) => !String(it.manualDecision || '').trim());
+    if (undecided.length > 0) {
+      throw new Error('渠道商持仓检查尚有未确认项，请确认后再提交');
     }
   }
 }

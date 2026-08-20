@@ -20,6 +20,20 @@ function formatDate(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
+function isWeekend(date: Date): boolean {
+  const day = date.getDay();
+  return day === 0 || day === 6;
+}
+
+/** 前一个工作日（跳过周末） */
+function prevWorkday(date: Date): Date {
+  const result = new Date(date);
+  do {
+    result.setDate(result.getDate() - 1);
+  } while (isWeekend(result));
+  return result;
+}
+
 export interface ScheduledPlanExecuteResult {
   taskType: ScheduledTaskType;
   skipped?: boolean;
@@ -34,14 +48,21 @@ export interface ScheduledPlanExecuteResult {
 export class ScheduledPlanExecutorService {
   /**
    * 执行单条规则（热点刷新 / 写周计划）
+   * @param role TASK=到期任务；REMIND=到期日前一个工作日提醒（仅 MONTHLY 启用提前提醒时）
+   * @param dateStr 指定生成日期 YYYY-MM-DD（预生成用）；缺省为今天
    */
-  async execute(userId: number, rule: ScheduledPlanRow): Promise<ScheduledPlanExecuteResult> {
+  async execute(
+    userId: number,
+    rule: ScheduledPlanRow,
+    role: 'TASK' | 'REMIND' = 'TASK',
+    dateStr?: string,
+  ): Promise<ScheduledPlanExecuteResult> {
     const taskType = ((rule as { taskType?: string }).taskType || 'PLAN') as ScheduledTaskType;
     if (taskType === 'HOTSPOT_REFRESH') {
       const result = await this.executeHotspotRefresh(userId, rule.recurValue || 'today');
       return { taskType, result };
     }
-    return this.executePlan(userId, rule);
+    return this.executePlan(userId, rule, role, dateStr);
   }
 
   /**
@@ -78,9 +99,12 @@ export class ScheduledPlanExecutorService {
   private async executePlan(
     userId: number,
     rule: ScheduledPlanRow,
+    role: 'TASK' | 'REMIND' = 'TASK',
+    dateStr?: string,
   ): Promise<ScheduledPlanExecuteResult> {
     const today = new Date();
-    const todayStr = formatDate(today);
+    // 预生成时使用指定日期；缺省为今天
+    const todayStr = dateStr || formatDate(today);
     const type = rule.recurType as ScheduledRecurType;
     const id = rule.id;
 
@@ -116,20 +140,24 @@ export class ScheduledPlanExecutorService {
       };
     }
 
+    // 提醒计划：内容加前缀、颜色用警示橙，便于在日历中区分
+    const isRemind = role === 'REMIND';
     const result = await weeklyPlanService.createWeeklyPlan(userId, {
       action: rule.action as 'BUY' | 'SELL' | 'WATCH',
       stockCode: rule.stockCode || '',
       stockName: rule.stockName || '',
-      content: rule.content || undefined,
+      content: isRemind
+        ? `【提前提醒】明日执行「${rule.name}」${rule.content ? '\n' + rule.content : ''}`
+        : (rule.content || undefined),
+      color: isRemind ? '#e6a23c' : (rule.color || '#409eff'),
       note: rule.note || undefined,
       priority: (rule.priority as 1 | 2 | 3) || 2,
-      color: rule.color || '#409eff',
       planDate: todayStr,
       source: 'SCHEDULE',
       scheduledPlanId: id,
     });
 
-    logger.info(`定时计划已执行: id=${id}, type=${type}, date=${todayStr}`);
+    logger.info(`定时计划已执行: id=${id}, type=${type}, date=${todayStr}, role=${role}`);
     return { taskType: 'PLAN', result };
   }
 }

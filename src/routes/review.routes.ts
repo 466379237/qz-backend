@@ -16,6 +16,9 @@ export function registerReviewRoutes(app: Hono) {
   review.get('/:id/watchlist-purchase-check', (c) => reviewController.getWatchlistPurchaseCheck(c));
   review.post('/:id/watchlist-purchase-check/run-ai', (c) => reviewController.runWatchlistPurchaseCheckAi(c));
   review.put('/:id/watchlist-purchase-check', (c) => reviewController.saveWatchlistPurchaseCheck(c));
+  review.get('/:id/channel-holding-check', (c) => reviewController.getChannelHoldingCheck(c));
+  review.post('/:id/channel-holding-check/run-ai', (c) => reviewController.runChannelHoldingCheckAi(c));
+  review.put('/:id/channel-holding-check', (c) => reviewController.saveChannelHoldingCheck(c));
   review.get('/:id', (c) => reviewController.getReviewDetail(c));
   review.put('/:id', (c) => reviewController.updateReview(c));
   review.delete('/:id', (c) => reviewController.deleteReview(c));

@@ -58,11 +58,23 @@ import { registerStockEvalRoutes } from './stockEval.routes.js';
 // 导入概念板块路由注册函数
 import { registerConceptBoardRoutes } from './conceptBoard.routes.js';
 
+// 导入本月投资板块路由注册函数
+import { registerMonthlySectorRoutes } from './monthlySector.routes.js';
+
 // 导入投资关注事件路由注册函数
 import { registerInvestmentEventRoutes } from './investmentEvent.routes.js';
 
+// 导入渠道商管理路由注册函数
+import { registerChannelRoutes } from './channel.routes.js';
+
+// 导入股票查询（代码/名称互查）路由注册函数
+import { registerStockLookupRoutes } from './stockLookup.routes.js';
+
 // 导入首页聚合数据路由注册函数
 import { registerHomeRoutes } from './home.routes.js';
+
+// 导入股池跨账户同步路由注册函数
+import { registerStockPoolSyncRoutes } from './stockPoolSync.routes.js';
 
 /**
  * 路由汇总注册
@@ -130,9 +142,21 @@ export function registerRoutes(app: Hono) {
   // 概念板块库
   registerConceptBoardRoutes(app);
 
+  // 本月投资板块
+  registerMonthlySectorRoutes(app);
+
   // 投资关注事件
   registerInvestmentEventRoutes(app);
 
+  // 渠道商管理
+  registerChannelRoutes(app);
+
+  // 股票查询（代码/名称互查）
+  registerStockLookupRoutes(app);
+
   // 首页聚合数据
   registerHomeRoutes(app);
+
+  // 股池跨账户同步（仅 SUPER_ADMIN）
+  registerStockPoolSyncRoutes(app);
 }

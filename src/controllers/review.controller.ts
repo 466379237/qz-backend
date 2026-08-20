@@ -319,4 +319,52 @@ export const reviewController = {
       return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },
+
+  async getChannelHoldingCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      // refresh=1：新增股票后强制重建候选并合并（保留已有 AI/人工结果）
+      const refresh = String(c.req.query('refresh') || '') === '1';
+      const result = await reviewService.getChannelHoldingCheck(userId, id, refresh);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('获取渠道商持仓检查失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  async runChannelHoldingCheckAi(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const result = await reviewService.runChannelHoldingCheckAi(userId, id);
+      return c.json(success(result, '渠道商持仓检查 AI 已完成'));
+    } catch (error: any) {
+      logger.error('渠道商持仓检查 AI 失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  async saveChannelHoldingCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const body = await c.req.json();
+      const result = await reviewService.saveChannelHoldingCheckDecisions(userId, id, body || {});
+      return c.json(success(result, '已保存'));
+    } catch (error: any) {
+      logger.error('保存渠道商持仓检查失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
 };

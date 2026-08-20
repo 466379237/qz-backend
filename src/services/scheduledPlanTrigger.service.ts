@@ -132,6 +132,54 @@ export class ScheduledPlanTriggerService {
     return false;
   }
 
+  /**
+   * 判断今天对规则的角色：
+   * - TASK：MONTHLY 到期日（含周末顺延至下一工作日）或其余周期原到期逻辑
+   * - REMIND：MONTHLY 到期日前一个工作日（仅当 remindWorkdayBefore 开启）
+   * - null：无关
+   */
+  getDueRole(
+    rule: { recurType: string; recurValue: string; remindWorkdayBefore?: boolean },
+    today: Date = new Date(),
+  ): 'TASK' | 'REMIND' | null {
+    const type = rule.recurType as ScheduledRecurType;
+    // 提前提醒仅对 MONTHLY 生效；其余周期保持原判日逻辑（无提醒角色）
+    if (type !== 'MONTHLY') {
+      return this.isDueToday(rule, today) ? 'TASK' : null;
+    }
+
+    const days = (rule.recurValue || '')
+      .split(',')
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => !Number.isNaN(n) && n >= 1 && n <= 31);
+    if (days.length === 0) return null;
+
+    const year = today.getFullYear();
+    const month = today.getMonth();
+    const lastDay = new Date(year, month + 1, 0).getDate();
+
+    // 每个任务日按月末截断后顺延至下一工作日，得到实际到期日
+    const dueDates = days.map((d) => {
+      const target = new Date(year, month, Math.min(d, lastDay));
+      return nextWorkday(target);
+    });
+    const todayStr = formatDate(today);
+
+    // 1) 今天是否为到期日
+    for (const due of dueDates) {
+      if (formatDate(due) === todayStr) return 'TASK';
+    }
+
+    // 2) 今天是否为某到期日的前一个工作日（仅工作日才产生提醒；周末不生成提醒计划）
+    if (rule.remindWorkdayBefore && !isWeekend(today)) {
+      const tomorrowWorkday = nextWorkday(new Date(year, month, today.getDate() + 1));
+      for (const due of dueDates) {
+        if (formatDate(due) === formatDate(tomorrowWorkday)) return 'REMIND';
+      }
+    }
+    return null;
+  }
+
   /** 是否到达执行时刻（无 run_time 则全天可跑；有则当前时刻 >= 配置时刻） */
   isRunTimeReached(rule: { runTime?: string | null }, now: Date = new Date()): boolean {
     const rt = rule.runTime ? String(rule.runTime).trim() : '';
@@ -169,7 +217,8 @@ export class ScheduledPlanTriggerService {
       try {
         const rule = await this.ensureTodayStatus(rawRule, today);
 
-        if (!this.isDueToday(rule, today)) {
+        const role = this.getDueRole(rule, today);
+        if (!role) {
           summary.skipped += 1;
           continue;
         }
@@ -182,7 +231,7 @@ export class ScheduledPlanTriggerService {
           continue;
         }
 
-        const out = await scheduledPlanExecutor.execute(rule.userId, rule);
+        const out = await scheduledPlanExecutor.execute(rule.userId, rule, role);
         await this.markRunStatus(rule.id, 'DONE', todayStr);
         await scheduledPlanExecutor.markLastRunDate(rule.id, todayStr);
 

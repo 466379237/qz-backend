@@ -70,7 +70,7 @@ export const investmentEventController = {
       const userId = getCurrentUserId(c);
       const stockCode = c.req.param('stockCode');
       if (!stockCode || !/^\d{6}$/.test(stockCode)) {
-        return c.json(fail(1001, 'stockCode 参数无效（需6位证券代码）'));
+        return c.json(fail(1001, 'stockCode 参数无效（需6位股票代码）'));
       }
       const list = await investmentEventService.getEventsByStock(userId, stockCode);
       return c.json(success(list));

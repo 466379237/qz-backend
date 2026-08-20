@@ -27,6 +27,10 @@ export type StockEvalSuggest = (typeof STOCK_EVAL_SUGGEST_VALUES)[number];
 export const WATCHLIST_PURCHASE_SUGGEST_VALUES = ['建议购入', '观望', '不购入'] as const;
 export type WatchlistPurchaseSuggest = (typeof WATCHLIST_PURCHASE_SUGGEST_VALUES)[number];
 
+/** 渠道商持仓检查建议枚举 */
+export const CHANNEL_HOLDING_SUGGEST_VALUES = ['继续持有', '减仓', '卖出'] as const;
+export type ChannelHoldingSuggest = (typeof CHANNEL_HOLDING_SUGGEST_VALUES)[number];
+
 /** 购入检查专用模式名 */
 export const WATCHLIST_PURCHASE_AI_MODE_NAME = '关注股购入检查';
 
@@ -213,6 +217,19 @@ export class StockEvalService {
     if (/不购入|不建议|回避|卖出|减持/.test(s)) return '不购入';
     if (/观望|中性|持有观察|谨慎/.test(s)) return '观望';
     if (/建议购入|购入|关注|买入|看好|增持/.test(s)) return '建议购入';
+    return '';
+  }
+
+  /** 将测评/模型输出归一为渠道商持仓检查枚举（继续持有/减仓/卖出） */
+  normalizeChannelHoldingSuggest(value: string): ChannelHoldingSuggest | '' {
+    const s = String(value || '').trim();
+    if (!s) return '';
+    if ((CHANNEL_HOLDING_SUGGEST_VALUES as readonly string[]).includes(s)) {
+      return s as ChannelHoldingSuggest;
+    }
+    if (/卖出|清仓|清掉|回避|不建议|不看好/.test(s)) return '卖出';
+    if (/减仓|减半|部分卖出|减持|降低/.test(s)) return '减仓';
+    if (/继续持有|持有|持股|看好|持有观察/.test(s)) return '继续持有';
     return '';
   }
 
@@ -603,6 +620,35 @@ export class StockEvalService {
     });
     if (result.parsed) {
       const mapped = this.normalizePurchaseSuggest(
+        String(result.parsed.suggest || result.parsed.advice || ''),
+      );
+      result.parsed.suggest = mapped || result.parsed.suggest;
+    }
+    return result;
+  }
+
+  /**
+   * 渠道商持仓检查：按股票测评模式跑 AI，并将 suggest 归一为 继续持有/减仓/卖出
+   * @param keyword 股票名称或代码
+   * @param contextName 渠道商名称（注入 AI 上下文，帮助判断是否继续持有）
+   */
+  async queryChannelHolding(keyword: string, contextName?: string) {
+    const kw = String(keyword || '').trim();
+    if (!kw) {
+      throw new Error('请输入股票名称或代码');
+    }
+    const mode = await this.resolveStockEvalAiMode({ requireEnabled: true });
+    const model = await this.resolveStockEvalAiModel();
+    const result = await this.runEval(kw, mode, model, {
+      extraLines: [
+        `【背景】该股票为渠道商「${contextName || '未知'}」推荐的持仓，复盘时检查是否继续持有。`,
+        '【任务】评估该股票当前是否应继续持有。',
+        'suggest 只能是：继续持有 / 减仓 / 卖出（不要输出「关注/不建议/建议购入」）。',
+        '最终是否继续持有由用户确认，你只给 suggest 与 reason。',
+      ],
+    });
+    if (result.parsed) {
+      const mapped = this.normalizeChannelHoldingSuggest(
         String(result.parsed.suggest || result.parsed.advice || ''),
       );
       result.parsed.suggest = mapped || result.parsed.suggest;

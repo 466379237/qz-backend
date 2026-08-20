@@ -106,6 +106,30 @@ export class WatchlistService {
   }
 
   /**
+   * 静默添加关注（已存在时跳过而非抛错）
+   * 为什么单独提供：复盘清仓转入等批量场景中，"已关注"不应中断主流程
+   */
+  async createIfAbsent(data: CreateWatchlistDto, userId: number) {
+    const db = getDb();
+    const stockCode = String(data.stockCode || '').trim();
+
+    const [existing] = await db
+      .select({ id: watchlist.id })
+      .from(watchlist)
+      .where(and(
+        eq(watchlist.userId, userId),
+        eq(watchlist.stockCode, stockCode),
+        isNull(watchlist.deletedAt),
+      ))
+      .limit(1);
+    if (existing) {
+      return null;
+    }
+
+    return this.create(data, userId);
+  }
+
+  /**
    * 编辑关注
    */
   async update(userId: number, id: number, data: UpdateWatchlistDto) {

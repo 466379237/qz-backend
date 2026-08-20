@@ -96,6 +96,8 @@ export class WeeklyPlanService {
       // 股票字段兜底为空字符串，便于「无具体股票」计划（如整体仓位控制）
       stockCode: data.stockCode || '',
       stockName: data.stockName || '',
+      // 标题默认取股票名
+      title: data.title || data.stockName || '',
       action: data.action,
       targetPrice: data.targetPrice ? data.targetPrice.toString() : null,
       note: data.note || null,
@@ -174,6 +176,7 @@ export class WeeklyPlanService {
     // 股票字段允许清空（传空字符串时也写入）
     if (data.stockCode !== undefined) updateData.stockCode = data.stockCode || '';
     if (data.stockName !== undefined) updateData.stockName = data.stockName || '';
+    if (data.title !== undefined) updateData.title = data.title || '';
     if (data.action) updateData.action = data.action;
     if (data.targetPrice !== undefined) updateData.targetPrice = data.targetPrice ? data.targetPrice.toString() : null;
     if (data.note !== undefined) updateData.note = data.note;
@@ -693,6 +696,31 @@ export class WeeklyPlanService {
     }
 
     return createdPlans;
+  }
+
+  /**
+   * 日历总览数据：本月完整计划 + 本月交割日 + 交割日前2天控制仓位计划
+   * 内部幂等确保提醒计划存在（复用 generateReminderPlans），保证返回数据完整
+   * @param status 可选状态过滤，仅影响 plans；交割日与控制仓位计划不受过滤影响
+   */
+  async getCalendarOverview(userId: number, year: number, month: number, status?: string) {
+    // 1. 幂等生成并返回交割日前2天的控制仓位计划（软删旧+重建，与旧前端自动生成行为一致）
+    const positionControlPlans = await this.generateReminderPlans(userId, year, month);
+
+    // 2. 本月计划（status 可选过滤；仅影响 plans，不影响交割日与控制仓位计划）
+    const { list: plans } = await this.getWeeklyPlans(userId, {
+      planYear: year,
+      planMonth: month,
+      ...(status ? { status } : {}),
+    });
+
+    // 3. 本月3个交割日（getMonthDeliveryInfo 内部 month 为 0-based，接口传 1-based，需 -1）
+    const deliveryDates = this.getMonthDeliveryInfo(year, month - 1).map((info) => ({
+      date: this.formatDate(info.deliveryDate), // YYYY-MM-DD
+      name: info.deliveryName,
+    }));
+
+    return { plans, deliveryDates, positionControlPlans };
   }
 }
 

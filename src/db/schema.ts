@@ -1,4 +1,4 @@
-import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json } from 'drizzle-orm/mysql-core';
+import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, smallint, tinyint } from 'drizzle-orm/mysql-core';
 
 // ============================================================
 // Drizzle ORM Schema 定义 — 8张表
@@ -76,8 +76,10 @@ export const stockPool = mysqlTable('stock_pool', {
   bollStatus: varchar('boll_status', { length: 16 }),
   /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：skdj_status） */
   skdjStatus: varchar('skdj_status', { length: 16 }),
-  /** MACD指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：macd_status） */
+  /** MACD指标（零上金叉/零下金叉/趋势向上/红柱放大/下跌企稳/上涨迟滞/绿柱缩短/零上死叉/零下死叉/趋势向下，用户在股票指标中手动设置，数据字典：macd_status） */
   macdStatus: varchar('macd_status', { length: 16 }),
+  /** 量能状态（放量上涨/放量下跌/缩量上涨/缩量下跌/平量/天量/地量/放量滞涨，用户在股票指标中手动设置，数据字典：volume_status） */
+  volumeStatus: varchar('volume_status', { length: 16 }),
   /** 是否盈利（highestProfit >= profit_buffer_threshold 时为 true） */
   isProfit: boolean('is_profit').default(false).notNull(),
   /** 危险等级：safe/warning/danger */
@@ -383,6 +385,8 @@ export const weeklyPlans = mysqlTable('weekly_plans', {
   userId: bigint('user_id', { mode: 'number' }).notNull(),
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 计划标题（可选，默认取股票名） */
+  title: varchar('title', { length: 128 }),
   action: mysqlEnum('action', ['BUY', 'SELL', 'WATCH']).notNull(),
   targetPrice: decimal('target_price', { precision: 10, scale: 3 }),
   weekYear: int('week_year'),
@@ -429,7 +433,7 @@ export const watchlist = mysqlTable('watchlist', {
   userId: bigint('user_id', { mode: 'number' }).notNull(),
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   stockName: varchar('stock_name', { length: 32 }).notNull(),
-  source: mysqlEnum('source', ['SIGNAL', 'MANUAL']).default('MANUAL').notNull(),
+  source: mysqlEnum('source', ['SIGNAL', 'MANUAL', 'REVIEW']).default('MANUAL').notNull(),
   sourceChannel: varchar('source_channel', { length: 64 }),
   sourceSignalId: bigint('source_signal_id', { mode: 'number' }),
   note: text('note'),
@@ -541,6 +545,8 @@ export const holdingSnapshots = mysqlTable('holding_snapshots', {
   skdjStatus: varchar('skdj_status', { length: 16 }),
   /** MACD指标（上传快照时从 stock_pool 快照，数据字典：macd_status） */
   macdStatus: varchar('macd_status', { length: 16 }),
+  /** 量能状态（上传快照时从 stock_pool 快照，数据字典：volume_status） */
+  volumeStatus: varchar('volume_status', { length: 16 }),
   /** 危险等级 */
   dangerLevel: varchar('danger_level', { length: 16 }),
   /** 批次标题（可选，上传时填写） */
@@ -670,10 +676,12 @@ export const scheduledPlans = mysqlTable('scheduled_plans', {
   taskType: varchar('task_type', { length: 32 }).default('PLAN').notNull(),
   /** WEEKLY / MONTHLY / DELIVERY / WORKDAY */
   recurType: varchar('recur_type', { length: 16 }).notNull(),
-  /** WEEKLY: "1,3,5"；MONTHLY: "15"；DELIVERY: ""；HOTSPOT: today/week/month/all */
+  /** WEEKLY: "1,3,5"；MONTHLY: "14,17,28,29"；DELIVERY: ""；HOTSPOT: today/week/month/all */
   recurValue: varchar('recur_value', { length: 64 }).default('').notNull(),
   /** 执行时刻 HH:mm，可空（空=到期日任意时刻） */
   runTime: varchar('run_time', { length: 5 }),
+  /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
+  remindWorkdayBefore: boolean('remind_workday_before').default(false).notNull(),
   action: mysqlEnum('action', ['BUY', 'SELL', 'WATCH']).default('WATCH').notNull(),
   stockCode: varchar('stock_code', { length: 10 }).default('').notNull(),
   stockName: varchar('stock_name', { length: 32 }).default('').notNull(),
@@ -715,6 +723,8 @@ export const reviewRecords = mysqlTable('review_records', {
   aiReviewResult: json('ai_review_result'),
   /** 关注股购入检查结果（AI建议 + 人工确认，JSON） */
   watchlistPurchaseCheck: json('watchlist_purchase_check'),
+  /** 渠道商持仓检查结果（AI建议 + 人工确认，JSON） */
+  channelHoldingCheck: json('channel_holding_check'),
   /** 复盘状态：PENDING-待个人复盘, PERSONAL_REVIEWED-个人复盘完成待AI, COMPLETED-AI复盘完成, FAILED-失败 */
   status: mysqlEnum('status', ['PENDING', 'PERSONAL_REVIEWED', 'COMPLETED', 'FAILED']).default('PENDING').notNull(),
   /** 备注 */
@@ -780,6 +790,8 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   skdjStatus: varchar('skdj_status', { length: 16 }),
   /** MACD指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：macd_status） */
   macdStatus: varchar('macd_status', { length: 16 }),
+  /** 量能状态（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：volume_status） */
+  volumeStatus: varchar('volume_status', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });
@@ -1013,6 +1025,58 @@ export const conceptBoardStocks = mysqlTable('concept_board_stocks', {
 });
 
 /**
+ * 渠道商表 channels
+ * 渠道商主表，用户隔离 + 软删；每个渠道商维护一系列推荐股票
+ */
+export const channels = mysqlTable('channels', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 渠道商名称（同用户唯一，未删） */
+  name: varchar('name', { length: 64 }).notNull(),
+  /** 启用状态 */
+  enabled: boolean('enabled').default(true).notNull(),
+  /** 备注 */
+  remark: text('remark'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 渠道商股票表 channel_stocks
+ * 渠道商推荐的股票清单，含建议买入/止损/仓位；可纳入关注股票（syncedAt 标记）
+ */
+export const channelStocks = mysqlTable('channel_stocks', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 渠道商ID */
+  channelId: bigint('channel_id', { mode: 'number' }).notNull(),
+  /** 所属用户ID（冗余，便于查询隔离） */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 建议买入区间 */
+  buyRange: varchar('buy_range', { length: 64 }),
+  /** 建议止损区间 */
+  stopLossRange: varchar('stop_loss_range', { length: 64 }),
+  /** 建议仓位 */
+  position: varchar('position', { length: 32 }),
+  /** 推荐备注 */
+  note: text('note'),
+  /** 纳入关注时间；null=未纳入，非 null=已纳入 */
+  syncedAt: datetime('synced_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
  * 投资关注事件表 investment_events
  * 用户对宏观/行业/公司事件的关注与 AI 影响评估
  */
@@ -1071,6 +1135,26 @@ export const investmentEventStocks = mysqlTable('investment_event_stocks', {
   reason: text('reason'),
   /** 来源：MANUAL手动 / AI自动 */
   source: varchar('source', { length: 16 }).default('MANUAL').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * 本月投资板块选择表 monthly_sector_selections
+ * 用户按月从概念板块库（concept_boards）中多选 1~5 个作为本月投资方向
+ * 一个用户一个月可选中多个概念，每条记录对应一个概念（concept_id）
+ */
+export const monthlySectorSelections = mysqlTable('monthly_sector_selections', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 年份 */
+  year: smallint('year').notNull(),
+  /** 月份 1-12 */
+  month: tinyint('month').notNull(),
+  /** 概念板块ID（concept_boards.id） */
+  conceptId: bigint('concept_id', { mode: 'number' }).notNull(),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });

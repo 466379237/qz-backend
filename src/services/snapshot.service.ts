@@ -8,6 +8,7 @@ import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem, Snapshot
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { stockKlineService } from './stockKline.service.js';
+import { classifySecurityType } from '../utils/securityType.js';
 
 /** 使用本地时区格式化日期为 YYYY-MM-DD */
 function formatLocalDate(d: Date): string {
@@ -821,33 +822,58 @@ export class SnapshotService {
   }
 
   /**
-   * 网格交易档位推荐算法
-   * 根据成本价与现价的涨跌幅，结合 grid_trading 字典档位和 grid_trading_count 配置，自动推荐档位
+   * 网格交易档位推荐算法（按证券类型分流）
+   * 根据成本价与现价的涨跌幅，结合对应类型的网格交易字典档位，自动推荐档位
+   * @param stockCode 证券代码（用于识别类型）
    * @param costPrice 成本价
    * @param latestPrice 最新价
    * @returns 推荐档位值（如 "3.2/3"），无法计算时返回 null
    */
-  private async calculateGridTier(costPrice: number, latestPrice: number): Promise<string | null> {
-    if (!costPrice || costPrice <= 0 || !latestPrice || latestPrice <= 0) return null
+  private async calculateGridTier(stockCode: string, costPrice: number, latestPrice: number): Promise<string | null> {
+    if (!stockCode || !costPrice || costPrice <= 0 || !latestPrice || latestPrice <= 0) return null
 
-    // 1. 计算涨跌幅（绝对值）
+    // 1. 识别证券类型，选择对应字典
+    const securityType = classifySecurityType(stockCode)
+    const dictKeyMap: Record<string, string> = {
+      'ETF': 'grid_trading_etf',
+      'CB': 'grid_trading_cb',
+      'STOCK': 'grid_trading',
+    }
+    const dictKey = dictKeyMap[securityType] || 'grid_trading'
+
+    // 2. 计算涨跌幅（绝对值）
     const changeRate = Math.abs((latestPrice - costPrice) / costPrice) * 100
 
-    // 2. 获取 grid_trading 字典项（按 sort 升序，仅已启用）
+    // 3. 获取对应类型的字典项（按 sort 升序，仅已启用）
     const db = getDb()
-    const dictItems = await db
+    let dictItems = await db
       .select({ dictValue: dataDicts.dictValue, sort: dataDicts.sort })
       .from(dataDicts)
       .where(and(
-        eq(dataDicts.dictKey, 'grid_trading'),
+        eq(dataDicts.dictKey, dictKey),
         eq(dataDicts.enabled, true as any),
         isNull(dataDicts.deletedAt)
       ))
       .orderBy(asc(dataDicts.sort))
 
+    // 未找到类型字典时回退到股票字典
+    if (!dictItems.length && dictKey !== 'grid_trading') {
+      const fallbackItems = await db
+        .select({ dictValue: dataDicts.dictValue, sort: dataDicts.sort })
+        .from(dataDicts)
+        .where(and(
+          eq(dataDicts.dictKey, 'grid_trading'),
+          eq(dataDicts.enabled, true as any),
+          isNull(dataDicts.deletedAt)
+        ))
+        .orderBy(asc(dataDicts.sort))
+      if (!fallbackItems.length) return null
+      dictItems = fallbackItems
+    }
+
     if (!dictItems.length) return null
 
-    // 3. 读取 grid_trading_count 配置值（默认 2）
+    // 4. 读取 grid_trading_count 配置值（默认 2）
     const configs = await db
       .select({ configValue: sysConfigs.configValue })
       .from(sysConfigs)
@@ -858,7 +884,7 @@ export class SnapshotService {
       .limit(1)
     const tradeCount = Number(configs[0]?.configValue) || 2
 
-    // 4. 逐档位累加 (sell + buy) * tradeCount，第一个满足的即为推荐档位
+    // 5. 逐档位累加 (sell + buy) * tradeCount，第一个满足的即为推荐档位
     let cumulative = 0
     for (const item of dictItems) {
       const [sellStr, buyStr] = item.dictValue.split('/')
@@ -870,7 +896,7 @@ export class SnapshotService {
       }
     }
 
-    // 5. 所有档位都不满足，返回最后一个
+    // 6. 所有档位都不满足，返回最后一个
     return dictItems[dictItems.length - 1].dictValue
   }
 
@@ -1048,8 +1074,10 @@ export class SnapshotService {
     bollStatus: string | null;
     /** SKDJ指标（金叉/趋势向上/死叉/趋势向下，从 stock_pool 读取用户配置的值） */
     skdjStatus: string | null;
-    /** MACD指标（金叉/趋势向上/死叉/趋势向下，从 stock_pool 读取用户配置的值） */
+    /** MACD指标（零上金叉/零下金叉/红柱放大/趋势向上/零上死叉/零下死叉/绿柱缩短/趋势向下/顶背离/底背离） */
     macdStatus: string | null;
+    /** 量能状态（放量上涨/放量下跌/缩量上涨/缩量下跌/平量/天量/地量/放量滞涨） */
+    volumeStatus: string | null;
     /** 是否盈利（highestProfit >= profit_buffer_threshold 且 highestProfit > 0） */
     isProfit: boolean;
   }> {
@@ -1070,6 +1098,8 @@ export class SnapshotService {
     const skdjStatus = existing.length > 0 ? (existing[0].skdjStatus as string | null) : null;
     // 读取用户在股票指标中设置的 MACD指标（上传快照时记录到 holding_snapshots 作为每日历史）
     const macdStatus = existing.length > 0 ? (existing[0].macdStatus as string | null) : null;
+    // 读取用户在股票指标中设置的量能状态（上传快照时记录到 holding_snapshots 作为每日历史）
+    const volumeStatus = existing.length > 0 ? (existing[0].volumeStatus as string | null) : null;
 
     // 2. 读取 stock_prices 表的最高价
     const priceRecord = await db
@@ -1206,6 +1236,7 @@ export class SnapshotService {
       bollStatus,
       skdjStatus,
       macdStatus,
+      volumeStatus,
       isProfit,
     };
   }
@@ -1427,12 +1458,14 @@ export class SnapshotService {
       skdjStatus: metrics.skdjStatus || null,
       // MACD指标
       macdStatus: metrics.macdStatus || null,
+      // 量能状态
+      volumeStatus: metrics.volumeStatus || null,
       // 是否盈利
       isProfit: metrics.isProfit,
       // 本轮累计资金持有成本
       roundHoldingCost: roundHoldingCost.toString(),
-      // 网格交易推荐档位（自动计算）
-      gridTier: await this.calculateGridTier(costPrice, latestPrice),
+      // 网格交易推荐档位（自动计算，按证券类型分流）
+      gridTier: await this.calculateGridTier(stockCode, costPrice, latestPrice),
       // 股价趋势（每次上传时同步更新）
       trendType: trend.trendType,
       trendDays: trend.trendDays,

@@ -355,6 +355,16 @@ export interface HoldingSnapshot {
   withdrawalPrice?: number;
   /** 持股状态 */
   stockStatus?: string;
+  /** DK状态（D/K，数据字典：dk_status） */
+  dkStatus?: string | null;
+  /** BOLL指标（数据字典：boll_status） */
+  bollStatus?: string | null;
+  /** SKDJ指标（数据字典：skdj_status） */
+  skdjStatus?: string | null;
+  /** MACD指标（数据字典：macd_status） */
+  macdStatus?: string | null;
+  /** 量能状态（数据字典：volume_status） */
+  volumeStatus?: string | null;
   /** 危险等级 */
   dangerLevel?: string;
   /** 股价趋势: 连涨/连跌/横盘/无 */
@@ -520,6 +530,8 @@ export interface WeeklyPlan {
   userId: number;
   stockCode: string;
   stockName: string;
+  /** 计划标题（可选，默认取股票名） */
+  title?: string | null;
   action: 'BUY' | 'SELL' | 'WATCH';
   targetPrice: number | null;
   weekYear: number | null;
@@ -561,6 +573,8 @@ export interface CreateWeeklyPlanDto {
   stockCode?: string;
   /** 股票名称（多天计划/无具体股票计划可空） */
   stockName?: string;
+  /** 计划标题（可选，默认取股票名） */
+  title?: string;
   action: 'BUY' | 'SELL' | 'WATCH';
   targetPrice?: number;
   planYear?: number;
@@ -589,6 +603,8 @@ export interface CreateWeeklyPlanDto {
 export interface UpdateWeeklyPlanDto {
   stockCode?: string;
   stockName?: string;
+  /** 计划标题 */
+  title?: string;
   action?: 'BUY' | 'SELL' | 'WATCH';
   targetPrice?: number;
   planDate?: string;
@@ -643,7 +659,7 @@ export interface WatchlistItem {
   userId: number;
   stockCode: string;
   stockName: string;
-  source: 'SIGNAL' | 'MANUAL';
+  source: 'SIGNAL' | 'MANUAL' | 'REVIEW';
   sourceChannel: string | null;
   sourceSignalId: number | null;
   note: string | null;
@@ -663,7 +679,7 @@ export interface WatchlistItem {
 export interface CreateWatchlistDto {
   stockCode: string;
   stockName: string;
-  source?: 'SIGNAL' | 'MANUAL';
+  source?: 'SIGNAL' | 'MANUAL' | 'REVIEW';
   sourceChannel?: string;
   sourceSignalId?: number;
   note?: string;
@@ -984,8 +1000,10 @@ export interface StockPoolItem {
   bollStatus?: string;
   /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：skdj_status） */
   skdjStatus?: string;
-  /** MACD指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：macd_status） */
+  /** MACD指标（零上金叉/零下金叉/趋势向上/红柱放大/下跌企稳/上涨迟滞/绿柱缩短/零上死叉/零下死叉/趋势向下，数据字典：macd_status） */
   macdStatus?: string;
+  /** 量能状态（数据字典：volume_status） */
+  volumeStatus?: string | null;
   dangerLevel?: string;
   industry?: string;
   note?: string | null;
@@ -1044,8 +1062,10 @@ export interface SaveStockPoolDto {
   bollStatus?: string;
   /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：skdj_status） */
   skdjStatus?: string;
-  /** MACD指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：macd_status） */
+  /** MACD指标（零上金叉/零下金叉/趋势向上/红柱放大/下跌企稳/上涨迟滞/绿柱缩短/零上死叉/零下死叉/趋势向下，数据字典：macd_status） */
   macdStatus?: string;
+  /** 量能状态（数据字典：volume_status） */
+  volumeStatus?: string;
   industry?: string;
   note?: string;
   /** 股票来源（数据字典：stock_source） */
@@ -1134,6 +1154,16 @@ export interface ReviewHolding {
   warningPrice?: number
   /** 撤离价格（完成个人复盘时从 stock_pool 实时数据固化） */
   withdrawalPrice?: number
+  /** DK状态（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：dk_status） */
+  dkStatus?: string | null
+  /** BOLL指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：boll_status） */
+  bollStatus?: string | null
+  /** SKDJ指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：skdj_status） */
+  skdjStatus?: string | null
+  /** MACD指标（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：macd_status） */
+  macdStatus?: string | null
+  /** 量能状态（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：volume_status） */
+  volumeStatus?: string | null
   createdAt?: string
   updatedAt?: string
 }
@@ -1219,6 +1249,8 @@ export interface ScheduledPlan {
   recurType: ScheduledRecurType;
   recurValue: string;
   runTime: string | null;
+  /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
+  remindWorkdayBefore: boolean;
   action: 'BUY' | 'SELL' | 'WATCH';
   stockCode: string;
   stockName: string;
@@ -1241,6 +1273,8 @@ export interface CreateScheduledPlanDto {
   recurType: ScheduledRecurType;
   recurValue?: string;
   runTime?: string | null;
+  /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
+  remindWorkdayBefore?: boolean;
   action?: 'BUY' | 'SELL' | 'WATCH';
   stockCode?: string;
   stockName?: string;
@@ -1258,6 +1292,8 @@ export interface UpdateScheduledPlanDto {
   recurType?: ScheduledRecurType;
   recurValue?: string;
   runTime?: string | null;
+  /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
+  remindWorkdayBefore?: boolean;
   action?: 'BUY' | 'SELL' | 'WATCH';
   stockCode?: string;
   stockName?: string;
@@ -1318,6 +1354,97 @@ export interface SaveConceptBoardStockDto {
 /** 整表替换成分股 */
 export interface ReplaceConceptBoardStocksDto {
   stocks: SaveConceptBoardStockDto[];
+}
+
+// --- 本月投资板块 ---
+
+/** 本月投资板块选择项（联查概念名称/板块码） */
+export interface MonthlySectorSelectionItem {
+  id: number;
+  uuid: string;
+  year: number;
+  month: number;
+  conceptId: number;
+  conceptName: string;
+  boardCode?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 保存本月投资板块（替换式：conceptIds 为该月完整选择，1~5 个） */
+export interface SaveMonthlySectorSelectionDto {
+  year: number;
+  month: number;
+  conceptIds: number[];
+}
+
+// --- 渠道商管理 ---
+
+/** 渠道商列表/详情项 */
+export interface ChannelItem {
+  id: number;
+  uuid: string;
+  name: string;
+  enabled: boolean;
+  remark?: string | null;
+  /** 股票数量 */
+  stockCount: number;
+  /** 当前持仓盈亏（未实现） */
+  currentPnl: number;
+  /** 已实现盈亏（已结束交易轮次） */
+  realizedPnl: number;
+  /** 累计盈亏 = currentPnl + realizedPnl */
+  totalPnl: number;
+  /** 当前持仓只数 */
+  holdingCount: number;
+  createdAt: string | Date;
+  updatedAt: string | Date;
+}
+
+/** 渠道商股票 */
+export interface ChannelStockItem {
+  id: number;
+  uuid: string;
+  channelId: number;
+  stockCode: string;
+  stockName: string;
+  buyRange?: string | null;
+  stopLossRange?: string | null;
+  position?: string | null;
+  note?: string | null;
+  /** 纳入关注时间；null=未纳入 */
+  syncedAt?: string | Date | null;
+  createdAt: string | Date;
+  updatedAt: string | Date;
+}
+
+/** 创建渠道商 */
+export interface CreateChannelDto {
+  name: string;
+  enabled?: boolean;
+  remark?: string;
+}
+
+/** 更新渠道商 */
+export interface UpdateChannelDto {
+  name?: string;
+  enabled?: boolean;
+  remark?: string | null;
+}
+
+/** 添加/更新单条渠道商股票 */
+export interface SaveChannelStockDto {
+  stockCode: string;
+  stockName: string;
+  buyRange?: string;
+  stopLossRange?: string;
+  position?: string;
+  note?: string;
+}
+
+/** 批量纳入关注股票 */
+export interface PromoteBatchDto {
+  ids: number[];
 }
 
 // --- 投资关注事件 ---

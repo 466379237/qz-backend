@@ -613,6 +613,83 @@ async function runMigrations() {
       logger.warn('090 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // ETF / 可转债网格交易档位字典（grid_trading_etf / grid_trading_cb）
+    try {
+      const gridTradingTypeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '091AddGridTradingTypeDicts.sql'));
+      for (const stmt of gridTradingTypeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('091AddGridTradingTypeDicts.sql 迁移完成（ETF/可转债网格交易档位字典）');
+    } catch (error: any) {
+      logger.warn('091 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // weekly_plans 计划标题字段（title，支持无具体股票的计划如仓位控制）
+    try {
+      const titleStatements = parseSqlFile(join(__dirname, '..', 'migrations', '092AddTitleToWeeklyPlans.sql'));
+      for (const stmt of titleStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('092AddTitleToWeeklyPlans.sql 迁移完成（weekly_plans.title 计划标题字段）');
+    } catch (error: any) {
+      logger.warn('092 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 渠道商管理（channels + channel_stocks）
+    try {
+      const channelMgmtStatements = parseSqlFile(join(__dirname, '..', 'migrations', '093CreateChannels.sql'));
+      for (const stmt of channelMgmtStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('093CreateChannels.sql 迁移完成（渠道商管理：channels / channel_stocks 表）');
+    } catch (error: any) {
+      logger.warn('渠道商管理迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 本月投资板块选择表（monthly_sector_selections）
+    try {
+      const monthlySectorStatements = parseSqlFile(join(__dirname, '..', 'migrations', '097CreateMonthlySectorSelections.sql'));
+      for (const stmt of monthlySectorStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('097CreateMonthlySectorSelections.sql 迁移完成（本月投资板块选择表）');
+    } catch (error: any) {
+      logger.warn('097 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 渠道商持仓检查（review_records 增加 channel_holding_check 字段）
+    try {
+      const channelHoldingStatements = parseSqlFile(join(__dirname, '..', 'migrations', '098AddChannelHoldingCheck.sql'));
+      for (const stmt of channelHoldingStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('098AddChannelHoldingCheck.sql 迁移完成（渠道商持仓检查字段）');
+    } catch (error: any) {
+      logger.warn('098 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 定时计划：提前一个工作日提醒
+    try {
+      const remindStatements = parseSqlFile(join(__dirname, '..', 'migrations', '099AddScheduledPlanRemindWorkday.sql'));
+      for (const stmt of remindStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('099AddScheduledPlanRemindWorkday.sql 迁移完成（定时计划提前提醒）');
+    } catch (error: any) {
+      logger.warn('099 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // MACD 扩充（金叉/死叉细分零上零下 + 新增红柱放大/绿柱缩短）+ 量能状态字典 + 三张表 volume_status 字段
+    try {
+      const volumeMacdStatements = parseSqlFile(join(__dirname, '..', 'migrations', '101AddVolumeStatusAndExpandMacd.sql'));
+      for (const stmt of volumeMacdStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('101AddVolumeStatusAndExpandMacd.sql 迁移完成（MACD扩充字典10项 + 量能状态字典8项 + 三表volume_status字段）');
+    } catch (error: any) {
+      logger.warn('101 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

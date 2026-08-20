@@ -11,6 +11,8 @@ export function registerScheduledPlanRoutes(app: Hono) {
   sp.post('/', (c) => scheduledPlanController.create(c));
   sp.put('/:id', (c) => scheduledPlanController.update(c));
   sp.patch('/:id/enabled', (c) => scheduledPlanController.setEnabled(c));
+  // DELETE /by-config - 批量删除同配置规则（静态路由在 /:id 之前）
+  sp.delete('/by-config', (c) => scheduledPlanController.removeBatch(c));
   sp.delete('/:id', (c) => scheduledPlanController.remove(c));
   sp.post('/:id/run', (c) => scheduledPlanController.run(c));
 

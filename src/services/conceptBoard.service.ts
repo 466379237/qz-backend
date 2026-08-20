@@ -403,7 +403,7 @@ export class ConceptBoardService {
 
     const stockCode = String(data.stockCode || '').trim();
     const stockName = String(data.stockName || '').trim();
-    if (!stockCode || !stockName) throw new Error('证券代码和名称不能为空');
+    if (!stockCode || !stockName) throw new Error('股票代码和名称不能为空');
 
     const db = getDb();
     const [dup] = await db
@@ -468,7 +468,7 @@ export class ConceptBoardService {
     const updateData: Record<string, any> = { updatedAt: new Date() };
     if (data.stockCode !== undefined) {
       const stockCode = String(data.stockCode || '').trim();
-      if (!stockCode) throw new Error('证券代码不能为空');
+      if (!stockCode) throw new Error('股票代码不能为空');
       if (stockCode !== existing.stockCode) {
         const [dup] = await db
           .select({ id: conceptBoardStocks.id })
@@ -484,7 +484,7 @@ export class ConceptBoardService {
     }
     if (data.stockName !== undefined) {
       const stockName = String(data.stockName || '').trim();
-      if (!stockName) throw new Error('证券名称不能为空');
+      if (!stockName) throw new Error('股票名称不能为空');
       updateData.stockName = stockName;
     }
     if (data.note !== undefined) {

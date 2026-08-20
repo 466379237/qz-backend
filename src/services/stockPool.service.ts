@@ -191,6 +191,7 @@ export class StockPoolService {
     if (data.bollStatus !== undefined) updateData.bollStatus = data.bollStatus || null;
     if (data.skdjStatus !== undefined) updateData.skdjStatus = data.skdjStatus || null;
     if (data.macdStatus !== undefined) updateData.macdStatus = data.macdStatus || null;
+    if (data.volumeStatus !== undefined) updateData.volumeStatus = data.volumeStatus || null;
     if (data.industry !== undefined) updateData.industry = data.industry;
     if (data.note !== undefined) updateData.note = data.note;
     if (data.stockSource !== undefined) updateData.stockSource = data.stockSource;
@@ -392,7 +393,7 @@ export class StockPoolService {
     const stockCode = String(data.stockCode || '').trim();
     const stockName = String(data.stockName || '').trim();
     if (!stockCode || !stockName) {
-      throw new Error('证券代码和名称不能为空');
+      throw new Error('股票代码和名称不能为空');
     }
 
     const existing = await this.getByStockCode(userId, stockCode);
