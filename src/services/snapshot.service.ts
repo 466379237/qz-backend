@@ -1,13 +1,14 @@
 import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne, asc } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb, mysql } from '../config/database.js';
-import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs, clearedHoldingsHistory } from '../db/schema.js';
+import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs, clearedHoldingsHistory, channels, channelStocks } from '../db/schema.js';
 import { parseMdTable } from '../utils/mdParser.js';
 import { logger } from '../utils/logger.js';
 import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem, SnapshotDateCheckResult } from '../types/index.js';
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { stockKlineService } from './stockKline.service.js';
+import { watchlistService } from './watchlist.service.js';
 import { classifySecurityType } from '../utils/securityType.js';
 
 /** 使用本地时区格式化日期为 YYYY-MM-DD */
@@ -124,6 +125,57 @@ export class SnapshotService {
     // 读取日资金持有成本费率（万分之）
     const holdingCostRate = await this.resolveHoldingCostRate();
 
+    // ★ 1.1 批量预取渠道商股票映射：stockCode → { channelName, buyRange, stopLossRange, position }
+    //     仅从启用渠道商（enabled=true）取数据，按 updatedAt DESC 取每个股票最新一条
+    type ChannelStockMeta = {
+      channelName: string;
+      buyRange: string | null;
+      stopLossRange: string | null;
+      position: string | null;
+    };
+    const channelStockMap = new Map<string, ChannelStockMeta>();
+    try {
+      const channelRows = await db
+        .select({
+          stockCode: channelStocks.stockCode,
+          channelName: channels.name,
+          buyRange: channelStocks.buyRange,
+          stopLossRange: channelStocks.stopLossRange,
+          position: channelStocks.position,
+          updatedAt: channelStocks.updatedAt,
+        })
+        .from(channelStocks)
+        .innerJoin(channels, and(
+          eq(channelStocks.channelId, channels.id),
+          eq(channels.userId, userId),
+          eq(channels.enabled, true),
+          isNull(channels.deletedAt),
+        ))
+        .where(and(
+          eq(channelStocks.userId, userId),
+          isNull(channelStocks.deletedAt),
+        ))
+        .orderBy(desc(channelStocks.updatedAt));
+      for (const cr of channelRows) {
+        if (!channelStockMap.has(cr.stockCode)) {
+          channelStockMap.set(cr.stockCode, {
+            channelName: cr.channelName,
+            buyRange: cr.buyRange ?? null,
+            stopLossRange: cr.stopLossRange ?? null,
+            position: cr.position ?? null,
+          });
+        }
+      }
+      if (channelStockMap.size > 0) {
+        logger.info(`[uploadSnapshot] userId=${userId} 渠道商股票预取完成: 共 ${channelStockMap.size} 只（已启用渠道）`);
+      }
+    } catch (err) {
+      // 渠道商查询失败不应阻断快照上传，降级为空 map 即可
+      logger.warn(`[uploadSnapshot] userId=${userId} 渠道商股票预取失败，降级跳过渠道回填: ${(err as Error).message}`);
+    }
+    // 统计渠道商回填匹配数量（用于返回+日志）
+    let channelMatchedCount = 0;
+
     for (const row of rows) {
       // ★ 现价权威源：腾讯日K收盘价（预取缓存）；禁止采信上传文本中的现价列
       const closeQuote = closeQuoteMap.get(row.stockCode)!;
@@ -210,15 +262,28 @@ export class SnapshotService {
           title: title || '',
         });
 
+      // ★ 5.5. quantity=0 的"已上传股票"执行清零三连：写清仓历史 + 清条件交易字段 + 自动转入关注列表
+      //     这类股票在 uploadedStockCodes 列表中，不会走 handleUnuploadedStocks，
+      //     因此必须在这里单独补位处理（例如：中兴通讯 quantity=0 必须进关注股票页）。
+      //     注意：必须在 upsertStockPoolWithMetrics 之前调用，避免丢失清仓前状态。
+      if (Number(row.quantity) === 0) {
+        await this.processZeroQuantityOnUploadedRow(
+          userId, row.stockCode, row.stockName, batchId, snapshotDate,
+        );
+      }
+
       // ★ 6. upsert 股池（复用相同的计算结果）
-      await this.upsertStockPoolWithMetrics(
+      //    返回是否实际从渠道商匹配并回填了数据，用于累计统计
+      const matched = await this.upsertStockPoolWithMetrics(
         userId, row.stockCode, row.stockName,
         row.quantity, effectiveCostPrice, latestPrice,
         marketValue, unrealizedPnl, pnlRatio,
         profitMetrics,
         trendResult,
-        roundHoldingCost
+        roundHoldingCost,
+        channelStockMap
       );
+      if (matched) channelMatchedCount++;
 
       // ★ 6. 锁定检查：判断股票/金额锁定是否满足
       await this.checkLockConstraints(userId, row.stockCode);
@@ -226,13 +291,14 @@ export class SnapshotService {
       insertedCount++;
     }
 
-    logger.info(`快照上传成功: batchId=${batchId}, 共 ${insertedCount} 条记录`);
+    logger.info(`快照上传成功: batchId=${batchId}, 共 ${insertedCount} 条记录，渠道商匹配回填 ${channelMatchedCount} 只`);
     return {
       message: `快照上传成功，共导入 ${insertedCount} 条记录`,
       snapshotDate: formatLocalDate(snapshotDate),
       batchId,
       count: insertedCount,
       title: title || '',
+      channelMatchedCount,
     };
   }
 
@@ -240,6 +306,13 @@ export class SnapshotService {
    * 获取所有上传批次列表（按时间倒序）
    * @param startDate 筛选起始日期 YYYY-MM-DD（可选）
    * @param endDate 筛选结束日期 YYYY-MM-DD（可选）
+   *
+   * ★ 数据隔离注释：
+   *   本方法 WHERE 条件首项为 eq(holdingSnapshots.userId, userId)，且 leftJoin reviewRecords 时
+   *   也带 eq(reviewRecords.userId, userId)，严格按当前 JWT 用户过滤，不会返回其它账号的批次。
+   *   若前端出现"账号 A 看到账号 B 的批次"，请优先排查：
+   *     1) 前端 request 拦截器是否仍用了 localStorage 旧 token（串号）
+   *     2) 前端 login 切换账号时是否清理过双端 storage
    */
   async listBatches(userId: number, startDate?: string, endDate?: string): Promise<SnapshotBatchItem[]> {
     const db = getDb();
@@ -534,6 +607,12 @@ export class SnapshotService {
    * 上传快照同日预检：一个日期只能有一个快照
    * 返回该日期是否已有批次、最新批次信息及是否已关联复盘（覆盖后复盘将被删除）
    * @param dateStr 快照日期 YYYY-MM-DD
+   *
+   * ★ 数据隔离注释：
+   *   内部 findBatchesByDate 与 reviewRecords 关联查询全部携带 userId 过滤，
+   *   仅返回当前 JWT 用户自身的同日批次。若出现跨账号看到冲突提示，
+   *   表示前端请求携带的 Authorization 与当前 UI 登录账号不一致（串号），
+   *   请查后端日志「[AUTH_WARNING] Token 与前端期望用户不一致」是否被触发。
    */
   async checkSnapshotDate(userId: number, dateStr: string): Promise<SnapshotDateCheckResult> {
     logger.info(`[checkSnapshotDate] userId=${userId}, date=${dateStr} 开始同日预检`);
@@ -618,10 +697,248 @@ export class SnapshotService {
   }
 
   /**
+   * 条件交易"启动中"检测 — 与前端 inferActiveTypesFromData / review.service 扫描口径保持一致
+   * 返回中文标签数组（可空数组），用于清零时的当日提醒文案
+   */
+  private detectActiveConditionTypes(p: {
+    stopProfitLoss?: string | null;
+    // 止盈止损扩展字段
+    stopLossBasePrice?: unknown | null;
+    takeProfitPrice?: unknown | null;
+    isPullbackSell?: string | null;
+    stopLossPrice?: unknown | null;
+    orderQuantity?: unknown | null;
+    pullbackSellPeak?: unknown | null;
+    pullbackSellCumulative?: unknown | null;
+    bounceBuyLow?: unknown | null;
+    bounceBuyCumulative?: unknown | null;
+    gridTrading?: string | null;
+    // 网格交易扩展字段
+    gridBasePrice?: unknown | null;
+    gridSellQty?: unknown | null;
+    gridBuyQty?: unknown | null;
+    stockLock?: unknown | null;
+    amountLock?: unknown | null;
+  }): string[] {
+    const types: string[] = [];
+    if (p.stopProfitLoss === 'ON') types.push('止盈止损');
+    if (p.pullbackSellPeak != null && p.pullbackSellCumulative != null) types.push('回落卖出');
+    if (p.bounceBuyLow != null && p.bounceBuyCumulative != null) types.push('反弹买入');
+    if (p.gridTrading && String(p.gridTrading).trim()) types.push('网格交易');
+    if (
+      (p.stockLock != null && Number(p.stockLock) > 0) ||
+      (p.amountLock != null && Number(p.amountLock) > 0)
+    ) types.push('锁定');
+    return types;
+  }
+
+  /**
+   * 处理"已出现在上传列表中但 quantity=0"的股票（例如中兴通讯 quantity=0 会进入这里）。
+   * 这类股票不会走 handleUnuploadedStocks（因为它在 uploadedStockCodes 内），
+   * 所以需要单独执行清零三连：写 cleared_history + 清条件交易字段 + 自动加入关注列表。
+   *
+   * 注：本方法必须在 upsertStockPoolWithMetrics 之前调用，
+   *     以便读取 stock_pool 清仓前的快照状态写入 cleared_holdings_history，
+   *     随后的 UPDATE 清条件字段 + version+1 不会被 upsertStockPoolWithMetrics 覆盖（其 poolData 不含这些字段）。
+   */
+  private async processZeroQuantityOnUploadedRow(
+    userId: number,
+    stockCode: string,
+    stockName: string,
+    batchId: string,
+    snapshotDate: Date,
+  ): Promise<void> {
+    const db = getDb();
+    const tradeDateStr = formatLocalDate(snapshotDate);
+
+    // 1. 读取 stock_pool 清仓前状态（含条件交易字段）
+    const [poolBefore] = await db
+      .select({
+        id: stockPool.id,
+        stockCode: stockPool.stockCode,
+        stockName: stockPool.stockName,
+        stockSource: stockPool.stockSource,
+        quantity: stockPool.quantity,
+        costPrice: stockPool.costPrice,
+        latestPrice: stockPool.latestPrice,
+        marketValue: stockPool.marketValue,
+        unrealizedPnl: stockPool.unrealizedPnl,
+        pnlRatio: stockPool.pnlRatio,
+        highestProfit: stockPool.highestProfit,
+        currentDrawdown: stockPool.currentDrawdown,
+        version: stockPool.version,
+        // 条件交易字段：清零前的值，用于 activeTypes 检测 + backup
+        stopProfitLoss: stockPool.stopProfitLoss,
+        // 止盈止损扩展字段
+        stopLossBasePrice: stockPool.stopLossBasePrice,
+        takeProfitPrice: stockPool.takeProfitPrice,
+        isPullbackSell: stockPool.isPullbackSell,
+        stopLossPrice: stockPool.stopLossPrice,
+        orderQuantity: stockPool.orderQuantity,
+        pullbackSellPeak: stockPool.pullbackSellPeak,
+        pullbackSellCumulative: stockPool.pullbackSellCumulative,
+        bounceBuyLow: stockPool.bounceBuyLow,
+        bounceBuyCumulative: stockPool.bounceBuyCumulative,
+        gridTrading: stockPool.gridTrading,
+        // 网格交易扩展字段
+        gridBasePrice: stockPool.gridBasePrice,
+        gridSellQty: stockPool.gridSellQty,
+        gridBuyQty: stockPool.gridBuyQty,
+        stockLock: stockPool.stockLock,
+        amountLock: stockPool.amountLock,
+      })
+      .from(stockPool)
+      .where(and(
+        eq(stockPool.userId, userId),
+        eq(stockPool.stockCode, stockCode),
+        isNull(stockPool.deletedAt),
+      ))
+      .limit(1);
+
+    const oldQty = Number(poolBefore?.quantity) || 0;
+    const clearedTypes = poolBefore ? this.detectActiveConditionTypes({
+      stopProfitLoss: poolBefore.stopProfitLoss,
+      stopLossBasePrice: poolBefore.stopLossBasePrice,
+      takeProfitPrice: poolBefore.takeProfitPrice,
+      isPullbackSell: poolBefore.isPullbackSell,
+      stopLossPrice: poolBefore.stopLossPrice,
+      orderQuantity: poolBefore.orderQuantity,
+      pullbackSellPeak: poolBefore.pullbackSellPeak,
+      pullbackSellCumulative: poolBefore.pullbackSellCumulative,
+      bounceBuyLow: poolBefore.bounceBuyLow,
+      bounceBuyCumulative: poolBefore.bounceBuyCumulative,
+      gridTrading: poolBefore.gridTrading,
+      gridBasePrice: poolBefore.gridBasePrice,
+      gridSellQty: poolBefore.gridSellQty,
+      gridBuyQty: poolBefore.gridBuyQty,
+      stockLock: poolBefore.stockLock,
+      amountLock: poolBefore.amountLock,
+    }) : [];
+    const conditionBackup = poolBefore ? {
+      stopProfitLoss: poolBefore.stopProfitLoss ?? null,
+      // 止盈止损扩展字段备份
+      stopLossBasePrice: poolBefore.stopLossBasePrice ?? null,
+      takeProfitPrice: poolBefore.takeProfitPrice ?? null,
+      isPullbackSell: poolBefore.isPullbackSell ?? null,
+      stopLossPrice: poolBefore.stopLossPrice ?? null,
+      orderQuantity: poolBefore.orderQuantity ?? null,
+      pullbackSellPeak: poolBefore.pullbackSellPeak ?? null,
+      pullbackSellCumulative: poolBefore.pullbackSellCumulative ?? null,
+      bounceBuyLow: poolBefore.bounceBuyLow ?? null,
+      bounceBuyCumulative: poolBefore.bounceBuyCumulative ?? null,
+      gridTrading: poolBefore.gridTrading ?? null,
+      // 网格交易扩展字段备份
+      gridBasePrice: poolBefore.gridBasePrice ?? null,
+      gridSellQty: poolBefore.gridSellQty ?? null,
+      gridBuyQty: poolBefore.gridBuyQty ?? null,
+      stockLock: poolBefore.stockLock ?? null,
+      amountLock: poolBefore.amountLock ?? null,
+    } : null;
+
+    // 2. 有历史持仓（>0）或有启动中条件交易 → 写 cleared_holdings_history + 清条件字段 + 开新轮次
+    const hasSomethingToClear = !!poolBefore && (oldQty > 0 || clearedTypes.length > 0);
+    if (hasSomethingToClear) {
+      // 2a. 写入清仓历史（含条件类型数组+原值备份，便于今日提醒 & 误操作回滚）
+      await db.insert(clearedHoldingsHistory).values({
+        uuid: generateUuid(),
+        userId,
+        stockCode: poolBefore!.stockCode,
+        stockName: poolBefore!.stockName,
+        stockSource: poolBefore!.stockSource || null,
+        quantity: oldQty,
+        costPrice: poolBefore!.costPrice?.toString() ?? null,
+        latestPrice: poolBefore!.latestPrice?.toString() ?? null,
+        marketValue: poolBefore!.marketValue?.toString() ?? null,
+        totalCost: oldQty && poolBefore!.costPrice
+          ? (Math.round(oldQty * Number(poolBefore!.costPrice) * 100) / 100).toString()
+          : null,
+        unrealizedPnl: poolBefore!.unrealizedPnl?.toString() ?? null,
+        pnlRatio: poolBefore!.pnlRatio?.toString() ?? null,
+        highestProfit: poolBefore!.highestProfit?.toString() ?? null,
+        currentDrawdown: poolBefore!.currentDrawdown?.toString() ?? null,
+        roundNumber: poolBefore!.version ?? null,
+        closeDate: snapshotDate,
+        batchId,
+        // 区分于 UPLOAD_NOT_INCLUDED：本股票是明确出现在上传列表中但 quantity=0
+        reason: 'UPLOAD_ZERO_QTY',
+        clearedConditionTypes: clearedTypes.length ? JSON.stringify(clearedTypes) : null,
+        conditionBackup: conditionBackup ? JSON.stringify(conditionBackup) : null,
+      } as any);
+
+      if (clearedTypes.length) {
+        logger.info(
+          `[UPLOAD_ZERO_QTY 自动清理条件交易] userId=${userId} ${stockCode} ${stockName} ` +
+          `oldQty=${oldQty} clearedTypes=[${clearedTypes.join(',')}]`
+        );
+      }
+
+      // 2b. 清条件交易字段 + 锁定/remark + 版本号+1（开启新轮次）
+      //     注意：quantity、市值、highestProfit、currentDrawdown、highestPrice 等
+      //           由后续 upsertStockPoolWithMetrics 写入本次快照的最新值，这里不重复写
+      await db
+        .update(stockPool)
+        .set({
+          // ↓↓↓ 条件交易清零：止盈止损/回落卖出/反弹买入/网格交易
+          stopProfitLoss: null,
+          // 止盈止损扩展字段清零
+          stopLossBasePrice: null,
+          takeProfitPrice: null,
+          isPullbackSell: null,
+          stopLossPrice: null,
+          orderQuantity: null,
+          pullbackSellPeak: null,
+          pullbackSellCumulative: null,
+          bounceBuyLow: null,
+          bounceBuyCumulative: null,
+          gridTrading: '',
+          // 网格交易扩展字段清零
+          gridBasePrice: null,
+          gridSellQty: null,
+          gridBuyQty: null,
+          // ↓↓↓ 开新轮次时清空锁定与欠缺备注，避免旧轮锁定带到下一轮
+          stockLock: null,
+          amountLock: null,
+          remark: null,
+          stockSource: null,
+          version: sql`version + 1`,
+          updatedAt: new Date(),
+        })
+        .where(eq(stockPool.id, poolBefore!.id));
+    }
+
+    // 3. 无论是否有历史持仓，quantity=0 上传的股票都自动转入关注列表（SNAPSHOT 来源）
+    //    例如：中兴通讯首次上传 quantity=0（之前 stock_pool 无记录）也需要进关注列表
+    try {
+      const note = hasSomethingToClear
+        ? `${tradeDateStr} 快照上传数量为0(清仓)自动转入关注${clearedTypes.length ? `，已清空条件：${clearedTypes.join('/')}` : ''}`
+        : `${tradeDateStr} 快照上传数量为0自动转入关注`;
+      await watchlistService.createIfAbsent({
+        stockCode,
+        stockName,
+        source: 'SNAPSHOT',
+        note,
+      }, userId);
+    } catch (error: any) {
+      // safety-net：默认 logger.warn 无法暴露类似 watchlist.source enum 缺失的严重错误，
+      // 提升到 error 并打印堆栈，避免同类 bug 再次静默失败若干小时
+      logger.error(
+        `UPLOAD_ZERO_QTY 转入关注失败(不阻断): batchId=${batchId}, ${stockCode}, error=${error.message}`
+      );
+      if (error?.stack) logger.error(`UPLOAD_ZERO_QTY createIfAbsent stack:\n${error.stack}`);
+    }
+  }
+
+  /**
    * 处理已持有但本次未上传的股票
    * 对比本次上传的股票列表和 stock_pool 中已持有的股票，
    * 将不在上传列表中的股票数量和最高利润设为 0，
    * 并向 holding_snapshots 插入一条 quantity=0 的快照记录
+   *
+   * 【本次扩展】
+   * - 清零时一并清空条件交易残留字段（止盈止损/回落卖出/反弹买入/网格交易）
+   * - 在 cleared_holdings_history 写入 cleared_condition_types（清了什么）+ condition_backup（原值备份 JSON）
+   * - 为清零的股票自动加入关注列表（watchlist，SNAPSHOT 来源）
+   *
    * @param uploadedStockCodes 本次上传的股票代码列表
    * @param batchId 当前上传批次ID
    * @param snapshotDate 当前快照日期
@@ -630,6 +947,7 @@ export class SnapshotService {
     const db = getDb();
 
     // 1. 获取当前已持有的股票列表（从 stock_pool 查询，quantity > 0）
+    //    扩展读取条件交易字段，用于检测"启动中"的类型，后续写入 cleared_holdings_history
     const heldStocks = await db
       .select({
         stockCode: stockPool.stockCode,
@@ -639,12 +957,30 @@ export class SnapshotService {
         costPrice: stockPool.costPrice,
         latestPrice: stockPool.latestPrice,
         marketValue: stockPool.marketValue,
-        // stock_pool 无 totalCost 列，成本总额由 quantity × costPrice 计算
         unrealizedPnl: stockPool.unrealizedPnl,
         pnlRatio: stockPool.pnlRatio,
         highestProfit: stockPool.highestProfit,
         currentDrawdown: stockPool.currentDrawdown,
         version: stockPool.version,
+        // 条件交易字段：清零前的值，用于 activeTypes 检测 + backup
+        stopProfitLoss: stockPool.stopProfitLoss,
+        // 止盈止损扩展字段
+        stopLossBasePrice: stockPool.stopLossBasePrice,
+        takeProfitPrice: stockPool.takeProfitPrice,
+        isPullbackSell: stockPool.isPullbackSell,
+        stopLossPrice: stockPool.stopLossPrice,
+        orderQuantity: stockPool.orderQuantity,
+        pullbackSellPeak: stockPool.pullbackSellPeak,
+        pullbackSellCumulative: stockPool.pullbackSellCumulative,
+        bounceBuyLow: stockPool.bounceBuyLow,
+        bounceBuyCumulative: stockPool.bounceBuyCumulative,
+        gridTrading: stockPool.gridTrading,
+        // 网格交易扩展字段
+        gridBasePrice: stockPool.gridBasePrice,
+        gridSellQty: stockPool.gridSellQty,
+        gridBuyQty: stockPool.gridBuyQty,
+        stockLock: stockPool.stockLock,
+        amountLock: stockPool.amountLock,
       })
       .from(stockPool)
       .where(and(
@@ -663,7 +999,48 @@ export class SnapshotService {
     }
 
     // 2.5 记录被清零的历史数据（清零前状态快照，用于历史盈亏统计）
+    // + 清零前条件交易类型 cleared_condition_types、原值备份 condition_backup
+    const tradeDateStr = formatLocalDate(snapshotDate);
     for (const stock of unuploadedStocks) {
+      const clearedTypes = this.detectActiveConditionTypes({
+        stopProfitLoss: stock.stopProfitLoss,
+        stopLossBasePrice: stock.stopLossBasePrice,
+        takeProfitPrice: stock.takeProfitPrice,
+        isPullbackSell: stock.isPullbackSell,
+        stopLossPrice: stock.stopLossPrice,
+        orderQuantity: stock.orderQuantity,
+        pullbackSellPeak: stock.pullbackSellPeak,
+        pullbackSellCumulative: stock.pullbackSellCumulative,
+        bounceBuyLow: stock.bounceBuyLow,
+        bounceBuyCumulative: stock.bounceBuyCumulative,
+        gridTrading: stock.gridTrading,
+        gridBasePrice: stock.gridBasePrice,
+        gridSellQty: stock.gridSellQty,
+        gridBuyQty: stock.gridBuyQty,
+        stockLock: stock.stockLock,
+        amountLock: stock.amountLock,
+      });
+      const conditionBackup = {
+        stopProfitLoss: stock.stopProfitLoss ?? null,
+        // 止盈止损扩展字段备份
+        stopLossBasePrice: stock.stopLossBasePrice ?? null,
+        takeProfitPrice: stock.takeProfitPrice ?? null,
+        isPullbackSell: stock.isPullbackSell ?? null,
+        stopLossPrice: stock.stopLossPrice ?? null,
+        orderQuantity: stock.orderQuantity ?? null,
+        pullbackSellPeak: stock.pullbackSellPeak ?? null,
+        pullbackSellCumulative: stock.pullbackSellCumulative ?? null,
+        bounceBuyLow: stock.bounceBuyLow ?? null,
+        bounceBuyCumulative: stock.bounceBuyCumulative ?? null,
+        gridTrading: stock.gridTrading ?? null,
+        // 网格交易扩展字段备份
+        gridBasePrice: stock.gridBasePrice ?? null,
+        gridSellQty: stock.gridSellQty ?? null,
+        gridBuyQty: stock.gridBuyQty ?? null,
+        stockLock: stock.stockLock ?? null,
+        amountLock: stock.amountLock ?? null,
+      };
+      // drizzle-orm: 若列类型是 JSON，传对象即可（会被自动 JSON.stringify）；为保险用字符串 cast（下面用 JSON）
       await db.insert(clearedHoldingsHistory).values({
         uuid: generateUuid(),
         userId,
@@ -674,7 +1051,6 @@ export class SnapshotService {
         costPrice: stock.costPrice?.toString() ?? null,
         latestPrice: stock.latestPrice?.toString() ?? null,
         marketValue: stock.marketValue?.toString() ?? null,
-        // stock_pool 无 totalCost 列，成本总额由 quantity × costPrice 就地计算
         totalCost: stock.quantity && stock.costPrice
           ? (Math.round(stock.quantity * Number(stock.costPrice) * 100) / 100).toString()
           : null,
@@ -686,11 +1062,25 @@ export class SnapshotService {
         closeDate: snapshotDate,
         batchId,
         reason: 'UPLOAD_NOT_INCLUDED',
-      });
+        // 新迁移列：清零时被清空的条件交易类型数组 + 原值备份 JSON
+        // drizzle MySQL mode 下直接传对象即可被当作 JSON 写入
+        clearedConditionTypes: clearedTypes.length ? JSON.stringify(clearedTypes) : null,
+        conditionBackup: conditionBackup ? JSON.stringify(conditionBackup) : null,
+      } as any);
+
+      // 条件单被自动清空的日志（backup 随 cleared_holdings_history 写入，恢复时查询）
+      if (clearedTypes.length) {
+        logger.info(
+          `[清零自动清理条件交易] userId=${userId} ${stock.stockCode} ${stock.stockName} ` +
+          `clearedTypes=[${clearedTypes.join(',')}] backupKeys=${Object.keys(conditionBackup).filter(k => (conditionBackup as any)[k] != null).join(',')}`
+        );
+      }
     }
     logger.info(`未上传股票清零，已记录历史: ${unuploadedStocks.map(s => s.stockCode).join(', ')}`);
 
     // 3. 将未上传的股票数量和最高利润设为 0，版本号自增（开启新轮次）
+    //    ★ 本次新增：一并清空"条件交易"残留字段（止盈止损/回落卖出/反弹买入/网格交易），
+    //      锁定字段 stockLock/amountLock 旧代码已清
     const unuploadedCodes = unuploadedStocks.map(s => s.stockCode);
 
     await db
@@ -711,6 +1101,23 @@ export class SnapshotService {
         remark: null,
         version: sql`version + 1`,  // ★ 清仓时版本号+1，下次上传从新轮次开始
         stockSource: null,  // 清零时同时清空股票来源
+        // ↓↓↓ 本次新增：清仓时同步清空条件交易残留，避免条件单不随清仓自动失效造成策略误判
+        stopProfitLoss: null,
+        // 止盈止损扩展字段清零
+        stopLossBasePrice: null,
+        takeProfitPrice: null,
+        isPullbackSell: null,
+        stopLossPrice: null,
+        orderQuantity: null,
+        pullbackSellPeak: null,
+        pullbackSellCumulative: null,
+        bounceBuyLow: null,
+        bounceBuyCumulative: null,
+        gridTrading: '',
+        // 网格交易扩展字段清零
+        gridBasePrice: null,
+        gridSellQty: null,
+        gridBuyQty: null,
         updatedAt: new Date(),
       })
       .where(and(
@@ -744,7 +1151,28 @@ export class SnapshotService {
       });
     }
 
-    logger.info(`未上传股票已清零: ${unuploadedCodes.join(', ')}，已写入 ${unuploadedStocks.length} 条零值快照`);
+    // 5. 清零股票自动转入关注列表（watchlist /investment/stocks）
+    //    失败不阻断主流程，仅记录日志（SNAPSHOT 来源）
+    for (const stock of unuploadedStocks) {
+      try {
+        await watchlistService.createIfAbsent({
+          stockCode: stock.stockCode,
+          stockName: stock.stockName,
+          source: 'SNAPSHOT',
+          note: `${tradeDateStr} 快照未包含(清仓)自动转入关注`,
+        }, userId);
+      } catch (error: any) {
+        logger.error(
+          `清零转入关注失败(不阻断): batchId=${batchId}, ${stock.stockCode}, error=${error.message}`
+        );
+        if (error?.stack) logger.error(`handleUnuploadedStocks createIfAbsent stack:\n${error.stack}`);
+      }
+    }
+
+    logger.info(
+      `未上传股票已清零: ${unuploadedCodes.join(', ')}，` +
+      `已写入 ${unuploadedStocks.length} 条零值快照并同步加入自选列表`
+    );
   }
 
   /**
@@ -1396,6 +1824,8 @@ export class SnapshotService {
   /**
    * 使用已计算的指标更新股池（避免重复计算）
    * 复用 calculateProfitMetrics 的计算结果，直接更新 stock_pool
+   * 新增：当 stock_pool.stockSource 为空时，从 channelStockMap 匹配渠道商数据回填 4 字段
+   * @returns 是否从渠道商实际回填了数据
    */
   private async upsertStockPoolWithMetrics(
     userId: number,
@@ -1423,8 +1853,9 @@ export class SnapshotService {
       isProfit: boolean;
     },
     trend: { trendType: string; trendDays: number },
-    roundHoldingCost: number = 0
-  ): Promise<void> {
+    roundHoldingCost: number = 0,
+    channelStockMap?: Map<string, { channelName: string; buyRange: string | null; stopLossRange: string | null; position: string | null }>,
+  ): Promise<boolean> {
     const db = getDb();
     // 从数据字典读取回跌线默认值（metrics 中缺失时兜底，虽然上游已修复但保留双重保险）
     const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
@@ -1435,7 +1866,7 @@ export class SnapshotService {
       .where(and(eq(stockPool.stockCode, stockCode), eq(stockPool.userId, userId), isNull(stockPool.deletedAt)))
       .limit(1);
 
-    const poolData = {
+    const poolData: Record<string, any> = {
       uuid: generateUuid(),
       stockCode, stockName,
       quantity, costPrice: costPrice.toString(),
@@ -1472,15 +1903,33 @@ export class SnapshotService {
       updatedAt: new Date(),
     };
 
+    // ★ 渠道商回填：仅当 stockSource 为空时兜底；已有值则保留（用户手动设置优先级最高）
+    let actuallyMatched = false;
+    const existingSource = existing[0]?.stockSource as string | null | undefined;
+    const sourceEmpty = !existingSource || !String(existingSource).trim();
+    if (sourceEmpty && channelStockMap && channelStockMap.has(stockCode)) {
+      const meta = channelStockMap.get(stockCode)!;
+      poolData.stockSource = meta.channelName;
+      poolData.channelBuyRange = meta.buyRange;
+      poolData.channelStopLossRange = meta.stopLossRange;
+      poolData.channelPosition = meta.position;
+      actuallyMatched = true;
+      logger.info(
+        `[渠道商回填] stockCode=${stockCode}(${stockName}) 匹配渠道「${meta.channelName}」, ` +
+        `buy=${meta.buyRange ?? '无'}, stopLoss=${meta.stopLossRange ?? '无'}, position=${meta.position ?? '无'}`
+      );
+    }
+
     if (existing.length > 0) {
-      // UPDATE: 保留已有的 industry/note 不变，仅更新动态字段
+      // UPDATE: 保留已有的 industry/note / 非空来源 不变，仅更新动态字段 + 可能的渠道回填
       await db.update(stockPool).set(poolData).where(eq(stockPool.id, existing[0].id));
     } else {
       // INSERT: 首次创建
       await db.insert(stockPool).values({ ...poolData, userId, createdAt: new Date() } as any);
     }
 
-    logger.info(`股池 upsert: ${stockCode} ${stockName}, 最高盈利=${metrics.highestProfit}, 当前跌落=${metrics.currentDrawdown}%`);
+    logger.info(`股池 upsert: ${stockCode} ${stockName}, 最高盈利=${metrics.highestProfit}, 当前跌落=${metrics.currentDrawdown}%, 渠道回填=${actuallyMatched ? '是' : '否'}`);
+    return actuallyMatched;
   }
 
   /**

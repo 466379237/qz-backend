@@ -1,7 +1,7 @@
-import { eq, and, desc, count, isNull, gt, ne, isNotNull } from 'drizzle-orm';
+import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices } from '../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
@@ -111,6 +111,10 @@ export type WatchlistPurchaseCheck = {
   status: WatchlistPurchaseCheckStatus;
   updatedAt: string;
   items: WatchlistPurchaseCheckItem[];
+  /** 今日清零提醒（仅当天动态生成，不持久化到 review_records.watchlistPurchaseCheck）：
+   *  从 cleared_holdings_history 查询今日清零且 cleared_condition_types 非空的记录，
+   *  生成「xxx 已清仓转入关注，条件交易类型 yyy 已自动清空」文案供前端横幅展示 */
+  todayClearedReminders?: string[];
 };
 
 /** 渠道商持仓检查状态 */
@@ -147,6 +151,42 @@ export type ChannelHoldingCheck = {
  * 复盘服务 — CRUD + 持股数据上传 + 个人复盘 + AI复盘
  */
 export class ReviewService {
+
+  /**
+   * 条件交易"启动中"检测 — 与 snapshot.service detectActiveConditionTypes / 前端 inferActiveTypesFromData 口径保持一致
+   * 返回中文标签数组（可空数组），用于清零时的当日提醒文案与 cleared_holdings_history 记录
+   */
+  private detectActiveConditionTypes(p: {
+    stopProfitLoss?: string | null;
+    // 止盈止损扩展字段
+    stopLossBasePrice?: unknown | null;
+    takeProfitPrice?: unknown | null;
+    isPullbackSell?: string | null;
+    stopLossPrice?: unknown | null;
+    orderQuantity?: unknown | null;
+    pullbackSellPeak?: unknown | null;
+    pullbackSellCumulative?: unknown | null;
+    bounceBuyLow?: unknown | null;
+    bounceBuyCumulative?: unknown | null;
+    gridTrading?: string | null;
+    // 网格交易扩展字段
+    gridBasePrice?: unknown | null;
+    gridSellQty?: unknown | null;
+    gridBuyQty?: unknown | null;
+    stockLock?: unknown | null;
+    amountLock?: unknown | null;
+  }): string[] {
+    const types: string[] = [];
+    if (p.stopProfitLoss === 'ON') types.push('止盈止损');
+    if (p.pullbackSellPeak != null && p.pullbackSellCumulative != null) types.push('回落卖出');
+    if (p.bounceBuyLow != null && p.bounceBuyCumulative != null) types.push('反弹买入');
+    if (p.gridTrading && String(p.gridTrading).trim()) types.push('网格交易');
+    if (
+      (p.stockLock != null && Number(p.stockLock) > 0) ||
+      (p.amountLock != null && Number(p.amountLock) > 0)
+    ) types.push('锁定');
+    return types;
+  }
 
   /**
    * 解析复盘 AI 模式（按证券类型）：
@@ -291,11 +331,67 @@ export class ReviewService {
     const review = result[0];
     if (!review) return null;
 
-    const holdings = await db
-      .select()
+    // 持股明细 LEFT JOIN stock_pool 回补股票来源 + 渠道商 3 字段
+    // 说明：review_holdings 新增 4 字段前的老数据，以及已保存后的覆盖优先级，
+    // 通过 COALESCE(review_holdings.xxx, stock_pool.xxx) 统一表达：review_holdings 存在即用，否则退到 stock_pool。
+    const holdingRows = await db
+      .select({
+        // review_holdings 全量字段（直接引用，避免新字段被遗漏）
+        uuid: reviewHoldings.uuid,
+        id: reviewHoldings.id,
+        reviewId: reviewHoldings.reviewId,
+        stockCode: reviewHoldings.stockCode,
+        stockName: reviewHoldings.stockName,
+        quantity: reviewHoldings.quantity,
+        costPrice: reviewHoldings.costPrice,
+        latestPrice: reviewHoldings.latestPrice,
+        marketValue: reviewHoldings.marketValue,
+        unrealizedPnl: reviewHoldings.unrealizedPnl,
+        pnlRatio: reviewHoldings.pnlRatio,
+        aiAnalysis: reviewHoldings.aiAnalysis,
+        aiSuggestion: reviewHoldings.aiSuggestion,
+        personalNote: reviewHoldings.personalNote,
+        personalReviewStatus: reviewHoldings.personalReviewStatus,
+        trendType: reviewHoldings.trendType,
+        trendDays: reviewHoldings.trendDays,
+        gridTier: reviewHoldings.gridTier,
+        warningPrice: reviewHoldings.warningPrice,
+        withdrawalPrice: reviewHoldings.withdrawalPrice,
+        dkStatus: reviewHoldings.dkStatus,
+        bollStatus: reviewHoldings.bollStatus,
+        skdjStatus: reviewHoldings.skdjStatus,
+        macdStatus: reviewHoldings.macdStatus,
+        volumeStatus: reviewHoldings.volumeStatus,
+        createdAt: reviewHoldings.createdAt,
+        updatedAt: reviewHoldings.updatedAt,
+        // 股票来源 + 渠道商参考：优先 review_holdings（本次复盘快照/用户保存值），回退 stock_pool（用户在股池配置的最新值）
+        stockSource: sql<string>`COALESCE(${reviewHoldings.stockSource}, ${stockPool.stockSource})`.as('stockSource'),
+        channelBuyRange: sql<string>`COALESCE(${reviewHoldings.channelBuyRange}, ${stockPool.channelBuyRange})`.as('channelBuyRange'),
+        channelStopLossRange: sql<string>`COALESCE(${reviewHoldings.channelStopLossRange}, ${stockPool.channelStopLossRange})`.as('channelStopLossRange'),
+        channelPosition: sql<string>`COALESCE(${reviewHoldings.channelPosition}, ${stockPool.channelPosition})`.as('channelPosition'),
+      })
       .from(reviewHoldings)
+      .leftJoin(
+        stockPool,
+        and(
+          eq(reviewHoldings.stockCode, stockPool.stockCode),
+          eq(stockPool.userId, userId),
+          isNull(stockPool.deletedAt),
+        ),
+      )
       .where(eq(reviewHoldings.reviewId, id))
       .orderBy(reviewHoldings.stockCode);
+
+    // SELECT 直接用 reviewHoldings.* 字段时 Drizzle 会把别名后的 stockSource 也带上；
+    // 但因为同名列会发生覆盖（取决于 MySQL 返回列顺序），这里把 4 个"合并后字段"显式写回每条记录（不依赖列顺序）。
+    const holdings = holdingRows.map(r => {
+      const row: Record<string, any> = { ...r };
+      if ((r as any).stockSource !== undefined) row.stockSource = (r as any).stockSource;
+      if ((r as any).channelBuyRange !== undefined) row.channelBuyRange = (r as any).channelBuyRange;
+      if ((r as any).channelStopLossRange !== undefined) row.channelStopLossRange = (r as any).channelStopLossRange;
+      if ((r as any).channelPosition !== undefined) row.channelPosition = (r as any).channelPosition;
+      return row;
+    });
 
     const [withMode] = await this.attachUsedAiMode([{ ...review, holdings }]);
 
@@ -413,6 +509,31 @@ export class ReviewService {
     const validSnapshots = snapshots.filter(s => Number(s.quantity) > 0);
     const tradeDateHint = toDateStr(reviewTime)
       || toDateStr(validSnapshots[0]?.snapshotDate as any);
+
+    // 一次性预取 stock_pool 中本批股票的 股票来源 + 渠道商 3 字段
+    // 创建复盘时以"快照固化"方式写入 review_holdings，避免后续完全依赖前端兜底
+    const validCodes = validSnapshots.map(s => String(s.stockCode || '').trim()).filter(Boolean);
+    let stockSourceMap = new Map<string, { stockSource?: string | null; channelBuyRange?: string | null; channelStopLossRange?: string | null; channelPosition?: string | null; }>();
+    if (validCodes.length) {
+      const poolSrcRows = await db
+        .select({
+          stockCode: stockPool.stockCode,
+          stockSource: stockPool.stockSource,
+          channelBuyRange: stockPool.channelBuyRange,
+          channelStopLossRange: stockPool.channelStopLossRange,
+          channelPosition: stockPool.channelPosition,
+        })
+        .from(stockPool)
+        .where(and(
+          eq(stockPool.userId, userId),
+          inArray(stockPool.stockCode, validCodes),
+          isNull(stockPool.deletedAt),
+        ));
+      poolSrcRows.forEach(r => {
+        if (r.stockCode) stockSourceMap.set(r.stockCode, r);
+      });
+    }
+
     for (const snap of validSnapshots) {
       const qty = Number(snap.quantity) || 0;
       const costPrice = Number(snap.costPrice) || 0;
@@ -433,6 +554,7 @@ export class ReviewService {
         ? Math.round(((marketValue - totalCost) / totalCost) * 10000) / 100
         : 0;
 
+      const src = stockSourceMap.get(snap.stockCode);
       await db.insert(reviewHoldings).values({
         uuid: generateUuid(),
         reviewId,
@@ -447,59 +569,225 @@ export class ReviewService {
         // 复制上传时的股价趋势快照
         trendType: snap.trendType,
         trendDays: snap.trendDays,
+        // 股票来源 + 渠道商参考字段：创建复盘时从 stock_pool 固化（与 trendType 语义一致）
+        stockSource: src?.stockSource || null,
+        channelBuyRange: src?.channelBuyRange || null,
+        channelStopLossRange: src?.channelStopLossRange || null,
+        channelPosition: src?.channelPosition || null,
         // 股票指标字段不再随快照复制：新复盘指标默认空，由用户在个人复盘中填写（续填时从 review_holdings 恢复）
       } as any);
     }
 
     logger.info(`复盘持股明细已写入: reviewId=${reviewId}, 共 ${validSnapshots.length} 条`);
 
-    // 持仓清零（quantity=0）的股票转入关注列表：清仓后仍需跟踪，
-    // 以 REVIEW 来源沉淀到 watchlist；失败不阻断复盘创建主流程
+    // 持仓清零（quantity=0）的股票：
+    //   1) 若 stock_pool 仍有启动中条件交易 → 写入 cleared_holdings_history(含cleared_condition_types + condition_backup)
+    //        并清空 stock_pool 中的条件交易残留字段，避免策略误判；
+    //   2) 自动转入关注列表（watchlist /investment/stocks），source=REVIEW；
+    //   3) 失败不阻断复盘创建主流程
+    // 当日提醒文案改由 getWatchlistPurchaseCheck 从 cleared_holdings_history 动态生成，确保仅当天显示
     const zeroQtySnapshots = snapshots.filter(s => !(Number(s.quantity) > 0));
-    for (const snap of zeroQtySnapshots) {
-      try {
-        await watchlistService.createIfAbsent({
-          stockCode: snap.stockCode,
-          stockName: snap.stockName,
-          source: 'REVIEW',
-          note: `${toDateStr(reviewTime)} 复盘持仓清零自动转入`,
-        }, userId);
-      } catch (error: any) {
-        logger.warn(`清零持仓转入关注失败(不阻断): reviewId=${reviewId}, ${snap.stockCode}, error=${error.message}`);
-      }
-    }
     if (zeroQtySnapshots.length) {
-      logger.info(`清零持仓已转入关注列表: reviewId=${reviewId}, 共 ${zeroQtySnapshots.length} 条`);
-    }
+      const db = getDb();
+      const tradeDateStr = toDateStr(reviewTime);
+      const zeroCodes = zeroQtySnapshots.map(s => s.stockCode);
+      // 预取 stock_pool 条件交易字段（清零前值）
+      const poolItems = await db
+        .select({
+          stockCode: stockPool.stockCode,
+          stockName: stockPool.stockName,
+          stockSource: stockPool.stockSource,
+          quantity: stockPool.quantity,
+          costPrice: stockPool.costPrice,
+          latestPrice: stockPool.latestPrice,
+          marketValue: stockPool.marketValue,
+          unrealizedPnl: stockPool.unrealizedPnl,
+          pnlRatio: stockPool.pnlRatio,
+          highestProfit: stockPool.highestProfit,
+          currentDrawdown: stockPool.currentDrawdown,
+          version: stockPool.version,
+          stopProfitLoss: stockPool.stopProfitLoss,
+          // 止盈止损扩展字段
+          stopLossBasePrice: stockPool.stopLossBasePrice,
+          takeProfitPrice: stockPool.takeProfitPrice,
+          isPullbackSell: stockPool.isPullbackSell,
+          stopLossPrice: stockPool.stopLossPrice,
+          orderQuantity: stockPool.orderQuantity,
+          pullbackSellPeak: stockPool.pullbackSellPeak,
+          pullbackSellCumulative: stockPool.pullbackSellCumulative,
+          bounceBuyLow: stockPool.bounceBuyLow,
+          bounceBuyCumulative: stockPool.bounceBuyCumulative,
+          gridTrading: stockPool.gridTrading,
+          // 网格交易扩展字段
+          gridBasePrice: stockPool.gridBasePrice,
+          gridSellQty: stockPool.gridSellQty,
+          gridBuyQty: stockPool.gridBuyQty,
+          stockLock: stockPool.stockLock,
+          amountLock: stockPool.amountLock,
+        })
+        .from(stockPool)
+        .where(and(
+          eq(stockPool.userId, userId),
+          inArray(stockPool.stockCode, zeroCodes),
+          isNull(stockPool.deletedAt),
+        ));
+      const poolMap = new Map(poolItems.map(p => [p.stockCode, p]));
+      // 需要清条件交易字段的股票代码集（启动中类型非空的那些）
+      const codesNeedClearConditions: string[] = [];
 
-    // 清零股票若在股池仍有启动中的条件交易（止盈止损/回落卖出/反弹买入/网格/锁定），
-    // 返回文案提醒用户清理：条件单不随清仓自动失效，残留会导致后续策略误判；
-    // 检测口径与前端 inferActiveTypesFromData 保持一致
-    const conditionOrderReminders: string[] = [];
-    try {
-      if (zeroQtySnapshots.length) {
-        const zeroCodes = zeroQtySnapshots.map(s => s.stockCode);
-        const poolItems = await stockPoolService.getByStockCodes(userId, zeroCodes);
-        const poolMap = new Map(poolItems.map(p => [p.stockCode, p]));
-        for (const snap of zeroQtySnapshots) {
-          const pool = poolMap.get(snap.stockCode);
-          if (!pool) continue;
-          const activeTypes: string[] = [];
-          if (pool.stopProfitLoss === 'ON') activeTypes.push('止盈止损');
-          if (pool.pullbackSellPeak != null && pool.pullbackSellCumulative != null) activeTypes.push('回落卖出');
-          if (pool.bounceBuyLow != null && pool.bounceBuyCumulative != null) activeTypes.push('反弹买入');
-          if (pool.gridTrading && String(pool.gridTrading).trim()) activeTypes.push('网格交易');
-          if ((pool.stockLock && Number(pool.stockLock) > 0) || (pool.amountLock && Number(pool.amountLock) > 0)) activeTypes.push('锁定');
-          if (activeTypes.length) {
-            conditionOrderReminders.push(
-              `${snap.stockCode} ${snap.stockName}：已清仓转入关注，仍存在启动中的条件交易（${activeTypes.join('、')}），请及时清理`
-            );
+      for (const snap of zeroQtySnapshots) {
+        const pool = poolMap.get(snap.stockCode);
+        const clearedTypes = pool
+          ? this.detectActiveConditionTypes({
+              stopProfitLoss: pool.stopProfitLoss,
+              stopLossBasePrice: pool.stopLossBasePrice,
+              takeProfitPrice: pool.takeProfitPrice,
+              isPullbackSell: pool.isPullbackSell,
+              stopLossPrice: pool.stopLossPrice,
+              orderQuantity: pool.orderQuantity,
+              pullbackSellPeak: pool.pullbackSellPeak,
+              pullbackSellCumulative: pool.pullbackSellCumulative,
+              bounceBuyLow: pool.bounceBuyLow,
+              bounceBuyCumulative: pool.bounceBuyCumulative,
+              gridTrading: pool.gridTrading,
+              gridBasePrice: pool.gridBasePrice,
+              gridSellQty: pool.gridSellQty,
+              gridBuyQty: pool.gridBuyQty,
+              stockLock: pool.stockLock,
+              amountLock: pool.amountLock,
+            })
+          : [];
+        const conditionBackup = pool
+          ? {
+              stopProfitLoss: pool.stopProfitLoss ?? null,
+              // 止盈止损扩展字段备份
+              stopLossBasePrice: pool.stopLossBasePrice ?? null,
+              takeProfitPrice: pool.takeProfitPrice ?? null,
+              isPullbackSell: pool.isPullbackSell ?? null,
+              stopLossPrice: pool.stopLossPrice ?? null,
+              orderQuantity: pool.orderQuantity ?? null,
+              pullbackSellPeak: pool.pullbackSellPeak ?? null,
+              pullbackSellCumulative: pool.pullbackSellCumulative ?? null,
+              bounceBuyLow: pool.bounceBuyLow ?? null,
+              bounceBuyCumulative: pool.bounceBuyCumulative ?? null,
+              gridTrading: pool.gridTrading ?? null,
+              // 网格交易扩展字段备份
+              gridBasePrice: pool.gridBasePrice ?? null,
+              gridSellQty: pool.gridSellQty ?? null,
+              gridBuyQty: pool.gridBuyQty ?? null,
+              stockLock: pool.stockLock ?? null,
+              amountLock: pool.amountLock ?? null,
+            }
+          : null;
+
+        try {
+          // 1) 写 cleared_holdings_history（含清零条件类型 + 原值备份 JSON）；即使 snapshot 场景已写过也再补 REVIEW 维度一条，便于回溯来源
+          if (pool) {
+            const totalCost =
+              pool.quantity && pool.costPrice
+                ? Math.round(Number(pool.quantity) * Number(pool.costPrice) * 100) / 100
+                : null;
+            await db.insert(clearedHoldingsHistory).values({
+              uuid: generateUuid(),
+              userId,
+              stockCode: pool.stockCode,
+              stockName: pool.stockName || snap.stockName,
+              stockSource: pool.stockSource || null,
+              quantity: pool.quantity ?? snap.quantity ?? 0,
+              costPrice: pool.costPrice?.toString() ?? snap.costPrice?.toString() ?? null,
+              latestPrice: pool.latestPrice?.toString() ?? null,
+              marketValue: pool.marketValue?.toString() ?? null,
+              totalCost: totalCost != null ? totalCost.toString() : null,
+              unrealizedPnl: pool.unrealizedPnl?.toString() ?? null,
+              pnlRatio: pool.pnlRatio?.toString() ?? null,
+              highestProfit: pool.highestProfit?.toString() ?? null,
+              currentDrawdown: pool.currentDrawdown?.toString() ?? null,
+              roundNumber: pool.version ?? null,
+              closeDate: reviewTime,
+              batchId: data.batchId,
+              // cleared_holdings_history 暂无 reviewId 列，通过 reason='REVIEW_ZERO_QTY' + batchId 关联复盘来源
+              reason: 'REVIEW_ZERO_QTY',
+              clearedConditionTypes: clearedTypes.length ? JSON.stringify(clearedTypes) : null,
+              conditionBackup: conditionBackup ? JSON.stringify(conditionBackup) : null,
+            } as any);
+            if (clearedTypes.length) {
+              codesNeedClearConditions.push(pool.stockCode);
+              logger.info(
+                `[复盘清零自动清理条件交易] userId=${userId} reviewId=${reviewId} ` +
+                `${pool.stockCode} ${pool.stockName} clearedTypes=[${clearedTypes.join(',')}]`
+              );
+            }
           }
+        } catch (error: any) {
+          logger.warn(
+            `复盘清零写入 cleared_holdings_history 失败(不阻断): ` +
+            `reviewId=${reviewId}, ${snap.stockCode}, error=${error.message}`
+          );
+        }
+
+        try {
+          // 2) 转入关注列表（幂等：createIfAbsent 内部处理 HOLDING→PAST_HOLDING）
+          await watchlistService.createIfAbsent({
+            stockCode: snap.stockCode,
+            stockName: snap.stockName,
+            source: 'REVIEW',
+            note: `${tradeDateStr} 复盘持仓清零自动转入`,
+          }, userId);
+        } catch (error: any) {
+          logger.error(`清零持仓转入关注失败(不阻断): reviewId=${reviewId}, ${snap.stockCode}, error=${error.message}`);
+          if (error?.stack) logger.error(`ReviewService zeroQtySnapshots createIfAbsent stack:\n${error.stack}`);
         }
       }
-    } catch (error: any) {
-      // 提醒是辅助增强：检测失败不阻断复盘创建主流程
-      logger.warn(`清零股票条件单检测失败(不阻断): reviewId=${reviewId}, error=${error.message}`);
+
+      // 3) 批量清空 stock_pool 条件交易残留字段（只处理仍有启动中条件的股票，避免无意义 UPDATE）
+      if (codesNeedClearConditions.length) {
+        try {
+          await db
+            .update(stockPool)
+            .set({
+              // 条件交易字段清零
+              stopProfitLoss: null,
+              // 止盈止损扩展字段清零
+              stopLossBasePrice: null,
+              takeProfitPrice: null,
+              isPullbackSell: null,
+              stopLossPrice: null,
+              orderQuantity: null,
+              pullbackSellPeak: null,
+              pullbackSellCumulative: null,
+              bounceBuyLow: null,
+              bounceBuyCumulative: null,
+              gridTrading: '',
+              // 网格交易扩展字段清零
+              gridBasePrice: null,
+              gridSellQty: null,
+              gridBuyQty: null,
+              // 锁定字段也一并清理（与 snapshot.service 口径一致）
+              stockLock: null,
+              amountLock: null,
+              remark: null,
+              updatedAt: new Date(),
+            })
+            .where(and(
+              eq(stockPool.userId, userId),
+              inArray(stockPool.stockCode, codesNeedClearConditions),
+              isNull(stockPool.deletedAt),
+            ));
+          logger.info(
+            `复盘清零已清空 stock_pool 条件交易字段: reviewId=${reviewId}, ` +
+            `codes=[${codesNeedClearConditions.join(',')}]`
+          );
+        } catch (error: any) {
+          logger.warn(
+            `复盘清零清空条件交易字段失败(不阻断): reviewId=${reviewId}, error=${error.message}`
+          );
+        }
+      }
+
+      logger.info(
+        `清零持仓已转入关注列表: reviewId=${reviewId}, 共 ${zeroQtySnapshots.length} 条；` +
+        `其中 ${codesNeedClearConditions.length} 条已清条件交易字段`
+      );
     }
 
     // 异步执行 AI 复盘：先落一条"总览进行中"初始进度让接口立即返回，
@@ -527,7 +815,9 @@ export class ReviewService {
     });
 
     const detail = await this.getReviewById(userId, reviewId);
-    return { ...detail, aiStatus: 'running', conditionOrderReminders };
+    // conditionOrderReminders 已废弃：当日提醒改由 getWatchlistPurchaseCheck 从 cleared_holdings_history 动态生成，
+    // 确保仅清零当天显示，次日自动消失
+    return { ...detail, aiStatus: 'running', conditionOrderReminders: [] as string[] };
   }
 
   /**
@@ -1399,7 +1689,7 @@ export class ReviewService {
    * 仅在笔记非空时标记为 DRAFT，避免空笔记被误判为已复盘
    * @param holdingId 复盘持股明细 ID
    * @param personalNote 个人复盘笔记
-   * @param metrics 风控指标快照（gridTier / warningPrice / withdrawalPrice），从 stock_pool 实时数据固化
+   * @param metrics 风控指标快照（gridTier / warningPrice / withdrawalPrice / 指标状态 / 股票来源 + 渠道商 3 字段），从 stock_pool 实时数据固化
    */
   async saveHoldingReview(
     userId: number,
@@ -1414,6 +1704,10 @@ export class ReviewService {
       skdjStatus?: string;
       macdStatus?: string;
       volumeStatus?: string;
+      stockSource?: string;
+      channelBuyRange?: string;
+      channelStopLossRange?: string;
+      channelPosition?: string;
     }
   ) {
     const db = getDb();
@@ -1443,6 +1737,11 @@ export class ReviewService {
       if (metrics.macdStatus !== undefined) updateData.macdStatus = metrics.macdStatus || null;
       // 量能状态固化（从 stock_pool 实时数据快照）
       if (metrics.volumeStatus !== undefined) updateData.volumeStatus = metrics.volumeStatus || null;
+      // 股票来源 + 渠道商 3 字段固化（个人复盘保存时以本次配置值为准，不再被后续 stock_pool 变化修改）
+      if (metrics.stockSource !== undefined) updateData.stockSource = metrics.stockSource || null;
+      if (metrics.channelBuyRange !== undefined) updateData.channelBuyRange = metrics.channelBuyRange || null;
+      if (metrics.channelStopLossRange !== undefined) updateData.channelStopLossRange = metrics.channelStopLossRange || null;
+      if (metrics.channelPosition !== undefined) updateData.channelPosition = metrics.channelPosition || null;
     }
 
     const owned = await this.verifyHoldingOwnership(userId, holdingId);
@@ -1532,11 +1831,75 @@ export class ReviewService {
     if (!raw || typeof raw !== 'object') return null;
     const obj = raw as Record<string, any>;
     if (!Array.isArray(obj.items)) return null;
+    // todayClearedReminders 不持久化到 DB，这里仅兼容解析但会在调用方动态重算覆盖
     return {
       status: (obj.status as WatchlistPurchaseCheckStatus) || 'PENDING',
       updatedAt: String(obj.updatedAt || ''),
       items: obj.items as WatchlistPurchaseCheckItem[],
+      todayClearedReminders: Array.isArray(obj.todayClearedReminders)
+        ? (obj.todayClearedReminders as string[])
+        : undefined,
     };
+  }
+
+  /**
+   * 动态生成今日清零提醒文案：
+   *   扫描 cleared_holdings_history 中 closeDate 为今天且 userId 匹配、cleared_condition_types 非空的记录，
+   *   按股票代码去重后生成中文提醒数组；返回空数组表示无今日清零事件。
+   * 注意：提醒仅当天显示，第二天会自然消失（因为 closeDate 范围限定为今日 00:00:00 ~ 23:59:59）。
+   */
+  private async buildTodayClearedReminders(userId: number): Promise<string[]> {
+    const db = getDb();
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+
+    try {
+      const rows = await db
+        .select({
+          stockCode: clearedHoldingsHistory.stockCode,
+          stockName: clearedHoldingsHistory.stockName,
+          clearedConditionTypes: clearedHoldingsHistory.clearedConditionTypes,
+        })
+        .from(clearedHoldingsHistory)
+        .where(and(
+          eq(clearedHoldingsHistory.userId, userId),
+          sql`${clearedHoldingsHistory.closeDate} >= ${todayStart}`,
+          sql`${clearedHoldingsHistory.closeDate} <= ${todayEnd}`,
+          isNull(clearedHoldingsHistory.deletedAt),
+        ))
+        .orderBy(desc(clearedHoldingsHistory.createdAt));
+
+      // 按 stockCode 去重，取最近一条的 cleared_condition_types
+      const deduped = new Map<string, { stockName: string; types: string[] }>();
+      for (const row of rows) {
+        if (deduped.has(row.stockCode)) continue;
+        // JSON 列兼容：既可能是 drizzle 自动 parse 的数组，也可能是写入时显式 JSON.stringify 的字符串
+        let types: string[] = [];
+        const rawTypes = row.clearedConditionTypes as unknown;
+        if (Array.isArray(rawTypes)) {
+          types = rawTypes.map(String).filter(Boolean);
+        } else if (typeof rawTypes === 'string' && rawTypes.trim()) {
+          try {
+            const parsed = JSON.parse(rawTypes);
+            if (Array.isArray(parsed)) types = parsed.map(String).filter(Boolean);
+          } catch (_) { /* 非法 JSON 忽略 */ }
+        }
+        if (!types.length) continue; // 没有清条件交易的记录不生成提醒
+        deduped.set(row.stockCode, { stockName: row.stockName || row.stockCode, types });
+      }
+
+      const reminders: string[] = [];
+      for (const [code, info] of deduped.entries()) {
+        reminders.push(
+          `${code} ${info.stockName}：今日已清仓转入关注列表，条件交易（${info.types.join('、')}）已自动清空`
+        );
+      }
+      return reminders;
+    } catch (error: any) {
+      logger.warn(`生成今日清零提醒失败(不阻断): userId=${userId}, error=${error.message}`);
+      return [];
+    }
   }
 
   /** 校验购入建议枚举 */
@@ -1596,8 +1959,11 @@ export class ReviewService {
     check: WatchlistPurchaseCheck,
   ) {
     const db = getDb();
-    const payload: WatchlistPurchaseCheck = {
-      ...check,
+    // todayClearedReminders 是动态计算字段，不持久化到 review_records.watchlistPurchaseCheck，
+    // 避免保存后把"今天"的提醒固化下来，次日打开页面时依然显示历史提醒
+    const { todayClearedReminders: _ignored, ...persistPayload } = check;
+    const payload = {
+      ...persistPayload,
       updatedAt: this.nowIso(),
     };
     await db
@@ -1607,24 +1973,31 @@ export class ReviewService {
         updatedAt: new Date(),
       } as Record<string, unknown>)
       .where(and(eq(reviewRecords.id, reviewId), isNull(reviewRecords.deletedAt)));
-    return payload;
+    // 返回时补回调用方传入的 todayClearedReminders（如没有就是 undefined）
+    return { ...payload, todayClearedReminders: check.todayClearedReminders } as WatchlistPurchaseCheck;
   }
 
   /**
    * 获取关注股购入检查：已有则返回；否则按当前关注列表生成骨架并落库
-   * 无候选时直接 CONFIRMED，便于完成门禁放行
+   * 无候选时直接 CONFIRMED，便于完成门禁放行；
+   * 所有返回路径都会注入今日清零 todayClearedReminders（动态生成，不落库）
    */
   async getWatchlistPurchaseCheck(userId: number, reviewId: number) {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) throw new Error('复盘记录不存在');
 
+    // 1. 动态计算今日提醒（任何返回分支都需注入）
+    const todayClearedReminders = await this.buildTodayClearedReminders(userId);
+
     const existing = this.asPurchaseCheck(review.watchlistPurchaseCheck);
     if (existing) {
       // 已确认或 AI 进行中：直接返回；PENDING 且空列表时仍可刷新候选
       if (existing.status === 'CONFIRMED' || existing.status === 'AI_RUNNING' || existing.status === 'AI_DONE') {
-        return existing;
+        return { ...existing, todayClearedReminders };
       }
-      if (existing.items.length > 0) return existing;
+      if (existing.items.length > 0) {
+        return { ...existing, todayClearedReminders };
+      }
     }
 
     const items = await this.buildWatchlistPurchaseCandidates(userId, review);
@@ -1632,8 +2005,10 @@ export class ReviewService {
       status: items.length === 0 ? 'CONFIRMED' : 'PENDING',
       updatedAt: this.nowIso(),
       items,
+      // todayClearedReminders 暂时不填，saveWatchlistPurchaseCheck 会剥离不落库，然后返回时补回我们计算的值
     };
-    return this.saveWatchlistPurchaseCheck(reviewId, check);
+    const saved = await this.saveWatchlistPurchaseCheck(reviewId, check);
+    return { ...saved, todayClearedReminders };
   }
 
   /** 对候选股串行跑 AI 购入建议 */
@@ -1641,12 +2016,15 @@ export class ReviewService {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) throw new Error('复盘记录不存在');
 
+    // 预计算今日清零提醒：所有返回路径统一注入
+    const todayClearedReminders = await this.buildTodayClearedReminders(userId);
+
     let check = this.asPurchaseCheck(review.watchlistPurchaseCheck);
     if (!check || check.status === 'PENDING' || !check.items.length) {
       check = await this.getWatchlistPurchaseCheck(userId, reviewId);
     }
     if (!check.items.length) {
-      return check;
+      return { ...check, todayClearedReminders };
     }
     if (check.status === 'AI_RUNNING') {
       throw new Error('关注股购入检查 AI 正在运行中，请稍候');
@@ -1702,11 +2080,12 @@ export class ReviewService {
         });
       }
 
-      return this.saveWatchlistPurchaseCheck(reviewId, {
+      const finalSaved = await this.saveWatchlistPurchaseCheck(reviewId, {
         status: 'AI_DONE',
         updatedAt: this.nowIso(),
         items,
       });
+      return { ...finalSaved, todayClearedReminders };
     } catch (err: any) {
       await this.saveWatchlistPurchaseCheck(reviewId, {
         status: 'AI_DONE',
@@ -1734,6 +2113,9 @@ export class ReviewService {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) throw new Error('复盘记录不存在');
 
+    // 预计算今日清零提醒：所有返回路径统一注入
+    const todayClearedReminders = await this.buildTodayClearedReminders(userId);
+
     let check = this.asPurchaseCheck(review.watchlistPurchaseCheck);
     if (!check) {
       check = await this.getWatchlistPurchaseCheck(userId, reviewId);
@@ -1755,11 +2137,12 @@ export class ReviewService {
     });
 
     if (items.length === 0) {
-      return this.saveWatchlistPurchaseCheck(reviewId, {
+      const saved = await this.saveWatchlistPurchaseCheck(reviewId, {
         status: 'CONFIRMED',
         updatedAt: this.nowIso(),
         items,
       });
+      return { ...saved, todayClearedReminders };
     }
 
     const allDecided = items.every((it) => Boolean(String(it.manualDecision || '').trim()));
@@ -1774,11 +2157,12 @@ export class ReviewService {
         const names = undecided.map((it) => `${it.stockName}(${it.stockCode})`).join('、');
         throw new Error(`以下关注股尚未确认购入决策：${names}`);
       }
-      return this.saveWatchlistPurchaseCheck(reviewId, {
+      const saved = await this.saveWatchlistPurchaseCheck(reviewId, {
         status: 'CONFIRMED',
         updatedAt: this.nowIso(),
         items,
       });
+      return { ...saved, todayClearedReminders };
     }
 
     // 未显式 confirm：仅保存草稿决策；若已全部决策且 AI 已完成则升为 CONFIRMED
@@ -1791,11 +2175,12 @@ export class ReviewService {
       nextStatus = 'AI_DONE';
     }
 
-    return this.saveWatchlistPurchaseCheck(reviewId, {
+    const saved = await this.saveWatchlistPurchaseCheck(reviewId, {
       status: nextStatus,
       updatedAt: this.nowIso(),
       items,
     });
+    return { ...saved, todayClearedReminders };
   }
 
   /** 完成复盘前门禁 */

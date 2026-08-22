@@ -2,11 +2,17 @@ import { Context, Next } from 'hono';
 import jwt from 'jsonwebtoken';
 import { CONFIG } from '../config/index.js';
 import { fail } from '../utils/response.js';
+import { logger } from '../utils/logger.js';
 
 /**
  * JWT 认证中间件
  * 排除 /api/auth/login, /api/auth/refresh, /api/sms/report
  * 其余接口统一 JWT Bearer 校验
+ *
+ * 前端可选注入「X-Frontend-User-Id」请求头：表示前端 store 中当前登录用户的 id。
+ * 当此 header 与 JWT 实际解析出的 userId 不一致时，输出 WARNING 日志，
+ * 用于诊断「前端 UI 显示为用户 A，但请求实际带的是用户 B 的 token（账号切换/串号）」问题。
+ * 该 header 绝不用于鉴权，后端一切以 JWT 为准。
  */
 export async function authMiddleware(c: Context, next: Next) {
   const path = c.req.path;
@@ -25,13 +31,29 @@ export async function authMiddleware(c: Context, next: Next) {
     return c.json(fail(1003, '未授权，请先登录'));
   }
 
+  // 前端期望 userId（仅用于串号诊断，绝不用于鉴权）
+  const frontHeader = c.req.header('X-Frontend-User-Id');
+  const frontUserId = frontHeader && /^\d+$/.test(frontHeader) ? Number(frontHeader) : null;
+
   const token = authHeader.slice(7);
   try {
     const payload = jwt.verify(token, CONFIG.jwtSecret) as any;
+    const jwtUserId: number | undefined = payload.userId;
+    const jwtUsername: string | undefined = payload.username;
+
+    // 前端期望 userId 与 JWT 实际 userId 不一致 → 输出 WARNING，便于事后排障
+    if (frontUserId != null && jwtUserId != null && frontUserId !== jwtUserId) {
+      logger.warn(
+        `[AUTH_WARNING] Token 与前端期望用户不一致。path=${path}, ` +
+        `jwtUserId=${jwtUserId}, jwtUsername=${jwtUsername ?? '(unknown)'}, ` +
+        `frontUserId=${frontUserId}`
+      );
+    }
+
     // 将用户信息注入 context
     c.set('user', {
-      id: payload.userId,
-      username: payload.username,
+      id: jwtUserId,
+      username: jwtUsername,
       role: payload.role,
     });
     return next();

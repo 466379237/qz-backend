@@ -108,13 +108,19 @@ export class WatchlistService {
   /**
    * 静默添加关注（已存在时跳过而非抛错）
    * 为什么单独提供：复盘清仓转入等批量场景中，"已关注"不应中断主流程
+   *
+   * 幂等语义：
+   * - 不存在 → 新增（调用 create）
+   * - 已存在且旧 status='HOLDING' → 因为调用方场景是清零转入，说明股票已清仓，
+   *   需要 UPDATE status='PAST_HOLDING'，避免"持有"和"关注"状态冲突
+   * - 已存在且 status=WATCHING/PAST_HOLDING → 直接返回不做改动
    */
   async createIfAbsent(data: CreateWatchlistDto, userId: number) {
     const db = getDb();
     const stockCode = String(data.stockCode || '').trim();
 
     const [existing] = await db
-      .select({ id: watchlist.id })
+      .select({ id: watchlist.id, status: watchlist.status })
       .from(watchlist)
       .where(and(
         eq(watchlist.userId, userId),
@@ -122,11 +128,25 @@ export class WatchlistService {
         isNull(watchlist.deletedAt),
       ))
       .limit(1);
+
     if (existing) {
-      return null;
+      // 旧记录显示为 HOLDING：此时调用方是清零转入场景，降级为过去持有
+      if (existing.status === 'HOLDING') {
+        await db
+          .update(watchlist)
+          .set({
+            status: 'PAST_HOLDING',
+            note: data.note || null,
+            updatedAt: new Date(),
+          })
+          .where(eq(watchlist.id, existing.id));
+        logger.info(`清零转入关注：watchlist ${existing.id} status HOLDING → PAST_HOLDING (${stockCode})`);
+      }
+      return { id: existing.id, stockCode, existed: true };
     }
 
-    return this.create(data, userId);
+    const created = await this.create(data, userId);
+    return { id: created.id, stockCode, existed: false };
   }
 
   /**

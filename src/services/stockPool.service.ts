@@ -158,10 +158,20 @@ export class StockPoolService {
         channelStopLossRange: data.channelStopLossRange || null,
         channelPosition: data.channelPosition || null,
         gridTrading: data.gridTrading || null,
+        // 网格交易扩展字段
+        gridBasePrice: data.gridBasePrice ?? null,
+        gridSellQty: data.gridSellQty ?? null,
+        gridBuyQty: data.gridBuyQty ?? null,
         tradingStrategy: data.tradingStrategy || null,
         stockLock: data.stockLock ?? null,
         amountLock: data.amountLock ? data.amountLock.toString() : null,
         stopProfitLoss: data.stopProfitLoss || null,
+        // 止盈止损扩展字段
+        stopLossBasePrice: data.stopLossBasePrice ?? null,
+        takeProfitPrice: data.takeProfitPrice ?? null,
+        isPullbackSell: data.isPullbackSell || null,
+        stopLossPrice: data.stopLossPrice ?? null,
+        orderQuantity: data.orderQuantity ?? null,
         pullbackSellPeak: data.pullbackSellPeak ?? null,
         pullbackSellCumulative: data.pullbackSellCumulative ?? null,
         bounceBuyLow: data.bounceBuyLow ?? null,
@@ -199,10 +209,20 @@ export class StockPoolService {
     if (data.channelStopLossRange !== undefined) updateData.channelStopLossRange = data.channelStopLossRange;
     if (data.channelPosition !== undefined) updateData.channelPosition = data.channelPosition;
     if (data.gridTrading !== undefined) updateData.gridTrading = data.gridTrading;
+    // 网格交易扩展字段
+    if (data.gridBasePrice !== undefined) updateData.gridBasePrice = data.gridBasePrice;
+    if (data.gridSellQty !== undefined) updateData.gridSellQty = data.gridSellQty;
+    if (data.gridBuyQty !== undefined) updateData.gridBuyQty = data.gridBuyQty;
     if (data.tradingStrategy !== undefined) updateData.tradingStrategy = data.tradingStrategy;
     if (data.stockLock !== undefined) updateData.stockLock = data.stockLock;
     if (data.amountLock !== undefined) updateData.amountLock = data.amountLock ? data.amountLock.toString() : null;
     if (data.stopProfitLoss !== undefined) updateData.stopProfitLoss = data.stopProfitLoss;
+    // 止盈止损扩展字段
+    if (data.stopLossBasePrice !== undefined) updateData.stopLossBasePrice = data.stopLossBasePrice;
+    if (data.takeProfitPrice !== undefined) updateData.takeProfitPrice = data.takeProfitPrice;
+    if (data.isPullbackSell !== undefined) updateData.isPullbackSell = data.isPullbackSell;
+    if (data.stopLossPrice !== undefined) updateData.stopLossPrice = data.stopLossPrice;
+    if (data.orderQuantity !== undefined) updateData.orderQuantity = data.orderQuantity;
     if (data.pullbackSellPeak !== undefined) updateData.pullbackSellPeak = data.pullbackSellPeak;
     if (data.pullbackSellCumulative !== undefined) updateData.pullbackSellCumulative = data.pullbackSellCumulative;
     if (data.bounceBuyLow !== undefined) updateData.bounceBuyLow = data.bounceBuyLow;
@@ -253,6 +273,29 @@ export class StockPoolService {
       // drizzle 返回 camelCase；勿用 amount_lock 覆盖导致锁定丢失
       amountLock: item.amountLock != null && item.amountLock !== ''
         ? Number(item.amountLock)
+        : undefined,
+      // 网格交易扩展字段（DECIMAL/INT 转 number，空串/空值置 undefined）
+      gridBasePrice: item.gridBasePrice != null && item.gridBasePrice !== ''
+        ? Number(item.gridBasePrice)
+        : undefined,
+      gridSellQty: item.gridSellQty != null && item.gridSellQty !== ''
+        ? Number(item.gridSellQty)
+        : undefined,
+      gridBuyQty: item.gridBuyQty != null && item.gridBuyQty !== ''
+        ? Number(item.gridBuyQty)
+        : undefined,
+      // 止盈止损扩展字段（DECIMAL/INT/VARCHAR 转 number/string）
+      stopLossBasePrice: item.stopLossBasePrice != null && item.stopLossBasePrice !== ''
+        ? Number(item.stopLossBasePrice)
+        : undefined,
+      takeProfitPrice: item.takeProfitPrice != null && item.takeProfitPrice !== ''
+        ? Number(item.takeProfitPrice)
+        : undefined,
+      stopLossPrice: item.stopLossPrice != null && item.stopLossPrice !== ''
+        ? Number(item.stopLossPrice)
+        : undefined,
+      orderQuantity: item.orderQuantity != null && item.orderQuantity !== ''
+        ? Number(item.orderQuantity)
         : undefined,
       // 条件交易字段（DECIMAL 转 number，空串/空值置 undefined）
       pullbackSellPeak: item.pullbackSellPeak != null && item.pullbackSellPeak !== ''

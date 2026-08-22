@@ -390,6 +390,8 @@ export interface UploadSnapshotResult {
   batchId: string;
   count: number;
   title?: string;
+  /** 从渠道商自动匹配并回填来源的股票数量，用于前端提示 */
+  channelMatchedCount?: number;
 }
 
 /** 上传快照同日预检结果（一个日期只能有一个快照） */
@@ -679,7 +681,8 @@ export interface WatchlistItem {
 export interface CreateWatchlistDto {
   stockCode: string;
   stockName: string;
-  source?: 'SIGNAL' | 'MANUAL' | 'REVIEW';
+  /** 来源：MANUAL-手动添加 / SIGNAL-信号 / REVIEW-复盘清零转入 / SNAPSHOT-快照上传清零转入 */
+  source?: 'SIGNAL' | 'MANUAL' | 'REVIEW' | 'SNAPSHOT';
   sourceChannel?: string;
   sourceSignalId?: number;
   note?: string;
@@ -1017,6 +1020,12 @@ export interface StockPoolItem {
   channelPosition?: string;
   /** 网格交易策略值（数据字典：grid_trading） */
   gridTrading?: string;
+  /** 网格交易-基准价 */
+  gridBasePrice?: number;
+  /** 网格交易-卖出数量 */
+  gridSellQty?: number;
+  /** 网格交易-买入数量 */
+  gridBuyQty?: number;
   /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
   gridTier?: string;
   /** 交易策略值（数据字典：trading_strategy） */
@@ -1027,6 +1036,16 @@ export interface StockPoolItem {
   amountLock?: number;
   /** 止盈止损（数据字典：stop_profit_loss，ON=开启/OFF=关闭） */
   stopProfitLoss?: string;
+  /** 止盈止损-基准价 */
+  stopLossBasePrice?: number;
+  /** 止盈止损-止盈价 */
+  takeProfitPrice?: number;
+  /** 止盈止损-是否回落卖出（数据字典：yes_no，YES/NO） */
+  isPullbackSell?: string;
+  /** 止盈止损-止损价 */
+  stopLossPrice?: number;
+  /** 止盈止损-委托数量 */
+  orderQuantity?: number;
   /** 回落卖出-顶点价 */
   pullbackSellPeak?: number;
   /** 回落卖出-累计回落百分比 */
@@ -1078,6 +1097,12 @@ export interface SaveStockPoolDto {
   channelPosition?: string;
   /** 网格交易策略值（数据字典：grid_trading） */
   gridTrading?: string;
+  /** 网格交易-基准价 */
+  gridBasePrice?: number;
+  /** 网格交易-卖出数量 */
+  gridSellQty?: number;
+  /** 网格交易-买入数量 */
+  gridBuyQty?: number;
   /** 网格交易推荐档位 */
   gridTier?: string;
   /** 交易策略值（数据字典：trading_strategy） */
@@ -1088,6 +1113,16 @@ export interface SaveStockPoolDto {
   amountLock?: number;
   /** 止盈止损（数据字典：stop_profit_loss，ON=开启/OFF=关闭） */
   stopProfitLoss?: string;
+  /** 止盈止损-基准价 */
+  stopLossBasePrice?: number;
+  /** 止盈止损-止盈价 */
+  takeProfitPrice?: number;
+  /** 止盈止损-是否回落卖出（数据字典：yes_no，YES/NO） */
+  isPullbackSell?: string;
+  /** 止盈止损-止损价 */
+  stopLossPrice?: number;
+  /** 止盈止损-委托数量 */
+  orderQuantity?: number;
   /** 回落卖出-顶点价 */
   pullbackSellPeak?: number;
   /** 回落卖出-累计回落百分比 */

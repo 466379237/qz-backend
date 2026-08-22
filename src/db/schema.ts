@@ -98,6 +98,12 @@ export const stockPool = mysqlTable('stock_pool', {
   channelPosition: varchar('channel_position', { length: 32 }),
   /** 网格交易策略值（数据字典：grid_trading） */
   gridTrading: varchar('grid_trading', { length: 32 }),
+  /** 网格交易-基准价 */
+  gridBasePrice: decimal('grid_base_price', { precision: 10, scale: 3 }),
+  /** 网格交易-卖出数量 */
+  gridSellQty: int('grid_sell_qty'),
+  /** 网格交易-买入数量 */
+  gridBuyQty: int('grid_buy_qty'),
   /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
   gridTier: varchar('grid_tier', { length: 32 }),
   /** 股票标签（逗号分隔，数据字典：stock_tags，如 "长期,龙头"） */
@@ -110,6 +116,16 @@ export const stockPool = mysqlTable('stock_pool', {
   amountLock: decimal('amount_lock', { precision: 14, scale: 2 }),
   /** 止盈止损（数据字典：stop_profit_loss，ON=开启/OFF=关闭） */
   stopProfitLoss: varchar('stop_profit_loss', { length: 16 }),
+  /** 止盈止损-基准价 */
+  stopLossBasePrice: decimal('stop_loss_base_price', { precision: 10, scale: 3 }),
+  /** 止盈止损-止盈价 */
+  takeProfitPrice: decimal('take_profit_price', { precision: 10, scale: 3 }),
+  /** 止盈止损-是否回落卖出（数据字典：yes_no，YES/NO） */
+  isPullbackSell: varchar('is_pullback_sell', { length: 8 }),
+  /** 止盈止损-止损价 */
+  stopLossPrice: decimal('stop_loss_price', { precision: 10, scale: 3 }),
+  /** 止盈止损-委托数量 */
+  orderQuantity: int('order_quantity'),
   /** 回落卖出-顶点价 */
   pullbackSellPeak: decimal('pullback_sell_peak', { precision: 10, scale: 3 }),
   /** 回落卖出-累计回落百分比 */
@@ -313,6 +329,10 @@ export const clearedHoldingsHistory = mysqlTable('cleared_holdings_history', {
   batchId: varchar('batch_id', { length: 20 }),
   /** 清零原因：UPLOAD_NOT_INCLUDED-上传未包含 / BATCH_DELETED-批次删除 */
   reason: varchar('reason', { length: 32 }).notNull(),
+  /** 清零时自动清空的条件交易类型（JSON 字符串数组，如 ["止盈止损","网格交易"]），用于当日提醒 */
+  clearedConditionTypes: json('cleared_condition_types'),
+  /** 清零前条件交易字段原值备份（JSON 对象），误清时用于 SQL 脚本恢复 */
+  conditionBackup: json('condition_backup'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
@@ -433,7 +453,7 @@ export const watchlist = mysqlTable('watchlist', {
   userId: bigint('user_id', { mode: 'number' }).notNull(),
   stockCode: varchar('stock_code', { length: 10 }).notNull(),
   stockName: varchar('stock_name', { length: 32 }).notNull(),
-  source: mysqlEnum('source', ['SIGNAL', 'MANUAL', 'REVIEW']).default('MANUAL').notNull(),
+  source: mysqlEnum('source', ['SIGNAL', 'MANUAL', 'REVIEW', 'SNAPSHOT']).default('MANUAL').notNull(),
   sourceChannel: varchar('source_channel', { length: 64 }),
   sourceSignalId: bigint('source_signal_id', { mode: 'number' }),
   note: text('note'),
@@ -792,6 +812,14 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   macdStatus: varchar('macd_status', { length: 16 }),
   /** 量能状态（创建复盘时从快照复制，完成复盘时从 stock_pool 固化，数据字典：volume_status） */
   volumeStatus: varchar('volume_status', { length: 16 }),
+  /** 股票来源（创建复盘时从 stock_pool 固化；完成个人复盘再以本次值覆盖，数据字典：stock_source） */
+  stockSource: varchar('stock_source', { length: 32 }),
+  /** 渠道商调入区间（来源为渠道商时固化，数据字典：channel_buy_range） */
+  channelBuyRange: varchar('channel_buy_range', { length: 64 }),
+  /** 渠道商止损区间（来源为渠道商时固化，数据字典：channel_stop_loss_range） */
+  channelStopLossRange: varchar('channel_stop_loss_range', { length: 64 }),
+  /** 渠道商仓位（来源为渠道商时固化，数据字典：channel_position） */
+  channelPosition: varchar('channel_position', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });

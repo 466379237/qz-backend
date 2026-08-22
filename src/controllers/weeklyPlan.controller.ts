@@ -222,6 +222,17 @@ export const weeklyPlanController = {
       const id = parseInt(c.req.param('id'));
       const body = await c.req.json();
       const { targetReached, completionRate, actualPrice, reviewNote } = body;
+      const path = c.req.path;
+
+      // ⭐ 审计日志：每次复盘保存之前，记录请求字段摘要（便于事后排障：body 是否缺字段、userId 是否串号）
+      logger.info(
+        `[REVIEW_PLAN_AUDIT] path=${path}, userId=${userId}, planId=${id}, body=${JSON.stringify({
+          targetReached: targetReached ?? null,
+          completionRate: completionRate ?? null,
+          actualPrice: actualPrice ?? null,
+          noteLen: typeof reviewNote === 'string' ? reviewNote.length : 0,
+        })}`
+      );
 
       if (targetReached === undefined) return c.json(fail(1001, 'targetReached 不能为空'));
       if (targetReached === false && (completionRate == null || completionRate < 0 || completionRate > 100)) {
@@ -236,8 +247,12 @@ export const weeklyPlanController = {
       const result = await weeklyPlanService.reviewPlan(userId, id, { targetReached, completionRate, actualPrice, reviewNote });
       return c.json(success(result, '复盘保存成功'));
     } catch (error: any) {
-      logger.error('复盘计划失败:', error.message);
-      return c.json(fail(5000, '服务器内部错误'));
+      // ⭐ 打印栈：默认 error.message 可能丢失上下文（如 affectedRows=0 的具体信息）
+      logger.error(
+        `复盘计划失败: planId=${c.req.param?.()?.id ?? 'unknown'}, userId=${(() => { try { return getCurrentUserId(c); } catch { return 'N/A'; } })()}, err=${error.message}`
+      );
+      if (error?.stack) logger.debug(error.stack);
+      return c.json(fail(5000, error?.message || '服务器内部错误'));
     }
   },
 };

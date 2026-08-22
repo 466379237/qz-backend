@@ -829,6 +829,12 @@ export class OperationRecordService {
   /**
    * 按成交日与上一复盘持仓混合成本后，走完整 uploadSnapshot
    * @param overwrite 透传 uploadSnapshot：true=覆盖同日旧批次；false=同日存在则抛 4092；undefined=不校验
+   *
+   * ★ 数据隔离注释：
+   *   本方法所有内部读取（getLatestReviewDate / loadBaselineHoldings / loadOpsTradesForDate）
+   *   以及最终调用的 snapshotService.uploadSnapshot、findBatchesByDate、checkSnapshotDate
+   *   全部使用入参 userId（来源于 JWT 解析）作为查询 WHERE 条件，确保操作记录、快照、复盘
+   *   在多账号间完全独立。若出现跨账号数据，优先排查前端 token 串号（localStorage 残留）。
    */
   async uploadSnapshotFromTradeDate(
     userId: number,
@@ -865,7 +871,8 @@ export class OperationRecordService {
     logger.info(
       `操作记录混合上传快照 userId=${userId} tradeDate=${tradeDate} ` +
         `prev=${preview.prevReviewDate || '无'} stocks=${preview.holdings.length} ` +
-        `carry=${preview.holdings.filter((h) => h.source === 'carry').length}`,
+        `carry=${preview.holdings.filter((h) => h.source === 'carry').length}` +
+        ` overwrite=${String(overwrite)}`
     );
 
     return snapshotService.uploadSnapshot(userId, content, tradeDate, title, overwrite);

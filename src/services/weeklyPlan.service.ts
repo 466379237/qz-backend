@@ -259,6 +259,8 @@ export class WeeklyPlanService {
 
   /**
    * 复盘计划
+   * ⭐ FIX: 此前未校验 UPDATE 实际匹配行数，若 WHERE 未命中（软删/越权）会静默 INFO 成功
+   *    现在：affectedRows !== 1 时主动抛出 Error，Controller 统一处理为业务失败
    */
   async reviewPlan(userId: number, id: number, data: ReviewPlanDto) {
     const db = getDb();
@@ -281,12 +283,33 @@ export class WeeklyPlanService {
       updateData.actualPrice = data.actualPrice ? data.actualPrice.toString() : null;
     }
 
-    await db
+    // drizzle + mysql2：返回值是 mysql2 的 ResultSetHeader（含 affectedRows/changedRows）
+    const updateResult = await db
       .update(weeklyPlans)
       .set(updateData)
       .where(and(eq(weeklyPlans.id, id), eq(weeklyPlans.userId, userId), isNull(weeklyPlans.deletedAt)));
 
-    logger.info(`计划已复盘: id=${id}, targetReached=${data.targetReached}, completionRate=${data.completionRate ?? 'null'}`);
+    // ⭐ 核心修复：兜底读取 UPDATE 影响行数
+    let affectedRows = 0;
+    if (Array.isArray(updateResult)) {
+      // drizzle 部分版本返回 [header, undefined] 元组
+      const first: any = updateResult[0];
+      affectedRows = Number(first?.affectedRows ?? first?.changedRows ?? 0);
+    } else {
+      const res: any = updateResult;
+      affectedRows = Number(res?.affectedRows ?? res?.changedRows ?? res?.[0]?.affectedRows ?? 0);
+    }
+    if (affectedRows !== 1) {
+      logger.error(
+        `[REVIEW_PLAN_FAILED] 更新行数异常 id=${id}, userId=${userId}, affectedRows=${affectedRows}` +
+          `（可能已软删或用户不匹配）`
+      );
+      throw new Error('复盘失败：计划不存在、已被删除或无权限修改');
+    }
+
+    logger.info(
+      `计划已复盘: id=${id}, targetReached=${data.targetReached}, completionRate=${data.completionRate ?? 'null'}, affectedRows=${affectedRows}`
+    );
     return this.getWeeklyPlanById(userId, id);
   }
 

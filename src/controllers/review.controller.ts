@@ -198,7 +198,13 @@ export const reviewController = {
       const userId = getCurrentUserId(c);
       const holdingId = parseInt(c.req.param('holdingId'));
       const body = await c.req.json();
-      const { personalNote, gridTier, warningPrice, withdrawalPrice, dkStatus, bollStatus, skdjStatus, macdStatus } = body;
+      const {
+        personalNote,
+        gridTier, warningPrice, withdrawalPrice,
+        dkStatus, bollStatus, skdjStatus, macdStatus, volumeStatus,
+        // 股票来源 + 渠道商参考 3 字段（保存个人复盘时以本次值固化到 review_holdings）
+        stockSource, channelBuyRange, channelStopLossRange, channelPosition,
+      } = body;
 
       const metrics = {
         gridTier,
@@ -208,6 +214,11 @@ export const reviewController = {
         bollStatus,
         skdjStatus,
         macdStatus,
+        volumeStatus,
+        stockSource,
+        channelBuyRange,
+        channelStopLossRange,
+        channelPosition,
       };
 
       const result = await reviewService.saveHoldingReview(userId, holdingId, personalNote || '', metrics);

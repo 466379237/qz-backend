@@ -690,6 +690,17 @@ async function runMigrations() {
       logger.warn('101 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // review_holdings 新增股票来源 + 渠道商 3 字段（stock_source / channel_buy_range / channel_stop_loss_range / channel_position）+ 历史数据从 stock_pool 回补
+    try {
+      const reviewSourceStatements = parseSqlFile(join(__dirname, '..', 'migrations', '105AddStockSourceToReviewHoldings.sql'));
+      for (const stmt of reviewSourceStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('105AddStockSourceToReviewHoldings.sql 迁移完成（review_holdings 新增 stock_source + 渠道三字段，并从 stock_pool 回补历史数据）');
+    } catch (error: any) {
+      logger.warn('105 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
