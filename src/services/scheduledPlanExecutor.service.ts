@@ -126,11 +126,11 @@ export class ScheduledPlanExecutorService {
           eq(weeklyPlans.userId, userId),
           eq(weeklyPlans.scheduledPlanId, id),
           eq(weeklyPlans.planDate, todayStr as any),
-          isNull(weeklyPlans.deletedAt),
         ),
       )
       .limit(1);
 
+    // 判重含软删记录：保证「日历删除单条后不复活」以及「规则修改/重启重新预生成时跳过已删除日期」
     if (existing.length > 0) {
       return {
         taskType: 'PLAN',
@@ -146,6 +146,8 @@ export class ScheduledPlanExecutorService {
       action: rule.action as 'BUY' | 'SELL' | 'WATCH',
       stockCode: rule.stockCode || '',
       stockName: rule.stockName || '',
+      // 标题取规则名称，避免日历列表中无标题
+      title: rule.name || rule.stockName || '',
       content: isRemind
         ? `【提前提醒】明日执行「${rule.name}」${rule.content ? '\n' + rule.content : ''}`
         : (rule.content || undefined),

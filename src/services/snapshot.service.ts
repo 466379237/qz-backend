@@ -895,6 +895,7 @@ export class SnapshotService {
           gridBasePrice: null,
           gridSellQty: null,
           gridBuyQty: null,
+          gridFreezePoints: null,
           // ↓↓↓ 开新轮次时清空锁定与欠缺备注，避免旧轮锁定带到下一轮
           stockLock: null,
           amountLock: null,
@@ -1118,6 +1119,7 @@ export class SnapshotService {
         gridBasePrice: null,
         gridSellQty: null,
         gridBuyQty: null,
+        gridFreezePoints: null,
         updatedAt: new Date(),
       })
       .where(and(
@@ -1489,6 +1491,8 @@ export class SnapshotService {
     marketValue: number, unrealizedPnl: number, pnlRatio: number
   ): Promise<{
     highestProfit: number;
+    /** 历史最大亏损（最负盈亏，用于亏损模式创新低提醒） */
+    lowestProfit: number;
     currentDrawdown: number;
     highestPrice: number;
     warningLine: number | null;
@@ -1544,6 +1548,10 @@ export class SnapshotService {
     // 4. 用本次快照的实际盈亏（市值-成本总额）与历史最高比较取最大值
     const existingHighestProfit = existing.length > 0 ? Number(existing[0].highestProfit) || 0 : 0;
     const highestProfit = Math.max(existingHighestProfit, unrealizedPnl);
+    // 历史最大亏损（与 highestProfit 对称，单调向负累积）：
+    // 取历史最低值与本次盈亏的较小者；未亏损前保持 0
+    const existingLowestProfit = existing.length > 0 ? Number(existing[0].lowestProfit) || 0 : 0;
+    const lowestProfit = Math.min(existingLowestProfit, unrealizedPnl);
 
     // 6. 计算当前跌落（基于最高盈利和当前盈利的差距）
     // 如果最高盈利 > 0：计算盈利回撤比例
@@ -1652,6 +1660,7 @@ export class SnapshotService {
 
     return {
       highestProfit: Math.round(highestProfit * 100) / 100,
+      lowestProfit: Math.round(lowestProfit * 100) / 100,
       currentDrawdown: Math.round(currentDrawdown * 100) / 100,
       highestPrice,
       warningLine,
@@ -1834,6 +1843,8 @@ export class SnapshotService {
     marketValue: number, unrealizedPnl: number, pnlRatio: number,
     metrics: {
       highestProfit: number;
+      /** 历史最大亏损（最负盈亏，用于亏损模式创新低提醒） */
+      lowestProfit: number;
       currentDrawdown: number;
       highestPrice: number;
       warningLine: number | null;
@@ -1849,6 +1860,8 @@ export class SnapshotService {
       skdjStatus: string | null;
       /** MACD指标 */
       macdStatus: string | null;
+      /** 量能状态 */
+      volumeStatus: string | null;
       /** 是否盈利 */
       isProfit: boolean;
     },
@@ -1873,6 +1886,7 @@ export class SnapshotService {
       latestPrice: latestPrice.toString(), marketValue: marketValue.toString(),
       unrealizedPnl: unrealizedPnl.toString(), pnlRatio: pnlRatio.toString(),
       highestProfit: metrics.highestProfit.toString(),
+      lowestProfit: metrics.lowestProfit.toString(),
       currentDrawdown: metrics.currentDrawdown.toString(),
       highestPrice: metrics.highestPrice.toString(),
       warningLine: metrics.warningLine ? metrics.warningLine.toString() : pullbackDefaults.warningLine,

@@ -1,16 +1,19 @@
-import { eq, and, desc, isNull, count, inArray } from 'drizzle-orm';
+import { eq, and, desc, isNull, count, inArray, gte } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { scheduledPlans } from '../db/schema.js';
+import { scheduledPlans, weeklyPlans } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { scheduledPlanTrigger } from './scheduledPlanTrigger.service.js';
 import { scheduledPlanExecutor } from './scheduledPlanExecutor.service.js';
+import { weeklyPlanService } from './weeklyPlan.service.js';
+import { deliveryRuleName, type DeliveryType } from '../constants/deliveryCalendars.js';
 import type {
   CreateScheduledPlanDto,
   UpdateScheduledPlanDto,
   ScheduledRecurType,
   ScheduledTaskType,
 } from '../types/index.js';
+import type { ScheduledPlanRow } from './scheduledPlanExecutor.service.js';
 
 /**
  * 格式化本地日期为 YYYY-MM-DD
@@ -85,10 +88,84 @@ export class ScheduledPlanService {
   }
 
   /**
-   * 列表（当前用户）；首次为空时自动补种默认热点规则
+   * 幂等补种 3 条内置交割日规则（股指期货 / ETF期权 / 富时A50）
+   * 当用户没有任何 DELIVERY 规则时插入；默认全部 enabled，保持现行为
+   */
+  private async ensureDefaultDeliveryRules(userId: number) {
+    const db = getDb();
+    const countResult = await db
+      .select({ total: count() })
+      .from(scheduledPlans)
+      .where(
+        and(
+          eq(scheduledPlans.userId, userId),
+          eq(scheduledPlans.recurType, 'DELIVERY'),
+          isNull(scheduledPlans.deletedAt),
+        ),
+      );
+    if ((countResult[0]?.total || 0) > 0) return;
+
+    const types: DeliveryType[] = ['INDEX_FUTURES', 'ETF_OPTIONS', 'A50'];
+    for (const type of types) {
+      await this.create(userId, {
+        name: deliveryRuleName(type),
+        enabled: true,
+        taskType: 'PLAN',
+        recurType: 'DELIVERY',
+        recurValue: '',
+        action: 'WATCH',
+        deliveryType: type,
+      });
+    }
+    logger.info(`已为用户 ${userId} 种子内置交割日规则（${types.length} 条）`);
+  }
+
+  /**
+   * 幂等补种默认月度规则（用户没有任何 MONTHLY 规则时）
+   * 生成后经 create → previewGenerate 自动写入当月计划日历
+   */
+  private async ensureDefaultMonthlyRules(userId: number) {
+    const db = getDb();
+    const countResult = await db
+      .select({ total: count() })
+      .from(scheduledPlans)
+      .where(
+        and(
+          eq(scheduledPlans.userId, userId),
+          eq(scheduledPlans.recurType, 'MONTHLY'),
+          isNull(scheduledPlans.deletedAt),
+        ),
+      );
+    if ((countResult[0]?.total || 0) > 0) return;
+
+    await this.create(userId, {
+      name: '月度持仓检查',
+      enabled: true,
+      taskType: 'PLAN',
+      recurType: 'MONTHLY',
+      recurValue: '14',
+      action: 'WATCH',
+      content: '每月14日进行持仓检查，校验盈利模式与警戒/撤离价格',
+    });
+    await this.create(userId, {
+      name: '下月操作计划',
+      enabled: true,
+      taskType: 'PLAN',
+      recurType: 'MONTHLY',
+      recurValue: '28',
+      action: 'WATCH',
+      content: '每月28日制定下月操作计划',
+    });
+    logger.info(`已为用户 ${userId} 种子默认月度规则`);
+  }
+
+  /**
+   * 列表（当前用户）；首次为空时自动补种默认热点 / 内置交割日 / 默认月度规则
    */
   async list(userId: number, params: { enabled?: boolean; recurType?: string; taskType?: string; name?: string } = {}) {
     await this.ensureDefaultHotspotRule(userId);
+    await this.ensureDefaultDeliveryRules(userId);
+    await this.ensureDefaultMonthlyRules(userId);
     await scheduledPlanTrigger.refreshTodayStatusForUser(userId);
 
     const db = getDb();
@@ -137,6 +214,25 @@ export class ScheduledPlanService {
         .update(scheduledPlans)
         .set({ deletedAt: new Date(), deletedBy: String(userId), updatedAt: new Date() } as any)
         .where(inArray(scheduledPlans.id, ids));
+      // 双向联动：清理这些规则已生成、未到期的计划
+      const todayStr = formatDate(new Date());
+      await db
+        .update(weeklyPlans)
+        .set({ deletedAt: new Date(), deletedBy: String(userId), updatedAt: new Date() } as any)
+        .where(
+          and(
+            eq(weeklyPlans.userId, userId),
+            inArray(weeklyPlans.scheduledPlanId, ids),
+            isNull(weeklyPlans.deletedAt),
+            eq(weeklyPlans.status, 'PENDING'),
+            gte(weeklyPlans.planDate, todayStr as any),
+          ),
+        );
+      // 若包含交割日规则，刷新当月交割日提醒
+      if (data.recurType === 'DELIVERY') {
+        const now = new Date();
+        await weeklyPlanService.generateReminderPlans(userId, now.getFullYear(), now.getMonth() + 1);
+      }
     }
     logger.info(`定时计划批量删除 ${rows.length} 条: name=${data.name}, type=${data.recurType}`);
     return { deleted: rows.length, ids: rows.map((r) => r.id) };
@@ -238,6 +334,11 @@ export class ScheduledPlanService {
       statusDate: todayStr,
     };
 
+    // 内置交割日规则专用：透传 deliveryType，区分 3 条交割日规则；空值表示用户自建全量交割日提醒
+    if (data.deliveryType !== undefined) {
+      insertData.deliveryType = data.deliveryType;
+    }
+
     const result = await db.insert(scheduledPlans).values(insertData as any).$returningId();
     const id = result[0]?.id;
     logger.info(`定时计划已创建: id=${id}, name=${data.name}, task=${taskType}, type=${recurType}`);
@@ -301,6 +402,60 @@ export class ScheduledPlanService {
   }
 
   /**
+   * 双向联动：规则启停/删除/修改时，同步处理其已生成到计划日历的计划
+   * - clean：软删该规则已生成、未到期（planDate>=今天）的 PENDING 计划
+   * - regenerate：启用 + PLAN + WEEKLY/MONTHLY 时重新预生成
+   * - DELIVERY 规则：额外触发 generateReminderPlans，让当月 POS_CTRL 按新启停即时刷新
+   */
+  private async syncGeneratedPlans(
+    userId: number,
+    rule: ScheduledPlanRow,
+    opts: { clean: boolean; regenerate: boolean },
+  ) {
+    const db = getDb();
+    const taskType = (rule.taskType || 'PLAN') as ScheduledTaskType;
+
+    if (opts.clean) {
+      const todayStr = formatDate(new Date());
+      const targets = await db
+        .select({ id: weeklyPlans.id })
+        .from(weeklyPlans)
+        .where(
+          and(
+            eq(weeklyPlans.userId, userId),
+            eq(weeklyPlans.scheduledPlanId, rule.id),
+            isNull(weeklyPlans.deletedAt),
+            eq(weeklyPlans.status, 'PENDING'),
+            gte(weeklyPlans.planDate, todayStr as any),
+          ),
+        );
+      if (targets.length > 0) {
+        const ids = targets.map((p) => p.id);
+        await db
+          .update(weeklyPlans)
+          .set({ deletedAt: new Date(), deletedBy: String(userId), updatedAt: new Date() } as any)
+          .where(inArray(weeklyPlans.id, ids));
+        logger.info(`双向联动清理规则已生成计划 ${targets.length} 条: ruleId=${rule.id}`);
+      }
+    }
+
+    if (
+      opts.regenerate
+      && rule.enabled !== false
+      && taskType === 'PLAN'
+      && (rule.recurType === 'WEEKLY' || rule.recurType === 'MONTHLY')
+    ) {
+      await this.previewGenerate(userId, rule.id);
+    }
+
+    // 交割日规则：即时刷新当月交割日提醒（内部按启用规则过滤并清理/重建 POS_CTRL）
+    if (rule.recurType === 'DELIVERY') {
+      const now = new Date();
+      await weeklyPlanService.generateReminderPlans(userId, now.getFullYear(), now.getMonth() + 1);
+    }
+  }
+
+  /**
    * 更新
    */
   async update(userId: number, id: number, data: UpdateScheduledPlanDto) {
@@ -320,9 +475,19 @@ export class ScheduledPlanService {
     if (data.color !== undefined) updateData.color = data.color;
     if (data.note !== undefined) updateData.note = data.note;
     if (data.runTime !== undefined) updateData.runTime = normalizeRunTime(data.runTime);
+    // 交割日规则：透传 deliveryType
+    if (data.deliveryType !== undefined) updateData.deliveryType = data.deliveryType;
     if (data.remindWorkdayBefore !== undefined) {
       updateData.remindWorkdayBefore = data.remindWorkdayBefore === true;
     }
+
+    // 记录是否发生了影响“已生成计划”的变化（周期/日期/提醒/启停）
+    const scheduleChanged =
+      data.enabled !== undefined
+      || data.recurType !== undefined
+      || data.recurValue !== undefined
+      || data.remindWorkdayBefore !== undefined
+      || data.taskType !== undefined;
 
     const nextTask = (data.taskType || (existing as any).taskType || 'PLAN') as ScheduledTaskType;
     const nextType = (data.recurType || existing.recurType) as ScheduledRecurType;
@@ -352,18 +517,35 @@ export class ScheduledPlanService {
 
     await db.update(scheduledPlans).set(updateData as any).where(eq(scheduledPlans.id, id));
     logger.info(`定时计划已更新: id=${id}`);
+
+    // 双向联动：仅当影响已生成计划时才做清理+重生成，避免无谓的全量重建
+    if (scheduleChanged) {
+      const rule = await this.getById(userId, id);
+      if (rule) {
+        const nextEnabled = data.enabled !== undefined ? data.enabled : rule.enabled;
+        await this.syncGeneratedPlans(userId, rule as ScheduledPlanRow, {
+          clean: true,
+          regenerate: !!nextEnabled,
+        });
+      }
+    }
+
     return this.getById(userId, id);
   }
 
   /**
-   * 启停
+   * 启停（双向联动：停用清理未到期计划，启用重新预生成）
    */
   async setEnabled(userId: number, id: number, enabled: boolean) {
-    return this.update(userId, id, { enabled });
+    const rule = await this.getById(userId, id);
+    if (!rule) throw new Error('定时计划不存在');
+    const updated = await this.update(userId, id, { enabled });
+    // 已由 update 内 scheduleChanged 触发联动
+    return updated;
   }
 
   /**
-   * 软删
+   * 软删（双向联动：连带清理其已生成未到期计划）
    */
   async softDelete(userId: number, id: number) {
     const existing = await this.getById(userId, id);
@@ -373,6 +555,11 @@ export class ScheduledPlanService {
       .update(scheduledPlans)
       .set({ deletedAt: new Date(), deletedBy: String(userId), updatedAt: new Date() } as any)
       .where(eq(scheduledPlans.id, id));
+    // 双向联动：清理已生成未到期计划（含 DELIVERY 规则的当月交割日提醒）
+    await this.syncGeneratedPlans(userId, existing as ScheduledPlanRow, {
+      clean: true,
+      regenerate: false,
+    });
     logger.info(`定时计划已删除: id=${id}`);
     return { id, deleted: true };
   }

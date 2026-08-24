@@ -1,8 +1,9 @@
 import { eq, and, gte, lte, desc, asc, count, isNull, sql, inArray } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { weeklyPlans } from '../db/schema.js';
+import { weeklyPlans, scheduledPlans } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
+import { DELIVERY_TYPE_BY_NAME, type DeliveryType } from '../constants/deliveryCalendars.js';
 import type { CreateWeeklyPlanDto, UpdateWeeklyPlanDto, UpdatePlanStatusDto, ReviewPlanDto, DeletePlanBatchDto, DeletePlanBatchResult } from '../types/index.js';
 
 /**
@@ -618,8 +619,48 @@ export class WeeklyPlanService {
   }
 
   /**
+   * 根据用户 DELIVERY 定时规则（3 条内置交割日 + 用户自建“全量交割日提醒”）计算各交割日类型是否启用
+   * 规则来自 scheduled_plans：deliveryType 指定某类交割日；空字符串表示“全量交割日提醒”（覆盖三类）
+   * 某类型启用的判定：对应内置规则启用 或 任一条全量交割日提醒规则启用，二者任一即可
+   */
+  private async getDeliveryTypeEnabledMap(userId: number): Promise<Record<DeliveryType, boolean>> {
+    const db = getDb();
+    const rules = (await db
+      .select({ deliveryType: scheduledPlans.deliveryType, enabled: scheduledPlans.enabled })
+      .from(scheduledPlans)
+      .where(
+        and(
+          eq(scheduledPlans.userId, userId),
+          eq(scheduledPlans.recurType, 'DELIVERY'),
+          isNull(scheduledPlans.deletedAt),
+        ),
+      )) as { deliveryType: string | null; enabled: boolean | number }[];
+
+    const map: Record<DeliveryType, boolean> = {
+      INDEX_FUTURES: false,
+      ETF_OPTIONS: false,
+      A50: false,
+    };
+
+    for (const rule of rules) {
+      if (rule.enabled === false || rule.enabled === 0) continue;
+      const dt = rule.deliveryType;
+      if (dt && dt in map) {
+        // 内置交割日规则：仅对应对应类型
+        map[dt as DeliveryType] = true;
+      } else if (!dt) {
+        // 用户自建“全量交割日提醒”规则：三种交割日均启用
+        map.INDEX_FUTURES = true;
+        map.ETF_OPTIONS = true;
+        map.A50 = true;
+      }
+    }
+    return map;
+  }
+
+  /**
    * 生成指定月的交割日提醒计划
-   * 自动去重：同一天已有 source='SYSTEM' + stockCode='POS_CTRL' 的计划则跳过
+   * 仅生成「DELIVERY 定时规则已启用」的交割日提醒；未启用（或全部停用）则清理当月旧提醒
    * @returns 新创建的计划列表
    */
   async generateReminderPlans(userId: number, year: number, month: number) {
@@ -629,11 +670,19 @@ export class WeeklyPlanService {
     const deliveryInfo = this.getMonthDeliveryInfo(year, month - 1);
     const createdPlans: any[] = [];
 
+    // 按 DELIVERY 规则 enabled 过滤：停用的交割日类型不再生成提醒
+    const typeEnabled = await this.getDeliveryTypeEnabledMap(userId);
+    const enabledDeliveryInfo = deliveryInfo.filter((info) => {
+      const type = DELIVERY_TYPE_BY_NAME[info.deliveryName];
+      // 无法识别名称或缺省视为停用；已启用类型保留
+      return type ? typeEnabled[type] : false;
+    });
+
     // 收集所有提醒日的日期字符串（YYYY-MM-DD）
     const allReminderDates: string[] = [];
     const reminderDateMap = new Map<string, { deliveryName: string; dayOffset: number }>();
 
-    for (const info of deliveryInfo) {
+    for (const info of enabledDeliveryInfo) {
       for (const rd of info.reminderDates) {
         // 使用本地日期格式化（避免 toISOString 的 UTC 偏移导致日期少一天）
         const y = rd.date.getFullYear();
@@ -648,12 +697,8 @@ export class WeeklyPlanService {
       }
     }
 
-    if (allReminderDates.length === 0) {
-      return [];
-    }
-
-    // 先软删除当前月的所有旧 SYSTEM 提醒计划，再重新生成
-    // 这样可以清理之前因 toISOString 时区偏移创建的日期错误的计划
+    // 先软删除当前月的所有旧 SYSTEM 提醒计划，再按启用规则重新生成
+    // 清理逻辑放在空判断之前，保证「全部交割日规则停用」时也能清空当月遗留提醒
     const existingPlans = await db
       .select({ id: weeklyPlans.id })
       .from(weeklyPlans)
@@ -674,7 +719,12 @@ export class WeeklyPlanService {
         .update(weeklyPlans)
         .set({ deletedAt: new Date(), deletedBy: 'system', updatedAt: new Date() })
         .where(inArray(weeklyPlans.id, ids));
-      logger.info(`已清理 ${existingPlans.length} 条旧提醒计划，准备重新生成`);
+      logger.info(`已清理 ${existingPlans.length} 条旧提醒计划，准备按启用规则重新生成`);
+    }
+
+    // 无启用的交割日提醒（或当月无交割日），直接返回
+    if (allReminderDates.length === 0) {
+      return [];
     }
 
     // 逐个创建提醒计划
@@ -727,6 +777,7 @@ export class WeeklyPlanService {
    * @param status 可选状态过滤，仅影响 plans；交割日与控制仓位计划不受过滤影响
    */
   async getCalendarOverview(userId: number, year: number, month: number, status?: string) {
+    const db = getDb();
     // 1. 幂等生成并返回交割日前2天的控制仓位计划（软删旧+重建，与旧前端自动生成行为一致）
     const positionControlPlans = await this.generateReminderPlans(userId, year, month);
 
@@ -736,6 +787,22 @@ export class WeeklyPlanService {
       planMonth: month,
       ...(status ? { status } : {}),
     });
+
+    // 2.1 存量计划标题回填：无标题的定时规则计划，用规则名称作标题，便于日历列表识别
+    const missing = plans.filter((p) => !p.title && p.scheduledPlanId != null);
+    if (missing.length) {
+      const ruleIds = Array.from(new Set(missing.map((p) => p.scheduledPlanId)));
+      const rules = await db
+        .select({ id: scheduledPlans.id, name: scheduledPlans.name })
+        .from(scheduledPlans)
+        .where(inArray(scheduledPlans.id, ruleIds));
+      const nameMap = new Map(rules.map((r) => [r.id, r.name]));
+      for (const p of plans) {
+        if (!p.title && p.scheduledPlanId != null && nameMap.has(p.scheduledPlanId)) {
+          p.title = nameMap.get(p.scheduledPlanId) || null;
+        }
+      }
+    }
 
     // 3. 本月3个交割日（getMonthDeliveryInfo 内部 month 为 0-based，接口传 1-based，需 -1）
     const deliveryDates = this.getMonthDeliveryInfo(year, month - 1).map((info) => ({

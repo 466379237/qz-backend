@@ -70,6 +70,9 @@ import { registerChannelRoutes } from './channel.routes.js';
 // 导入股票查询（代码/名称互查）路由注册函数
 import { registerStockLookupRoutes } from './stockLookup.routes.js';
 
+// 导入股票近3天公告/重要资讯路由注册函数
+import { registerStockNewsRoutes } from './stockNews.routes.js';
+
 // 导入首页聚合数据路由注册函数
 import { registerHomeRoutes } from './home.routes.js';
 
@@ -153,6 +156,9 @@ export function registerRoutes(app: Hono) {
 
   // 股票查询（代码/名称互查）
   registerStockLookupRoutes(app);
+
+  // 股票近3天公告 / 重要资讯
+  registerStockNewsRoutes(app);
 
   // 首页聚合数据
   registerHomeRoutes(app);

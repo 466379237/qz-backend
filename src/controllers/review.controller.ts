@@ -378,4 +378,18 @@ export const reviewController = {
       return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },
+
+  async getMaDiffHistory(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const stockCode = String(c.req.query('code') || '');
+      const limit = parseInt(String(c.req.query('limit') || '60'), 10) || 60;
+      if (!stockCode) return c.json(fail(1001, '缺少参数 code'));
+      const result = await reviewService.getMaDiffHistory(userId, stockCode, limit);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询MA3/MA8相差值历史失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
 };

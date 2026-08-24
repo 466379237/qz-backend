@@ -988,6 +988,8 @@ export interface StockPoolItem {
   unrealizedPnl?: number;
   pnlRatio?: number;
   highestProfit?: number;
+  /** 历史最大亏损（最负盈亏，用于亏损模式创新低提醒） */
+  lowestProfit?: number;
   currentDrawdown?: number;
   highestPrice?: number;
   warningLine?: number;
@@ -1105,6 +1107,8 @@ export interface SaveStockPoolDto {
   gridBuyQty?: number;
   /** 网格交易推荐档位 */
   gridTier?: string;
+  /** 网格交易-冻结点列表（JSON 字符串数组，每项含 price/sellQty/buyQty/tier/createdAt） */
+  gridFreezePoints?: string;
   /** 交易策略值（数据字典：trading_strategy） */
   tradingStrategy?: string;
   /** 股票锁定数量（与金额锁定二选一） */
@@ -1283,6 +1287,8 @@ export interface ScheduledPlan {
   taskType: ScheduledTaskType;
   recurType: ScheduledRecurType;
   recurValue: string;
+  /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50，空=用户自建全量交割日提醒 */
+  deliveryType: string | null;
   runTime: string | null;
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
   remindWorkdayBefore: boolean;
@@ -1307,6 +1313,8 @@ export interface CreateScheduledPlanDto {
   taskType?: ScheduledTaskType;
   recurType: ScheduledRecurType;
   recurValue?: string;
+  /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50（内置交割日规则专用，空=用户自建全量交割日提醒） */
+  deliveryType?: string;
   runTime?: string | null;
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
   remindWorkdayBefore?: boolean;
@@ -1326,6 +1334,8 @@ export interface UpdateScheduledPlanDto {
   taskType?: ScheduledTaskType;
   recurType?: ScheduledRecurType;
   recurValue?: string;
+  /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50（内置交割日规则专用） */
+  deliveryType?: string;
   runTime?: string | null;
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
   remindWorkdayBefore?: boolean;

@@ -701,6 +701,50 @@ async function runMigrations() {
       logger.warn('105 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 38战法 MA3/MA8 相差值历史表
+    try {
+      const maDiffStatements = parseSqlFile(join(__dirname, '..', 'migrations', '106AddStockMaDiffHistory.sql'));
+      for (const stmt of maDiffStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('106AddStockMaDiffHistory.sql 迁移完成（MA3/MA8相差值历史表）');
+    } catch (error: any) {
+      logger.warn('106 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 定时计划：交割日类型（内置 3 个交割日规则独立启停）
+    try {
+      const deliveryTypeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '107AddScheduledPlanDeliveryType.sql'));
+      for (const stmt of deliveryTypeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('107AddScheduledPlanDeliveryType.sql 迁移完成（定时计划交割日类型 delivery_type）');
+    } catch (error: any) {
+      logger.warn('107 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 股池：历史最大亏损字段（亏损模式创新低锚点）
+    try {
+      const lowestProfitStatements = parseSqlFile(join(__dirname, '..', 'migrations', '108AddStockPoolLowestProfit.sql'));
+      for (const stmt of lowestProfitStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('108AddStockPoolLowestProfit.sql 迁移完成（股池历史最大亏损 lowest_profit）');
+    } catch (error: any) {
+      logger.warn('108 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 网格交易冻结点功能：stock_pool 新增 grid_freeze_points 列
+    try {
+      const freezePointsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '109AddGridFreezePoints.sql'));
+      for (const stmt of freezePointsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('109AddGridFreezePoints.sql 迁移完成（网格交易冻结点 grid_freeze_points）');
+    } catch (error: any) {
+      logger.warn('109 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

@@ -1,4 +1,4 @@
-import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, smallint, tinyint } from 'drizzle-orm/mysql-core';
+import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, smallint, tinyint, index, unique } from 'drizzle-orm/mysql-core';
 
 // ============================================================
 // Drizzle ORM Schema 定义 — 8张表
@@ -56,6 +56,8 @@ export const stockPool = mysqlTable('stock_pool', {
   pnlRatio: decimal('pnl_ratio', { precision: 8, scale: 2 }),
   /** 最高盈利 */
   highestProfit: decimal('highest_profit', { precision: 14, scale: 2 }),
+  /** 历史最大亏损（最负盈亏，用于亏损模式创新低提醒） */
+  lowestProfit: decimal('lowest_profit', { precision: 14, scale: 2 }),
   /** 当前跌落(%) */
   currentDrawdown: decimal('current_drawdown', { precision: 8, scale: 2 }),
   /** 最高价（用于计算最高盈利和当前跌落） */
@@ -106,6 +108,8 @@ export const stockPool = mysqlTable('stock_pool', {
   gridBuyQty: int('grid_buy_qty'),
   /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
   gridTier: varchar('grid_tier', { length: 32 }),
+  /** 网格交易-冻结点列表（JSON 字符串数组，每项含 price/sellQty/buyQty/tier/createdAt） */
+  gridFreezePoints: text('grid_freeze_points'),
   /** 股票标签（逗号分隔，数据字典：stock_tags，如 "长期,龙头"） */
   stockTags: varchar('stock_tags', { length: 64 }),
   /** 交易策略值（数据字典：trading_strategy） */
@@ -696,8 +700,10 @@ export const scheduledPlans = mysqlTable('scheduled_plans', {
   taskType: varchar('task_type', { length: 32 }).default('PLAN').notNull(),
   /** WEEKLY / MONTHLY / DELIVERY / WORKDAY */
   recurType: varchar('recur_type', { length: 16 }).notNull(),
-  /** WEEKLY: "1,3,5"；MONTHLY: "14,17,28,29"；DELIVERY: ""；HOTSPOT: today/week/month/all */
+  /** 每月日期: "14,17,28,29"；DELIVERY: ""；HOTSPOT: today/week/month/all */
   recurValue: varchar('recur_value', { length: 64 }).default('').notNull(),
+  /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50，空=用户自建全量交割日提醒 */
+  deliveryType: varchar('delivery_type', { length: 32 }),
   /** 执行时刻 HH:mm，可空（空=到期日任意时刻） */
   runTime: varchar('run_time', { length: 5 }),
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
@@ -1186,3 +1192,31 @@ export const monthlySectorSelections = mysqlTable('monthly_sector_selections', {
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });
+
+/**
+ * 38战法 MA3/MA8 相差值历史表 stock_ma_diff_history
+ * 存储每个交易日 MA3 相对 MA8 相差百分比（(MA3-MA8)/MA8*100），按 用户+股票+交易日 幂等去重
+ */
+export const stockMaDiffHistory = mysqlTable('stock_ma_diff_history', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 20 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 64 }),
+  /** 交易日 */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  /** 3日平均价 */
+  ma3: decimal('ma3', { precision: 10, scale: 3 }),
+  /** 8日平均价 */
+  ma8: decimal('ma8', { precision: 10, scale: 3 }),
+  /** 相差百分比（正=多头/3日线在上方，负=空头） */
+  diffPct: decimal('diff_pct', { precision: 10, scale: 4 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull().$onUpdate(() => new Date()),
+}, (table) => ({
+  ukUserStockDate: unique().on(table.userId, table.stockCode, table.tradeDate),
+  idxUserStockDate: index('idx_user_stock_date').on(table.userId, table.stockCode, table.tradeDate),
+}));

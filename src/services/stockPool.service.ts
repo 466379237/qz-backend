@@ -162,6 +162,7 @@ export class StockPoolService {
         gridBasePrice: data.gridBasePrice ?? null,
         gridSellQty: data.gridSellQty ?? null,
         gridBuyQty: data.gridBuyQty ?? null,
+        gridFreezePoints: data.gridFreezePoints || null,
         tradingStrategy: data.tradingStrategy || null,
         stockLock: data.stockLock ?? null,
         amountLock: data.amountLock ? data.amountLock.toString() : null,
@@ -213,6 +214,7 @@ export class StockPoolService {
     if (data.gridBasePrice !== undefined) updateData.gridBasePrice = data.gridBasePrice;
     if (data.gridSellQty !== undefined) updateData.gridSellQty = data.gridSellQty;
     if (data.gridBuyQty !== undefined) updateData.gridBuyQty = data.gridBuyQty;
+    if (data.gridFreezePoints !== undefined) updateData.gridFreezePoints = data.gridFreezePoints;
     if (data.tradingStrategy !== undefined) updateData.tradingStrategy = data.tradingStrategy;
     if (data.stockLock !== undefined) updateData.stockLock = data.stockLock;
     if (data.amountLock !== undefined) updateData.amountLock = data.amountLock ? data.amountLock.toString() : null;
@@ -262,6 +264,8 @@ export class StockPoolService {
       unrealizedPnl: item.unrealizedPnl ? Number(item.unrealizedPnl) : undefined,
       pnlRatio: item.pnlRatio ? Number(item.pnlRatio) : undefined,
       highestProfit: item.highestProfit ? Number(item.highestProfit) : undefined,
+      // 历史最大亏损为负数，不能按 truthy 判断，需显式判空
+      lowestProfit: item.lowestProfit != null ? Number(item.lowestProfit) : undefined,
       currentDrawdown: item.currentDrawdown ? Number(item.currentDrawdown) : undefined,
       highestPrice: item.highestPrice ? Number(item.highestPrice) : undefined,
       warningLine: item.warningLine ? Number(item.warningLine) : undefined,

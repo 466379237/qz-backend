@@ -1,7 +1,7 @@
-import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, sql } from 'drizzle-orm';
+import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, sql, lt, asc } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory } from '../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
@@ -19,7 +19,16 @@ import {
 } from '../utils/securityType.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../types/index.js';
 import { stockKlineService } from './stockKline.service.js';
-import { calcStockIndicators } from '../utils/techIndicators.js';
+import {
+  calcStockIndicators,
+  calcRsi,
+  calcAtr,
+  calcSupertrend,
+  calcVolumeStats,
+  calcFibonacciLevels,
+  calcSmcSnapshot,
+  calcMa3Ma8,
+} from '../utils/techIndicators.js';
 import { stockPoolService } from './stockPool.service.js';
 import {
   stockEvalService,
@@ -43,6 +52,23 @@ type SummaryHoldingRow = {
 };
 
 type DangerLevel = 'danger' | 'warning' | 'safe';
+
+/** 战法维度权威信号（后端计算，禁止 AI 编造数值） */
+type StrategySignals = {
+  close: number | null;                  // 最新收盘价
+  pullbackWarningPrice: number | null;   // 回跌线-警戒价
+  pullbackWithdrawalPrice: number | null; // 回跌线-撤离价
+  ma3: number | null;                    // 38战法 MA3
+  ma8: number | null;                    // 38战法 MA8
+  ma3Ma8State: string | null;            // 多头可持有/空头减仓/粘合
+  ma3Ma8Cross: string | null;            // 金叉(买入)/死叉(卖出)/无
+  /** 38战法：MA3 相对 MA8 相差百分比（(MA3-MA8)/MA8*100，正=多头） */
+  diffPct?: number | null;
+  /** 最近一次历史相差百分比（用于对比放大/缩小） */
+  prevDiffPct?: number | null;
+  /** 较昨日：放大/缩小/持平 */
+  diffChange?: '放大' | '缩小' | '持平' | null;
+};
 
 /** 归一化为 YYYY-MM-DD */
 function toDateStr(d: string | Date | null | undefined): string {
@@ -762,6 +788,7 @@ export class ReviewService {
               gridBasePrice: null,
               gridSellQty: null,
               gridBuyQty: null,
+              gridFreezePoints: null,
               // 锁定字段也一并清理（与 snapshot.service 口径一致）
               stockLock: null,
               amountLock: null,
@@ -1196,18 +1223,145 @@ export class ReviewService {
     return null;
   }
 
+  /** 38战法：MA3 与 MA8 最近一次交叉判定（金叉=买入、死叉=卖出） */
+  private detectMa3Ma8Cross(ma3: Array<number | null>, ma8: Array<number | null>): string | null {
+    const validIdx: number[] = [];
+    for (let i = 0; i < ma3.length; i++) {
+      if (ma3[i] != null && ma8[i] != null) validIdx.push(i);
+    }
+    if (validIdx.length < 2) return null;
+    const cur = validIdx[validIdx.length - 1];
+    const prev = validIdx[validIdx.length - 2];
+    const prevMa3 = ma3[prev]!;
+    const prevMa8 = ma8[prev]!;
+    const curMa3 = ma3[cur]!;
+    const curMa8 = ma8[cur]!;
+    if (prevMa3 <= prevMa8 && curMa3 > curMa8) return '近2个有效点金叉（买入信号）';
+    if (prevMa3 >= prevMa8 && curMa3 < curMa8) return '近2个有效点死叉（卖出信号）';
+    return null;
+  }
+
   /**
-   * 构建单只股票的技术指标权威快照（BOLL/MACD/KDJ/SKDJ 最新有效值）
+   * 持久化 38战法 MA3/MA8 相差值历史（按 用户+股票+交易日 幂等去重）
+   * 同时基于最近一次早于当前交易日的记录，计算「较昨日放大/缩小」并回写到 signals
+   * best-effort：失败仅告警，不阻塞复盘主流程
+   */
+  private async persistMaDiffHistory(
+    userId: number,
+    stockCode: string,
+    stockName: string,
+    tradeDate: string, // YYYY-MM-DD
+    signals: StrategySignals,
+  ): Promise<void> {
+    if (!signals.ma3 || !signals.ma8 || signals.diffPct == null || !tradeDate) return;
+    try {
+      const db = getDb();
+      // 查询最近一次早于当前交易日的记录，用于「对比昨天放大/缩小」
+      const [latestHistory] = await db
+        .select()
+        .from(stockMaDiffHistory)
+        .where(and(
+          eq(stockMaDiffHistory.userId, userId),
+          eq(stockMaDiffHistory.stockCode, stockCode),
+          lt(stockMaDiffHistory.tradeDate, tradeDate),
+        ))
+        .orderBy(desc(stockMaDiffHistory.tradeDate))
+        .limit(1);
+
+      let diffChange: StrategySignals['diffChange'] = null;
+      if (latestHistory?.diffPct != null) {
+        const currentAbs = Math.abs(signals.diffPct);
+        const prevAbs = Math.abs(Number(latestHistory.diffPct));
+        if (currentAbs > prevAbs) diffChange = '放大';
+        else if (currentAbs < prevAbs) diffChange = '缩小';
+        else diffChange = '持平';
+        signals.prevDiffPct = Number(latestHistory.diffPct);
+        signals.diffChange = diffChange;
+      }
+
+      // 幂等 upsert（同日重复生成只覆盖当日值）；decimal 列需传字符串
+      // 注：drizzle 0.38.4 InferInsertModel 类型推断缺陷（可选列缺失），沿用项目既有的 as any 规避写法
+      await db
+        .insert(stockMaDiffHistory)
+        .values({
+          uuid: generateUuid(),
+          userId,
+          stockCode,
+          stockName,
+          tradeDate,
+          ma3: signals.ma3.toFixed(3),
+          ma8: signals.ma8.toFixed(3),
+          diffPct: signals.diffPct.toFixed(4),
+        } as any)
+        .onDuplicateKeyUpdate({
+          set: {
+            ma3: signals.ma3.toFixed(3),
+            ma8: signals.ma8.toFixed(3),
+            diffPct: signals.diffPct.toFixed(4),
+            updatedAt: new Date(),
+          } as any,
+        });
+    } catch (error: any) {
+      // 历史持久化为最佳努力，失败不阻塞复盘主流程
+      logger.warn(`持久化 ${stockCode} MA3/MA8 相差历史失败: ${error?.message || error}`);
+    }
+  }
+
+  /**
+   * 查询某股票 MA3/MA8 相差值历史（升序，供前端曲线图展示）
+   */
+  async getMaDiffHistory(
+    userId: number,
+    stockCode: string,
+    limit = 60,
+  ): Promise<Array<{ tradeDate: string; ma3: number | null; ma8: number | null; diffPct: number | null }>> {
+    const db = getDb();
+    const rows = await db
+      .select({
+        tradeDate: stockMaDiffHistory.tradeDate,
+        ma3: stockMaDiffHistory.ma3,
+        ma8: stockMaDiffHistory.ma8,
+        diffPct: stockMaDiffHistory.diffPct,
+      })
+      .from(stockMaDiffHistory)
+      .where(and(
+        eq(stockMaDiffHistory.userId, userId),
+        eq(stockMaDiffHistory.stockCode, stockCode),
+      ))
+      .orderBy(asc(stockMaDiffHistory.tradeDate))
+      .limit(Math.max(1, Math.min(limit, 200)));
+    return rows.map((r) => ({
+      tradeDate: String(r.tradeDate || ''),
+      ma3: r.ma3 != null ? Number(r.ma3) : null,
+      ma8: r.ma8 != null ? Number(r.ma8) : null,
+      diffPct: r.diffPct != null ? Number(r.diffPct) : null,
+    }));
+  }
+
+  /**
+   * 构建单只股票的技术指标权威快照（BOLL/MACD/KDJ/SKDJ + RSI/ATR/Supertrend/Volume/Fibonacci/SMC + 战法维度）
    * 供逐股 AI 复盘注入：模型必须基于数值判断，禁止编造指标；
    * 日K拉取失败或窗口不足返回空串（调用方注入占位，不阻断 AI）
    * @param stockCode 证券代码
-   * @returns 指标快照文本块（含标题），不可用时返回 ''
+   * @param userId 用户 ID（回退查询 stock_pool 回跌线数值用）
+   * @param h 复盘持股行（可含 review_holdings 固化的警戒价/撤离价）
+   * @returns { text: 快照文本块（含标题），不可用时为 ''；signals: 战法权威数值信号，不可用为 null }
    */
-  private async buildIndicatorAuthorityBlock(stockCode: string): Promise<string> {
+  private async buildIndicatorAuthorityBlock(
+    stockCode: string,
+    userId: number,
+    h?: { warningPrice?: any; withdrawalPrice?: any },
+  ): Promise<{ text: string; signals: StrategySignals | null }> {
     try {
       const klines = await stockKlineService.getDailyKline(stockCode, 120);
-      if (!Array.isArray(klines) || klines.length < 20) return '';
+      if (!Array.isArray(klines) || klines.length < 20) return { text: '', signals: null };
       const { boll, macd, kdj, skdj } = calcStockIndicators(klines);
+      const rsi = calcRsi(klines);
+      const atr = calcAtr(klines);
+      const supertrend = calcSupertrend(klines);
+      const volumeStats = calcVolumeStats(klines);
+      const fib = calcFibonacciLevels(klines);
+      const smc = calcSmcSnapshot(klines);
       const lines: string[] = ['【权威技术指标快照｜必须基于以下数值判断，禁止编造】'];
 
       // BOLL(20,2)：上/中/下轨 + 收盘价所在区间
@@ -1251,7 +1405,7 @@ export class ReviewService {
         );
       }
 
-      // SKDJ(9,3)：K/D + 趋势方向
+      // SKDJ(9,3)：K/D + 趋势方向（保留作参考）
       const sk = this.lastValid(skdj.k);
       const sd = this.lastValid(skdj.d);
       if (sk && sd) {
@@ -1259,10 +1413,113 @@ export class ReviewService {
         lines.push(`SKDJ(9,3): K=${sk.value.toFixed(1)} D=${sd.value.toFixed(1)}（${cross}）`);
       }
 
-      return lines.length > 1 ? lines.join('\n') : '';
+      // RSI(14)：最新值 + 超买/超卖状态（>70 超买、<30 超卖）
+      const rsiV = this.lastValid(rsi);
+      if (rsiV) {
+        const state = rsiV.value >= 70 ? '超买' : rsiV.value <= 30 ? '超卖' : '中性';
+        lines.push(`RSI(14): ${rsiV.value.toFixed(1)}（${state}）`);
+      }
+
+      // ATR(14)：最新值 + 相对价格波动参考
+      const atrV = this.lastValid(atr);
+      if (atrV) {
+        const close = Number(klines[atrV.index]?.close);
+        const pct = Number.isFinite(close) && close > 0 ? (atrV.value / close) * 100 : null;
+        lines.push(`ATR(14): ${atrV.value.toFixed(3)}${pct != null ? `（约 ${pct.toFixed(1)}% 波幅）` : ''}`);
+      }
+
+      // Supertrend(10,3)：最新方向 + 参考线（向上为支撑 / 向下为压力）
+      const stIdx = supertrend.trend.map((v, i) => (v != null ? i : -1)).filter((i) => i >= 0);
+      if (stIdx.length) {
+        const i = stIdx[stIdx.length - 1];
+        const t = supertrend.trend[i];
+        const line = supertrend.line[i];
+        const dir = t === 'up' ? '向上（趋势偏多）' : '向下（趋势偏空）';
+        const lineDesc = t === 'up' ? '支撑位' : '压力位';
+        lines.push(`Supertrend(10,3): ${dir}，${lineDesc}=${line != null ? line.toFixed(2) : '?'}`);
+      }
+
+      // Volume：最新量 + 5/10 日均量 + 量比（>1.5 放量、<0.7 缩量）
+      if (volumeStats) {
+        const ratio = volumeStats.ratio5;
+        const state = ratio != null ? (ratio >= 1.5 ? '放量' : ratio <= 0.7 ? '缩量' : '平量') : '';
+        lines.push(
+          `Volume: 最新量=${volumeStats.volume}${volumeStats.avg5 != null ? `，5日均量=${Math.round(volumeStats.avg5)}` : ''}${ratio != null ? `，量比(较5日)=${ratio.toFixed(2)}（${state}）` : ''}`,
+        );
+      }
+
+      // Fibonacci：摆动高/低 + 关键回撤位 + 收盘所在区间
+      if (fib) {
+        const levelStr = fib.levels.map((l) => `${(l.ratio * 100).toFixed(1)}%:${l.price.toFixed(2)}`).join(' ');
+        lines.push(`Fibonacci: 波段高=${fib.swingHigh.toFixed(2)} 低=${fib.swingLow.toFixed(2)}，回撤位 ${levelStr}，收盘价${fib.zone ? `位于${fib.zone}` : ''}`);
+      }
+
+      // SMC：市场结构 + 结构突破方向 + 近端供需区
+      if (smc && (smc.structure || smc.breakSide || smc.zone)) {
+        const parts: string[] = [];
+        if (smc.structure) parts.push(smc.structure === 'bullish' ? '市场结构偏多' : smc.structure === 'bearish' ? '市场结构偏空' : '市场结构震荡');
+        if (smc.breakSide) parts.push(smc.breakSide === 'up' ? '突破近期高点' : '跌破近期低点');
+        if (smc.zone) parts.push(`近端供需区 ${smc.zone.low.toFixed(2)}~${smc.zone.high.toFixed(2)}`);
+        if (parts.length) lines.push(`SMC: ${parts.join('，')}`);
+      }
+
+      // ===== 战法维度权威快照 =====
+      const close = Number(klines[klines.length - 1]?.close);
+      lines.push('【战法维度权威快照｜必须基于以下信号判断，禁止编造】');
+
+      // 回跌线套餐（默认）：优先 review_holdings 固化值，缺失回退 stock_pool 实时值
+      let warningPrice = h?.warningPrice != null ? Number(h.warningPrice) : Number.NaN;
+      let withdrawalPrice = h?.withdrawalPrice != null ? Number(h.withdrawalPrice) : Number.NaN;
+      if (!Number.isFinite(warningPrice) || !Number.isFinite(withdrawalPrice)) {
+        const pool = await stockPoolService.getByStockCode(userId, stockCode);
+        if (pool) {
+          if (!Number.isFinite(warningPrice)) warningPrice = Number(pool.warningPrice);
+          if (!Number.isFinite(withdrawalPrice)) withdrawalPrice = Number(pool.withdrawalPrice);
+        }
+      }
+      const pullbackParts: string[] = [];
+      if (Number.isFinite(close) && Number.isFinite(warningPrice)) {
+        pullbackParts.push(`警戒线=${warningPrice.toFixed(2)}，现价${close.toFixed(2)}${close <= warningPrice ? '，触发警戒' : '，高于警戒线'}`);
+      }
+      if (Number.isFinite(close) && Number.isFinite(withdrawalPrice)) {
+        pullbackParts.push(`撤离线=${withdrawalPrice.toFixed(2)}，现价${close.toFixed(2)}${close <= withdrawalPrice ? '，触发撤离' : '，高于撤离线'}`);
+      }
+      lines.push(`回跌线套餐（默认）: ${pullbackParts.length ? pullbackParts.join('；') : '数据不足（未配置回跌线）'}`);
+
+      // 38战法：MA3/MA8 最新值 + 交叉状态
+      const { ma3, ma8 } = calcMa3Ma8(klines);
+      const ma3V = this.lastValid(ma3);
+      const ma8V = this.lastValid(ma8);
+      let ma3Ma8State: string | null = null;
+      let ma3Ma8Cross: string | null = null;
+      let diffPct: number | null = null;
+      if (ma3V && ma8V && Number.isFinite(close)) {
+        ma3Ma8State = ma3V.value > ma8V.value
+          ? '3日线位于8日线上方（多头，可继续持有）'
+          : ma3V.value < ma8V.value
+            ? '3日线位于8日线下方（空头，倾向减仓）'
+            : '3日线与8日线粘合';
+        ma3Ma8Cross = this.detectMa3Ma8Cross(ma3, ma8);
+        // MA3 相对 MA8 相差百分比（正=多头/3日线在上方，负=空头）
+        diffPct = ma8V.value !== 0 ? ((ma3V.value - ma8V.value) / ma8V.value) * 100 : null;
+        lines.push(`38战法: MA3=${ma3V.value.toFixed(2)} MA8=${ma8V.value.toFixed(2)}，相差${diffPct != null ? `${diffPct.toFixed(2)}%` : '?'}，${ma3Ma8State}${ma3Ma8Cross ? `；${ma3Ma8Cross}` : ''}`);
+      }
+
+      const signals: StrategySignals = {
+        close: Number.isFinite(close) ? close : null,
+        pullbackWarningPrice: Number.isFinite(warningPrice) ? warningPrice : null,
+        pullbackWithdrawalPrice: Number.isFinite(withdrawalPrice) ? withdrawalPrice : null,
+        ma3: ma3V ? ma3V.value : null,
+        ma8: ma8V ? ma8V.value : null,
+        ma3Ma8State,
+        ma3Ma8Cross,
+        diffPct,
+      };
+
+      return { text: lines.length > 1 ? lines.join('\n') : '', signals };
     } catch (error: any) {
       logger.warn(`构建 ${stockCode} 技术指标快照失败: ${error?.message || error}`);
-      return '';
+      return { text: '', signals: null };
     }
   }
 
@@ -1529,23 +1786,27 @@ export class ReviewService {
 
           // 关联事件分析上下文（当前标的）
           const stockEventsContext = await this.buildEventsContext(userId, [code]);
-          // 技术指标权威快照（BOLL/MACD/KDJ/SKDJ，先获取日K再计算后注入，禁止模型编造指标）
-          const indicatorBlock = await this.buildIndicatorAuthorityBlock(code);
+          // 技术指标权威快照（功能维度 + 战法维度，先获取日K再计算后注入，禁止模型编造指标）
+          const indicator = await this.buildIndicatorAuthorityBlock(code, userId, h);
+          const indicatorBlock = indicator.text;
 
           const input = [
             `【任务】仅复盘单只标的 ${code}（${h.stockName}）。`,
             `【证券类型】${SECURITY_TYPE_LABEL[type]}（${type}）`,
             `【关注点】${SECURITY_TYPE_FOCUS[type]}`,
             '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该标的。',
-            'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis。',
-            'indicatorAnalysis 为对象：{ boll, macd, kdj, skdj }，每项≤40字白话；仅基于输入权威技术指标快照判断，指标快照不可用时输出 null。',
+            'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis,strategyAnalysis。',
+            'indicatorAnalysis 为数组：6 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 trend|support|reversal|volatility|volume|divergence（含义与对应指标见下方「指标维度说明」）；仅基于输入权威技术指标快照判断，某维度快照不可用时该项 analysis 输出 null，禁止编造。',
+            'strategyAnalysis 为数组：2 个战法维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 pullbackLine|ma3ma8（含义见下方「战法维度说明」）；仅基于输入【战法维度权威快照】判断，快照缺失或数值缺失时该项 analysis 输出 null；数值（警戒/撤离价、MA3/MA8）由服务端权威回写，AI 禁止编造。',
             'assessment/advice/reason 各不超过 80 字；禁止编造行情数字。',
             `【总览摘要】${summaryHint || '无'}`,
             '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
             this.buildHoldingAuthorityLine(h),
             tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
             stockEventsContext,
-            indicatorBlock || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 请输出 null。',
+            '【指标维度说明】dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)；support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)；reversal=超买/超卖反转(RSI/KDJ/BOLL)；volatility=波动率/止损(ATR/BOLL/Supertrend)；volume=资金/量能验证(Volume量比)；divergence=背离判断(RSI/MACD/Volume/KDJ)。',
+            '【战法维度说明】strategyAnalysis dimension 含义：pullbackLine=回跌线套餐（默认，警戒/撤离线触发状态）；ma3ma8=38战法（MA3/MA8 上下关系与金叉/死叉信号）。',
+            indicatorBlock || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 各维度 analysis 请输出 null。',
           ].filter(Boolean).join('\n');
 
           const result = await aiModeService.run(typeMode.id, { modelId: model.id, input });
@@ -1557,9 +1818,41 @@ export class ReviewService {
           if (!matched) {
             throw new Error(`个股结果缺少 stocks 项（期望 ${code}）`);
           }
-          // 强制对齐代码，避免模型写错 code
+          // 强制对齐代码，避免模型写错 code（h 为 query 收窄类型，as any 沿用项目写法）
           matched.code = code;
-          if (!matched.name) matched.name = h.stockName;
+          if (!matched.name) matched.name = (h as any).stockName;
+          // 权威回写战法维度数值（AI 只负责 analysis 白话，数值一律以后端为准）
+          if (indicator.signals) {
+            const sig = indicator.signals;
+            // 持久化 MA3/MA8 相差值历史，并计算「较昨日放大/缩小」（best-effort，失败不阻塞）
+            await this.persistMaDiffHistory(userId, code, (h as any).stockName, tradeDateHint, sig);
+            const src = Array.isArray(matched.strategyAnalysis) ? matched.strategyAnalysis : [];
+            const analysisOf = (dim: string) => {
+              const it = (src as any[]).find((x) => x?.dimension === dim);
+              return it && typeof it.analysis === 'string' && it.analysis.trim() ? it.analysis : null;
+            };
+            matched.strategyAnalysis = [
+              {
+                dimension: 'pullbackLine',
+                analysis: analysisOf('pullbackLine'),
+                warningPrice: sig.pullbackWarningPrice,
+                withdrawalPrice: sig.pullbackWithdrawalPrice,
+                close: sig.close,
+              },
+              {
+                dimension: 'ma3ma8',
+                analysis: analysisOf('ma3ma8'),
+                ma3: sig.ma3,
+                ma8: sig.ma8,
+                close: sig.close,
+                state: sig.ma3Ma8State,
+                cross: sig.ma3Ma8Cross,
+                diffPct: sig.diffPct ?? null,
+                prevDiffPct: sig.prevDiffPct ?? null,
+                diffChange: sig.diffChange ?? null,
+              },
+            ];
+          }
           return { ...result.parseResult, stocks: [matched] };
         });
 

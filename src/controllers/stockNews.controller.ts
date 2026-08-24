@@ -1,0 +1,31 @@
+import { Context } from 'hono';
+import { stockNewsService } from '../services/stockNews.service.js';
+import { success, fail } from '../utils/response.js';
+import { logger } from '../utils/logger.js';
+
+/**
+ * 股票近3天公告 / 重要资讯 控制器
+ */
+export const stockNewsController = {
+  /**
+   * 查询股票近 N 天公告和重要资讯
+   * GET /api/v1/stocks/:stockCode/recent-news?days=3
+   * 默认近 3 天，可通过 days 参数调整（1~7）
+   */
+  async getRecentNews(c: Context) {
+    try {
+      const stockCode = String(c.req.param('stockCode') || '').trim();
+      if (!/^\d{6}$/.test(stockCode)) {
+        return c.json(fail(1001, 'stockCode 必须为 6 位数字'));
+      }
+      const daysRaw = parseInt(String(c.req.query('days') || '3'), 10);
+      const days = Number.isFinite(daysRaw) ? Math.min(7, Math.max(1, daysRaw)) : 3;
+
+      const result = await stockNewsService.fetchRecentNews(stockCode, days);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error(`查询股票近3天公告失败: ${error?.message || error}`);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+};
