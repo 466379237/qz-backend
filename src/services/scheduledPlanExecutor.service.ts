@@ -1,9 +1,13 @@
 import { eq, and, isNull } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { scheduledPlans, weeklyPlans } from '../db/schema.js';
+import { scheduledPlans, weeklyPlans, scheduledAiRuns } from '../db/schema.js';
+import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { hotspotService } from './hotspot.service.js';
+import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
+import { aiModeService } from './aiMode.service.js';
+import { isTradingDay } from '../utils/tradingDays.js';
 import type { ScheduledRecurType, ScheduledTaskType } from '../types/index.js';
 import type { HotspotPeriod } from './hotspot.service.js';
 
@@ -60,6 +64,10 @@ export class ScheduledPlanExecutorService {
     const taskType = ((rule as { taskType?: string }).taskType || 'PLAN') as ScheduledTaskType;
     if (taskType === 'HOTSPOT_REFRESH') {
       const result = await this.executeHotspotRefresh(userId, rule.recurValue || 'today');
+      return { taskType, result };
+    }
+    if (taskType === 'AI_ANALYSIS') {
+      const result = await this.executeAiAnalysis(userId, rule);
       return { taskType, result };
     }
     return this.executePlan(userId, rule, role, dateStr);
@@ -161,6 +169,119 @@ export class ScheduledPlanExecutorService {
 
     logger.info(`定时计划已执行: id=${id}, type=${type}, date=${todayStr}, role=${role}`);
     return { taskType: 'PLAN', result };
+  }
+
+  /**
+   * AI 盯盘分析（情绪/方向/变化/信号 四方向，仅 A 股交易日执行，结果落库展示）
+   * - 交易日门禁：非交易日（周末+法定节假日）直接 skipped，不落库
+   * - 同一规则同一天仅执行一次（判重）
+   */
+  private async executeAiAnalysis(userId: number, rule: ScheduledPlanRow) {
+    const db = getDb();
+    const todayStr = formatDate(new Date());
+    const aiTemplate = ((rule as { aiTemplate?: string | null }).aiTemplate || '').trim();
+
+    // 交易日门禁（A 股开盘才执行）
+    if (!isTradingDay(todayStr)) {
+      return { status: 'SKIP', reason: '非交易日' };
+    }
+
+    // 判重：同一规则同一天只跑一次
+    const existed = await db
+      .select({ id: scheduledAiRuns.id })
+      .from(scheduledAiRuns)
+      .where(
+        and(
+          eq(scheduledAiRuns.userId, userId),
+          eq(scheduledAiRuns.ruleId, rule.id),
+          eq(scheduledAiRuns.planDate, todayStr as any),
+          isNull(scheduledAiRuns.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (existed.length > 0) {
+      return { status: 'SKIP', reason: '今日已分析' };
+    }
+    if (!aiTemplate) {
+      return { status: 'ERROR', errorMessage: '未配置AI提示词模板' };
+    }
+
+    const now = new Date();
+    const nowHm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const datetimeStr = `${todayStr} ${nowHm}`;
+
+    // 解析大模型（复用热点风向默认模型，缺失则记录失败）
+    let model: any;
+    try {
+      model = await hotspotService.resolveHotspotAiModel();
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      await this.insertAiRun(userId, rule, rule.name, null, null, null, 'ERROR', msg);
+      return { status: 'ERROR', errorMessage: msg };
+    }
+
+    // 组装输入：注入当日热点权威块（板块方向 top），无快照则注入禁止编造提示
+    const question = [
+      `当前时间：${datetimeStr}`,
+      `分析方向：${rule.name}`,
+      '请按本方向模板完成 A 股盯盘分析，并严格返回约定 JSON 信封。',
+    ].join('\n');
+    const userInput = hotspotSnapshotService.enrichUserInput(question, 'today');
+
+    try {
+      const { content, parsed } = await aiModeService.runDirectLlmJson(model, aiTemplate, userInput);
+      const text = String(content || '').trim();
+      const status = text ? 'DONE' : 'ERROR';
+      const direction = (parsed && typeof parsed === 'object' && parsed.direction)
+        ? String(parsed.direction)
+        : rule.name;
+      await this.insertAiRun(
+        userId,
+        rule,
+        direction,
+        userInput,
+        text,
+        parsed || null,
+        status,
+        status === 'ERROR' ? 'AI 返回为空' : null,
+      );
+      return { status, parseResult: parsed || null };
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+      return { status: 'ERROR', errorMessage: msg };
+    }
+  }
+
+  /** 写入 AI 盯盘分析结果 */
+  private async insertAiRun(
+    userId: number,
+    rule: ScheduledPlanRow,
+    direction: string,
+    input: string | null,
+    result: string | null,
+    parseResult: Record<string, any> | null,
+    status: string,
+    errorMessage: string | null,
+  ) {
+    const db = getDb();
+    const todayStr = formatDate(new Date());
+    await db.insert(scheduledAiRuns).values({
+      uuid: generateUuid(),
+      userId,
+      ruleId: rule.id,
+      planDate: todayStr as any,
+      runTime: (rule as { runTime?: string | null }).runTime || null,
+      name: rule.name,
+      direction,
+      template: (rule as { aiTemplate?: string | null }).aiTemplate || null,
+      input: input || null,
+      result: result || null,
+      parseResult: parseResult || null,
+      status,
+      errorMessage: errorMessage || null,
+    } as any);
+    logger.info(`AI盯盘分析已落库: ruleId=${rule.id}, status=${status}, direction=${direction}, date=${todayStr}`);
   }
 }
 

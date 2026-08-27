@@ -4,6 +4,7 @@ import { aiModes, aiModels, stockPrices } from '../db/schema.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
 import { stockPriceService, type StockRealtimeQuote } from './stockPrice.service.js';
+import { stockHolderService, type StockHolderInfo } from './stockHolder.service.js';
 import { logger } from '../utils/logger.js';
 import {
   STOCK_AI_MODE_CONFIG_KEY,
@@ -68,6 +69,14 @@ export interface StockEvalParsed {
   suggest: StockEvalSuggest | string;
   reason: string;
   roleViews: StockAiRoleViews | null;
+  /** 股东户数（权威回写）：本次户数 */
+  holderNum: number | null;
+  /** 股东户数较上期增减（绝对数） */
+  holderNumChange: number | null;
+  /** 股东户数增减百分比（%，负=减少/筹码集中） */
+  holderNumRatio: number | null;
+  /** 股东户数统计截止日 YYYY-MM-DD */
+  holderDataDate: string | null;
 }
 
 /** 复盘兼容包络 */
@@ -304,6 +313,7 @@ export class StockEvalService {
   buildUserInput(
     dto: StockEvalAiQueryDto,
     market?: { identity: { code: string; name: string } | null; quote: StockRealtimeQuote | null },
+    holder?: StockHolderInfo | null,
   ): string {
     const keyword = String(dto.keyword || '').trim();
     const lines = [
@@ -329,6 +339,24 @@ export class StockEvalService {
       );
     } else {
       lines.push('【权威行情】暂未取到实时行情：price/changePct/volume/dataDate 填 null 或「暂无权威数据」，禁止编造。');
+    }
+    if (holder?.holderNum != null) {
+      lines.push(
+        [
+          '【权威股东户数快照｜仅供 mainForceAnalysis/assessment 参考，不要编造】',
+          `股东户数=${holder.holderNum}`,
+          `较上期(上次 ${holder.preHolderNum ?? '未知'})变化 ${holder.changeNum ?? 0}（${holder.changeRatio ?? 0}%）`,
+          holder.intervalChrate != null ? `区间涨跌幅=${holder.intervalChrate}%` : '',
+          holder.avgHoldNum != null ? `户均持股=${holder.avgHoldNum}` : '',
+          holder.endDate ? `统计截至=${holder.endDate}` : '',
+          '筹码分析规则：股东户数越多→筹码越分散→主力越难拉升（偏空）；股东户数环比下降→筹码集中（偏多）；环比上升→筹码分散派发（偏空）。',
+          '请将该维度计入主力分析与综合评估，但最终建议以整体为准。',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+    } else {
+      lines.push('【权威股东户数】暂无该股股东户数数据，不得编造户数，若需提及请说明数据缺失。');
     }
     lines.push(
       '请四角色分别给出观点，并由汇总 Agent 输出统一 JSON（含 stocks[0] 的行情、板块联动、放缩量、企稳、roleViews、suggest 等字段）。',
@@ -372,6 +400,33 @@ export class StockEvalService {
       stock.dataDate = quote.dataDate;
       if (quote.name) stock.name = quote.name;
     }
+    return bundle;
+  }
+
+  /** 用权威股东户数覆盖 parsed 字段，空值则保留 null（防止 AI 编造户数） */
+  private applyHolderToParsed(
+    parsed: StockEvalParsed | null,
+    holder?: StockHolderInfo | null,
+  ): StockEvalParsed | null {
+    if (!parsed || !holder) return parsed;
+    parsed.holderNum = holder.holderNum;
+    parsed.holderNumChange = holder.changeNum;
+    parsed.holderNumRatio = holder.changeRatio;
+    parsed.holderDataDate = holder.endDate;
+    return parsed;
+  }
+
+  /** 用权威股东户数覆盖 bundle.stocks[0] 字段 */
+  private applyHolderToBundle(
+    bundle: StockAiBundle | null,
+    holder?: StockHolderInfo | null,
+  ): StockAiBundle | null {
+    if (!bundle?.stocks?.length || !holder) return bundle;
+    const stock = bundle.stocks[0];
+    stock.holderNum = holder.holderNum;
+    stock.holderNumChange = holder.changeNum;
+    stock.holderNumRatio = holder.changeRatio;
+    stock.holderDataDate = holder.endDate;
     return bundle;
   }
 
@@ -573,6 +628,10 @@ export class StockEvalService {
       suggest,
       reason: reason || advice,
       roleViews,
+      holderNum: null,
+      holderNumChange: null,
+      holderNumRatio: null,
+      holderDataDate: null,
     };
 
     const missing: string[] = [];
@@ -664,7 +723,12 @@ export class StockEvalService {
     options?: { extraLines?: string[] },
   ) {
     const market = await this.resolveMarketSnapshot(keyword);
-    let input = this.buildUserInput({ keyword }, market);
+    // 并行拉取股东户数（季度披露数据，失败/缺失时为空，不阻断分析）
+    let holder: StockHolderInfo | null = null;
+    if (market?.identity?.code) {
+      holder = await stockHolderService.getHolderInfo(market.identity.code);
+    }
+    let input = this.buildUserInput({ keyword }, market, holder);
     if (options?.extraLines?.length) {
       input = `${input}\n${options.extraLines.join('\n')}`;
     }
@@ -685,15 +749,18 @@ export class StockEvalService {
     );
     const parsed = this.applyQuoteToParsed(rawParsed, market.quote, market.identity);
     const bundle = this.applyQuoteToBundle(rawBundle, market.quote, market.identity);
+    const parsedWithHolder = this.applyHolderToParsed(parsed, holder);
+    const bundleWithHolder = this.applyHolderToBundle(bundle, holder);
 
     return {
       keyword,
       usedAiMode: { id: mode.id, modeName: mode.modeName },
       usedAiModel: { id: model.id, modelName: model.modelName },
       marketQuote: market.quote,
+      holderInfo: holder,
       result,
-      parsed,
-      bundle,
+      parsed: parsedWithHolder,
+      bundle: bundleWithHolder,
       parseOk,
       parseMessage,
     };

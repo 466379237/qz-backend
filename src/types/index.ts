@@ -1139,6 +1139,14 @@ export interface SaveStockPoolDto {
   remark?: string;
 }
 
+/** 手动调整最高盈利请求 */
+export interface AdjustHighestProfitDto {
+  /** 新的最高盈利值（元），支持两位小数
+   *  允许输入任意数字（包括负数、低于当前盈亏的值），用于错过警戒线后重置、或新一轮买入场景
+   */
+  newHighestProfit: number;
+}
+
 // --- 股池轮次记录模块 ---
 
 /** 股池轮次记录 */
@@ -1272,7 +1280,7 @@ export interface UploadHoldingDataDto {
 export type ScheduledRecurType = 'WEEKLY' | 'MONTHLY' | 'DELIVERY' | 'WORKDAY';
 
 /** 定时计划任务类型 */
-export type ScheduledTaskType = 'PLAN' | 'HOTSPOT_REFRESH';
+export type ScheduledTaskType = 'PLAN' | 'HOTSPOT_REFRESH' | 'AI_ANALYSIS';
 
 /** 定时计划当日执行状态（仅控制自动调度，手动执行不影响） */
 export type ScheduledRunStatus = 'PENDING' | 'DONE';
@@ -1289,6 +1297,8 @@ export interface ScheduledPlan {
   recurValue: string;
   /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50，空=用户自建全量交割日提醒 */
   deliveryType: string | null;
+  /** AI 盯盘分析规则内置提示词模板 */
+  aiTemplate?: string | null;
   runTime: string | null;
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
   remindWorkdayBefore: boolean;
@@ -1315,6 +1325,8 @@ export interface CreateScheduledPlanDto {
   recurValue?: string;
   /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50（内置交割日规则专用，空=用户自建全量交割日提醒） */
   deliveryType?: string;
+  /** AI 盯盘分析规则内置提示词模板 */
+  aiTemplate?: string;
   runTime?: string | null;
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
   remindWorkdayBefore?: boolean;
@@ -1336,6 +1348,8 @@ export interface UpdateScheduledPlanDto {
   recurValue?: string;
   /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50（内置交割日规则专用） */
   deliveryType?: string;
+  /** AI 盯盘分析规则内置提示词模板 */
+  aiTemplate?: string;
   runTime?: string | null;
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
   remindWorkdayBefore?: boolean;
@@ -1346,6 +1360,28 @@ export interface UpdateScheduledPlanDto {
   priority?: 1 | 2 | 3;
   color?: string;
   note?: string;
+}
+
+/** 定时计划 AI 盯盘运行结果 */
+export interface ScheduledAiRun {
+  id: number;
+  uuid: string;
+  userId: number;
+  ruleId: number;
+  planDate: string;
+  runTime: string | null;
+  name: string;
+  direction: string | null;
+  template: string | null;
+  input: string | null;
+  /** LLM 原始返回文本 */
+  result: string | null;
+  /** 解析后的结构化 JSON（AI 返回信封） */
+  parseResult: Record<string, any> | null;
+  status: string;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 // --- 概念板块库模块 ---

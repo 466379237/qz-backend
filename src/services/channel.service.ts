@@ -1,7 +1,15 @@
 import { eq, and, isNull, like, desc, count, inArray, ne, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { channels, channelStocks, watchlist, stockPool, stockPrices, tradingRounds } from '../db/schema.js';
+import {
+  channels,
+  channelStocks,
+  watchlist,
+  stockPool,
+  stockPrices,
+  tradingRounds,
+  clearedHoldingsHistory,
+} from '../db/schema.js';
 import { watchlistService } from './watchlist.service.js';
 import { logger } from '../utils/logger.js';
 import type {
@@ -54,7 +62,8 @@ export class ChannelService {
   /**
    * 批量统计各渠道商盈亏
    * 查询 stock_pool（当前持仓未实现盈亏）+ trading_rounds（已结束轮次已实现盈亏）
-   * 按 channel → stock_code 聚合，复用 holdingService.getSourceStats 的计算口径
+   * + cleared_holdings_history（清仓历史已实现盈亏）
+   * 按 channel → stock_code 聚合，复用 holdingService.getSourceStats 的计算口径（三数据源求和）
    */
   private async enrichWithPnl(userId: number, channelIds: number[]) {
     const result = new Map<number, { currentPnl: number; realizedPnl: number; totalPnl: number; holdingCount: number }>();
@@ -138,7 +147,27 @@ export class ChannelService {
       closedPnlMap.set(row.stockCode, Number(row.pnl) || 0);
     }
 
-    // 4. 按渠道商聚合
+    // 4. 查询 cleared_holdings_history 清仓历史已实现盈亏（按 stock_code 聚合）
+    //    渠道商股票清仓后的盈亏落在此表，与 getSourceStats 口径保持一致，否则已实现盈亏会漏计为 0
+    const clearedRows = await db
+      .select({
+        stockCode: clearedHoldingsHistory.stockCode,
+        pnl: sql<number>`COALESCE(SUM(CAST(${clearedHoldingsHistory.unrealizedPnl} AS DECIMAL(14,2))), 0)`,
+      })
+      .from(clearedHoldingsHistory)
+      .where(and(
+        eq(clearedHoldingsHistory.userId, userId),
+        sql`${clearedHoldingsHistory.stockCode} IN (${sql.join(codeList.map(c => sql`${c}`), sql`,`)})`,
+        isNull(clearedHoldingsHistory.deletedAt),
+      ))
+      .groupBy(clearedHoldingsHistory.stockCode);
+
+    const clearedPnlMap = new Map<string, number>();
+    for (const row of clearedRows) {
+      clearedPnlMap.set(row.stockCode, Number(row.pnl) || 0);
+    }
+
+    // 5. 按渠道商聚合
     for (const [channelId, codes] of channelStocksMap) {
       let currentPnl = 0;
       let realizedPnl = 0;
@@ -150,6 +179,7 @@ export class ChannelService {
           holdingCount += 1;
         }
         realizedPnl += closedPnlMap.get(code) || 0;
+        realizedPnl += clearedPnlMap.get(code) || 0;
       }
       result.set(channelId, {
         currentPnl: Math.round(currentPnl * 100) / 100,

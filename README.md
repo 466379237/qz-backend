@@ -26,6 +26,10 @@ npm run dev
 - **ORM**: Drizzle ORM 0.38+
 - **数据库**: MySQL 8.0
 
+## 开发约定
+
+- **日期字段统一存储格式**：凡写入 `date` 类型列（如 `weekly_plans.plan_date/plan_end_date/week_start_date/week_end_date`）的值，一律固定为 `YYYY-MM-DD`。写入前必须调用 `WeeklyPlanService.toLocalDateStr()` 将 ISO 字符串（带 T/Z）或 Date 对象规范化为 `YYYY-MM-DD`，禁止直接落库 ISO 字符串。新建 / 编辑 / 组计划批量更新三条写入路径均须遵循，写入后禁改协议。此图规避前端提交带 `T/Z` 的 ISO 日期导致 MySQL `date` 列报 `Incorrect date value`（接口返回 5000）的问题。
+
 ## 文档
 
 - [API 文档](./API文档.md)

@@ -131,6 +131,22 @@ export const scheduledPlanController = {
   },
 
   /**
+   * GET /api/v1/scheduledPlans/ai-runs?date=YYYY-MM-DD
+   * 查询某日 AI 盯盘分析结果（date 缺省今天）
+   */
+  async getAiRuns(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const date = c.req.query('date');
+      const result = await scheduledPlanService.getAiRuns(userId, date);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询AI盯盘分析失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
    * POST /api/v1/scheduledPlans/:id/run
    * 手动立刻执行一次（不改今日定时状态 run_status）
    */

@@ -745,6 +745,28 @@ async function runMigrations() {
       logger.warn('109 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 定时计划AI盯盘分析：scheduled_plans.ai_template + scheduled_ai_runs 结果表（幂等）
+    try {
+      const aiAnalysisStatements = parseSqlFile(join(__dirname, '..', 'migrations', '110AddScheduledPlanAiAnalysis.sql'));
+      for (const stmt of aiAnalysisStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('110AddScheduledPlanAiAnalysis.sql 迁移完成（定时计划AI盯盘分析 ai_template + scheduled_ai_runs）');
+    } catch (error: any) {
+      logger.warn('110 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 全局提示系统：待办计划提醒时间点配置（幂等）
+    try {
+      const planRemindStatements = parseSqlFile(join(__dirname, '..', 'migrations', '111AddPlanRemindTimesConfig.sql'));
+      for (const stmt of planRemindStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('111AddPlanRemindTimesConfig.sql 迁移完成（待办计划提醒时间点 plan_remind_times）');
+    } catch (error: any) {
+      logger.warn('111 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

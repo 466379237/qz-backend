@@ -1,7 +1,7 @@
-import { eq, and, desc, isNull, count, inArray, gte } from 'drizzle-orm';
+import { eq, and, desc, asc, isNull, count, inArray, gte } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { scheduledPlans, weeklyPlans } from '../db/schema.js';
+import { scheduledPlans, weeklyPlans, scheduledAiRuns } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { scheduledPlanTrigger } from './scheduledPlanTrigger.service.js';
 import { scheduledPlanExecutor } from './scheduledPlanExecutor.service.js';
@@ -160,12 +160,110 @@ export class ScheduledPlanService {
   }
 
   /**
-   * 列表（当前用户）；首次为空时自动补种默认热点 / 内置交割日 / 默认月度规则
+   * AI 盯盘分析返回的统一 JSON 信封约束（四时段共用，拼在各方向模板之后）
+   */
+  private static readonly AI_JSON_ENVELOPE = `\n\n请严格按照以下 JSON 信封返回，只输出合法 JSON，不要用 markdown 代码围栏，不要输出任何额外说明文字：
+{
+  "date": "YYYY-MM-DD",
+  "time": "HH:mm",
+  "direction": "当前方向",
+  "viewpoint": "看多|看空|中性|震荡",
+  "level": "强|中|弱",
+  "summary": "不超过120字的结论",
+  "points": ["3到4条关键依据"],
+  "risk": "不超过60字的风险提示",
+  "suggestion": "不超过40字的操作建议（仅资讯性，不构成投资建议）"
+}
+字段缺失或暂无权威数据时写"暂无权威数据"，禁止编造数值。`;
+
+  /**
+   * AI 盯盘四时段模板（方向 → { 时段含义, 关注要点 }）
+   */
+  private static readonly AI_TEMPLATES: Array<{
+    name: string;
+    direction: string;
+    runTime: string;
+    focus: string;
+  }> = [
+    {
+      name: '盘中看情绪（开盘30分钟）',
+      direction: '情绪',
+      runTime: '09:35',
+      focus:
+        '你现在是A股盘口情绪分析师。请聚焦开盘30分钟的市场情绪冷热：涨跌家数对比、涨停/跌停数量、板块异动与资金试探方向，判断资金是热是冷。结合涨跌家数与板块异动，给出开盘阶段市场情绪的关键结论与风险提示。',
+    },
+    {
+      name: '盘中看方向（热点板块）',
+      direction: '方向',
+      runTime: '10:00',
+      focus:
+        '你现在是A股热点板块方向分析师。请聚焦半日交易后的热点板块方向：领涨板块的连续性与强度、有无明确主线、板块间是否发生轮动，判断当日市场主线方向。结合当日热点 top 板块给出主线判断与右侧建议。',
+    },
+    {
+      name: '盘中看变化（午后资金）',
+      direction: '变化',
+      runTime: '13:05',
+      focus:
+        '你现在是A股午后资金变化分析师。请聚焦午后开盘的新资金是否进场、午后板块是否切换、量能是否放大/萎缩，判断下午行情能否延续。结合量能与板块切换给出午后延续性判断。',
+    },
+    {
+      name: '盘中看信号（尾盘）',
+      direction: '信号',
+      runTime: '14:35',
+      focus:
+        '你现在是A股尾盘信号分析师。请聚焦尾盘半小时的有效信号：尾盘拉升/砸盘、量价配合、资金回流或流出，收敛当日判断并对次日预期作前瞻。结合当日盘面给出收敛结论与次日关注点。',
+    },
+  ];
+
+  /**
+   * 补种 4 条「盘中AI分析」规则（情绪/方向/变化/信号）
+   * 幂等播种：仅当该用户一条 AI_ANALYSIS 规则都不存在时才创建，已存在则跳过。
+   * 注意：绝不能在每次 list 调用时「软删重建」——那会导致规则 id 每 60s 漂移，
+   * 进而使 executeAiAnalysis 的 ruleId+planDate 判重失效，同一天重复生成相似分析。
+   * 模板内容更新改为由用户在「定时计划」页手动删除后重新播种，此处不做自动刷新。
+   */
+  private async ensureDefaultAiAnalysisRules(userId: number) {
+    const db = getDb();
+
+    // 幂等判断：只要存在任意一条未删除的 AI_ANALYSIS 规则即跳过，保持 id 稳定
+    const existing = await db
+      .select({ id: scheduledPlans.id })
+      .from(scheduledPlans)
+      .where(
+        and(
+          eq(scheduledPlans.userId, userId),
+          eq(scheduledPlans.taskType, 'AI_ANALYSIS'),
+          isNull(scheduledPlans.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (existing.length > 0) {
+      return;
+    }
+
+    for (const tpl of ScheduledPlanService.AI_TEMPLATES) {
+      await this.create(userId, {
+        name: tpl.name,
+        enabled: true,
+        taskType: 'AI_ANALYSIS',
+        recurType: 'WORKDAY',
+        recurValue: '',
+        runTime: tpl.runTime,
+        action: 'WATCH',
+        aiTemplate: tpl.focus + ScheduledPlanService.AI_JSON_ENVELOPE,
+      });
+    }
+    logger.info(`已为用户 ${userId} 种子盘中AI分析规则（${ScheduledPlanService.AI_TEMPLATES.length} 条）`);
+  }
+
+  /**
+   * 列表（当前用户）；首次为空时自动补种默认热点 / 内置交割日 / 默认月度规则 / 盘中AI分析
    */
   async list(userId: number, params: { enabled?: boolean; recurType?: string; taskType?: string; name?: string } = {}) {
     await this.ensureDefaultHotspotRule(userId);
     await this.ensureDefaultDeliveryRules(userId);
     await this.ensureDefaultMonthlyRules(userId);
+    await this.ensureDefaultAiAnalysisRules(userId);
     await scheduledPlanTrigger.refreshTodayStatusForUser(userId);
 
     const db = getDb();
@@ -190,6 +288,27 @@ export class ScheduledPlanService {
       .where(where)
       .orderBy(desc(scheduledPlans.createdAt));
     return { list, total: totalResult[0]?.total || 0 };
+  }
+
+  /**
+   * 查询某日 AI 盯盘分析结果（按 runTime 升序）
+   * @param date YYYY-MM-DD，缺省今天
+   */
+  async getAiRuns(userId: number, date?: string) {
+    const db = getDb();
+    const planDate = date || formatDate(new Date());
+    const rows = await db
+      .select()
+      .from(scheduledAiRuns)
+      .where(
+        and(
+          eq(scheduledAiRuns.userId, userId),
+          eq(scheduledAiRuns.planDate, planDate as any),
+          isNull(scheduledAiRuns.deletedAt),
+        ),
+      )
+      .orderBy(asc(scheduledAiRuns.runTime));
+    return rows;
   }
 
   /**
@@ -276,6 +395,14 @@ export class ScheduledPlanService {
       return period;
     }
 
+    // AI 盯盘分析：仅支持交易日周期，recurValue 无意义
+    if (taskType === 'AI_ANALYSIS') {
+      if (recurType !== 'WORKDAY') {
+        throw new Error('盘中AI分析仅支持交易日周期');
+      }
+      return '';
+    }
+
     if (recurType === 'DELIVERY') return '';
     if (recurType === 'WORKDAY') return '';
     if (recurType === 'WEEKLY') {
@@ -304,12 +431,15 @@ export class ScheduledPlanService {
   async create(userId: number, data: CreateScheduledPlanDto) {
     const db = getDb();
     const taskType: ScheduledTaskType = data.taskType || 'PLAN';
-    const recurType = data.recurType;
+    // AI 盯盘分析强制交易日周期
+    const recurType: ScheduledRecurType =
+      taskType === 'AI_ANALYSIS' ? 'WORKDAY' : data.recurType;
     const recurValue = this.normalizeRecur(taskType, recurType, data.recurValue);
     const runTime = normalizeRunTime(data.runTime);
-    if (taskType === 'HOTSPOT_REFRESH' && !runTime) {
-      throw new Error('刷新热点风向须指定执行时刻');
+    if ((taskType === 'HOTSPOT_REFRESH' || taskType === 'AI_ANALYSIS') && !runTime) {
+      throw new Error('该任务类型须指定执行时刻');
     }
+    const isNoStockTask = taskType === 'HOTSPOT_REFRESH' || taskType === 'AI_ANALYSIS';
     const action = data.action || 'WATCH';
     const todayStr = formatDate(new Date());
 
@@ -322,17 +452,22 @@ export class ScheduledPlanService {
       recurType,
       recurValue,
       runTime,
-      remindWorkdayBefore: taskType === 'HOTSPOT_REFRESH' ? false : data.remindWorkdayBefore === true,
-      action: taskType === 'HOTSPOT_REFRESH' ? 'WATCH' : action,
-      stockCode: taskType === 'HOTSPOT_REFRESH' ? '' : (data.stockCode || ''),
-      stockName: taskType === 'HOTSPOT_REFRESH' ? '' : (data.stockName || ''),
-      content: taskType === 'HOTSPOT_REFRESH' ? null : (data.content || null),
+      remindWorkdayBefore: isNoStockTask ? false : data.remindWorkdayBefore === true,
+      action: isNoStockTask ? 'WATCH' : action,
+      stockCode: isNoStockTask ? '' : (data.stockCode || ''),
+      stockName: isNoStockTask ? '' : (data.stockName || ''),
+      content: isNoStockTask ? null : (data.content || null),
       priority: data.priority || 2,
       color: data.color || '#409eff',
       note: data.note || null,
       runStatus: 'PENDING',
       statusDate: todayStr,
     };
+
+    // AI 盯盘分析：透传内置提示词模板
+    if (data.aiTemplate !== undefined) {
+      insertData.aiTemplate = data.aiTemplate;
+    }
 
     // 内置交割日规则专用：透传 deliveryType，区分 3 条交割日规则；空值表示用户自建全量交割日提醒
     if (data.deliveryType !== undefined) {
@@ -477,6 +612,8 @@ export class ScheduledPlanService {
     if (data.runTime !== undefined) updateData.runTime = normalizeRunTime(data.runTime);
     // 交割日规则：透传 deliveryType
     if (data.deliveryType !== undefined) updateData.deliveryType = data.deliveryType;
+    // AI 盯盘分析：透传内置提示词模板
+    if (data.aiTemplate !== undefined) updateData.aiTemplate = data.aiTemplate;
     if (data.remindWorkdayBefore !== undefined) {
       updateData.remindWorkdayBefore = data.remindWorkdayBefore === true;
     }

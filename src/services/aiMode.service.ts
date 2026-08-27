@@ -697,6 +697,25 @@ export class AiModeService {
   }
 
   /**
+   * 用指定大模型直连调用 LLM 并强制解析 JSON（供定时计划等无 AI 模式依赖场景复用）
+   * @param model ai_models 行（需含 apiUrl / apiKey / model / timeout）
+   * @returns content 原始返回文本；parsed 解析后的 JSON 对象，解析失败为 null
+   */
+  async runDirectLlmJson(
+    model: any,
+    systemPrompt: string,
+    userInput: string,
+    options?: { maxTokens?: number },
+  ): Promise<{ content: string; parsed: Record<string, any> | null }> {
+    const messages: { role: string; content: string }[] = [];
+    if (systemPrompt && systemPrompt.trim()) messages.push({ role: 'system', content: systemPrompt });
+    messages.push({ role: 'user', content: userInput });
+    const timeout = Math.min(model.timeout || 60000, 120000);
+    const { content, parsed } = await this.callLlmForJson(model, messages, timeout, options);
+    return { content, parsed: parsed.result };
+  }
+
+  /**
    * 调用 LLM 并解析 JSON；若误输出工具调用则再强制重试一次
    */
   private async callLlmForJson(

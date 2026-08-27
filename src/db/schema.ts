@@ -704,6 +704,8 @@ export const scheduledPlans = mysqlTable('scheduled_plans', {
   recurValue: varchar('recur_value', { length: 64 }).default('').notNull(),
   /** 交割日类型：INDEX_FUTURES / ETF_OPTIONS / A50，空=用户自建全量交割日提醒 */
   deliveryType: varchar('delivery_type', { length: 32 }),
+  /** AI 盯盘分析规则内置提示词模板 */
+  aiTemplate: text('ai_template'),
   /** 执行时刻 HH:mm，可空（空=到期日任意时刻） */
   runTime: varchar('run_time', { length: 5 }),
   /** 是否提前一个工作日提醒（仅 MONTHLY 生效） */
@@ -724,6 +726,30 @@ export const scheduledPlans = mysqlTable('scheduled_plans', {
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 定时计划 AI 盯盘结果表 scheduled_ai_runs
+ * 每次 AI_ANALYSIS 规则运行后的结果，供热点页「今天」页签结构化展示
+ */
+export const scheduledAiRuns = mysqlTable('scheduled_ai_runs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  ruleId: bigint('rule_id', { mode: 'number' }).notNull(),
+  planDate: date('plan_date').notNull(),
+  runTime: varchar('run_time', { length: 5 }),
+  name: varchar('name', { length: 64 }).notNull(),
+  direction: varchar('direction', { length: 32 }),
+  template: text('template'),
+  input: text('input'),
+  result: text('result'),
+  parseResult: json('parse_result'),
+  status: varchar('status', { length: 16 }).default('PENDING').notNull(),
+  errorMessage: text('error_message'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
 });
 
 /**

@@ -186,4 +186,34 @@ export const stockPoolController = {
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
+
+  /**
+   * 手动调整最高盈利，重新计算警戒/撤离价格、当前跌落、模式切换、持股状态等衍生指标
+   * 路由：POST /stockPool/:stockCode/adjust-highest-profit
+   */
+  async adjustHighestProfit(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const stockCode = c.req.param('stockCode');
+      const body = await c.req.json();
+
+      const raw = body?.newHighestProfit;
+      if (raw === undefined || raw === null) {
+        return c.json(fail(1001, 'newHighestProfit 不能为空'));
+      }
+      const newHighestProfit = Number(raw);
+      if (Number.isNaN(newHighestProfit)) {
+        return c.json(fail(1001, 'newHighestProfit 必须是有效数字'));
+      }
+
+      const result = await stockPoolService.adjustHighestProfit(userId, stockCode, newHighestProfit);
+      return c.json(success(result, '最高盈利调整成功'));
+    } catch (error: any) {
+      if (error?.code === 'NOT_FOUND') {
+        return c.json(fail(1005, '股池记录不存在，请先上传快照'));
+      }
+      logger.error('调整最高盈利失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
 };

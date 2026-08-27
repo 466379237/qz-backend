@@ -48,6 +48,29 @@ export class StockPriceService {
     if (!/^\d{6}$/.test(code)) {
       throw new Error(`无效股票代码: ${stockCode}`);
     }
+
+    try {
+      const quote = await this.fetchSinaQuote(code);
+      logger.info(`获取 ${code} 实时行情成功（新浪）: ${quote.price} (${quote.dataDate} ${quote.dataTime})`);
+      return quote;
+    } catch (sinaErr: any) {
+      logger.warn(`新浪行情获取失败，切换东财兜底 ${code}: ${sinaErr?.message || sinaErr}`);
+      try {
+        const quote = await this.fetchEastMoneyQuote(code);
+        logger.info(`获取 ${code} 实时行情成功（东财兜底）: ${quote.price} (${quote.dataDate} ${quote.dataTime})`);
+        return quote;
+      } catch (eastErr: any) {
+        throw new Error(
+          `实时行情获取失败（新浪+东财均失败）: ${eastErr instanceof Error ? eastErr.message : String(eastErr)}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * 主源：新浪实时行情。失败时抛错，由上级切换到东财兜底。
+   */
+  private async fetchSinaQuote(code: string): Promise<StockRealtimeQuote> {
     const market = getMarketPrefix(code);
     const url = `https://hq.sinajs.cn/list=${market}${code}`;
     const response = await fetch(url, {
@@ -90,8 +113,70 @@ export class StockPriceService {
       dataDate,
       dataTime,
     };
-    logger.info(`获取 ${code} 实时行情成功: ${quote.price} (${quote.dataDate} ${quote.dataTime})`);
     return quote;
+  }
+
+  /**
+   * 兜底源：东财 push2 实时行情。与新浪字段归一化为同一 StockRealtimeQuote。
+   * secid 市场：沪市(sh)=1，深/北(sz/bj)=0。
+   */
+  private async fetchEastMoneyQuote(code: string): Promise<StockRealtimeQuote> {
+    const secidMarket = getMarketPrefix(code) === 'sh' ? 1 : 0;
+    const url =
+      `https://push2.eastmoney.com/api/qt/stock/get` +
+      `?ut=fa5fd1943c7b386f172d6893dbfba10b&invt=2&fltt=2&secure=1` +
+      `&fields=f43,f47,f57,f58,f60,f86,f170&secid=${secidMarket}.${code}`;
+
+    // 兜底源加 8s 超时，避免被调用方流程长时间阻塞
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const resp = await fetch(url, {
+        headers: { Referer: 'https://quote.eastmoney.com/' },
+        signal: controller.signal,
+      });
+      const json = (await resp.json()) as any;
+      const d = json?.data || {};
+      const price = Number(d.f43);
+      if (!Number.isFinite(price) || price <= 0) {
+        throw new Error(`东财无效价格: ${d.f43}`);
+      }
+      const prevClose = Number(d.f60) || 0;
+      // 东财 f170 即涨跌幅%；缺失时用昨收推算；f47 单位为「手」，换算回「股」（*100）
+      const rawPct = Number(d.f170);
+      const changePct = Number.isFinite(rawPct)
+        ? Number(rawPct)
+        : prevClose > 0
+          ? Number((((price - prevClose) / prevClose) * 100).toFixed(2))
+          : 0;
+      const volumeHands = Number(d.f47);
+      const volume = Number.isFinite(volumeHands) && volumeHands > 0 ? Math.round(volumeHands * 100) : 0;
+
+      // f86 东财可能返回毫秒(13位)或秒(10位)时间戳，统一转毫秒；异常时回退当前时间
+      const ts = Number(d.f86);
+      let tsMs = 0;
+      if (Number.isFinite(ts) && ts > 0) {
+        tsMs = ts < 1e12 ? ts * 1000 : ts;
+      }
+      const time = new Date(tsMs || Date.now());
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const dataDate = `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())}`;
+      const dataTime = `${pad(time.getHours())}:${pad(time.getMinutes())}:${pad(time.getSeconds())}`;
+
+      return {
+        code,
+        name: String(d.f58 || '').trim(),
+        price,
+        prevClose,
+        changePct,
+        volume,
+        volumeText: formatVolumeText(volume),
+        dataDate,
+        dataTime,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

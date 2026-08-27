@@ -22,6 +22,8 @@ export function registerStockPoolRoutes(app: Hono) {
   sp.get('/:stockCode/roundRecords', (c) => stockPoolController.getRoundRecords(c));
   // POST /api/stockPool/:stockCode/roundRecords - 新增轮次记录
   sp.post('/:stockCode/roundRecords', (c) => stockPoolController.createRoundRecord(c));
+  // POST /api/stockPool/:stockCode/adjust-highest-profit - 手动调整最高盈利（重算警戒/撤离价格等）
+  sp.post('/:stockCode/adjust-highest-profit', (c) => stockPoolController.adjustHighestProfit(c));
 
   // PUT /api/stockPool/roundRecords/:id - 更新轮次记录
   sp.put('/roundRecords/:id', (c) => stockPoolController.updateRoundRecord(c));

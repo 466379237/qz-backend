@@ -1,10 +1,11 @@
 import { eq, and, asc, desc, count, isNull, like, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { stockPool, stockRoundRecords } from '../db/schema.js';
+import { stockPool, stockRoundRecords, holdingSnapshots } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { StockPoolItem, SaveStockPoolDto, StockRoundRecord, SaveStockRoundRecordDto } from '../types/index.js';
 import { dataDictService } from './dataDict.service.js';
+import { sysConfigService } from './sysConfig.service.js';
 
 /**
  * 股池服务 — CRUD + 批量查询
@@ -487,6 +488,224 @@ export class StockPoolService {
       createdAt: item.createdAt?.toISOString ? item.createdAt.toISOString() : item.createdAt,
       updatedAt: item.updatedAt?.toISOString ? item.updatedAt.toISOString() : item.updatedAt,
     };
+  }
+
+  /**
+   * 评估持股状态（手动调整最高盈利时使用）
+   * 复用 snapshot.calculateProfitMetrics 的评估规则：人工评估 > 盈利回撤% > 价格跌落% > 当前盈亏率 > 默认持有
+   */
+  private async evaluateStockStatus(
+    userId: number,
+    stockCode: string,
+    highestProfit: number,
+    currentProfit: number,
+    warningLine: number | null,
+    withdrawalLine: number | null,
+    pnlRatio: number,
+    currentDrawdown: number
+  ): Promise<string> {
+    const db = getDb();
+
+    // 1. 优先检查是否有最新评估状态（人工评估优先）
+    const latestSnapshot = await db
+      .select({ assessedStatus: holdingSnapshots.assessedStatus })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.stockCode, stockCode),
+        sql`${holdingSnapshots.assessedStatus} IS NOT NULL`
+      ))
+      .orderBy(desc(holdingSnapshots.snapshotDate))
+      .limit(1);
+
+    if (latestSnapshot.length > 0 && latestSnapshot[0].assessedStatus) {
+      return latestSnapshot[0].assessedStatus;
+    }
+
+    // 2. 基于回撤比例评估（盈利回撤 + 价格从最高点跌落）
+    // 2a. 检查盈利回撤（highestProfit > 0 时）
+    if (highestProfit > 0 && withdrawalLine) {
+      const drawdownRatio = ((highestProfit - currentProfit) / highestProfit) * 100;
+      if (drawdownRatio >= withdrawalLine) {
+        return '撤离';
+      }
+      if (warningLine && drawdownRatio >= warningLine) {
+        return '紧急';
+      }
+    }
+
+    // 2b. 检查价格从最高点跌落（currentDrawdown 是整体从最高点的跌幅）
+    if (currentDrawdown > 0) {
+      if (withdrawalLine && currentDrawdown >= withdrawalLine) {
+        return '撤离';
+      }
+      if (warningLine && currentDrawdown >= warningLine) {
+        return '紧急';
+      }
+    }
+
+    // 3. 基于当前盈亏率评估
+    if (pnlRatio > 0) {
+      return '稳定';
+    }
+
+    // 4. 基于亏损程度评估（仅当 drawdown 未触发时）
+    if (pnlRatio < 0) {
+      if (pnlRatio <= -10) return '撤离';
+      if (pnlRatio <= -5) return '紧急';
+      return '持有';
+    }
+
+    // 5. 默认：持有（刚好持平）
+    return '持有';
+  }
+
+  /**
+   * 手动调整最高盈利，并重新计算所有衍生指标（警戒价格、撤离价格、当前跌落、模式、状态等）
+   * 公式严格与 snapshot.calculateProfitMetrics 对齐，确保前后端口径一致
+   *
+   * 线%保护规则：若 stock_pool 现存 warningLine/withdrawalLine 与旧模式字典默认值不相等，
+   * 则视为用户手动调整过，**保留用户自定义值**，不因模式切换而覆盖
+   */
+  async adjustHighestProfit(
+    userId: number,
+    stockCode: string,
+    newHighestProfit: number
+  ): Promise<StockPoolItem> {
+    const db = getDb();
+
+    if (Number.isNaN(Number(newHighestProfit))) {
+      throw new Error('newHighestProfit 必须是有效数字');
+    }
+    const newHighestProfitNum = Math.round(Number(newHighestProfit) * 100) / 100;
+
+    // 1. 查询当前股池记录
+    const existing = await db
+      .select()
+      .from(stockPool)
+      .where(and(
+        eq(stockPool.stockCode, stockCode),
+        eq(stockPool.userId, userId),
+        isNull(stockPool.deletedAt)
+      ))
+      .limit(1);
+    if (!existing || existing.length === 0) {
+      const err: any = new Error('股池记录不存在');
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+    const row = existing[0] as any;
+
+    const quantity = Number(row.quantity) || 0;
+    const costPrice = Number(row.costPrice) || 0;
+    const latestPrice = Number(row.latestPrice) || 0;
+    const unrealizedPnl = Number(row.unrealizedPnl) || 0;
+    const pnlRatio = Number(row.pnlRatio) || 0;
+    const currentDrawdownFromRow = Number(row.currentDrawdown) || 0;
+    const totalCost = Math.round(quantity * costPrice * 100) / 100;
+
+    // 2. 读取 profit_buffer_threshold（默认 100 元），判定盈利/亏损模式
+    const PROFIT_BUFFER_DEFAULT = 100;
+    let profitBuffer = PROFIT_BUFFER_DEFAULT;
+    try {
+      const bufferCfg = await sysConfigService.getByKey('profit_buffer_threshold');
+      if (bufferCfg && bufferCfg.enabled) {
+        const parsed = parseFloat(bufferCfg.configValue);
+        if (!Number.isNaN(parsed) && parsed >= 0) profitBuffer = parsed;
+      }
+    } catch (e) {
+      logger.warn('[adjustHighestProfit] 读取 profit_buffer_threshold 配置失败，使用默认值 100');
+    }
+    const useProfitAnchor = newHighestProfitNum >= profitBuffer;
+    const isProfit = newHighestProfitNum > 0 && useProfitAnchor;
+
+    // 3. 旧模式的字典默认值（用于判断用户是否手动改过线%）
+    const oldUseProfitAnchor = (Number(row.highestProfit) || 0) >= profitBuffer;
+    const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
+    const lossDefaults = await dataDictService.getPullbackLineLossDefaults();
+    const oldDefaultWarning = oldUseProfitAnchor ? Number(pullbackDefaults.warningLine) : Number(lossDefaults.warningLine);
+    const oldDefaultWithdrawal = oldUseProfitAnchor ? Number(pullbackDefaults.withdrawalLine) : Number(lossDefaults.withdrawalLine);
+
+    const curWarningLine = Number(row.warningLine);
+    const curWithdrawalLine = Number(row.withdrawalLine);
+
+    // 用户是否手动改过线%：现存值 与 旧模式字典默认值 不相等（或存在空/非法）则视作用户自定义
+    // 为了避免精度差异，保留2位小数再比较
+    const userChangedWarning = !Number.isNaN(curWarningLine) && Math.abs(curWarningLine - oldDefaultWarning) > 0.001;
+    const userChangedWithdrawal = !Number.isNaN(curWithdrawalLine) && Math.abs(curWithdrawalLine - oldDefaultWithdrawal) > 0.001;
+
+    // 4. 新模式的字典默认值
+    const newDefaultWarning = useProfitAnchor ? Number(pullbackDefaults.warningLine) : Number(lossDefaults.warningLine);
+    const newDefaultWithdrawal = useProfitAnchor ? Number(pullbackDefaults.withdrawalLine) : Number(lossDefaults.withdrawalLine);
+
+    // 应用保护：用户自定义则保留原值，否则使用新模式默认值
+    const warningLine = userChangedWarning ? curWarningLine : newDefaultWarning;
+    const withdrawalLine = userChangedWithdrawal ? curWithdrawalLine : newDefaultWithdrawal;
+
+    // 5. 重新计算 currentDrawdown（与 calculateProfitMetrics 步骤 6 对齐）
+    let currentDrawdown: number;
+    if (newHighestProfitNum > 0) {
+      currentDrawdown = ((newHighestProfitNum - unrealizedPnl) / newHighestProfitNum) * 100;
+    } else {
+      // 最高盈利 <= 0 时，用 pnlRatio 直接做跌落比例
+      currentDrawdown = pnlRatio;
+    }
+    currentDrawdown = Math.round(currentDrawdown * 100) / 100;
+
+    // 6. 评估 stockStatus + dangerLevel（与 calculateProfitMetrics 步骤 10-11 对齐）
+    //    注意：这里使用的是"当前盈亏对应的跌落"，如果 highestProfit 降低但 pnlRatio 不变，drawdown 会重新计算
+    //    作为兜底，currentDrawdown 传入 new 计算值（价格跌落用 row 的历史 drawdown 难以还原，这里用新的 drawdown 近似）
+    const stockStatus = await this.evaluateStockStatus(
+      userId, stockCode, newHighestProfitNum, unrealizedPnl, warningLine, withdrawalLine, pnlRatio,
+      // 取两者最大值：盈利回撤的 currentDrawdown（上面算的） vs 原 row 中的价格跌落（不随 highestProfit 改变）
+      Math.max(currentDrawdown, currentDrawdownFromRow || 0)
+    );
+    let dangerLevel = 'safe';
+    if (stockStatus === '撤离') dangerLevel = 'danger';
+    else if (stockStatus === '紧急') dangerLevel = 'warning';
+
+    // 7. 重新计算警戒/撤离价格（与 calculateProfitMetrics 步骤 12 对齐）
+    let warningPnl: number, withdrawalPnl: number;
+    if (useProfitAnchor) {
+      warningPnl = newHighestProfitNum * (100 - warningLine) / 100;
+      withdrawalPnl = newHighestProfitNum * (100 - withdrawalLine) / 100;
+    } else {
+      warningPnl = -totalCost * warningLine / 100;
+      withdrawalPnl = -totalCost * withdrawalLine / 100;
+    }
+    let warningPrice: number, withdrawalPrice: number;
+    if (quantity > 0) {
+      warningPrice = Math.round((costPrice + warningPnl / quantity) * 1000) / 1000;
+      withdrawalPrice = Math.round((costPrice + withdrawalPnl / quantity) * 1000) / 1000;
+    } else {
+      warningPrice = 0;
+      withdrawalPrice = 0;
+    }
+
+    // 8. 原子更新 stock_pool 所有衍生字段（不修改 highestPrice，它是股价维度，独立于盈亏维度的 highestProfit）
+    await db
+      .update(stockPool)
+      .set({
+        highestProfit: newHighestProfitNum.toFixed(2),
+        currentDrawdown: currentDrawdown.toFixed(2),
+        warningLine: warningLine.toFixed(2),
+        withdrawalLine: withdrawalLine.toFixed(2),
+        warningPrice: warningPrice.toFixed(3),
+        withdrawalPrice: withdrawalPrice.toFixed(3),
+        isProfit,
+        stockStatus,
+        dangerLevel,
+        updatedAt: new Date(),
+      })
+      .where(eq(stockPool.id, row.id));
+
+    // 9. 返回格式化后的完整记录（先重新查询，避免类型/字段不一致）
+    const fresh = await this.getById(userId, row.id);
+    if (!fresh) {
+      const err: any = new Error('股池记录不存在');
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+    return fresh;
   }
 }
 

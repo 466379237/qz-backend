@@ -43,7 +43,20 @@ export class HomeService {
       pageSize: 10,
     });
 
-    return result.list;
+    // 首页待办只看未来（今天及以后）：planDate >= 今天；日期为 YYYY-MM-DD，字符串字典序即日期顺序
+    const todayStr =
+      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const upcoming = result.list.filter((p) => String(p.planDate || '') >= todayStr);
+
+    // 排序：优先级从高到低（1高→2中→3低，缺失按中）；同优先级内日期升序（越近越靠前）
+    upcoming.sort((a, b) => {
+      const pa = a.priority == null ? 2 : Number(a.priority);
+      const pb = b.priority == null ? 2 : Number(b.priority);
+      if (pa !== pb) return pa - pb;
+      return String(a.planDate || '') < String(b.planDate || '') ? -1 : 1;
+    });
+
+    return upcoming.slice(0, 10);
   }
 
   /**

@@ -35,6 +35,21 @@ export class WeeklyPlanService {
   }
 
   /**
+   * 将日期值规范化为 YYYY-MM-DD，适配 weekly_plans 的 date 类型列。
+   * 前端提交的 planDate/planEndDate 为 ISO 字符串（带 T/Z），直接写 date 列会报
+   * "Incorrect date value" 导致编辑/新建保存失败（5000）。此处统一转本地日期格式。
+   * 兼容 ISO 字符串、'YYYY-MM-DD'、Date 对象；非法输入原样返回（交由数据库报错）。
+   */
+  private toLocalDateStr(value: string | Date | null | undefined): string | null {
+    if (!value) return null;
+    const d = value instanceof Date ? value : new Date(value);
+    if (isNaN(d.getTime())) return value as string;
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mm}-${dd}`;
+  }
+
+  /**
    * 查询周计划列表（支持按月/按周查询）
    */
   async getWeeklyPlans(userId: number, params: {
@@ -81,7 +96,33 @@ export class WeeklyPlanService {
       .limit(pageSize)
       .offset(offset);
 
-    return { list, total, page, pageSize };
+    // 定时规则计划回填标题，保证列表接口与总览返回一致
+    const filledList = await this.fillScheduleTitles(list as any[]);
+    return { list: filledList, total, page, pageSize };
+  }
+
+  /**
+   * 将定时规则计划（source=SCHEDULE）的空标题回填为规则名称。
+   * 先仅 getCalendarOverview 做了回填，而 create/update/delete 等操作会触发前端 fetchPlans
+   * （走 getWeeklyPlans），导致 store 中该计划标题被覆盖为空 → 保存后日历单元格空白、刷新后才恢复。
+   * 此处统一回填，保证两条数据链路返回一致。
+   */
+  private async fillScheduleTitles(list: Record<string, any>[]): Promise<any[]> {
+    const missing = list.filter((p) => !p.title && p.scheduledPlanId != null);
+    if (missing.length === 0) return list;
+    const db = getDb();
+    const ruleIds = Array.from(new Set(missing.map((p) => p.scheduledPlanId)));
+    const rules = await db
+      .select({ id: scheduledPlans.id, name: scheduledPlans.name })
+      .from(scheduledPlans)
+      .where(inArray(scheduledPlans.id, ruleIds));
+    const nameMap = new Map(rules.map((r) => [r.id, r.name]));
+    for (const p of list) {
+      if (!p.title && p.scheduledPlanId != null && nameMap.has(p.scheduledPlanId)) {
+        p.title = nameMap.get(p.scheduledPlanId) || null;
+      }
+    }
+    return list;
   }
 
   /**
@@ -119,7 +160,7 @@ export class WeeklyPlanService {
 
     // 多天计划结束日期：仅组计划首条记录写入，其他展开记录为 NULL
     if (data.planEndDate && !data.groupId) {
-      insertData.planEndDate = data.planEndDate;
+      insertData.planEndDate = this.toLocalDateStr(data.planEndDate);
     }
 
     // status 映射：来自日历事件的 'todo' / 'done' / 'cancelled' → 周计划枚举
@@ -128,7 +169,7 @@ export class WeeklyPlanService {
     else if (data.status === 'cancelled') insertData.status = 'CANCELLED';
 
     if (data.planDate) {
-      insertData.planDate = data.planDate;
+      insertData.planDate = this.toLocalDateStr(data.planDate);
       const planDateObj = new Date(data.planDate);
       insertData.planYear = planDateObj.getFullYear();
       insertData.planMonth = planDateObj.getMonth() + 1;
@@ -185,11 +226,11 @@ export class WeeklyPlanService {
     if (data.content !== undefined) updateData.content = data.content;
     if (data.color !== undefined) updateData.color = data.color;
     if (data.planType !== undefined) updateData.planType = data.planType;
-    if (data.planEndDate !== undefined) updateData.planEndDate = data.planEndDate || null;
+    if (data.planEndDate !== undefined) updateData.planEndDate = data.planEndDate ? this.toLocalDateStr(data.planEndDate) : null;
 
     // 计划日期变更：重新计算 year/month/week 字段
     if (data.planDate) {
-      updateData.planDate = data.planDate;
+      updateData.planDate = this.toLocalDateStr(data.planDate);
       const planDateObj = new Date(data.planDate);
       updateData.planYear = planDateObj.getFullYear();
       updateData.planMonth = planDateObj.getMonth() + 1;
@@ -429,6 +470,7 @@ export class WeeklyPlanService {
     const updateData: Record<string, any> = { updatedAt: new Date() };
     if (data.stockCode !== undefined) updateData.stockCode = data.stockCode || '';
     if (data.stockName !== undefined) updateData.stockName = data.stockName || '';
+    if (data.title !== undefined) updateData.title = data.title || '';
     if (data.action) updateData.action = data.action;
     if (data.targetPrice !== undefined) updateData.targetPrice = data.targetPrice ? data.targetPrice.toString() : null;
     if (data.note !== undefined) updateData.note = data.note;
@@ -437,7 +479,7 @@ export class WeeklyPlanService {
     if (data.color !== undefined) updateData.color = data.color;
     if (data.planType !== undefined) updateData.planType = data.planType;
     // planEndDate 同步到所有记录（便于前端展示原始范围）
-    if (data.planEndDate !== undefined) updateData.planEndDate = data.planEndDate || null;
+    if (data.planEndDate !== undefined) updateData.planEndDate = data.planEndDate ? this.toLocalDateStr(data.planEndDate) : null;
 
     if (toUpdate.length > 0) {
       await db
@@ -451,6 +493,7 @@ export class WeeklyPlanService {
       const planData: CreateWeeklyPlanDto = {
         stockCode: data.stockCode,
         stockName: data.stockName,
+        title: data.title,
         action: data.action || existing[0].action,
         targetPrice: data.targetPrice,
         planDate: dateStr,
@@ -777,32 +820,16 @@ export class WeeklyPlanService {
    * @param status 可选状态过滤，仅影响 plans；交割日与控制仓位计划不受过滤影响
    */
   async getCalendarOverview(userId: number, year: number, month: number, status?: string) {
-    const db = getDb();
     // 1. 幂等生成并返回交割日前2天的控制仓位计划（软删旧+重建，与旧前端自动生成行为一致）
     const positionControlPlans = await this.generateReminderPlans(userId, year, month);
 
     // 2. 本月计划（status 可选过滤；仅影响 plans，不影响交割日与控制仓位计划）
+    // 注：getWeeklyPlans 内部已统一回填定时规则计划标题，无需在此重复
     const { list: plans } = await this.getWeeklyPlans(userId, {
       planYear: year,
       planMonth: month,
       ...(status ? { status } : {}),
     });
-
-    // 2.1 存量计划标题回填：无标题的定时规则计划，用规则名称作标题，便于日历列表识别
-    const missing = plans.filter((p) => !p.title && p.scheduledPlanId != null);
-    if (missing.length) {
-      const ruleIds = Array.from(new Set(missing.map((p) => p.scheduledPlanId)));
-      const rules = await db
-        .select({ id: scheduledPlans.id, name: scheduledPlans.name })
-        .from(scheduledPlans)
-        .where(inArray(scheduledPlans.id, ruleIds));
-      const nameMap = new Map(rules.map((r) => [r.id, r.name]));
-      for (const p of plans) {
-        if (!p.title && p.scheduledPlanId != null && nameMap.has(p.scheduledPlanId)) {
-          p.title = nameMap.get(p.scheduledPlanId) || null;
-        }
-      }
-    }
 
     // 3. 本月3个交割日（getMonthDeliveryInfo 内部 month 为 0-based，接口传 1-based，需 -1）
     const deliveryDates = this.getMonthDeliveryInfo(year, month - 1).map((info) => ({

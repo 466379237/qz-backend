@@ -8,6 +8,8 @@ export function registerScheduledPlanRoutes(app: Hono) {
   const sp = new Hono();
 
   sp.get('/', (c) => scheduledPlanController.list(c));
+  // GET /ai-runs - AI盯盘分析结果（静态路由在 /:id 之前）
+  sp.get('/ai-runs', (c) => scheduledPlanController.getAiRuns(c));
   sp.post('/', (c) => scheduledPlanController.create(c));
   sp.put('/:id', (c) => scheduledPlanController.update(c));
   sp.patch('/:id/enabled', (c) => scheduledPlanController.setEnabled(c));
