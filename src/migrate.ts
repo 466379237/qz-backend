@@ -767,6 +767,17 @@ async function runMigrations() {
       logger.warn('111 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 网格交易冻结数量：stock_pool 新增 grid_frozen_qty 列（幂等）
+    try {
+      const gridFrozenQtyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '112AddGridFrozenQty.sql'));
+      for (const stmt of gridFrozenQtyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('112AddGridFrozenQty.sql 迁移完成（网格交易冻结数量 grid_frozen_qty）');
+    } catch (error: any) {
+      logger.warn('112 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

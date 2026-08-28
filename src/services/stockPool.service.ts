@@ -163,6 +163,7 @@ export class StockPoolService {
         gridBasePrice: data.gridBasePrice ?? null,
         gridSellQty: data.gridSellQty ?? null,
         gridBuyQty: data.gridBuyQty ?? null,
+        gridFrozenQty: data.gridFrozenQty ?? null,
         gridFreezePoints: data.gridFreezePoints || null,
         tradingStrategy: data.tradingStrategy || null,
         stockLock: data.stockLock ?? null,
@@ -215,6 +216,7 @@ export class StockPoolService {
     if (data.gridBasePrice !== undefined) updateData.gridBasePrice = data.gridBasePrice;
     if (data.gridSellQty !== undefined) updateData.gridSellQty = data.gridSellQty;
     if (data.gridBuyQty !== undefined) updateData.gridBuyQty = data.gridBuyQty;
+    if (data.gridFrozenQty !== undefined) updateData.gridFrozenQty = data.gridFrozenQty;
     if (data.gridFreezePoints !== undefined) updateData.gridFreezePoints = data.gridFreezePoints;
     if (data.tradingStrategy !== undefined) updateData.tradingStrategy = data.tradingStrategy;
     if (data.stockLock !== undefined) updateData.stockLock = data.stockLock;
@@ -288,6 +290,9 @@ export class StockPoolService {
         : undefined,
       gridBuyQty: item.gridBuyQty != null && item.gridBuyQty !== ''
         ? Number(item.gridBuyQty)
+        : undefined,
+      gridFrozenQty: item.gridFrozenQty != null && item.gridFrozenQty !== ''
+        ? Number(item.gridFrozenQty)
         : undefined,
       // 止盈止损扩展字段（DECIMAL/INT/VARCHAR 转 number/string）
       stopLossBasePrice: item.stopLossBasePrice != null && item.stopLossBasePrice !== ''

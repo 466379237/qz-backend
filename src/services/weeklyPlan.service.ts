@@ -60,6 +60,10 @@ export class WeeklyPlanService {
     planYear?: number;
     planMonth?: number;
     planDate?: string;
+    /** 起始日期（含，YYYY-MM-DD，按 planDate 范围过滤） */
+    startDate?: string;
+    /** 结束日期（含，YYYY-MM-DD，按 planDate 范围过滤） */
+    endDate?: string;
     status?: string;
     stockCode?: string;
   }) {
@@ -81,6 +85,12 @@ export class WeeklyPlanService {
     }
 
     if (params.planDate) conditions.push(eq(weeklyPlans.planDate, params.planDate));
+    // 日期范围过滤（首页待办"未来7天"等场景）：需在无 weekYear/planYear 参数时也能精确圈定区间
+    // 用 SQL 模板而非 gte/lte：plan_date 为 date 模式列，直接传 'YYYY-MM-DD' 字符串会触发 TS 重载不匹配
+    if (params.startDate && params.endDate) {
+      conditions.push(sql`${weeklyPlans.planDate} >= ${params.startDate}`);
+      conditions.push(sql`${weeklyPlans.planDate} <= ${params.endDate}`);
+    }
     if (params.status) conditions.push(eq(weeklyPlans.status, params.status as any));
     if (params.stockCode) conditions.push(eq(weeklyPlans.stockCode, params.stockCode));
 

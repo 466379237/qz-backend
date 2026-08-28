@@ -717,6 +717,7 @@ export class SnapshotService {
     gridBasePrice?: unknown | null;
     gridSellQty?: unknown | null;
     gridBuyQty?: unknown | null;
+    gridFrozenQty?: unknown | null;
     stockLock?: unknown | null;
     amountLock?: unknown | null;
   }): string[] {
@@ -784,6 +785,7 @@ export class SnapshotService {
         gridBasePrice: stockPool.gridBasePrice,
         gridSellQty: stockPool.gridSellQty,
         gridBuyQty: stockPool.gridBuyQty,
+        gridFrozenQty: stockPool.gridFrozenQty,
         stockLock: stockPool.stockLock,
         amountLock: stockPool.amountLock,
       })
@@ -811,6 +813,7 @@ export class SnapshotService {
       gridBasePrice: poolBefore.gridBasePrice,
       gridSellQty: poolBefore.gridSellQty,
       gridBuyQty: poolBefore.gridBuyQty,
+      gridFrozenQty: poolBefore.gridFrozenQty,
       stockLock: poolBefore.stockLock,
       amountLock: poolBefore.amountLock,
     }) : [];
@@ -831,6 +834,7 @@ export class SnapshotService {
       gridBasePrice: poolBefore.gridBasePrice ?? null,
       gridSellQty: poolBefore.gridSellQty ?? null,
       gridBuyQty: poolBefore.gridBuyQty ?? null,
+      gridFrozenQty: poolBefore.gridFrozenQty ?? null,
       stockLock: poolBefore.stockLock ?? null,
       amountLock: poolBefore.amountLock ?? null,
     } : null;
@@ -895,6 +899,7 @@ export class SnapshotService {
           gridBasePrice: null,
           gridSellQty: null,
           gridBuyQty: null,
+          gridFrozenQty: null,
           gridFreezePoints: null,
           // ↓↓↓ 开新轮次时清空锁定与欠缺备注，避免旧轮锁定带到下一轮
           stockLock: null,
@@ -980,6 +985,7 @@ export class SnapshotService {
         gridBasePrice: stockPool.gridBasePrice,
         gridSellQty: stockPool.gridSellQty,
         gridBuyQty: stockPool.gridBuyQty,
+        gridFrozenQty: stockPool.gridFrozenQty,
         stockLock: stockPool.stockLock,
         amountLock: stockPool.amountLock,
       })
@@ -1018,6 +1024,7 @@ export class SnapshotService {
         gridBasePrice: stock.gridBasePrice,
         gridSellQty: stock.gridSellQty,
         gridBuyQty: stock.gridBuyQty,
+        gridFrozenQty: stock.gridFrozenQty,
         stockLock: stock.stockLock,
         amountLock: stock.amountLock,
       });
@@ -1038,6 +1045,7 @@ export class SnapshotService {
         gridBasePrice: stock.gridBasePrice ?? null,
         gridSellQty: stock.gridSellQty ?? null,
         gridBuyQty: stock.gridBuyQty ?? null,
+        gridFrozenQty: stock.gridFrozenQty ?? null,
         stockLock: stock.stockLock ?? null,
         amountLock: stock.amountLock ?? null,
       };
@@ -1119,6 +1127,7 @@ export class SnapshotService {
         gridBasePrice: null,
         gridSellQty: null,
         gridBuyQty: null,
+        gridFrozenQty: null,
         gridFreezePoints: null,
         updatedAt: new Date(),
       })

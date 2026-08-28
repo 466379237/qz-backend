@@ -106,6 +106,8 @@ export const stockPool = mysqlTable('stock_pool', {
   gridSellQty: int('grid_sell_qty'),
   /** 网格交易-买入数量 */
   gridBuyQty: int('grid_buy_qty'),
+  /** 网格交易-冻结数量（冻结、不参与自动买卖的股数） */
+  gridFrozenQty: int('grid_frozen_qty'),
   /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
   gridTier: varchar('grid_tier', { length: 32 }),
   /** 网格交易-冻结点列表（JSON 字符串数组，每项含 price/sellQty/buyQty/tier/createdAt） */

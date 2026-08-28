@@ -29,31 +29,48 @@ export class HomeService {
   }
 
   /**
-   * 本周待办计划（status=PENDING，最多 10 条）
+   * 待办计划（status=PENDING，未来7天，最多 10 条）
    */
   private async getPendingPlans(userId: number): Promise<any[]> {
     const now = new Date();
-    const weekYear = now.getFullYear();
-    const weekNumber = this.getWeekNumber(now);
 
+    // 时间窗口：今天(含) ~ 今天+7天(含)；日期为 YYYY-MM-DD，字符串字典序即日期顺序
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const fmt = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const end = new Date(now);
+    end.setDate(end.getDate() + 7);
+    const todayStr = fmt(now);
+    const endStr = fmt(end);
+
+    // 按日期范围查询（不再按"本周"圈定，避免下周7天内的计划被漏掉）
     const result = await weeklyPlanService.getWeeklyPlans(userId, {
-      weekYear,
-      weekNumber,
       status: 'PENDING',
-      pageSize: 10,
+      startDate: todayStr,
+      endDate: endStr,
+      pageSize: 100,
     });
 
-    // 首页待办只看未来（今天及以后）：planDate >= 今天；日期为 YYYY-MM-DD，字符串字典序即日期顺序
-    const todayStr =
-      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const upcoming = result.list.filter((p) => String(p.planDate || '') >= todayStr);
+    // 兜底过滤：planDate 统一归一化为本地 YYYY-MM-DD 后再比较
+    // （date 模式列返回 Date 对象，直接 String() 会变成 "Mon Aug 24..." 导致日期比较失真）
+    const normalize = (v: unknown): string => {
+      if (!v) return '';
+      if (v instanceof Date) return fmt(v);
+      const s = String(v);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+      const d = new Date(s);
+      return isNaN(d.getTime()) ? s : fmt(d);
+    };
+    const upcoming = result.list.filter((p) => {
+      const d = normalize(p.planDate);
+      return d >= todayStr && d <= endStr;
+    });
 
     // 排序：优先级从高到低（1高→2中→3低，缺失按中）；同优先级内日期升序（越近越靠前）
     upcoming.sort((a, b) => {
       const pa = a.priority == null ? 2 : Number(a.priority);
       const pb = b.priority == null ? 2 : Number(b.priority);
       if (pa !== pb) return pa - pb;
-      return String(a.planDate || '') < String(b.planDate || '') ? -1 : 1;
+      return normalize(a.planDate) < normalize(b.planDate) ? -1 : 1;
     });
 
     return upcoming.slice(0, 10);
@@ -163,13 +180,6 @@ export class HomeService {
       aiSummary: item.aiSummary || '',
       evaluatedAt: item.evaluatedAt || null,
     }));
-  }
-
-  /** 计算当前日期所在周序号（与 dashboard.service 口径一致） */
-  private getWeekNumber(date: Date): number {
-    const oneJan = new Date(date.getFullYear(), 0, 1);
-    const daysSinceJan1 = Math.floor((date.getTime() - oneJan.getTime()) / 86400000);
-    return Math.ceil((daysSinceJan1 + oneJan.getDay() + 1) / 7);
   }
 }
 

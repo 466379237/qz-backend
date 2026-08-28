@@ -178,6 +178,9 @@ export type ChannelHoldingCheck = {
  */
 export class ReviewService {
 
+  /** 进程内运行中 AI 任务标记：key = `${type}:${reviewId}`，type ∈ watchlist | channel（防并发重复启动，覆盖 DB 状态写入前的时间窗） */
+  private runningAiTasks = new Set<string>();
+
   /**
    * 条件交易"启动中"检测 — 与 snapshot.service detectActiveConditionTypes / 前端 inferActiveTypesFromData 口径保持一致
    * 返回中文标签数组（可空数组），用于清零时的当日提醒文案与 cleared_holdings_history 记录
@@ -199,6 +202,7 @@ export class ReviewService {
     gridBasePrice?: unknown | null;
     gridSellQty?: unknown | null;
     gridBuyQty?: unknown | null;
+    gridFrozenQty?: unknown | null;
     stockLock?: unknown | null;
     amountLock?: unknown | null;
   }): string[] {
@@ -648,6 +652,7 @@ export class ReviewService {
           gridBasePrice: stockPool.gridBasePrice,
           gridSellQty: stockPool.gridSellQty,
           gridBuyQty: stockPool.gridBuyQty,
+          gridFrozenQty: stockPool.gridFrozenQty,
           stockLock: stockPool.stockLock,
           amountLock: stockPool.amountLock,
         })
@@ -679,6 +684,7 @@ export class ReviewService {
               gridBasePrice: pool.gridBasePrice,
               gridSellQty: pool.gridSellQty,
               gridBuyQty: pool.gridBuyQty,
+              gridFrozenQty: pool.gridFrozenQty,
               stockLock: pool.stockLock,
               amountLock: pool.amountLock,
             })
@@ -701,6 +707,7 @@ export class ReviewService {
               gridBasePrice: pool.gridBasePrice ?? null,
               gridSellQty: pool.gridSellQty ?? null,
               gridBuyQty: pool.gridBuyQty ?? null,
+              gridFrozenQty: pool.gridFrozenQty ?? null,
               stockLock: pool.stockLock ?? null,
               amountLock: pool.amountLock ?? null,
             }
@@ -788,6 +795,7 @@ export class ReviewService {
               gridBasePrice: null,
               gridSellQty: null,
               gridBuyQty: null,
+              gridFrozenQty: null,
               gridFreezePoints: null,
               // 锁定字段也一并清理（与 snapshot.service 口径一致）
               stockLock: null,
@@ -2304,7 +2312,11 @@ export class ReviewService {
     return { ...saved, todayClearedReminders };
   }
 
-  /** 对候选股串行跑 AI 购入建议 */
+  /**
+   * 启动关注股购入检查 AI 任务（异步启动器，立即返回）
+   * 幂等：AI 已在运行（DB 状态或进程内标记）时直接返回当前进度，不重复启动
+   * 实际串行 AI 循环由 executeWatchlistPurchaseAiTask 在后台执行，进度边跑边写库，前端通过 GET 轮询
+   */
   async runWatchlistPurchaseCheckAi(userId: number, reviewId: number) {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) throw new Error('复盘记录不存在');
@@ -2319,8 +2331,10 @@ export class ReviewService {
     if (!check.items.length) {
       return { ...check, todayClearedReminders };
     }
-    if (check.status === 'AI_RUNNING') {
-      throw new Error('关注股购入检查 AI 正在运行中，请稍候');
+    // 幂等：AI 运行中直接返回当前进度（原先抛错，异步化后前端自动启动需要幂等语义）
+    const taskKey = `watchlist:${reviewId}`;
+    if (check.status === 'AI_RUNNING' || this.runningAiTasks.has(taskKey)) {
+      return { ...check, todayClearedReminders };
     }
 
     check = await this.saveWatchlistPurchaseCheck(reviewId, {
@@ -2328,7 +2342,22 @@ export class ReviewService {
       status: 'AI_RUNNING',
     });
 
-    const items = [...check.items];
+    // fire-and-forget：后台执行串行 AI，失败已在 execute 内落库兜底，这里仅记日志
+    this.runningAiTasks.add(taskKey);
+    this.executeWatchlistPurchaseAiTask(reviewId, taskKey, [...check.items])
+      .catch((error: any) => {
+        logger.warn(`关注股购入检查 AI 后台任务异常: reviewId=${reviewId}, error=${error?.message || error}`);
+      });
+
+    return { ...check, todayClearedReminders };
+  }
+
+  /** 后台执行：对候选股串行跑 AI 购入建议（边跑边写库，供前端轮询进度） */
+  private async executeWatchlistPurchaseAiTask(
+    reviewId: number,
+    taskKey: string,
+    items: WatchlistPurchaseCheckItem[],
+  ) {
     try {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
@@ -2373,12 +2402,11 @@ export class ReviewService {
         });
       }
 
-      const finalSaved = await this.saveWatchlistPurchaseCheck(reviewId, {
+      await this.saveWatchlistPurchaseCheck(reviewId, {
         status: 'AI_DONE',
         updatedAt: this.nowIso(),
         items,
       });
-      return { ...finalSaved, todayClearedReminders };
     } catch (err: any) {
       await this.saveWatchlistPurchaseCheck(reviewId, {
         status: 'AI_DONE',
@@ -2386,6 +2414,8 @@ export class ReviewService {
         items,
       });
       throw err;
+    } finally {
+      this.runningAiTasks.delete(taskKey);
     }
   }
 
@@ -2711,7 +2741,11 @@ export class ReviewService {
     });
   }
 
-  /** 对渠道商股票串行跑 AI 持仓建议 */
+  /**
+   * 启动渠道商持仓检查 AI 任务（异步启动器，立即返回）
+   * 幂等：AI 已在运行（DB 状态或进程内标记）时直接返回当前进度，不重复启动
+   * 实际串行 AI 循环由 executeChannelHoldingAiTask 在后台执行，进度边跑边写库，前端通过 GET 轮询
+   */
   async runChannelHoldingCheckAi(userId: number, reviewId: number) {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) throw new Error('复盘记录不存在');
@@ -2723,8 +2757,10 @@ export class ReviewService {
     if (!check.items.length) {
       return check;
     }
-    if (check.status === 'AI_RUNNING') {
-      throw new Error('渠道商持仓检查 AI 正在运行中，请稍候');
+    // 幂等：AI 运行中直接返回当前进度（原先抛错，异步化后前端自动启动需要幂等语义）
+    const taskKey = `channel:${reviewId}`;
+    if (check.status === 'AI_RUNNING' || this.runningAiTasks.has(taskKey)) {
+      return check;
     }
 
     check = await this.saveChannelHoldingCheck(reviewId, {
@@ -2732,7 +2768,22 @@ export class ReviewService {
       status: 'AI_RUNNING',
     });
 
-    const items = [...check.items];
+    // fire-and-forget：后台执行串行 AI，失败已在 execute 内落库兜底，这里仅记日志
+    this.runningAiTasks.add(taskKey);
+    this.executeChannelHoldingAiTask(reviewId, taskKey, [...check.items])
+      .catch((error: any) => {
+        logger.warn(`渠道商持仓检查 AI 后台任务异常: reviewId=${reviewId}, error=${error?.message || error}`);
+      });
+
+    return check;
+  }
+
+  /** 后台执行：对渠道商股票串行跑 AI 持仓建议（边跑边写库，供前端轮询进度） */
+  private async executeChannelHoldingAiTask(
+    reviewId: number,
+    taskKey: string,
+    items: ChannelHoldingCheckItem[],
+  ) {
     try {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
@@ -2777,7 +2828,7 @@ export class ReviewService {
         });
       }
 
-      return this.saveChannelHoldingCheck(reviewId, {
+      await this.saveChannelHoldingCheck(reviewId, {
         status: 'AI_DONE',
         updatedAt: this.nowIso(),
         items,
@@ -2789,6 +2840,8 @@ export class ReviewService {
         items,
       });
       throw err;
+    } finally {
+      this.runningAiTasks.delete(taskKey);
     }
   }
 
