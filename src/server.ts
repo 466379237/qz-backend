@@ -4,6 +4,7 @@ import app from './app.js';
 import { initDatabase } from './config/database.js';
 import { logger } from './utils/logger.js';
 import { startScheduledPlanRunner } from './jobs/scheduledPlanRunner.js';
+import { aiModeService } from './services/aiMode.service.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
@@ -18,6 +19,12 @@ async function main() {
   try {
     await initDatabase();
     logger.info('数据库连接成功');
+    // 重启兜底：把上次遗留的 running 调试记录置为 interrupted
+    try {
+      await aiModeService.markInterruptedRuns();
+    } catch (err: any) {
+      logger.warn(`清理 running 调试记录失败: ${err.message}`);
+    }
   } catch (error: any) {
     logger.warn(`数据库连接失败: ${error.message}`);
     logger.warn('服务将继续启动，但数据库相关接口将不可用');

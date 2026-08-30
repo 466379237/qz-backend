@@ -12,7 +12,7 @@ import {
 } from './sysConfig.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
 import { hotspotFetchService } from './hotspotFetch.service.js';
-import { hotspotPoolSyncService } from './hotspotPoolSync.service.js';
+import { hotspotPoolSyncService, type HotspotPoolSyncResult } from './hotspotPoolSync.service.js';
 import { stockPriceService } from './stockPrice.service.js';
 import { logger } from '../utils/logger.js';
 import type { AiModeRunResult } from '../types/index.js';
@@ -459,7 +459,7 @@ export class HotspotService {
       logger.warn(`推荐股串行分析跳过/失败: ${e?.message || e}`);
     }
 
-    let poolSync = null;
+    let poolSync: HotspotPoolSyncResult | null = null;
     try {
       poolSync = await hotspotPoolSyncService.syncPeriodRecommends(userId, period);
     } catch (e: any) {

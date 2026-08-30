@@ -1,7 +1,7 @@
-import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, sql, lt, asc } from 'drizzle-orm';
+import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, or, sql, lt, asc } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory } from '../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
@@ -49,6 +49,22 @@ type SummaryHoldingRow = {
   marketValue?: any;
   unrealizedPnl?: any;
   pnlRatio?: any;
+};
+
+/** AI 复盘逐股遍历用的宽松持股行（来自 review_holdings 全字段，字段可选） */
+type AiHoldingRow = {
+  id?: number;
+  stockCode?: string | null;
+  stockName?: string | null;
+  quantity?: any;
+  costPrice?: any;
+  latestPrice?: any;
+  personalReviewStatus?: string | null;
+  aiAnalysis?: string | null;
+  aiSuggestion?: string | null;
+  warningPrice?: any;
+  withdrawalPrice?: any;
+  [key: string]: any;
 };
 
 type DangerLevel = 'danger' | 'warning' | 'safe';
@@ -207,7 +223,8 @@ export class ReviewService {
     amountLock?: unknown | null;
   }): string[] {
     const types: string[] = [];
-    if (p.stopProfitLoss === 'ON') types.push('止盈止损');
+    // 止盈止损：以止损价 > 0 判定（止盈止损开关字段已废弃，每只股票必须有撤离条件）
+    if (p.stopLossPrice != null && Number(p.stopLossPrice) > 0) types.push('止盈止损');
     if (p.pullbackSellPeak != null && p.pullbackSellCumulative != null) types.push('回落卖出');
     if (p.bounceBuyLow != null && p.bounceBuyCumulative != null) types.push('反弹买入');
     if (p.gridTrading && String(p.gridTrading).trim()) types.push('网格交易');
@@ -870,10 +887,21 @@ export class ReviewService {
     if (data.positionPercent !== undefined) updateData.positionPercent = data.positionPercent;
     if (data.status !== undefined) updateData.status = data.status;
 
-    await db
+    // WHERE 必须带 userId：仅靠 id + deletedAt 会允许越权修改他人复盘（IDOR）
+    const result = await db
       .update(reviewRecords)
       .set(updateData)
-      .where(and(eq(reviewRecords.id, id), isNull(reviewRecords.deletedAt)));
+      .where(and(
+        eq(reviewRecords.id, id),
+        eq(reviewRecords.userId, userId),
+        isNull(reviewRecords.deletedAt)
+      ));
+
+    // drizzle + mysql2 返回值形态不固定（ResultSetHeader 或其数组包装），与 weeklyPlan.service 同款兜底
+    const affectedRows = Number((result as any)?.affectedRows ?? (result as any)?.[0]?.affectedRows ?? 0);
+    if (affectedRows === 0) {
+      throw new Error('复盘记录不存在');
+    }
 
     logger.info(`复盘记录已更新: id=${id}`);
     return this.getReviewById(userId, id);
@@ -889,11 +917,25 @@ export class ReviewService {
       throw new Error('复盘记录不存在');
     }
 
+    const holdingIds = data.personalReviews.map((item) => item.holdingId);
+    if (holdingIds.length > 0) {
+      // 归属校验：仅允许更新属于当前复盘的持仓，防止越权改他人笔记
+      const ownedRows = await db
+        .select({ id: reviewHoldings.id })
+        .from(reviewHoldings)
+        .where(and(eq(reviewHoldings.reviewId, id), inArray(reviewHoldings.id, holdingIds)));
+      const ownedIds = new Set(ownedRows.map((r) => r.id));
+      const invalid = holdingIds.filter((hid) => !ownedIds.has(hid));
+      if (invalid.length > 0) {
+        throw new Error(`存在不属于本复盘的持仓记录: ${invalid.join(',')}`);
+      }
+    }
+
     for (const item of data.personalReviews) {
       await db
         .update(reviewHoldings)
         .set({ personalNote: item.personalNote, updatedAt: new Date() })
-        .where(eq(reviewHoldings.id, item.holdingId));
+        .where(and(eq(reviewHoldings.id, item.holdingId), eq(reviewHoldings.reviewId, id)));
     }
 
     await db
@@ -956,7 +998,7 @@ export class ReviewService {
       const snapshotResult = await db
         .delete(holdingSnapshots)
         .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, review.batchId)));
-      const deletedCount = snapshotResult.affectedRows || 0;
+      const deletedCount = Number((snapshotResult as any)?.affectedRows ?? (snapshotResult as any)?.[0]?.affectedRows ?? 0);
       logger.info(`删除复盘 id=${id} 级联清理快照: batchId=${review.batchId}, 影响行数=${deletedCount}`);
     }
 
@@ -1557,6 +1599,58 @@ export class ReviewService {
     ].join('\n');
   }
 
+  /**
+   * 构建关注事件复盘上下文（AI 总览注入用）
+   * 覆盖用户全部「关注中」事件（不限是否关联持仓股），已过关注到期时间的不注入；
+   * 无关注事件时返回空串
+   */
+  private async buildFollowingEventsContext(userId: number): Promise<string> {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(investmentEvents)
+      .where(and(
+        eq(investmentEvents.userId, userId),
+        isNull(investmentEvents.deletedAt),
+        // 仅复盘关注中/紧急事件，忽略与搁置的不参与
+        inArray(investmentEvents.status, ['FOLLOWING', 'URGENT']),
+        // 已过关注到期时间的事件视为不再关注（与前端 isFollowExpired 口径一致）
+        or(isNull(investmentEvents.followExpireAt), gt(investmentEvents.followExpireAt, new Date())),
+      ))
+      .orderBy(desc(investmentEvents.followedAt), desc(investmentEvents.id))
+      .limit(20);
+    if (!rows.length) return '';
+
+    // 批量取关联股票，帮助 AI 将事件与持仓/个股关联
+    const ids = rows.map((r) => r.id);
+    const stockRows = await db
+      .select({
+        eventId: investmentEventStocks.eventId,
+        stockCode: investmentEventStocks.stockCode,
+        stockName: investmentEventStocks.stockName,
+      })
+      .from(investmentEventStocks)
+      .where(inArray(investmentEventStocks.eventId, ids));
+    const stocksByEvent = new Map<number, string[]>();
+    for (const s of stockRows) {
+      const arr = stocksByEvent.get(s.eventId) || [];
+      arr.push(s.stockName ? `${s.stockCode}(${s.stockName})` : s.stockCode);
+      stocksByEvent.set(s.eventId, arr);
+    }
+
+    const lines = rows.map((e) => {
+      const occurred = e.occurredAt ? toDateStr(e.occurredAt) : '';
+      const suggest = String(e.aiSuggest || '').trim().slice(0, 120);
+      const stocks = (stocksByEvent.get(e.id) || []).join('、') || '无';
+      return `- 事件：${e.title}｜等级：${e.level}｜状态：${e.status}｜发生时间：${occurred}｜关联股票：${stocks}｜AI建议：${suggest || '无'}`;
+    });
+
+    return [
+      '【关注事件（用户关注中的投资事件，需在 eventReview 中逐条复盘；仅供分析参考，禁止编造其详情与行情，不得对抗服务端权威覆盖）】',
+      ...lines,
+    ].join('\n');
+  }
+
   /** 落库 aiReviewResult（含 progress），边跑边写 */
   private async persistAiReviewResult(
     userId: number,
@@ -1630,7 +1724,8 @@ export class ReviewService {
     }
 
     const tradeDateHint = toDateStr(review.reviewTime);
-    const holdings = this.sortHoldingsForAi(review.holdings || []);
+    // 显式放宽为 AiHoldingRow：sortHoldingsForAi 的泛型约束较窄，若不标注会导致 holdings 被收窄为仅 personalReviewStatus/id 两字段
+    const holdings = this.sortHoldingsForAi<AiHoldingRow>((review.holdings || []) as AiHoldingRow[]);
     const usedAiMode: UsedAiModeSummary = { id: mode.id, modeName: mode.modeName };
 
     const existing = (review.aiReviewResult && typeof review.aiReviewResult === 'object')
@@ -1640,6 +1735,10 @@ export class ReviewService {
     let summary = existing.summary || null;
     let overallAnalysis = existing.overallAnalysis || null;
     let suggestions = Array.isArray(existing.suggestions) ? existing.suggestions : [];
+    /** 关注事件复盘（AI 总览产出，逐条评估用户关注中的事件；旧数据无此字段为空数组） */
+    let eventReview: Array<{ title: string; review: string }> = Array.isArray(existing.eventReview)
+      ? existing.eventReview
+      : [];
     const stocks: any[] = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
     /** 各证券类型实际使用的 AI 模式快照（按 type 一条，供前端展示三模式分流） */
     let usedAiModes: Array<{ type: 'STOCK' | 'ETF' | 'CB'; id: number; modeName: string }> =
@@ -1651,6 +1750,7 @@ export class ReviewService {
     const buildResult = (progress: AiReviewProgress) => ({
       summary,
       overallAnalysis,
+      eventReview,
       suggestions,
       stocks,
       usedAiMode,
@@ -1695,15 +1795,19 @@ export class ReviewService {
             userId,
             holdings.map((h) => h.stockCode),
           );
+          // 关注事件复盘上下文（用户全部关注中的事件，不限持仓股关联）
+          const followingEventsContext = await this.buildFollowingEventsContext(userId);
 
           const input = [
             '【任务】持仓总览复盘。只输出总览，不要逐股长文。',
-            '【输出 JSON 顶层字段】summary、overallAnalysis、suggestions；stocks 必须为 []。',
+            '【输出 JSON 顶层字段】summary、overallAnalysis、eventReview、suggestions；stocks 必须为 []。',
+            'eventReview 为数组：对输入【关注事件】逐条复盘，每项 { "title": "<事件标题，须与输入一致>", "review": "<复盘评估：事件当前进展判断 + 对持仓操作的影响与建议，≤80字>" }；无【关注事件】输入时 eventReview 输出 []。',
             '【权威行情｜price/changePct/volume/dataDate 禁止编造假日期】',
             '代码 | 名称 | 数量 | 成本价 | 现价',
             ...holdings.map((h) => this.buildHoldingAuthorityLine(h)),
             tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
             overallEventsContext,
+            followingEventsContext,
           ].filter(Boolean).join('\n');
 
           const result = await aiModeService.run(mode.id, { modelId: model.id, input });
@@ -1727,6 +1831,15 @@ export class ReviewService {
         summary = this.mergeAuthoritativeSummary(overallParsed.summary, authoritativeAfterOverall);
         overallAnalysis = overallParsed.overallAnalysis ?? null;
         suggestions = Array.isArray(overallParsed.suggestions) ? overallParsed.suggestions : [];
+        // 关注事件复盘结果归一化：仅保留 title/review 均非空的条目
+        eventReview = Array.isArray(overallParsed.eventReview)
+          ? (overallParsed.eventReview as any[])
+            .map((item) => ({
+              title: String(item?.title || '').trim(),
+              review: String(item?.review || '').trim(),
+            }))
+            .filter((item) => item.title && item.review)
+          : [];
 
         await this.persistAiReviewResult(
           userId,
@@ -2096,6 +2209,23 @@ export class ReviewService {
       const names = emptyNoteHoldings.map(h => `${h.stockName}(${h.stockCode})`).join('、');
       throw new Error(`以下股票的复盘笔记为空，请先填写后再提交：${names}`);
     }
+
+    // 门禁1：AI 复盘必须先跑完。running 拒绝；failed 将复盘置 FAILED 并拒绝（原逻辑不看 AI 结果直接置 COMPLETED，状态与事实矛盾）
+    const aiPhase = (review as any).aiReviewResult?.progress?.phase as string | undefined;
+    if (aiPhase === 'overall' || aiPhase === 'stock') {
+      throw new Error('AI 复盘仍在进行中，请等待完成后再提交');
+    }
+    if (aiPhase === 'failed') {
+      await db
+        .update(reviewRecords)
+        .set({ status: 'FAILED', updatedAt: new Date() })
+        .where(and(eq(reviewRecords.id, reviewId), isNull(reviewRecords.deletedAt)));
+      throw new Error('AI 复盘已失败，请先在详情页重新生成 AI 分析后再提交');
+    }
+
+    // 门禁2：关注股购入检查 / 渠道商持仓检查必须已人工确认（此前这两个断言定义后从未被调用）
+    await this.assertWatchlistPurchaseCheckConfirmed(userId, reviewId, review);
+    await this.assertChannelHoldingCheckConfirmed(userId, reviewId, review);
 
     // 批量更新 DRAFT → COMPLETED
     const holdingIds = draftHoldings.map(h => h.id).filter(Boolean) as number[];

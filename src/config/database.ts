@@ -1,4 +1,5 @@
 import { drizzle } from 'drizzle-orm/mysql2';
+import type { MySql2Database } from 'drizzle-orm/mysql2';
 import mysql from 'mysql2/promise';
 import * as schema from '../db/schema.js';
 import { CONFIG } from './index.js';
@@ -8,7 +9,8 @@ import { logger } from '../utils/logger.js';
  * Drizzle ORM 数据库连接
  * 创建 MySQL 连接池并导出 drizzle 实例
  */
-let db: ReturnType<typeof drizzle>;
+type Db = MySql2Database<typeof schema> & { $client: mysql.Pool };
+let db: Db;
 
 /**
  * 初始化数据库连接

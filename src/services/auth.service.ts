@@ -123,7 +123,8 @@ export class AuthService {
       role: user.role,
     };
     return jwt.sign(payload, CONFIG.jwtSecret, {
-      expiresIn: CONFIG.jwtExpiresIn,
+      // @types/jsonwebtoken 要求 expiresIn 为 ms 包的 StringValue 字面量类型（如 '7d'），普通 string 需收窄
+      expiresIn: CONFIG.jwtExpiresIn as jwt.SignOptions['expiresIn'],
     });
   }
 }

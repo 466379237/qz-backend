@@ -175,7 +175,7 @@ export class DataDictService {
   async update(id: number, data: Partial<SaveDataDictDto>) {
     const db = getDb();
     const updateData: Record<string, any> = { updatedAt: new Date() };
-    if (data.dictType !== undefined) updateData.dictType = data.dictType;
+    // 注：SaveDataDictDto 无 dictType 字段（历史遗留的死代码已移除；如需支持改类型，先在 DTO 中声明）
     if (data.dictName !== undefined) updateData.dictName = data.dictName;
     if (data.dictKey !== undefined) updateData.dictKey = data.dictKey;
     if (data.dictLabel !== undefined) updateData.dictLabel = data.dictLabel;

@@ -52,6 +52,9 @@ export class AiModelService {
         apiKey: data.apiKey || '',
         model: data.model!,
         timeout: data.timeout || 10000,
+        // decimal 列在 drizzle 类型中为 string，DTO 传 number 需转换
+        priceInput: data.priceInput != null ? String(data.priceInput) : null,
+        priceOutput: data.priceOutput != null ? String(data.priceOutput) : null,
         remark: data.remark || null,
         enabled: data.enabled !== undefined ? data.enabled : true,
         isDefault: isFirst,
@@ -78,6 +81,8 @@ export class AiModelService {
     if (data.apiKey !== undefined && data.apiKey !== '') updateData.apiKey = data.apiKey;
     if (data.model !== undefined) updateData.model = data.model;
     if (data.timeout !== undefined) updateData.timeout = data.timeout;
+    if (data.priceInput !== undefined) updateData.priceInput = data.priceInput;
+    if (data.priceOutput !== undefined) updateData.priceOutput = data.priceOutput;
     if (data.remark !== undefined) updateData.remark = data.remark;
     if (data.enabled !== undefined) updateData.enabled = data.enabled;
 

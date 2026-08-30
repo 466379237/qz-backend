@@ -14,6 +14,9 @@ export function registerAiModesRoutes(app: Hono) {
   router.delete('/:id', (c) => aiModeController.delete(c));
   router.post('/:id/run', (c) => aiModeController.run(c));
   router.get('/:id/runs', (c) => aiModeController.getRuns(c));
+  router.get('/:id/usage-stats', (c) => aiModeController.getUsageStats(c));
+  router.get('/runs/:runId', (c) => aiModeController.getRunById(c));
+  router.post('/runs/:runId/cancel', (c) => aiModeController.cancelRun(c));
 
   app.route('/api/v1/ai-modes', router);
 }

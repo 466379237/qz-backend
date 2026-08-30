@@ -397,6 +397,8 @@ export class HoldingService {
       currentCost: 0,
       closedRoundCount: 0,
       closedPnl: 0,
+      totalPnl: 0,
+      totalPnlRatio: 0,
     }));
 
     for (const row of currentResult) {

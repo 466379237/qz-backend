@@ -791,7 +791,10 @@ export const reviewRecords = mysqlTable('review_records', {
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
-});
+}, (table) => ({
+  // 列表/详情查询必带 user_id + deleted_at 过滤并按 review_time 排序
+  idxUserDeletedTime: index('idx_review_records_user_time').on(table.userId, table.deletedAt, table.reviewTime),
+}));
 
 /**
  * 复盘持股明细表 review_holdings
@@ -856,7 +859,11 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   channelPosition: varchar('channel_position', { length: 16 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
-});
+}, (table) => ({
+  // 详情按 review_id 关联查询；历史复盘按 stock_code 检索
+  idxReviewId: index('idx_review_holdings_review').on(table.reviewId),
+  idxStockCode: index('idx_review_holdings_stock').on(table.stockCode),
+}));
 
 /**
  * AI 技能主表 ai_skills
@@ -928,6 +935,10 @@ export const aiModels = mysqlTable('ai_models', {
   model: varchar('model', { length: 64 }).notNull(),
   /** 请求超时（毫秒） */
   timeout: int('timeout').default(10000).notNull(),
+  /** 输入单价（元/百万tokens），空=不计成本 */
+  priceInput: decimal('price_input', { precision: 10, scale: 4 }),
+  /** 输出单价（元/百万tokens），空=不计成本 */
+  priceOutput: decimal('price_output', { precision: 10, scale: 4 }),
   /** 备注 */
   remark: varchar('remark', { length: 255 }),
   /** 是否启用 */
@@ -943,7 +954,7 @@ export const aiModels = mysqlTable('ai_models', {
 /**
  * AI 模式表 ai_modes
  * 大模型 + Skills 调试台的调试配置（名称/说明/系统提示词/绑定技能/启停）
- * skill_ids 逗号分隔技能 ID 列表（如 1,2,3），无独立关联表
+ * 技能绑定关系在中间表 ai_mode_skills（117 起）；本表 skill_ids 旧列保留不删，代码不再写入
  */
 export const aiModes = mysqlTable('ai_modes', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
@@ -962,10 +973,28 @@ export const aiModes = mysqlTable('ai_modes', {
   runMode: varchar('run_mode', { length: 32 }).default('single').notNull(),
   /** 多 Agent 角色配置 JSON（roles[]） */
   agentConfig: mediumtext('agent_config'),
+  /** 采样温度（可空，默认 0.1） */
+  temperature: decimal('temperature', { precision: 2, scale: 1 }),
+  /** 输出上限 tokens（可空，默认 6000；汇总步自动 ×2） */
+  maxTokens: int('max_tokens'),
   /** 软删除时间 */
   deletedAt: datetime('deleted_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * AI 模式-技能绑定中间表 ai_mode_skills
+ * 替代 ai_modes.skill_ids 逗号分隔字符串；sort 保持拼接顺序
+ */
+export const aiModeSkills = mysqlTable('ai_mode_skills', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 关联 ai_modes.id */
+  modeId: bigint('mode_id', { mode: 'number' }).notNull(),
+  /** 关联 ai_skills.id */
+  skillId: bigint('skill_id', { mode: 'number' }).notNull(),
+  /** 拼接顺序（保持原逗号串顺序） */
+  sort: int('sort').default(0).notNull(),
 });
 
 /**
@@ -997,6 +1026,12 @@ export const aiModeRuns = mysqlTable('ai_mode_runs', {
   errorMessage: varchar('error_message', { length: 500 }),
   /** 调用耗时（毫秒） */
   durationMs: int('duration_ms'),
+  /** 输入 tokens（多Agent为各步合计） */
+  promptTokens: int('prompt_tokens'),
+  /** 输出 tokens（多Agent为各步合计） */
+  completionTokens: int('completion_tokens'),
+  /** 估算成本（元），模型未配单价时为 NULL */
+  costYuan: decimal('cost_yuan', { precision: 10, scale: 6 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
 });
 
@@ -1155,6 +1190,8 @@ export const investmentEvents = mysqlTable('investment_events', {
   occurredAt: datetime('occurred_at').notNull(),
   /** 关注时间 */
   followedAt: datetime('followed_at').notNull(),
+  /** 关注到期时间（NULL=不限期；到期后提示延续，不延续则切换为不关注） */
+  followExpireAt: datetime('follow_expire_at'),
   /** 等级：高/中/低 */
   level: mysqlEnum('level', ['HIGH', 'MEDIUM', 'LOW']).default('MEDIUM').notNull(),
   /** 业务状态：关注/紧急/忽略/押后 */

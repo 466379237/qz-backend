@@ -3,7 +3,6 @@
  * 支持按月查询、创建、更新、删除
  */
 import { eq, and, gte, lte, desc, isNull } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { calendarEvents } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -25,8 +24,8 @@ export class CalendarEventService {
       .where(
         and(
           eq(calendarEvents.userId, userId),
-          gte(calendarEvents.date, startDate),
-          lte(calendarEvents.date, endDate),
+          gte(calendarEvents.date, new Date(startDate)),
+          lte(calendarEvents.date, new Date(endDate)),
           isNull(calendarEvents.deletedAt),
         ),
       )
@@ -44,9 +43,8 @@ export class CalendarEventService {
     const result = await db
       .insert(calendarEvents)
       .values({
-        uuid: generateUuid(),
         userId,
-        date: data.date,
+        date: new Date(data.date),
         priority: data.priority,
         title: data.title,
         content: data.content,

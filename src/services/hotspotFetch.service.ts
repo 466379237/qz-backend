@@ -56,7 +56,7 @@ interface ChartBundle {
   month?: PeriodChart;
 }
 
-interface SectorRecommend {
+export interface SectorRecommend {
   sectorName: string;
   /** 东财板块 BK 码，取不到为 null */
   sectorCode: string | null;

@@ -1,8 +1,8 @@
-import { eq, and, isNull, like, desc, inArray, count } from 'drizzle-orm';
+import { eq, and, isNull, like, desc, inArray, count, gte } from 'drizzle-orm';
 import axios from 'axios';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { aiModes, aiModeRuns, aiSkills } from '../db/schema.js';
+import { aiModes, aiModeRuns, aiSkills, aiModeSkills } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModelService } from './aiModel.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
@@ -13,6 +13,24 @@ interface AgentRoleConfig {
   key: string;
   name: string;
   systemPrompt: string;
+  /** 该角色单独使用的大模型 id（可空=跟随运行所选模型） */
+  modelId?: number;
+}
+
+/** agent_config 完整解析结果 */
+interface AgentConfig {
+  roles: AgentRoleConfig[];
+  /** 汇总 Agent 单独使用的大模型 id（可空=跟随运行所选模型） */
+  synthModelId?: number;
+  /** true=汇总步保留完整输入（调试用）；默认 false 只发输入摘要 */
+  keepInputInSynth: boolean;
+}
+
+/** LLM 单次调用 token 用量（接口未返回时字段为 undefined） */
+interface LlmUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
 }
 
 /** 单步 Agent 轨迹 */
@@ -25,6 +43,8 @@ interface AgentTrace {
   parseResult: Record<string, any> | null;
   responseLog: string;
   errorMessage?: string | null;
+  /** 该步 token 用量（接口未返回时为 undefined） */
+  usage?: LlmUsage;
 }
 
 /**
@@ -32,7 +52,7 @@ interface AgentTrace {
  * 模式（ai_modes）：可复用的调试配置（名称/说明/系统提示词/绑定技能/启停）
  * 运行（ai_mode_runs）：每次调试调用 LLM 的完整记录（请求/返回/解析结果落库）
  * 技能绑定：ai_modes.skill_ids 存逗号分隔的技能 ID，列表返回时聚合技能名称
- * run_mode=multi_agent 时：四角色并行 + 汇总串行（真多 Agent）
+ * run_mode=multi_agent 时：多角色并行（2~8 个，并发上限 4）+ 汇总串行（真多 Agent）
  */
 export class AiModeService {
   /**
@@ -54,7 +74,8 @@ export class AiModeService {
   }
 
   /**
-   * 按 id 查询模式（未软删除），返回原始行（skillIds 为逗号分隔字符串）
+   * 按 id 查询模式（未软删除）
+   * skillIds 从中间表聚合成逗号分隔字符串返回（保持 API 兼容）
    */
   async getById(id: number) {
     const db = getDb();
@@ -63,7 +84,9 @@ export class AiModeService {
       .from(aiModes)
       .where(and(eq(aiModes.id, id), isNull(aiModes.deletedAt)))
       .limit(1);
-    return result[0] || null;
+    if (!result[0]) return null;
+    const skillIds = await this.getModeSkillIds(id);
+    return { ...result[0], skillIds: skillIds.length ? skillIds.join(',') : null };
   }
 
   /**
@@ -71,6 +94,7 @@ export class AiModeService {
    */
   async create(data: SaveAiModeDto) {
     const db = getDb();
+    this.validateAgentConfigForSave(data);
     const result = await db
       .insert(aiModes)
       .values({
@@ -78,15 +102,38 @@ export class AiModeService {
         modeName: data.modeName!,
         description: data.description || null,
         systemPrompt: data.systemPrompt || null,
-        skillIds: this.toSkillIds(data.skillIds),
         enabled: data.enabled !== undefined ? data.enabled : true,
         runMode: data.runMode || 'single',
         agentConfig: data.agentConfig || null,
+        // decimal 列在 drizzle 类型中为 string，DTO 传 number 需转换
+        temperature: data.temperature != null ? String(data.temperature) : null,
+        maxTokens: data.maxTokens ?? null,
       })
       .$returningId();
     const modeId = result[0]?.id;
+    await this.replaceModeSkills(modeId, data.skillIds);
     logger.info(`AI 模式已创建: id=${modeId}, modeName=${data.modeName}`);
     return this.getById(modeId);
+  }
+
+  /** 重建模式-技能绑定（中间表 ai_mode_skills），sort 保持传入顺序 */
+  private async replaceModeSkills(modeId: number, skillIds?: number[]) {
+    const db = getDb();
+    await db.delete(aiModeSkills).where(eq(aiModeSkills.modeId, modeId));
+    if (skillIds?.length) {
+      await db.insert(aiModeSkills).values(skillIds.map((skillId, i) => ({ modeId, skillId, sort: i })));
+    }
+  }
+
+  /** 读取模式绑定的技能 ID（中间表，按 sort 顺序） */
+  private async getModeSkillIds(modeId: number): Promise<number[]> {
+    const db = getDb();
+    const rows = await db
+      .select({ skillId: aiModeSkills.skillId })
+      .from(aiModeSkills)
+      .where(eq(aiModeSkills.modeId, modeId))
+      .orderBy(aiModeSkills.sort);
+    return rows.map((r) => r.skillId);
   }
 
   /**
@@ -96,17 +143,21 @@ export class AiModeService {
     const db = getDb();
     const mode = await this.getById(id);
     if (!mode) throw new Error('AI 模式不存在');
+    this.validateAgentConfigForSave(data);
 
     const updateData: Record<string, any> = { updatedAt: new Date() };
     if (data.modeName !== undefined) updateData.modeName = data.modeName;
     if (data.description !== undefined) updateData.description = data.description;
     if (data.systemPrompt !== undefined) updateData.systemPrompt = data.systemPrompt;
-    if (data.skillIds !== undefined) updateData.skillIds = this.toSkillIds(data.skillIds);
     if (data.enabled !== undefined) updateData.enabled = data.enabled;
     if (data.runMode !== undefined) updateData.runMode = data.runMode;
     if (data.agentConfig !== undefined) updateData.agentConfig = data.agentConfig;
+    if (data.temperature !== undefined) updateData.temperature = data.temperature;
+    if (data.maxTokens !== undefined) updateData.maxTokens = data.maxTokens;
 
     await db.update(aiModes).set(updateData).where(eq(aiModes.id, id));
+    // 技能绑定走中间表：显式传入（含空数组）即重建绑定
+    if (data.skillIds !== undefined) await this.replaceModeSkills(id, data.skillIds);
     logger.info(`AI 模式已更新: id=${id}`);
     return this.getById(id);
   }
@@ -142,10 +193,11 @@ export class AiModeService {
     logger.info(`AI 模式已删除（软删除）: id=${id}`);
   }
 
-  /**
-   * 调试运行入口：按 run_mode 分流单次 / 真多 Agent
-   */
-  async run(id: number, dto: RunAiModeDto): Promise<AiModeRunResult> {
+  /** 运行中的调试任务取消器（runId → AbortController），仅异步入口使用 */
+  private abortRegistry = new Map<number, AbortController>();
+
+  /** 校验模式/模型可用性（同步与异步入口共用） */
+  private async validateRunTarget(id: number, dto: RunAiModeDto) {
     const mode = await this.getById(id);
     if (!mode) throw new Error('AI 模式不存在');
     if (!mode.enabled) throw new Error('该 AI 模式已停用，请先启用');
@@ -155,29 +207,116 @@ export class AiModeService {
     if (!model.apiUrl) throw new Error('模型配置不完整：API 地址未填写');
     if (!model.apiKey) throw new Error('模型配置不完整：API Key 未填写');
     if (!model.model) throw new Error('模型配置不完整：模型名未填写');
+    return { mode, model };
+  }
+
+  /**
+   * 调试运行入口（同步）：业务模块（复盘/热点/测评等）进程内调用，等待完整结果
+   */
+  async run(id: number, dto: RunAiModeDto): Promise<AiModeRunResult> {
+    const { mode, model } = await this.validateRunTarget(id, dto);
+    return this.executeRun(mode, model, dto);
+  }
+
+  /**
+   * 调试运行入口（异步，调试台专用）：立刻落 running 记录并返回 runId，LLM 调用后台执行
+   * 前端轮询运行记录接口获取结果；可调用 cancelRun 中断
+   */
+  async startRun(id: number, dto: RunAiModeDto): Promise<{ runId: number }> {
+    const { mode, model } = await this.validateRunTarget(id, dto);
+    const db = getDb();
+    const insertResult = await db
+      .insert(aiModeRuns)
+      .values({
+        uuid: generateUuid(),
+        modeId: mode.id,
+        modelId: model.id,
+        modelName: model.modelName,
+        inputContent: dto.input,
+        status: 'running',
+        parseStatus: 'none',
+      })
+      .$returningId();
+    const runId = insertResult[0]?.id;
+    if (!runId) throw new Error('创建运行记录失败');
+
+    const controller = new AbortController();
+    this.abortRegistry.set(runId, controller);
+    setImmediate(() => {
+      this.executeRun(mode, model, dto, { runId, signal: controller.signal })
+        .catch((err: any) => logger.error(`异步调试运行异常: runId=${runId}, error=${err?.message}`))
+        .finally(() => this.abortRegistry.delete(runId));
+    });
+    logger.info(`异步调试运行已启动: runId=${runId}, modeId=${mode.id}`);
+    return { runId };
+  }
+
+  /** 取消运行中的调试任务；返回 false 表示任务不存在或已结束 */
+  async cancelRun(runId: number): Promise<boolean> {
+    const controller = this.abortRegistry.get(runId);
+    if (!controller) return false;
+    controller.abort();
+    logger.info(`调试运行已请求取消: runId=${runId}`);
+    return true;
+  }
+
+  /** 服务重启兜底：把 running 僵尸记录置为 interrupted（服务启动时调用一次） */
+  async markInterruptedRuns(): Promise<void> {
+    const db = getDb();
+    const result: any = await db
+      .update(aiModeRuns)
+      .set({ status: 'interrupted', errorMessage: '服务重启，运行中断' })
+      .where(eq(aiModeRuns.status, 'running'));
+    const affected = result?.[0]?.affectedRows ?? 0;
+    if (affected > 0) logger.warn(`服务重启，${affected} 条 running 调试记录已置为 interrupted`);
+  }
+
+  /**
+   * 执行调试运行：热点快照注入（single / multi_agent 统一在入口处理）→ 按 run_mode 分流
+   * exec.runId 存在时更新该运行记录（异步入口），否则新建记录（同步入口）
+   */
+  private async executeRun(
+    mode: any,
+    model: any,
+    dto: RunAiModeDto,
+    exec: { runId?: number; signal?: AbortSignal } = {},
+  ): Promise<AiModeRunResult> {
+    // 热点风向：管线不执行 mx 脚本，注入落盘权威快照，避免模型用过期知识编造条数/涨跌幅
+    const input = !dto.skipSnapshotEnrich && hotspotSnapshotService.isHotspotMode(mode.modeName)
+      ? hotspotSnapshotService.enrichUserInput(dto.input)
+      : dto.input;
+    const enrichedDto: RunAiModeDto = { ...dto, input };
+    // 模式级采样参数：NULL 走默认（温度 0.1 / 输出 6000，汇总步 ×2）
+    const llmOptions: { temperature?: number; maxTokens?: number; signal?: AbortSignal } = {
+      temperature: (mode as any).temperature != null ? Number((mode as any).temperature) : undefined,
+      maxTokens: (mode as any).maxTokens != null ? Number((mode as any).maxTokens) : undefined,
+      signal: exec.signal,
+    };
 
     if ((mode as any).runMode === 'multi_agent') {
-      return this.runMultiAgent(mode, model, dto);
+      return this.runMultiAgent(mode, model, enrichedDto, llmOptions, exec);
     }
-    return this.runSingle(mode, model, dto);
+    return this.runSingle(mode, model, enrichedDto, llmOptions, exec);
   }
 
   /**
    * 单次调用（原逻辑）
    */
-  private async runSingle(mode: any, model: any, dto: RunAiModeDto): Promise<AiModeRunResult> {
+  private async runSingle(
+    mode: any,
+    model: any,
+    dto: RunAiModeDto,
+    llmOptions: { temperature?: number; maxTokens?: number; signal?: AbortSignal } = {},
+    exec: { runId?: number } = {},
+  ): Promise<AiModeRunResult> {
     const db = getDb();
     const skills = await this.resolveSkills(mode, dto);
     const systemPrompt = (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '';
     const systemContent = this.buildSystemContent(systemPrompt, skills);
-    // 热点风向：管线不执行 mx 脚本，注入落盘权威快照，避免模型用过期知识编造条数/涨跌幅
-    const userInput = !dto.skipSnapshotEnrich
-      && hotspotSnapshotService.isHotspotMode(mode.modeName)
-      ? hotspotSnapshotService.enrichUserInput(dto.input)
-      : dto.input;
+    // dto.input 已在 run() 入口完成热点快照注入，此处直接使用
     const messages: { role: string; content: string }[] = [];
     if (systemContent.trim()) messages.push({ role: 'system', content: systemContent });
-    messages.push({ role: 'user', content: userInput });
+    messages.push({ role: 'user', content: dto.input });
 
     const timeout = Math.min(model.timeout || 60000, 120000);
     const requestLog = JSON.stringify(
@@ -187,20 +326,29 @@ export class AiModeService {
     );
     const startedAt = Date.now();
     let responseLog = '';
-    let status: 'success' | 'error' = 'success';
+    let status: 'success' | 'error' | 'cancelled' = 'success';
     let errorMessage: string | null = null;
     let parseStatus: 'none' | 'success' | 'failed' = 'none';
     let parseResult: Record<string, any> | null = null;
+    let runUsage: LlmUsage | undefined;
 
     try {
-      const llm = await this.callLlm(model, messages, timeout);
+      // 提示词里要求输出 JSON 时才开 jsonMode，避免散文类模式被强制 JSON
+      const expectsJson = /json/i.test(systemContent);
+      const llm = await this.callLlmWithRetry(model, messages, timeout, { ...llmOptions, jsonMode: expectsJson });
       responseLog = llm.content;
+      runUsage = llm.usage;
       const parsed = this.extractJsonFromText(responseLog);
       parseResult = parsed.result;
       parseStatus = parsed.status;
     } catch (error: any) {
-      status = 'error';
-      errorMessage = this.classifyLlmError(error);
+      if (llmOptions.signal?.aborted) {
+        status = 'cancelled';
+        errorMessage = '运行已取消';
+      } else {
+        status = 'error';
+        errorMessage = this.classifyLlmError(error);
+      }
       logger.warn(`AI 模式调试运行失败: modeId=${mode.id}, model=${model.modelName}, error=${errorMessage}`);
     }
 
@@ -216,6 +364,8 @@ export class AiModeService {
       status,
       errorMessage,
       durationMs,
+      usage: runUsage,
+      runId: exec.runId,
     });
   }
 
@@ -223,71 +373,114 @@ export class AiModeService {
    * 真多 Agent：四角色并行 + 汇总串行
    * 说明：当前管线不执行技能脚本；若把 mx-data 等工具说明塞进 system，模型会输出 tool_calls 而非 JSON。
    */
-  private async runMultiAgent(mode: any, model: any, dto: RunAiModeDto): Promise<AiModeRunResult> {
-    const roles = this.parseAgentRoles(mode.agentConfig);
-    if (roles.length !== 4) {
-      throw new Error('多Agent模式需配置恰好 4 个角色（agent_config.roles）');
+  private async runMultiAgent(
+    mode: any,
+    model: any,
+    dto: RunAiModeDto,
+    llmOptions: { temperature?: number; maxTokens?: number; signal?: AbortSignal } = {},
+    exec: { runId?: number } = {},
+  ): Promise<AiModeRunResult> {
+    // 配置非法时抛出具体原因（JSON 语法 / 缺字段 / key 重复 / 角色数越界）
+    const agentConfig = this.parseAgentConfig(mode.agentConfig);
+    const roles = agentConfig.roles;
+
+    // 每角色/汇总可单独配模型（M7）；未配 = 跟随运行所选模型。先一次性解析并校验全部模型
+    const modelCache = new Map<number, any>([[model.id, model]]);
+    const resolveModel = async (modelId?: number) => {
+      if (!modelId || modelId === model.id) return model;
+      if (!modelCache.has(modelId)) {
+        const m = await aiModelService.getById(modelId);
+        if (!m) throw new Error(`角色配置的大模型不存在: modelId=${modelId}`);
+        if (!m.apiUrl || !m.apiKey || !m.model) {
+          throw new Error(`大模型「${m.modelName}」配置不完整（API 地址/Key/模型名）`);
+        }
+        modelCache.set(modelId, m);
+      }
+      return modelCache.get(modelId);
+    };
+    const roleModels = new Map<string, any>();
+    for (const role of roles) {
+      roleModels.set(role.key, await resolveModel(role.modelId));
     }
+    const synthModel = await resolveModel(agentConfig.synthModelId);
 
     const noToolConstraint = this.buildMultiAgentNoToolConstraint();
-    const timeout = Math.min(model.timeout || 60000, 120000);
     const startedAt = Date.now();
-    const agentTraces: AgentTrace[] = [];
-    const requestSteps: any[] = [];
 
-    // 1. 四角色并行
-    const roleResults = await Promise.all(
-      roles.map(async (role) => {
-        const systemContent = [role.systemPrompt.trim(), noToolConstraint].filter(Boolean).join('\n\n');
-        const messages: { role: string; content: string }[] = [];
-        if (systemContent) messages.push({ role: 'system', content: systemContent });
-        messages.push({ role: 'user', content: dto.input });
-        requestSteps.push({
+    // 1. 角色并行（并发上限 4，避免角色多时打爆接口限流）
+    const roleResults = await this.mapWithConcurrency(roles, 4, async (role) => {
+      const roleModel = roleModels.get(role.key)!;
+      const timeout = Math.min(roleModel.timeout || 60000, 120000);
+      const systemContent = [role.systemPrompt.trim(), noToolConstraint].filter(Boolean).join('\n\n');
+      const messages: { role: string; content: string }[] = [];
+      if (systemContent) messages.push({ role: 'system', content: systemContent });
+      messages.push({ role: 'user', content: dto.input });
+      const requestStep = {
+        role: role.key,
+        name: role.name,
+        apiUrl: roleModel.apiUrl,
+        model: roleModel.model,
+        modelName: roleModel.modelName,
+        timeout,
+        messagePreview: {
+          systemLen: systemContent.length,
+          userLen: dto.input.length,
+        },
+      };
+
+      const stepStarted = Date.now();
+      try {
+        const { content, usage, parsed } = await this.callLlmForJson(roleModel, messages, timeout, llmOptions);
+        const ok = parsed.status === 'success' && !!parsed.result;
+        const trace: AgentTrace = {
           role: role.key,
           name: role.name,
-          apiUrl: model.apiUrl,
-          model: model.model,
-          timeout,
-          messagePreview: {
-            systemLen: systemContent.length,
-            userLen: dto.input.length,
-          },
-        });
+          status: 'success',
+          durationMs: Date.now() - stepStarted,
+          parseStatus: parsed.status,
+          parseResult: parsed.result,
+          responseLog: content,
+          usage,
+        };
+        return { role, model: roleModel, trace, ok, requestStep };
+      } catch (error: any) {
+        const trace: AgentTrace = {
+          role: role.key,
+          name: role.name,
+          status: 'error',
+          durationMs: Date.now() - stepStarted,
+          parseStatus: 'none',
+          parseResult: null,
+          responseLog: '',
+          errorMessage: llmOptions.signal?.aborted ? '运行已取消' : this.classifyLlmError(error),
+        };
+        return { role, model: roleModel, trace, ok: false, requestStep };
+      }
+    });
 
-        const stepStarted = Date.now();
-        try {
-          const { content, parsed } = await this.callLlmForJson(model, messages, timeout);
-          const ok = parsed.status === 'success' && !!parsed.result;
-          const trace: AgentTrace = {
-            role: role.key,
-            name: role.name,
-            status: 'success',
-            durationMs: Date.now() - stepStarted,
-            parseStatus: parsed.status,
-            parseResult: parsed.result,
-            responseLog: content,
-          };
-          agentTraces.push(trace);
-          return { role, trace, ok };
-        } catch (error: any) {
-          const trace: AgentTrace = {
-            role: role.key,
-            name: role.name,
-            status: 'error',
-            durationMs: Date.now() - stepStarted,
-            parseStatus: 'none',
-            parseResult: null,
-            responseLog: '',
-            errorMessage: this.classifyLlmError(error),
-          };
-          agentTraces.push(trace);
-          return { role, trace, ok: false };
-        }
-      }),
-    );
+    // traces / requestSteps 均按 roles 配置顺序排列
+    const agentTraces: AgentTrace[] = roleResults.map((r) => r.trace);
+    const requestSteps: any[] = roleResults.map((r) => r.requestStep);
 
-    // 保证 traces 按 roles 顺序
-    agentTraces.sort((a, b) => roles.findIndex((r) => r.key === a.role) - roles.findIndex((r) => r.key === b.role));
+    // 用户在角色阶段点了取消：直接落 cancelled，不再走汇总
+    if (llmOptions.signal?.aborted) {
+      const requestLog = JSON.stringify({ runMode: 'multi_agent', steps: requestSteps }, null, 2);
+      return this.persistRun({
+        modeId: mode.id,
+        model,
+        input: dto.input,
+        requestLog,
+        responseLog: '',
+        parseResult: { agentTraces },
+        parseStatus: 'none',
+        status: 'cancelled',
+        errorMessage: '运行已取消',
+        durationMs: Date.now() - startedAt,
+        usage: this.sumUsage(agentTraces.map((t) => t.usage)),
+        costYuan: this.sumCost(roleResults.map((r) => ({ model: r.model, usage: r.trace.usage }))),
+        runId: exec.runId,
+      });
+    }
 
     const okRoleResults = roleResults.filter((r) => r.ok);
     if (!okRoleResults.length) {
@@ -308,6 +501,9 @@ export class AiModeService {
         status: 'error',
         errorMessage: msg,
         durationMs: Date.now() - startedAt,
+        usage: this.sumUsage(agentTraces.map((t) => t.usage)),
+        costYuan: this.sumCost(roleResults.map((r) => ({ model: r.model, usage: r.trace.usage }))),
+        runId: exec.runId,
       });
     }
 
@@ -330,54 +526,56 @@ export class AiModeService {
       result: this.compactRoleResultForSynth(r.trace.parseResult),
       error: r.ok ? undefined : r.trace.errorMessage || '未返回有效 JSON',
     }));
-    const synthUser = `${dto.input}\n\n## 四角色分析结果（已压缩）\n${JSON.stringify(rolePayload)}\n\n说明：ok=false 的角色可忽略其 result，综合其余角色给出结论。必须覆盖输入中全部股票代码。`;
+    // 汇总步默认只发输入摘要（含股票代码清单），不重复发送完整输入，降低 token 成本
+    const synthInputDigest = this.buildSynthInputDigest(dto.input, agentConfig);
+    const synthUser = `${synthInputDigest}\n\n## ${roles.length} 个角色分析结果（已压缩）\n${JSON.stringify(rolePayload)}\n\n说明：ok=false 的角色可忽略其 result，综合其余角色给出结论。必须覆盖输入中全部股票代码。`;
     const synthMessages: { role: string; content: string }[] = [];
     if (synthSystem) synthMessages.push({ role: 'system', content: synthSystem });
     synthMessages.push({ role: 'user', content: synthUser });
-    // 汇总输出股票多时易触顶，单独提高 max_tokens
-    const synthMaxTokens = 16384;
+    // 汇总输出股票多时易触顶，输出上限按模式配置 ×2（未配置默认 16384）
+    const synthMaxTokens = llmOptions.maxTokens && llmOptions.maxTokens > 0 ? llmOptions.maxTokens * 2 : 16384;
+    const synthTimeout = Math.min(synthModel.timeout || 60000, 120000);
     requestSteps.push({
       role: 'synth',
       name: '汇总',
-      apiUrl: model.apiUrl,
-      model: model.model,
-      timeout,
+      apiUrl: synthModel.apiUrl,
+      model: synthModel.model,
+      modelName: synthModel.modelName,
+      timeout: synthTimeout,
       maxTokens: synthMaxTokens,
       messagePreview: { systemLen: synthSystem.length, userLen: synthUser.length },
     });
 
     let responseLog = '';
-    let status: 'success' | 'error' = 'success';
+    let status: 'success' | 'error' | 'cancelled' = 'success';
     let errorMessage: string | null = null;
     let parseStatus: 'none' | 'success' | 'failed' = 'none';
     let parseResult: Record<string, any> | null = null;
+    let synthUsage: LlmUsage | undefined;
 
     const synthStarted = Date.now();
     try {
-      const { content, parsed } = await this.callLlmForJson(model, synthMessages, timeout, {
+      const { content, usage, parsed } = await this.callLlmForJson(synthModel, synthMessages, synthTimeout, {
+        ...llmOptions,
         maxTokens: synthMaxTokens,
       });
       responseLog = content;
+      synthUsage = usage;
       parseStatus = parsed.status;
+      const synthTrace: AgentTrace = {
+        role: 'synth',
+        name: '汇总',
+        status: 'success',
+        durationMs: Date.now() - synthStarted,
+        parseStatus: parsed.status,
+        parseResult: parsed.result,
+        responseLog,
+        usage,
+      };
+      agentTraces.push(synthTrace);
       parseResult = parsed.result
-        ? { ...parsed.result, agentTraces: [...agentTraces, {
-            role: 'synth',
-            name: '汇总',
-            status: 'success' as const,
-            durationMs: Date.now() - synthStarted,
-            parseStatus: parsed.status,
-            parseResult: parsed.result,
-            responseLog,
-          }] }
-        : { agentTraces: [...agentTraces, {
-            role: 'synth',
-            name: '汇总',
-            status: 'success' as const,
-            durationMs: Date.now() - synthStarted,
-            parseStatus: parsed.status,
-            parseResult: null,
-            responseLog,
-          }] };
+        ? { ...parsed.result, agentTraces }
+        : { agentTraces };
       if (parsed.status !== 'success') {
         status = 'error';
         errorMessage = this.looksLikeTruncatedJson(responseLog)
@@ -385,8 +583,9 @@ export class AiModeService {
           : '汇总Agent未返回有效 JSON';
       }
     } catch (error: any) {
-      status = 'error';
-      errorMessage = this.classifyLlmError(error);
+      const cancelled = llmOptions.signal?.aborted === true;
+      status = cancelled ? 'cancelled' : 'error';
+      errorMessage = cancelled ? '运行已取消' : this.classifyLlmError(error);
       agentTraces.push({
         role: 'synth',
         name: '汇总',
@@ -409,29 +608,95 @@ export class AiModeService {
       requestLog,
       responseLog,
       parseResult,
-      parseStatus: status === 'success' ? parseStatus : (parseStatus === 'success' ? parseStatus : 'failed'),
+      parseStatus: status === 'success' ? parseStatus : (parseStatus === 'success' ? parseStatus : status === 'cancelled' ? 'none' : 'failed'),
       status,
       errorMessage,
       durationMs: Date.now() - startedAt,
+      usage: this.sumUsage(agentTraces.map((t) => t.usage)),
+      costYuan: this.sumCost([
+        ...roleResults.map((r) => ({ model: r.model, usage: r.trace.usage })),
+        { model: synthModel, usage: synthUsage },
+      ]),
+      runId: exec.runId,
     });
   }
 
-  /** 解析 agent_config.roles */
-  private parseAgentRoles(raw: string | null | undefined): AgentRoleConfig[] {
-    if (!raw) return [];
+  /**
+   * 解析并校验 agent_config（roles 2~8 个 + 可选 synthModelId / keepInputInSynth）
+   * 配置非法时抛出带具体原因的错误（JSON 语法 / 缺字段 / key 重复 / 数量越界）
+   */
+  private parseAgentConfig(raw: string | null | undefined): AgentConfig {
+    if (!raw) throw new Error('多Agent模式缺少 agent_config 角色配置');
+    let cfg: any;
     try {
-      const cfg = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      const roles = Array.isArray(cfg?.roles) ? cfg.roles : [];
-      return roles
-        .filter((r: any) => r?.key && r?.name && r?.systemPrompt)
-        .map((r: any) => ({
-          key: String(r.key),
-          name: String(r.name),
-          systemPrompt: String(r.systemPrompt),
-        }));
-    } catch {
-      return [];
+      cfg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch (e: any) {
+      throw new Error(`agent_config JSON 语法错误：${e.message}`);
     }
+    const roles = Array.isArray(cfg?.roles) ? cfg.roles : null;
+    if (!roles) throw new Error('agent_config 缺少 roles 数组');
+    if (roles.length < 2 || roles.length > 8) {
+      throw new Error(`多Agent模式需配置 2~8 个角色，当前 ${roles.length} 个`);
+    }
+    const keys = new Set<string>();
+    const parsedRoles: AgentRoleConfig[] = roles.map((r: any, i: number) => {
+      const missing = ['key', 'name', 'systemPrompt'].filter((f) => !r?.[f] || !String(r[f]).trim());
+      if (missing.length) throw new Error(`agent_config roles[${i}] 缺少字段：${missing.join('、')}`);
+      const key = String(r.key);
+      if (keys.has(key)) throw new Error(`agent_config roles[${i}].key「${key}」与其它角色重复`);
+      keys.add(key);
+      const role: AgentRoleConfig = { key, name: String(r.name), systemPrompt: String(r.systemPrompt) };
+      if (r.modelId != null && r.modelId !== '') {
+        const mid = Number(r.modelId);
+        if (!Number.isInteger(mid) || mid <= 0) throw new Error(`agent_config roles[${i}].modelId 非法：${r.modelId}`);
+        role.modelId = mid;
+      }
+      return role;
+    });
+    let synthModelId: number | undefined;
+    if (cfg.synthModelId != null && cfg.synthModelId !== '') {
+      const mid = Number(cfg.synthModelId);
+      if (!Number.isInteger(mid) || mid <= 0) throw new Error(`agent_config synthModelId 非法：${cfg.synthModelId}`);
+      synthModelId = mid;
+    }
+    return { roles: parsedRoles, synthModelId, keepInputInSynth: cfg.keepInputInSynth === true };
+  }
+
+  /**
+   * 保存时校验：用户把模式设为 multi_agent 或改了 agent_config 时立即校验，
+   * 提前失败，别等到运行才报错
+   */
+  private validateAgentConfigForSave(data: SaveAiModeDto) {
+    if (data.runMode === 'multi_agent' || data.agentConfig !== undefined) {
+      this.parseAgentConfig(data.agentConfig);
+    }
+  }
+
+  /**
+   * 汇总步输入摘要：默认只保留含股票代码的行 + 显式代码清单，避免把完整输入重复发给汇总（省 token）
+   * agentConfig.keepInputInSynth = true 时保留完整输入（调试用）
+   */
+  private buildSynthInputDigest(input: string, agentConfig: AgentConfig): string {
+    if (agentConfig.keepInputInSynth) return input;
+    const codes = Array.from(new Set(input.match(/\b\d{6}\b/g) || []));
+    const stockLines = input.split('\n').filter((l) => /\b\d{6}\b/.test(l));
+    let digest = stockLines.join('\n').trim();
+    if (!digest || digest.length > 1500) digest = input.slice(0, 1000);
+    return `【输入摘要（仅含股票相关行）】\n${digest}\n【必须覆盖的股票代码】${codes.length ? codes.join('、') : '见角色分析结果'}`;
+  }
+
+  /** 简单并发限制器：按顺序返回结果，最多 limit 个任务同时在跑 */
+  private async mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+    const results: R[] = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await fn(items[idx]);
+      }
+    });
+    await Promise.all(workers);
+    return results;
   }
 
   /** 解析绑定技能（调试覆盖优先） */
@@ -465,36 +730,136 @@ export class AiModeService {
   /**
    * 调用 LLM（OpenAI 兼容协议）
    * @param options.maxTokens 输出上限；汇总步可提高以避免 JSON 截断
+   * @param options.temperature 采样温度，默认 0.1
+   * @param options.signal 取消信号（用户取消运行时中断请求）
+   * @param options.jsonMode 默认开启 response_format=json_object；为 false 时不带该参数
+   * @returns content 原始文本；usage token 用量（接口未返回时为 undefined）
    */
   private async callLlm(
     model: any,
     messages: { role: string; content: string }[],
     timeout: number,
-    options?: { maxTokens?: number },
-  ): Promise<{ content: string }> {
+    options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
+  ): Promise<{ content: string; usage?: LlmUsage }> {
     const maxTokens = options?.maxTokens && options.maxTokens > 0 ? options.maxTokens : 6000;
-    const response = await axios.post(
-      model.apiUrl,
-      {
-        model: model.model,
-        messages,
-        temperature: 0.1,
-        max_tokens: maxTokens,
+    const temperature = options?.temperature !== undefined ? options.temperature : 0.1;
+    const body: Record<string, any> = {
+      model: model.model,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+    };
+    // 强制 JSON 输出，从源头降低解析失败率；提示词中已有「输出 JSON」约束，满足厂商校验
+    if (options?.jsonMode !== false) body.response_format = { type: 'json_object' };
+    const requestConfig = {
+      headers: {
+        Authorization: `Bearer ${model.apiKey}`,
+        'Content-Type': 'application/json',
       },
-      {
-        headers: {
-          Authorization: `Bearer ${model.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        timeout,
-      },
-    );
+      timeout,
+      signal: options?.signal,
+    };
+    let response;
+    try {
+      response = await axios.post(model.apiUrl, body, requestConfig);
+    } catch (e: any) {
+      // 部分兼容接口不支持 response_format：400 且报错提及该参数时自动降级重发一次
+      const errBody = JSON.stringify(e.response?.data || '');
+      if (e.response?.status === 400 && body.response_format && /response_format|json_object/i.test(errBody)) {
+        logger.warn(`模型接口不支持 response_format，降级为普通请求: model=${model.modelName}`);
+        delete body.response_format;
+        response = await axios.post(model.apiUrl, body, requestConfig);
+      } else {
+        throw e;
+      }
+    }
     const content = response.data?.choices?.[0]?.message?.content || '';
     if (!content) throw new Error('响应格式异常：未返回有效内容');
-    return { content };
+    const rawUsage = response.data?.usage;
+    const usage: LlmUsage | undefined = rawUsage
+      ? {
+          promptTokens: rawUsage.prompt_tokens,
+          completionTokens: rawUsage.completion_tokens,
+          totalTokens: rawUsage.total_tokens,
+        }
+      : undefined;
+    return { content, usage };
   }
 
-  /** 落库并返回统一结果 */
+  /**
+   * 网络层重试：429 / 5xx 指数退避（最多 maxRetries 次），超时只补试 1 次
+   * 与 callLlmForJson 的内容重试互不干扰；用户取消（signal aborted）时不重试
+   */
+  private async callLlmWithRetry(
+    model: any,
+    messages: { role: string; content: string }[],
+    timeout: number,
+    options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
+    maxRetries = 2,
+  ): Promise<{ content: string; usage?: LlmUsage }> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.callLlm(model, messages, timeout, options);
+      } catch (e: any) {
+        if (options?.signal?.aborted) throw e;
+        const status: number | undefined = e.response?.status;
+        const isTimeout = e.code === 'ECONNABORTED';
+        const retriable = status === 429 || (status !== undefined && status >= 500 && status < 600) || (isTimeout && attempt === 0);
+        if (!retriable || attempt >= maxRetries) throw e;
+        const retryAfter = Number(e.response?.headers?.['retry-after']);
+        const waitMs = Math.min(retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** attempt, 10000);
+        logger.warn(
+          `LLM 调用失败，${waitMs}ms 后重试(${attempt + 1}/${maxRetries}): model=${model.modelName}, status=${status || e.code}`,
+        );
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
+  }
+
+  /** 汇总多步用量：全部缺失时返回 undefined（落库为 NULL） */
+  private sumUsage(usages: (LlmUsage | undefined)[]): LlmUsage | undefined {
+    let prompt = 0;
+    let completion = 0;
+    let has = false;
+    for (const u of usages) {
+      if (!u) continue;
+      if (u.promptTokens != null) { prompt += u.promptTokens; has = true; }
+      if (u.completionTokens != null) { completion += u.completionTokens; has = true; }
+    }
+    if (!has) return undefined;
+    return { promptTokens: prompt, completionTokens: completion, totalTokens: prompt + completion };
+  }
+
+  /** 按模型单价估算成本（元）；模型未配单价或无用量时返回 null */
+  private computeCostYuan(model: any, usage?: LlmUsage): number | null {
+    if (!usage) return null;
+    const priceIn = model.priceInput != null ? Number(model.priceInput) : null;
+    const priceOut = model.priceOutput != null ? Number(model.priceOutput) : null;
+    if (priceIn == null && priceOut == null) return null;
+    const cost =
+      ((priceIn ?? 0) * (usage.promptTokens ?? 0)) / 1e6 + ((priceOut ?? 0) * (usage.completionTokens ?? 0)) / 1e6;
+    return Math.round(cost * 1e6) / 1e6;
+  }
+
+  /** 多步成本合计（各步可按不同模型单价计算）；全部不可计时返回 null */
+  private sumCost(pairs: { model: any; usage?: LlmUsage }[]): number | null {
+    let total = 0;
+    let has = false;
+    for (const p of pairs) {
+      const c = this.computeCostYuan(p.model, p.usage);
+      if (c != null) {
+        total += c;
+        has = true;
+      }
+    }
+    return has ? Math.round(total * 1e6) / 1e6 : null;
+  }
+
+  /**
+   * 落库并返回统一结果
+   * params.runId 存在 = 异步入口：更新已落的 running 记录；否则新建记录（同步入口）
+   * params.costYuan 可传入预计算成本（多Agent各步模型不同），缺省按单模型+总用量估算
+   */
   private async persistRun(params: {
     modeId: number;
     model: any;
@@ -503,29 +868,45 @@ export class AiModeService {
     responseLog: string;
     parseResult: Record<string, any> | null;
     parseStatus: string;
-    status: 'success' | 'error';
+    status: 'success' | 'error' | 'cancelled';
     errorMessage: string | null;
     durationMs: number;
+    usage?: LlmUsage;
+    costYuan?: number | null;
+    runId?: number;
   }): Promise<AiModeRunResult> {
     const db = getDb();
-    const insertResult = await db
-      .insert(aiModeRuns)
-      .values({
-        uuid: generateUuid(),
-        modeId: params.modeId,
-        modelId: params.model.id,
-        modelName: params.model.modelName,
-        inputContent: params.input,
-        requestLog: params.requestLog,
-        responseLog: params.responseLog,
-        parseResult: params.parseResult ? JSON.stringify(params.parseResult) : null,
-        parseStatus: params.parseStatus,
-        status: params.status,
-        errorMessage: params.errorMessage,
-        durationMs: params.durationMs,
-      })
-      .$returningId();
-    const run = await this.getRunById(insertResult[0]?.id);
+    const costYuan = params.costYuan !== undefined ? params.costYuan : this.computeCostYuan(params.model, params.usage);
+    const finalValues = {
+      requestLog: params.requestLog,
+      responseLog: params.responseLog,
+      parseResult: params.parseResult ? JSON.stringify(params.parseResult) : null,
+      parseStatus: params.parseStatus,
+      status: params.status,
+      errorMessage: params.errorMessage,
+      durationMs: params.durationMs,
+      promptTokens: params.usage?.promptTokens ?? null,
+      completionTokens: params.usage?.completionTokens ?? null,
+      costYuan: costYuan != null ? String(costYuan) : null,
+    };
+    let runRowId = params.runId;
+    if (runRowId) {
+      await db.update(aiModeRuns).set(finalValues).where(eq(aiModeRuns.id, runRowId));
+    } else {
+      const insertResult = await db
+        .insert(aiModeRuns)
+        .values({
+          uuid: generateUuid(),
+          modeId: params.modeId,
+          modelId: params.model.id,
+          modelName: params.model.modelName,
+          inputContent: params.input,
+          ...finalValues,
+        })
+        .$returningId();
+      runRowId = insertResult[0]?.id;
+    }
+    const run = await this.getRunById(runRowId);
     return {
       run,
       requestLog: params.requestLog,
@@ -556,6 +937,77 @@ export class AiModeService {
   }
 
   /**
+   * 用量统计：近 N 天该模式的调用次数 / tokens / 成本 / 平均耗时，按模型分组
+   * cost 为 null 的记录不参与成本合计（模型未配单价）
+   */
+  async getUsageStats(modeId: number, days = 30) {
+    const db = getDb();
+    const since = new Date(Date.now() - days * 24 * 3600 * 1000);
+    const rows = await db
+      .select({
+        modelName: aiModeRuns.modelName,
+        status: aiModeRuns.status,
+        promptTokens: aiModeRuns.promptTokens,
+        completionTokens: aiModeRuns.completionTokens,
+        costYuan: aiModeRuns.costYuan,
+        durationMs: aiModeRuns.durationMs,
+      })
+      .from(aiModeRuns)
+      .where(and(eq(aiModeRuns.modeId, modeId), gte(aiModeRuns.createdAt, since)));
+
+    const byModel = new Map<string, {
+      modelName: string;
+      runs: number;
+      successRuns: number;
+      promptTokens: number;
+      completionTokens: number;
+      costYuan: number;
+      hasCost: boolean;
+      totalDurationMs: number;
+    }>();
+    for (const r of rows) {
+      const key = r.modelName || '未知模型';
+      if (!byModel.has(key)) {
+        byModel.set(key, {
+          modelName: key,
+          runs: 0,
+          successRuns: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          costYuan: 0,
+          hasCost: false,
+          totalDurationMs: 0,
+        });
+      }
+      const agg = byModel.get(key)!;
+      agg.runs += 1;
+      if (r.status === 'success') agg.successRuns += 1;
+      agg.promptTokens += r.promptTokens ?? 0;
+      agg.completionTokens += r.completionTokens ?? 0;
+      if (r.costYuan != null) {
+        agg.costYuan += Number(r.costYuan);
+        agg.hasCost = true;
+      }
+      agg.totalDurationMs += r.durationMs ?? 0;
+    }
+    const models = Array.from(byModel.values()).map((m) => ({
+      modelName: m.modelName,
+      runs: m.runs,
+      successRuns: m.successRuns,
+      promptTokens: m.promptTokens,
+      completionTokens: m.completionTokens,
+      totalTokens: m.promptTokens + m.completionTokens,
+      costYuan: m.hasCost ? Math.round(m.costYuan * 1e6) / 1e6 : null,
+      avgDurationMs: m.runs ? Math.round(m.totalDurationMs / m.runs) : null,
+    }));
+    return {
+      days,
+      totalRuns: rows.length,
+      models,
+    };
+  }
+
+  /**
    * 按 id 查询单条运行记录
    */
   async getRunById(id: number | undefined) {
@@ -571,23 +1023,35 @@ export class AiModeService {
 
   /**
    * 聚合技能详情到模式列表（私有）
+   * 绑定关系读中间表 ai_mode_skills（按 sort 顺序），同时回填 skillIds 逗号串保持 API 兼容
    */
   private async attachSkills(modes: any[]) {
     if (!modes.length) return modes;
-    const ids = new Set<number>();
-    modes.forEach((m) => {
-      (m.skillIds || '').split(',').filter(Boolean).forEach((s: string) => ids.add(parseInt(s, 10)));
-    });
-    if (!ids.size) return modes;
-
     const db = getDb();
-    const skills = await db.select().from(aiSkills).where(inArray(aiSkills.id, Array.from(ids)));
+    const modeIds = modes.map((m) => m.id);
+    const bindings = await db
+      .select()
+      .from(aiModeSkills)
+      .where(inArray(aiModeSkills.modeId, modeIds))
+      .orderBy(aiModeSkills.sort);
+    const modeSkillIdMap = new Map<number, number[]>();
+    bindings.forEach((b) => {
+      if (!modeSkillIdMap.has(b.modeId)) modeSkillIdMap.set(b.modeId, []);
+      modeSkillIdMap.get(b.modeId)!.push(b.skillId);
+    });
+
+    const ids = new Set<number>();
+    bindings.forEach((b) => ids.add(b.skillId));
+    const skills = ids.size
+      ? await db.select().from(aiSkills).where(inArray(aiSkills.id, Array.from(ids)))
+      : [];
     const skillMap = new Map(skills.map((s) => [s.id, s]));
 
     return modes.map((m) => {
-      const modeSkillIds = (m.skillIds || '').split(',').filter(Boolean).map(Number);
+      const modeSkillIds = modeSkillIdMap.get(m.id) || [];
       return {
         ...m,
+        skillIds: modeSkillIds.length ? modeSkillIds.join(',') : null,
         skills: modeSkillIds
           .filter((skillId) => skillMap.has(skillId))
           .map((skillId) => {
@@ -596,14 +1060,6 @@ export class AiModeService {
           }),
       };
     });
-  }
-
-  /**
-   * 技能 ID 数组转逗号分隔字符串（空数组存 null）
-   */
-  private toSkillIds(skillIds?: number[]): string | null {
-    if (!skillIds || !skillIds.length) return null;
-    return skillIds.join(',');
   }
 
   /** 多 Agent 运行约束：禁止工具调用，强制只出 JSON */
@@ -633,7 +1089,7 @@ export class AiModeService {
   }
 
   /**
-   * 压缩四角色 parseResult，仅保留汇总所需短字段，降低 synth user 体积
+   * 压缩各角色 parseResult，仅保留汇总所需短字段，降低 synth user 体积
    */
   private compactRoleResultForSynth(result: Record<string, any> | null): Record<string, any> | null {
     if (!result || typeof result !== 'object') return null;
@@ -722,13 +1178,13 @@ export class AiModeService {
     model: any,
     messages: { role: string; content: string }[],
     timeout: number,
-    options?: { maxTokens?: number },
-  ): Promise<{ content: string; parsed: { result: Record<string, any> | null; status: 'success' | 'failed' } }> {
-    const first = await this.callLlm(model, messages, timeout, options);
+    options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
+  ): Promise<{ content: string; usage?: LlmUsage; parsed: { result: Record<string, any> | null; status: 'success' | 'failed' } }> {
+    const first = await this.callLlmWithRetry(model, messages, timeout, options);
     let content = first.content;
     let parsed = this.extractJsonFromText(content);
     if (parsed.status === 'success' && parsed.result) {
-      return { content, parsed };
+      return { content, usage: first.usage, parsed };
     }
 
     if (this.looksLikeToolCall(content) || parsed.status === 'failed') {
@@ -741,12 +1197,13 @@ export class AiModeService {
             '你刚才输出了工具调用或非 JSON 内容。本环境不能执行任何工具。请立刻只输出一个合法 JSON 对象，不要 markdown、不要工具标签、不要其它文字。',
         },
       ];
-      const second = await this.callLlm(model, retryMessages, timeout, options);
+      const second = await this.callLlmWithRetry(model, retryMessages, timeout, options);
       content = second.content;
       parsed = this.extractJsonFromText(content);
+      return { content, usage: second.usage, parsed };
     }
 
-    return { content, parsed };
+    return { content, usage: first.usage, parsed };
   }
 
   /**
@@ -791,6 +1248,7 @@ export class AiModeService {
    * LLM 调用错误分类
    */
   private classifyLlmError(error: any): string {
+    if (error.code === 'ERR_CANCELED' || error.name === 'CanceledError') return '运行已取消';
     if (error.response) {
       const httpStatus = error.response.status;
       if (httpStatus === 401 || httpStatus === 403) return '鉴权失败，请检查 API Key 是否正确';

@@ -84,7 +84,8 @@ export class WeeklyPlanService {
       }
     }
 
-    if (params.planDate) conditions.push(eq(weeklyPlans.planDate, params.planDate));
+    // plan_date 为 date 模式列，直接传 'YYYY-MM-DD' 字符串会触发 TS 重载不匹配，沿用下方 SQL 模板写法
+    if (params.planDate) conditions.push(sql`${weeklyPlans.planDate} = ${params.planDate}`);
     // 日期范围过滤（首页待办"未来7天"等场景）：需在无 weekYear/planYear 参数时也能精确圈定区间
     // 用 SQL 模板而非 gte/lte：plan_date 为 date 模式列，直接传 'YYYY-MM-DD' 字符串会触发 TS 重载不匹配
     if (params.startDate && params.endDate) {

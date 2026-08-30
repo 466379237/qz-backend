@@ -169,6 +169,7 @@ ${PLAIN_LANG}
 
 ## 三、综合四角色
 对每只股票阅读四角色 stance/view，写入 roleViews，并给出 assessment / advice / suggest / reason；不得无视任一角色的关键风险点；中文字段面向股市小白可读。
+若输入含【权威融资融券快照】（融资余额/融资余额环比/融资买入额/融券余额），在 mainForceAnalysis 与 assessment 中据此补充杠杆资金维度：融资余额上升或融资买入额放大→杠杆做多偏多；融资余额下降→去杠杆偏空；融券余额高→做空压力偏空；仅供参考，最终建议以整体为准。缺失时不得编造融资数值。
 单股测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘优先保证数量/成本与输入现价一致，dataDate 用复盘交易日或留空，禁止编造旧日期。
 indicatorAnalysis：按 6 个功能维度数组输出，dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)、support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)、reversal=超买/超卖反转(RSI/KDJ/BOLL)、volatility=波动率/止损(ATR/BOLL/Supertrend)、volume=资金/量能验证(Volume量比)、divergence=背离判断(RSI/MACD/Volume/KDJ)；每维基于【权威技术指标快照】写白话结论，快照缺失时该项 analysis 输出 null，不得自行编造。`;
 

@@ -70,23 +70,52 @@ export const aiModeController = {
     }
   },
 
-  /** POST /api/v1/ai-modes/:id/run — 调试运行（LLM 调用 + 解析 + 落库） */
+  /**
+   * POST /api/v1/ai-modes/:id/run — 调试运行（异步）
+   * 立刻返回 runId，LLM 调用后台执行；前端轮询 /runs/:runId 获取结果，可调用 /runs/:runId/cancel 中断
+   */
   async run(c: Context) {
     try {
       const id = parseInt(c.req.param('id'));
       const body = await c.req.json();
       if (!body.modelId) return c.json(fail(1001, '请选择大模型'));
       if (!body.input || !String(body.input).trim()) return c.json(fail(1001, '请输入测试内容'));
-      const result = await aiModeService.run(id, {
+      const result = await aiModeService.startRun(id, {
         modelId: Number(body.modelId),
         input: String(body.input),
         skillIds: Array.isArray(body.skillIds) ? body.skillIds.map(Number) : undefined,
         systemPrompt: body.systemPrompt,
       });
-      return c.json(success(result, '调试运行完成'));
+      return c.json(success(result, '调试运行已启动'));
     } catch (error: any) {
-      logger.error('AI 模式调试运行失败:', error.message);
+      logger.error('AI 模式调试运行启动失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /** GET /api/v1/ai-modes/runs/:runId — 单条运行记录（异步轮询用） */
+  async getRunById(c: Context) {
+    try {
+      const runId = parseInt(c.req.param('runId'));
+      const run = await aiModeService.getRunById(runId);
+      if (!run) return c.json(fail(1005, '运行记录不存在'));
+      return c.json(success(run));
+    } catch (error: any) {
+      logger.error('查询运行记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** POST /api/v1/ai-modes/runs/:runId/cancel — 取消运行中的调试任务 */
+  async cancelRun(c: Context) {
+    try {
+      const runId = parseInt(c.req.param('runId'));
+      const ok = await aiModeService.cancelRun(runId);
+      if (!ok) return c.json(fail(1005, '任务不存在或已结束'));
+      return c.json(success(null, '已请求取消'));
+    } catch (error: any) {
+      logger.error('取消调试运行失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
     }
   },
 
@@ -100,6 +129,19 @@ export const aiModeController = {
       return c.json(paginated(list, total, page, pageSize));
     } catch (error: any) {
       logger.error('查询运行记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** GET /api/v1/ai-modes/:id/usage-stats?days=30 — 用量/成本统计（按模型分组） */
+  async getUsageStats(c: Context) {
+    try {
+      const id = parseInt(c.req.param('id'));
+      const days = parseInt(c.req.query('days') || '30', 10);
+      const stats = await aiModeService.getUsageStats(id, days);
+      return c.json(success(stats));
+    } catch (error: any) {
+      logger.error('查询用量统计失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

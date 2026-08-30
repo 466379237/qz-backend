@@ -169,7 +169,7 @@ export class HomeService {
    * 关注列表 WATCHING 状态的股票（最多 10 条）
    */
   private async getWatchStocks(userId: number): Promise<any[]> {
-    const list = await watchlistService.getList(userId, 'WATCHING');
+    const list = (await watchlistService.getList(userId, 'WATCHING')) as any[];
     return list.slice(0, 10).map((item: any) => ({
       id: item.id,
       stockCode: item.stockCode,

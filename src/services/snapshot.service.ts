@@ -391,7 +391,7 @@ export class SnapshotService {
       roundHoldingCost: Number((r as any).roundHoldingCost ?? 0),
       unrealizedPnl: Number(r.unrealizedPnl),
       pnlRatio: Number(r.pnlRatio),
-    }));
+    })) as unknown as HoldingSnapshot[];
   }
 
   /**
@@ -428,7 +428,7 @@ export class SnapshotService {
       .delete(holdingSnapshots)
       .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, batchId)));
 
-    const deletedCount = result.affectedRows || 0;
+    const deletedCount = Number((result as any)?.affectedRows ?? (result as any)?.[0]?.affectedRows ?? 0);
     logger.info(`删除快照批次: batchId=${batchId}, 影响行数=${deletedCount}`);
 
     // 3. 级联删除关联的复盘记录（软删除）
@@ -502,7 +502,8 @@ export class SnapshotService {
               costPrice: poolBefore.costPrice?.toString() ?? null,
               latestPrice: poolBefore.latestPrice?.toString() ?? null,
               marketValue: poolBefore.marketValue?.toString() ?? null,
-              totalCost: poolBefore.totalCost?.toString() ?? null,
+              // stock_pool 无 totalCost 字段，历史记录中该列写 null（与旧行为一致）
+              totalCost: null,
               unrealizedPnl: poolBefore.unrealizedPnl?.toString() ?? null,
               pnlRatio: poolBefore.pnlRatio?.toString() ?? null,
               highestProfit: poolBefore.highestProfit?.toString() ?? null,
@@ -722,7 +723,8 @@ export class SnapshotService {
     amountLock?: unknown | null;
   }): string[] {
     const types: string[] = [];
-    if (p.stopProfitLoss === 'ON') types.push('止盈止损');
+    // 止盈止损：以止损价 > 0 判定（止盈止损开关字段已废弃，每只股票必须有撤离条件）
+    if (p.stopLossPrice != null && Number(p.stopLossPrice) > 0) types.push('止盈止损');
     if (p.pullbackSellPeak != null && p.pullbackSellCumulative != null) types.push('回落卖出');
     if (p.bounceBuyLow != null && p.bounceBuyCumulative != null) types.push('反弹买入');
     if (p.gridTrading && String(p.gridTrading).trim()) types.push('网格交易');
@@ -2035,7 +2037,7 @@ export class SnapshotService {
       roundHoldingCost: Number((r as any).roundHoldingCost ?? 0),
       unrealizedPnl: Number(r.unrealizedPnl),
       pnlRatio: Number(r.pnlRatio),
-    }));
+    })) as unknown as HoldingSnapshot[];
   }
 
   /**

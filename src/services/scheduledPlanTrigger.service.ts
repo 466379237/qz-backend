@@ -80,7 +80,8 @@ export class ScheduledPlanTriggerService {
     return {
       ...rule,
       runStatus: 'PENDING' as ScheduledRunStatus,
-      statusDate: todayStr,
+      // statusDate 列类型为 Date（$inferSelect），用 Date 而非字符串以匹配类型
+      statusDate: new Date(todayStr),
     };
   }
 

@@ -5,6 +5,7 @@ import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
 import { stockPriceService, type StockRealtimeQuote } from './stockPrice.service.js';
 import { stockHolderService, type StockHolderInfo } from './stockHolder.service.js';
+import { stockMarginService, type StockMarginInfo } from './stockMargin.service.js';
 import { logger } from '../utils/logger.js';
 import {
   STOCK_AI_MODE_CONFIG_KEY,
@@ -77,6 +78,16 @@ export interface StockEvalParsed {
   holderNumRatio: number | null;
   /** 股东户数统计截止日 YYYY-MM-DD */
   holderDataDate: string | null;
+  /** 融资余额（元，权威回写） */
+  marginBalance: number | null;
+  /** 融资余额环比变化（%，较前一交易日，正=上升） */
+  marginBalanceChangePct: number | null;
+  /** 融资买入额（元，权威回写） */
+  marginBuy: number | null;
+  /** 融券余额（元，权威回写） */
+  shortBalance: number | null;
+  /** 融资融券统计日期 YYYY-MM-DD */
+  marginDataDate: string | null;
 }
 
 /** 复盘兼容包络 */
@@ -314,6 +325,7 @@ export class StockEvalService {
     dto: StockEvalAiQueryDto,
     market?: { identity: { code: string; name: string } | null; quote: StockRealtimeQuote | null },
     holder?: StockHolderInfo | null,
+    margin?: StockMarginInfo | null,
   ): string {
     const keyword = String(dto.keyword || '').trim();
     const lines = [
@@ -357,6 +369,24 @@ export class StockEvalService {
       );
     } else {
       lines.push('【权威股东户数】暂无该股股东户数数据，不得编造户数，若需提及请说明数据缺失。');
+    }
+    if (margin?.marginBalance != null || margin?.marginBuy != null || margin?.shortBalance != null) {
+      lines.push(
+        [
+          '【权威融资融券快照｜仅供 mainForceAnalysis/assessment 参考，不要编造】',
+          margin.marginBalance != null ? `融资余额=${margin.marginBalance}（元）` : '',
+          margin.marginBalanceChangePct != null ? `融资余额环比=${margin.marginBalanceChangePct}%（较前一交易日，正=上升）` : '',
+          margin.marginBuy != null ? `融资买入额=${margin.marginBuy}（元）` : '',
+          margin.shortBalance != null ? `融券余额=${margin.shortBalance}（元）` : '',
+          margin.dataDate ? `统计日期=${margin.dataDate}` : '',
+          '解读口径：融资余额上升/融资买入额放大→杠杆做多情绪偏多（利好）；融资余额下降→去杠杆偏空；融券余额高→做空压力偏空。',
+          '请将该维度计入主力资金分析与综合评估，但最终建议以整体为准。',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+    } else {
+      lines.push('【权威融资融券】暂无该股融资融券数据，不得编造融资数值，若需提及请说明数据缺失。');
     }
     lines.push(
       '请四角色分别给出观点，并由汇总 Agent 输出统一 JSON（含 stocks[0] 的行情、板块联动、放缩量、企稳、roleViews、suggest 等字段）。',
@@ -427,6 +457,35 @@ export class StockEvalService {
     stock.holderNumChange = holder.changeNum;
     stock.holderNumRatio = holder.changeRatio;
     stock.holderDataDate = holder.endDate;
+    return bundle;
+  }
+
+  /** 用权威融资数据覆盖 parsed 字段，空值则保留 null（防止 AI 编造融资数值） */
+  private applyMarginToParsed(
+    parsed: StockEvalParsed | null,
+    margin?: StockMarginInfo | null,
+  ): StockEvalParsed | null {
+    if (!parsed || !margin) return parsed;
+    parsed.marginBalance = margin.marginBalance;
+    parsed.marginBalanceChangePct = margin.marginBalanceChangePct;
+    parsed.marginBuy = margin.marginBuy;
+    parsed.shortBalance = margin.shortBalance;
+    parsed.marginDataDate = margin.dataDate;
+    return parsed;
+  }
+
+  /** 用权威融资数据覆盖 bundle.stocks[0] 字段 */
+  private applyMarginToBundle(
+    bundle: StockAiBundle | null,
+    margin?: StockMarginInfo | null,
+  ): StockAiBundle | null {
+    if (!bundle?.stocks?.length || !margin) return bundle;
+    const stock = bundle.stocks[0];
+    stock.marginBalance = margin.marginBalance;
+    stock.marginBalanceChangePct = margin.marginBalanceChangePct;
+    stock.marginBuy = margin.marginBuy;
+    stock.shortBalance = margin.shortBalance;
+    stock.marginDataDate = margin.dataDate;
     return bundle;
   }
 
@@ -632,6 +691,11 @@ export class StockEvalService {
       holderNumChange: null,
       holderNumRatio: null,
       holderDataDate: null,
+      marginBalance: null,
+      marginBalanceChangePct: null,
+      marginBuy: null,
+      shortBalance: null,
+      marginDataDate: null,
     };
 
     const missing: string[] = [];
@@ -723,12 +787,16 @@ export class StockEvalService {
     options?: { extraLines?: string[] },
   ) {
     const market = await this.resolveMarketSnapshot(keyword);
-    // 并行拉取股东户数（季度披露数据，失败/缺失时为空，不阻断分析）
+    // 并行拉取股东户数（季度披露）与融资融券（交易日更新），失败/缺失时为空，不阻断分析
     let holder: StockHolderInfo | null = null;
+    let margin: StockMarginInfo | null = null;
     if (market?.identity?.code) {
-      holder = await stockHolderService.getHolderInfo(market.identity.code);
+      [holder, margin] = await Promise.all([
+        stockHolderService.getHolderInfo(market.identity.code).catch(() => null),
+        stockMarginService.getMarginInfo(market.identity.code, market.identity.name).catch(() => null),
+      ]);
     }
-    let input = this.buildUserInput({ keyword }, market, holder);
+    let input = this.buildUserInput({ keyword }, market, holder, margin);
     if (options?.extraLines?.length) {
       input = `${input}\n${options.extraLines.join('\n')}`;
     }
@@ -751,6 +819,8 @@ export class StockEvalService {
     const bundle = this.applyQuoteToBundle(rawBundle, market.quote, market.identity);
     const parsedWithHolder = this.applyHolderToParsed(parsed, holder);
     const bundleWithHolder = this.applyHolderToBundle(bundle, holder);
+    const parsedWithMargin = this.applyMarginToParsed(parsedWithHolder, margin);
+    const bundleWithMargin = this.applyMarginToBundle(bundleWithHolder, margin);
 
     return {
       keyword,
@@ -758,9 +828,10 @@ export class StockEvalService {
       usedAiModel: { id: model.id, modelName: model.modelName },
       marketQuote: market.quote,
       holderInfo: holder,
+      marginInfo: margin,
       result,
-      parsed: parsedWithHolder,
-      bundle: bundleWithHolder,
+      parsed: parsedWithMargin,
+      bundle: bundleWithMargin,
       parseOk,
       parseMessage,
     };

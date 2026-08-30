@@ -143,7 +143,8 @@ export class InvestmentEventService {
       .offset(offset);
 
     // 附带关联股票（手动 + AI 自动）
-    const listWithStocks = await this.attachStocks(rows as InvestmentEventItem[]);
+    // 注：DB 行的 Date 字段与 DTO 的 string 声明不一致（历史设计），经 unknown 显式双转保持原行为
+    const listWithStocks = await this.attachStocks(rows as unknown as InvestmentEventItem[]);
 
     return {
       list: listWithStocks,
@@ -166,7 +167,7 @@ export class InvestmentEventService {
       ))
       .limit(1);
     if (!row) return null;
-    const [withStocks] = await this.attachStocks([row as InvestmentEventItem]);
+    const [withStocks] = await this.attachStocks([row as unknown as InvestmentEventItem]);
     return withStocks;
   }
 
@@ -187,6 +188,8 @@ export class InvestmentEventService {
         content: data.content?.trim() || null,
         occurredAt: new Date(data.occurredAt),
         followedAt: now,
+        // 关注到期时间：传入则按传入值，否则不限期
+        followExpireAt: data.followExpireAt ? new Date(data.followExpireAt) : null,
         level: data.level || 'MEDIUM',
         status: data.status || 'FOLLOWING',
         aiEvalStatus: 'PENDING',
@@ -260,6 +263,10 @@ export class InvestmentEventService {
     if (data.level !== undefined) updateData.level = data.level;
     if (data.status !== undefined) updateData.status = data.status;
     if (data.note !== undefined) updateData.note = data.note?.trim() || null;
+    // 关注到期时间：undefined=不改，null=改为不限期
+    if (data.followExpireAt !== undefined) {
+      updateData.followExpireAt = data.followExpireAt ? new Date(data.followExpireAt) : null;
+    }
 
     const db = getDb();
     await db

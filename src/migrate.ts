@@ -150,6 +150,17 @@ async function runMigrations() {
       logger.warn('weekly_plans 补全列迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 复盘模块索引补全（review_records / review_holdings 列表与关联查询索引；索引已存在时整体跳过）
+    try {
+      const reviewIndexStatements = parseSqlFile(join(__dirname, '..', 'migrations', '036AddReviewIndexes.sql'));
+      for (const stmt of reviewIndexStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('036AddReviewIndexes.sql 迁移完成（复盘模块索引）');
+    } catch (error: any) {
+      logger.warn('复盘索引迁移文件不存在或执行失败（索引可能已存在），跳过:', error.message);
+    }
+
     // 执行 UUID 字段迁移（所有表新增 uuid 列）
     try {
       const uuidStatements = parseSqlFile(join(__dirname, '..', 'migrations', '040AddUuidToAllTables.sql'));
@@ -776,6 +787,61 @@ async function runMigrations() {
       logger.info('112AddGridFrozenQty.sql 迁移完成（网格交易冻结数量 grid_frozen_qty）');
     } catch (error: any) {
       logger.warn('112 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 关注事件持续关注到期时间：investment_events 新增 follow_expire_at 列 + 存量回填
+    try {
+      const followExpireStatements = parseSqlFile(join(__dirname, '..', 'migrations', '113AddFollowExpireToInvestmentEvents.sql'));
+      for (const stmt of followExpireStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('113AddFollowExpireToInvestmentEvents.sql 迁移完成（关注到期时间 follow_expire_at）');
+    } catch (error: any) {
+      logger.warn('113 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 评估条件数据字典新增"均线38战法"（strategy_ma38，幂等）
+    try {
+      const ma38StrategyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '114AddMa38StrategyAssessmentCondition.sql'));
+      for (const stmt of ma38StrategyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('114AddMa38StrategyAssessmentCondition.sql 迁移完成（评估条件新增"均线38战法" strategy_ma38）');
+    } catch (error: any) {
+      logger.warn('114 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // AI 模式新增 temperature / max_tokens 可配置字段
+    try {
+      const aiModeTempStatements = parseSqlFile(join(__dirname, '..', 'migrations', '115AddAiModeTemperatureMaxTokens.sql'));
+      for (const stmt of aiModeTempStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('115AddAiModeTemperatureMaxTokens.sql 迁移完成（ai_modes temperature/max_tokens）');
+    } catch (error: any) {
+      logger.warn('115 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // AI 运行记录 token 用量 + 模型单价
+    try {
+      const aiUsageStatements = parseSqlFile(join(__dirname, '..', 'migrations', '116AddAiRunUsageAndModelPrice.sql'));
+      for (const stmt of aiUsageStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('116AddAiRunUsageAndModelPrice.sql 迁移完成（ai_mode_runs usage/cost + ai_models 单价）');
+    } catch (error: any) {
+      logger.warn('116 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // AI 模式-技能绑定中间表（ai_mode_skills + 回填）
+    try {
+      const aiModeSkillStatements = parseSqlFile(join(__dirname, '..', 'migrations', '117CreateAiModeSkills.sql'));
+      for (const stmt of aiModeSkillStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('117CreateAiModeSkills.sql 迁移完成（ai_mode_skills 中间表 + skill_ids 回填）');
+    } catch (error: any) {
+      logger.warn('117 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
     await connection.end();
