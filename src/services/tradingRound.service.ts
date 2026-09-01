@@ -20,6 +20,7 @@ export class TradingRoundService {
     stockName: string,
     openDate: Date,
     stockSource?: string,
+    strategyId?: number,
   ): Promise<TradingRound> {
     const db = getDb();
 
@@ -44,6 +45,14 @@ export class TradingRoundService {
           .set({ stockSource, updatedAt: new Date() })
           .where(and(eq(tradingRounds.id, round.id), eq(tradingRounds.userId, userId)));
         round.stockSource = stockSource;
+      }
+      // 归因战法：已有轮次仅在 strategy_id 为空时补充写入（不覆盖非空值）
+      if (!round.strategyId && strategyId) {
+        await db
+          .update(tradingRounds)
+          .set({ strategyId, updatedAt: new Date() })
+          .where(and(eq(tradingRounds.id, round.id), eq(tradingRounds.userId, userId)));
+        round.strategyId = strategyId;
       }
       return round;
     }
@@ -72,6 +81,7 @@ export class TradingRoundService {
         roundNumber: nextRoundNumber,
         status: 'ACTIVE',
         openDate,
+        strategyId: strategyId ?? null,
       })
       .$returningId();
     
@@ -270,6 +280,7 @@ export class TradingRoundService {
       openDate: round.openDate.toISOString(),
       closeDate: round.closeDate?.toISOString(),
       totalProfit: round.totalProfit ? parseFloat(round.totalProfit) : undefined,
+      strategyId: round.strategyId ?? null,
       createdAt: round.createdAt.toISOString(),
       updatedAt: round.updatedAt.toISOString(),
     };

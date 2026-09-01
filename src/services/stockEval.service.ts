@@ -6,6 +6,10 @@ import { aiModelService } from './aiModel.service.js';
 import { stockPriceService, type StockRealtimeQuote } from './stockPrice.service.js';
 import { stockHolderService, type StockHolderInfo } from './stockHolder.service.js';
 import { stockMarginService, type StockMarginInfo } from './stockMargin.service.js';
+import { stockKlineService } from './stockKline.service.js';
+import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
+import { calcVolumeStats, calcMa3Ma8 } from '../utils/techIndicators.js';
+import { stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import {
   STOCK_AI_MODE_CONFIG_KEY,
@@ -13,6 +17,8 @@ import {
   STOCK_EVAL_AI_MODEL_CONFIG_KEY,
   WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY,
   WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY,
+  CHANNEL_HOLDING_AI_MODE_CONFIG_KEY,
+  CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY,
   sysConfigService,
 } from './sysConfig.service.js';
 
@@ -20,6 +26,8 @@ import {
 const SHARED_STOCK_AI_MODE_NAME = '股票AI测评（多角色）';
 /** 旧单 Agent 测评模式名 */
 const LEGACY_STOCK_EVAL_MODE_NAME = '股票测评查询';
+/** 渠道商持仓检查「多维智库」新模式名（匹配时才注入增强三维度数据） */
+const ENHANCED_CHANNEL_HOLDING_AI_MODE_NAME = '渠道商持仓检查（多维智库）';
 
 /** 固定建议枚举 */
 export const STOCK_EVAL_SUGGEST_VALUES = ['关注', '观望', '不建议'] as const;
@@ -88,6 +96,14 @@ export interface StockEvalParsed {
   shortBalance: number | null;
   /** 融资融券统计日期 YYYY-MM-DD */
   marginDataDate: string | null;
+  /** 量能指标维度（多维智库模式输出） */
+  volumeAnalysis?: { trend?: string; priceVolumeRelation?: string; fundFlow?: string; evidence?: string } | null;
+  /** 启动战法匹配度维度（多维智库模式输出） */
+  strategyMatch?: Array<{ strategy?: string; relationship?: string; match?: string; reason?: string; dataState?: string }> | null;
+  /** 板块热度维度（多维智库模式输出） */
+  sectorHeat?: { sector?: string; heat?: string; rotation?: string; evidence?: string } | null;
+  /** 缺失/不足以支撑分析的信息标注 */
+  missingInfo?: string[] | null;
 }
 
 /** 复盘兼容包络 */
@@ -220,6 +236,40 @@ export class StockEvalService {
         }
         if (!model.enabled) {
           throw new Error(`关注股购入检查AI模型「${model.modelName}」已停用，请在常用设置中切换`);
+        }
+        return model;
+      }
+    }
+    return this.resolveStockEvalAiModel();
+  }
+
+  /**
+   * 解析渠道商持仓检查 AI 模式：
+   * channel_holding_ai_mode_id → stock_ai_mode_id →「股票AI测评（多角色）」→ 旧测评名
+   */
+  async resolveChannelHoldingAiMode(options?: { requireEnabled?: boolean }) {
+    const chCfg = await this.resolveModeByConfigKey(CHANNEL_HOLDING_AI_MODE_CONFIG_KEY, options);
+    if (chCfg) return chCfg;
+    return this.resolveStockEvalAiMode(options);
+  }
+
+  /** 解析渠道商持仓检查模型：专用键 → 测评模型键 → 全局默认 */
+  async resolveChannelHoldingAiModel() {
+    const db = getDb();
+    const cfg = await sysConfigService.getByKey(CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY);
+    if (cfg && !cfg.deletedAt && cfg.enabled !== false && String(cfg.configValue || '').trim()) {
+      const modelId = parseInt(String(cfg.configValue), 10);
+      if (Number.isFinite(modelId) && modelId > 0) {
+        const [model] = await db
+          .select()
+          .from(aiModels)
+          .where(and(eq(aiModels.id, modelId), isNull(aiModels.deletedAt)))
+          .limit(1);
+        if (!model) {
+          throw new Error('渠道商持仓检查AI模型不存在或已删除，请在常用设置中重新选择');
+        }
+        if (!model.enabled) {
+          throw new Error(`渠道商持仓检查AI模型「${model.modelName}」已停用，请在常用设置中切换`);
         }
         return model;
       }
@@ -536,6 +586,40 @@ export class StockEvalService {
     return null;
   }
 
+  /**
+   * 清洗 AI 返回的「模板占位说明文字」。
+   * 成因：多角色模式的提示词示例 JSON 把字段含义说明作为「值」（如「建议理由（白话）」「综合评估（白话，先结论）」），
+   * 模型有时会把它原样复刻进结果。此处把这类纯示意占位置空，避免透出到前端。
+   * 保守策略：仅当整句与模板占位逐字一致，或以「（白话…）」结尾且前缀无句读/数字时置空，不误删真实分析。
+   */
+  /** 清洗 AI 模板占位文案；暴露为 public 供 review.service 组装展示字段时二次兜底 */
+  cleanPlaceholderText(value: string): string {
+    const s = String(value || '').trim();
+    if (!s) return '';
+    // 1) 与多角色/测评模式示例逐字一致的整体占位
+    const verbatim = [
+      '建议理由（白话）',
+      '建议理由（白话，先结论再原因）',
+      '操作建议（白话，仅参考）',
+      '综合评估（白话，先结论）',
+      '一句话摘要（白话，先结论）',
+      '多头观点摘要（白话）',
+      '空头观点摘要（白话）',
+      '行业观点摘要（白话）',
+      '成交量观点摘要（白话）',
+      '板块分析与是否联动说明（白话）',
+      '趋势分析（白话）',
+      '主力分析（白话）',
+      '成交量分析（白话）',
+    ];
+    if (verbatim.includes(s)) return '';
+    // 2) 一般化模板占位：以「（白话…）」结尾且前缀为纯说明词（不含句读/数字），视作占位
+    if (/^[\u4e00-\u9fa5A-Za-z（）·]+（白话[^）]*）$/.test(s) && !/[，。；：！？0-9%]/.test(s)) {
+      return '';
+    }
+    return s;
+  }
+
   private normalizeSuggest(value: string): string {
     const s = String(value || '').trim();
     if (!s) return '';
@@ -648,8 +732,8 @@ export class StockEvalService {
     );
     const industry = this.pickString(raw, ['industry', 'sector', 'board', '行业', '板块']);
     const dataDate = this.pickString(raw, ['dataDate', 'date', 'tradeDate', '数据日期']);
-    const assessment = this.pickString(raw, ['assessment', 'summary', 'overview', '摘要', '简述', '综合评估']);
-    const advice = this.pickString(raw, ['advice', '操作建议']);
+    const assessment = this.cleanPlaceholderText(this.pickString(raw, ['assessment', 'summary', 'overview', '摘要', '简述', '综合评估']));
+    const advice = this.cleanPlaceholderText(this.pickString(raw, ['advice', '操作建议']));
     const sectorAnalysis = this.pickString(raw, ['sectorAnalysis', 'boardAnalysis', '板块分析', '行业分析']);
     const sectorLinked = this.normalizeSectorLinked(
       this.pickString(raw, ['sectorLinked', 'boardLinked', 'isLinked', '是否联动', '板块联动']),
@@ -661,7 +745,7 @@ export class StockEvalService {
     const priceStabilized = this.normalizePriceStabilized(
       this.pickString(raw, ['priceStabilized', 'stabilized', '是否企稳', '企稳', '下跌企稳']),
     );
-    const reason = this.pickString(raw, ['reason', 'analysis', '理由', '分析']);
+    const reason = this.cleanPlaceholderText(this.pickString(raw, ['reason', 'analysis', '理由', '分析']));
     const suggest = this.normalizeSuggest(
       this.pickString(raw, ['suggest', 'recommendation', '建议']) || advice,
     );
@@ -696,6 +780,17 @@ export class StockEvalService {
       marginBuy: null,
       shortBalance: null,
       marginDataDate: null,
+      // 多维智库模式：透传三个维度结构与缺失标注（后续展示层按命中字段渲染）
+      volumeAnalysis:
+        raw.volumeAnalysis && typeof raw.volumeAnalysis === 'object' ? raw.volumeAnalysis : null,
+      strategyMatch:
+        Array.isArray(raw.strategyMatch) && raw.strategyMatch.length ? raw.strategyMatch : null,
+      sectorHeat:
+        raw.sectorHeat && typeof raw.sectorHeat === 'object' ? raw.sectorHeat : null,
+      missingInfo:
+        Array.isArray(raw.missingInfo) && raw.missingInfo.length
+          ? raw.missingInfo.map((x: any) => String(x)).filter(Boolean)
+          : null,
     };
 
     const missing: string[] = [];
@@ -751,7 +846,8 @@ export class StockEvalService {
   }
 
   /**
-   * 渠道商持仓检查：按股票测评模式跑 AI，并将 suggest 归一为 继续持有/减仓/卖出
+   * 渠道商持仓检查：按渠道商专属模式跑 AI，并将 suggest 归一为 继续持有/减仓/卖出
+   * 匹配「渠道商持仓检查（多维智库）」模式时注入量能/战法/板块热度增强数据
    * @param keyword 股票名称或代码
    * @param contextName 渠道商名称（注入 AI 上下文，帮助判断是否继续持有）
    */
@@ -760,15 +856,21 @@ export class StockEvalService {
     if (!kw) {
       throw new Error('请输入股票名称或代码');
     }
-    const mode = await this.resolveStockEvalAiMode({ requireEnabled: true });
-    const model = await this.resolveStockEvalAiModel();
+    const mode = await this.resolveChannelHoldingAiMode({ requireEnabled: true });
+    const model = await this.resolveChannelHoldingAiModel();
+    const extraLines: string[] = [
+      `【背景】该股票为渠道商「${contextName || '未知'}」推荐的持仓，复盘时检查是否继续持有。`,
+      '【任务】评估该股票当前是否应继续持有。',
+      '【枚举强约束】suggest 只能且必须为「继续持有 / 减仓 / 卖出」三者之一；禁止输出本模式示例中的「关注/观望/不建议」等其它词，违规视为未分析。',
+      '最终是否继续持有由用户确认，你只给 suggest 与 reason。',
+    ];
+    // 仅当所选模式为「多维智库」时注入增强三维度数据（量能/战法/板块热度），原模式行为保持不变
+    if (mode?.modeName === ENHANCED_CHANNEL_HOLDING_AI_MODE_NAME) {
+      const enhanced = await this.buildEnhancedChannelHoldingContext(kw);
+      extraLines.push(...enhanced);
+    }
     const result = await this.runEval(kw, mode, model, {
-      extraLines: [
-        `【背景】该股票为渠道商「${contextName || '未知'}」推荐的持仓，复盘时检查是否继续持有。`,
-        '【任务】评估该股票当前是否应继续持有。',
-        'suggest 只能是：继续持有 / 减仓 / 卖出（不要输出「关注/不建议/建议购入」）。',
-        '最终是否继续持有由用户确认，你只给 suggest 与 reason。',
-      ],
+      extraLines,
     });
     if (result.parsed) {
       const mapped = this.normalizeChannelHoldingSuggest(
@@ -777,6 +879,115 @@ export class StockEvalService {
       result.parsed.suggest = mapped || result.parsed.suggest;
     }
     return result;
+  }
+
+  /**
+   * 构建「渠道商持仓检查（多维智库）」增强数据块
+   * 将量能（成交量趋势/量价/融资融券）、启动战法匹配度（均线38战法）、板块热度（热点快照 + 个股行业）注入 AI 上下文。
+   * 所有数值只取权威数据源（日K/热点快照/融资融券），取不到的维度明确标注「暂无法获取」，禁止编造。
+   */
+  private async buildEnhancedChannelHoldingContext(keyword: string): Promise<string[]> {
+    const identity = await this.resolveStockIdentity(keyword);
+    const lines: string[] = ['【增强三维度数据】仅供判断继续持有/减仓/卖出时使用；数值只能取自下列权威快照，禁止编造或改写；缺少的维度在输出中标注「暂无法获取」。'];
+
+    // 个股行业/概念：来自股池 stock_pool.industry（多选逗号分隔），取不到为 null
+    let industry: string | null = null;
+    if (identity?.code) {
+      const db = getDb();
+      const [row] = await db
+        .select({ industry: stockPool.industry })
+        .from(stockPool)
+        .where(and(eq(stockPool.stockCode, identity.code), isNull(stockPool.deletedAt)))
+        .limit(1);
+      industry = row?.industry || null;
+    }
+
+    if (!identity?.code) {
+      lines.push(
+        '【标的解析】未能从输入解析出股票代码：量能、战法、板块热度三维度均须标注「暂无法获取」；仅可基于用户输入的行情快照做定性判断，禁止编造任何数值。',
+      );
+      lines.push(this.buildSectorHeatContext(industry));
+      lines.push(this.buildFundFlowContext());
+      lines.push('【增强三维度数据结束】');
+      return lines;
+    }
+
+    // 一、量能指标：日K 计算量比 / 5-10日均量 / 量价关系 + 融资融券
+    let volumeBlock = '【量能指标】日K 数据获取失败：量比/均量维度标注「暂无法获取」。';
+    try {
+      const klines = await stockKlineService.getDailyKline(identity.code, 60);
+      const vol = calcVolumeStats(klines);
+      const lastDate = klines.length ? String((klines[klines.length - 1] as any).date || '') : '';
+      if (vol && Number.isFinite(vol.volume)) {
+        const ratio5 = vol.ratio5 != null ? vol.ratio5.toFixed(2) : 'null';
+        const ratio10 = vol.ratio10 != null ? vol.ratio10.toFixed(2) : 'null';
+        volumeBlock = [
+          '【量能指标｜权威日K】',
+          `最新成交量=${vol.volume}（股）`,
+          `5日均量=${vol.avg5 != null ? vol.avg5.toFixed(0) : 'null'}、10日均量=${vol.avg10 != null ? vol.avg10.toFixed(0) : 'null'}`,
+          `量比(vs5日)=${ratio5}、量比(vs10日)=${ratio10}（>1放量、<1缩量）`,
+          `K线截至交易日=${lastDate || 'null'}`,
+          '解读：放量上涨→资金进场偏多；放量下跌→出货偏空；缩量回调→恐慌抛压小可观察。',
+        ].join('\n');
+      } else {
+        volumeBlock = '【量能指标】日K 有效成交量不足：量比/均量维度标注「暂无法获取」，禁止编造。';
+      }
+    } catch (error: any) {
+      logger.warn(`渠道商持仓检查量能数据获取失败: code=${identity.code}, error=${error?.message || error}`);
+      volumeBlock = '【量能指标】日K 获取失败：量比/均量维度标注「暂无法获取」，禁止编造。';
+    }
+    lines.push(volumeBlock);
+    lines.push(this.buildFundFlowContext());
+
+    // 二、启动战法匹配度：均线38战法（MA3/MA8）从日K确定性计算
+    try {
+      const klines = await stockKlineService.getDailyKline(identity.code, 60);
+      const ma = calcMa3Ma8(klines);
+      const ma3 = ma.ma3;
+      const ma8 = ma.ma8;
+      const n = ma3.length;
+      const last3 = n ? ma3[n - 1] : null;
+      const last8 = n ? ma8[n - 1] : null;
+      const prev3 = n > 1 ? ma3[n - 2] : null;
+      const prev8 = n > 1 ? ma8[n - 2] : null;
+      if (last3 != null && last8 != null) {
+        const cross = last3 >= last8 ? 'MA3在MA8上方' : 'MA3在MA8下方';
+        const rising = prev3 != null && last3 >= prev3;
+        lines.push(
+          [
+            '【启动战法匹配度｜均线38战法｜权威日K】',
+            `MA3=${last3.toFixed(3)}、MA8=${last8.toFixed(3)}（较昨日：MA3 ${prev3 != null ? (rising ? '上行' : '下行') : 'null'} / MA8 ${prev8 != null ? (last8 >= prev8 ? '上行' : '下行') : 'null'}）`,
+            `关系：${cross}${last3 === last8 ? '' : `，间距 ${(Math.abs(last3 - last8)).toFixed(3)}（约${((Math.abs(last3 - last8) / last8) * 100).toFixed(2)}%）`}`,
+            '解读：MA3上行并维持于MA8上方=38战法多头雏形、具启动潜力；MA3下穿走弱=不满足、回避。',
+            '数值由服务端权威回写，AI 只做匹配度描述，禁止改写数值。',
+          ].join('\n'),
+        );
+      } else {
+        lines.push('【启动战法匹配度】日K 窗口不足（<8根）：均线38战法维度标注「数据不足/暂无法获取」；回跌线套餐需警戒/撤离价，本接口未提供→标注「数据不足/不适用」。');
+      }
+    } catch (error: any) {
+      logger.warn(`渠道商持仓检查战法数据获取失败: code=${identity.code}, error=${error?.message || error}`);
+      lines.push('【启动战法匹配度】日K 获取失败：均线38战法维度标注「暂无法获取」，禁止编造。');
+    }
+
+    // 三、板块热度：热点快照 + 个股行业
+    lines.push(this.buildSectorHeatContext(industry));
+
+    lines.push('【增强三维度数据结束】');
+    return lines;
+  }
+
+  /** 板块热度上下文块（含无快照禁止编造回退） */
+  private buildSectorHeatContext(industry: string | null): string {
+    const industryLine = industry
+      ? `【个股板块归属】行业/概念=${industry}（来自股池，联动判断板块热度；若下方热点榜未出现该板块，须标注该板块当前未入榜、热度待观察）`
+      : '【个股板块归属】未获取到该股行业/概念（stock_pool.industry 为空），板块联动维度须标注「暂无法获取」。';
+    return `${hotspotSnapshotService.buildSectorHeatBlock('today')}\n${industryLine}\n解读：若个股所属板块进入涨幅榜或在推荐板块内→板块热度高、利于续持；否则标注该板块未入榜。`;
+  }
+
+  /** 资金流向上下文块：主力净流入暂无权威源，明确标注不编造 */
+  private buildFundFlowContext(): string {
+    return '【资金流向】主力资金净流入：暂无本项目可依赖的权威数据源，须在输出中标注「暂无法获取」，禁止编造净流入数值。融资融券维度沿用上方权威融资融券快照。';
   }
 
   /** 核心测评执行：指定模式/模型 + 权威行情覆盖 */

@@ -26,3 +26,13 @@ export function isStrategyValue(value: string): boolean {
 export function strategyName(value: string): string | null {
   return isStrategyValue(value) ? value.slice(STRATEGY_PREFIX.length) : null;
 }
+
+/**
+ * 内置战法维度键清单（strategies.strategy_key，迁移 118 播种）。
+ * 这些战法拥有后端内置信号计算实现（见 review.service 战法快照），
+ * 在战法管理中受保护：strategy_key 不可改、不可删除、可启停。
+ * 注意：自建战法 strategy_key 也会以 STRATEGY_PREFIX 开头但不在本清单中。
+ */
+export const BUILTIN_STRATEGY_KEYS = ['pullbackLine', 'ma3ma8'] as const;
+
+export type BuiltinStrategyKey = (typeof BUILTIN_STRATEGY_KEYS)[number];

@@ -127,6 +127,8 @@ export interface CreateTradeDto {
   tradeDate: string;
   note?: string;
   sourceSmsId?: number;
+  /** 关联战法ID（可选，BUY 创建轮次时归因战法用） */
+  strategyId?: number;
 }
 
 /** 更新交易请求 */
@@ -157,6 +159,8 @@ export interface TradingRound {
   openDate: string;
   closeDate?: string;
   totalProfit?: number;
+  /** 关联战法ID（strategies.id，轮次级归因战法，可空） */
+  strategyId?: number | null;
   createdAt: string;
   updatedAt: string;
 }

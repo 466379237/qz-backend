@@ -15,7 +15,8 @@ const DESCRIPTION = `角色：${AI_ROLE}｜擅长：${EXPERTISE}｜复盘与股�
 const PLAIN_LANG = `【表达-小白可读】（仅作用于 assessment / advice / reason / *Analysis / roleViews / view / overall 等中文字段）
 - 先结论，再一两句白话原因；
 - 专业词首次出现用括号解释（如「放量（成交比平时明显增多）」）；
-- 少堆黑话；缺数据说「暂无法确认」并点明缺什么；
+- 少堆黑话；叙述性字段（assessment/advice/reason/roleViews/view/overall）缺数据可说「暂无法确认」并点明缺什么；
+- 结构化分析字段（indicatorAnalysis/strategyAnalysis 的 analysis）缺数据必须输出 null，禁止输出「暂无权威XX数据」「暂无法确认」等占位文案；
 - 只给参考，不替用户做最终买卖决定。
 - 仍只输出合法 JSON，不得增删字段名或改枚举。`;
 
@@ -32,7 +33,7 @@ B) 持仓复盘列表，每行：代码 | 名称 | 数量 | 成本价 | 现价�
 {
   "role": "{{ROLE_KEY}}",
   "stocks": [
-    { "code": "000063", "name": "中兴通讯", "stance": "看多|中性|看空", "view": "一两句白话论据；缺少权威数字时写「暂无权威数据」，禁止编造行情/财务数字" }
+    { "code": "000063", "name": "中兴通讯", "stance": "看多|中性|看空", "view": "一两句白话论据；缺少权威数字时说「暂无法确认」并点明缺什么，禁止编造行情/财务数字" }
   ],
   "overall": "该视角整体看法（一两句白话）"
 }
@@ -97,6 +98,7 @@ ${PLAIN_LANG}
 5. 持仓汇总字段必须可由 stocks 推导时再填；无权威数据时相关字段用 null（勿填假 0 日期）。
 6. 单股测评时 stocks 通常仅 1 只；持仓复盘时覆盖数量>0 的股票。
 7. 本环境无法执行 mx-data 等技能，禁止输出 tool_calls / tool_used / DSML。
+8. 【结构化字段输出规范】indicatorAnalysis 固定 6 维（trend|support|reversal|volatility|volume|divergence）、strategyAnalysis 按启用战法维度输出；每项 analysis ≤50 字白话且只能基于输入中的权威快照判断；快照不可用 → null，禁止用「暂无权威XX数据」「暂无法确认」等占位文案代替；signal/values 由服务端回写，禁止输出。
 
 ## 一、输出结构（字段名不可增删改名）
 {

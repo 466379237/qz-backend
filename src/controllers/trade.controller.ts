@@ -33,7 +33,7 @@ export const tradeController = {
     try {
       const userId = getCurrentUserId(c);
       const body = await c.req.json();
-      const { stockCode, stockName, direction, quantity, price, tradeDate, note, sourceSmsId } = body;
+      const { stockCode, stockName, direction, quantity, price, tradeDate, note, sourceSmsId, strategyId } = body;
 
       if (!stockCode) return c.json(fail(1001, 'stockCode 不能为空'));
       if (!stockName) return c.json(fail(1001, 'stockName 不能为空'));
@@ -51,6 +51,7 @@ export const tradeController = {
         tradeDate,
         note,
         sourceSmsId,
+        strategyId: strategyId != null ? parseInt(strategyId) : undefined,
         source: 'manual',
       });
 

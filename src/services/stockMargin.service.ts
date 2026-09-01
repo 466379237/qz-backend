@@ -12,6 +12,9 @@ import { logger } from '../utils/logger.js';
 /** 妙想 mx-data 查询端点 */
 const MX_QUERY_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/query';
 
+/** 兜底数据源：东财 datacenter 个股融资融券明细（妙想未配置 key / 异常 / 无数据时回退） */
+const EASTMONEY_MARGIN_URL = 'https://datacenter-web.eastmoney.com/api/data/v1/get';
+
 /** 内存缓存 TTL：融资数据按交易日更新，1 小时内无需重复请求 */
 const CACHE_TTL_MS = 60 * 60 * 1000;
 
@@ -170,7 +173,54 @@ export class StockMarginService {
   }
 
   /**
-   * 获取单只股票融资融券快照；失败/无数据/未配置 key 时返回 null
+   * 兜底拉取：东财 datacenter 个股融资融券明细（RPTA_WEB_RZRQ_GGMX）。
+   * 按 DATE 降序取最新 2 期，index0=最新交易日，index1=前一交易日（用于计算融资余额环比）。
+   */
+  private async fetchMarginInfoFromEastmoney(code: string): Promise<StockMarginInfo | null> {
+    const url =
+      `${EASTMONEY_MARGIN_URL}` +
+      `?reportName=RPTA_WEB_RZRQ_GGMX` +
+      `&columns=ALL` +
+      `&filter=(sCode="${code}")` +
+      `&pageNumber=1&pageSize=2` +
+      `&sortColumns=DATE&sortTypes=-1`;
+    const resp = await axios.get(url, {
+      headers: {
+        Referer: 'https://data.eastmoney.com/',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      },
+      timeout: 15000,
+    });
+    const rows = resp.data?.result?.data;
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const toNum = (v: unknown): number | null => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const cur = rows[0] || {};
+    const prev = rows[1] || null;
+    const marginBalance = toNum(cur.RZYE);
+    const marginBuy = toNum(cur.RZMRE);
+    const shortBalance = toNum(cur.RQYE);
+    // 三项全空视为无数据
+    if (marginBalance == null && marginBuy == null && shortBalance == null) return null;
+    const prevBalance = prev ? toNum(prev.RZYE) : null;
+    const marginBalanceChangePct = marginBalance != null && prevBalance != null && prevBalance !== 0
+      ? Number((((marginBalance - prevBalance) / prevBalance) * 100).toFixed(2))
+      : null;
+    const dateRaw = String(cur.DATE || '').trim();
+    const info: StockMarginInfo = {
+      marginBalance,
+      marginBalanceChangePct,
+      marginBuy,
+      shortBalance,
+      dataDate: dateRaw ? dateRaw.slice(0, 10) : null,
+    };
+    return info;
+  }
+
+  /**
+   * 获取单只股票融资融券快照；主源（妙想）未配置 key / 异常 / 无数据时走东财兜底，仍无数据返回 null
    * @param stockCode 6 位股票代码
    * @param stockName 股票中文名（用于查询，可选）
    */
@@ -187,31 +237,51 @@ export class StockMarginService {
       return cached.info;
     }
 
-    const apiKey = this.getApiKey();
-    if (!apiKey) {
-      // 未配置 key，缓存 null 防止高频空请求（但外部可能后续配置，TTL 短）
-      this.cache.set(code, { time: Date.now(), info: null });
-      return null;
-    }
-
     const name = String(stockName || '').trim();
-    const query = name
-      ? `${name} 融资余额 融资买入额 融券余额`
-      : `${code} 融资余额 融资买入额 融券余额`;
-
-    try {
-      const result = await this.mxQuery(query, apiKey);
-      const info = parseMarginResult(result);
-      if (info) info.code = code;
-      if (info && !info.name && name) info.name = name;
-      this.cache.set(code, { time: Date.now(), info });
-      logger.info(`获取 ${code} 融资数据成功: 融资余额=${info?.marginBalance ?? '无'} 融券=${info?.shortBalance ?? '无'} (截至 ${info?.dataDate ?? '未知'})`);
-      return info;
-    } catch (error: any) {
-      logger.warn(`获取 ${code} 融资数据失败: ${error?.message || error}`);
+    const fallback = async (reason: string): Promise<StockMarginInfo | null> => {
+      try {
+        const info = await this.fetchMarginInfoFromEastmoney(code);
+        if (info) {
+          if (!info.name && name) info.name = name;
+          info.code = code;
+          this.cache.set(code, { time: Date.now(), info });
+          logger.info(`获取 ${code} 融资数据成功（东财兜底，主源${reason}）: 融资余额=${info.marginBalance ?? '无'} (截至 ${info.dataDate ?? '未知'})`);
+          return info;
+        }
+      } catch (e: any) {
+        logger.warn(`获取 ${code} 融资数据东财兜底失败: ${e?.message || e}`);
+      }
+      // 兜底也无数据则缓存 null，避免高频空请求
       this.cache.set(code, { time: Date.now(), info: null });
       return null;
+    };
+
+    const apiKey = this.getApiKey();
+    if (apiKey) {
+      const query = name
+        ? `${name} 融资余额 融资买入额 融券余额`
+        : `${code} 融资余额 融资买入额 融券余额`;
+
+      try {
+        const result = await this.mxQuery(query, apiKey);
+        const info = parseMarginResult(result);
+        if (info) {
+          info.code = code;
+          if (!info.name && name) info.name = name;
+          this.cache.set(code, { time: Date.now(), info });
+          logger.info(`获取 ${code} 融资数据成功: 融资余额=${info?.marginBalance ?? '无'} 融券=${info?.shortBalance ?? '无'} (截至 ${info?.dataDate ?? '未知'})`);
+          return info;
+        }
+        // 妙想无数据 → 东财兜底
+        return await fallback('无数据');
+      } catch (error: any) {
+        logger.warn(`获取 ${code} 融资数据失败: ${error?.message || error}`);
+        return await fallback('异常');
+      }
     }
+
+    // 未配置 MX_APIKEY → 直接走东财兜底
+    return await fallback('未配置');
   }
 }
 

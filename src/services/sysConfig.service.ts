@@ -40,6 +40,12 @@ export const WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY = 'watchlist_purchase_ai_mode
 /** 关注股购入检查 AI 模型（值为 ai_models.id；空=全局默认） */
 export const WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY = 'watchlist_purchase_ai_model_id';
 
+/** 渠道商持仓检查 AI 模式（值为 ai_modes.id；空则回退股票AI模式） */
+export const CHANNEL_HOLDING_AI_MODE_CONFIG_KEY = 'channel_holding_ai_mode_id';
+
+/** 渠道商持仓检查 AI 模型（值为 ai_models.id；空=全局默认） */
+export const CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY = 'channel_holding_ai_model_id';
+
 /** 关注事件 AI 模式（值为 ai_modes.id） */
 export const EVENT_AI_MODE_CONFIG_KEY = 'event_ai_mode_id';
 
@@ -79,6 +85,7 @@ export class SysConfigService {
       && configKey !== STOCK_EVAL_AI_MODE_CONFIG_KEY
       && configKey !== STOCK_AI_MODE_CONFIG_KEY
       && configKey !== WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
+      && configKey !== CHANNEL_HOLDING_AI_MODE_CONFIG_KEY
       && configKey !== EVENT_AI_MODE_CONFIG_KEY
     ) return;
     if (configValue === undefined) return;
@@ -94,9 +101,11 @@ export class SysConfigService {
               ? '股票测评'
               : configKey === WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
                 ? '关注股购入检查'
-                : configKey === EVENT_AI_MODE_CONFIG_KEY
-                  ? '关注事件'
-                  : '复盘';
+                : configKey === CHANNEL_HOLDING_AI_MODE_CONFIG_KEY
+                  ? '渠道商持仓检查'
+                  : configKey === EVENT_AI_MODE_CONFIG_KEY
+                    ? '关注事件'
+                    : '复盘';
       throw new Error(`请选择有效的${label}AI模式`);
     }
     const db = getDb();
@@ -122,6 +131,7 @@ export class SysConfigService {
       && configKey !== WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY
       && configKey !== STOCK_EVAL_AI_MODEL_CONFIG_KEY
       && configKey !== WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
+      && configKey !== CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY
       && configKey !== EVENT_AI_MODEL_CONFIG_KEY
     ) return;
     if (configValue === undefined) return;
@@ -134,9 +144,11 @@ export class SysConfigService {
         ? '周分析'
         : configKey === WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
           ? '关注股购入检查'
-          : configKey === EVENT_AI_MODEL_CONFIG_KEY
-            ? '关注事件'
-            : '热点风向';
+          : configKey === CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY
+            ? '渠道商持仓检查'
+            : configKey === EVENT_AI_MODEL_CONFIG_KEY
+              ? '关注事件'
+              : '热点风向';
     if (!Number.isFinite(modelId) || modelId <= 0) {
       throw new Error(`请选择有效的${label}AI模型，或留空使用全局默认`);
     }

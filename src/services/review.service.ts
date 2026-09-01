@@ -1,7 +1,7 @@
 import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, or, sql, lt, asc } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks } from '../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, strategies } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
@@ -19,6 +19,8 @@ import {
 } from '../utils/securityType.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../types/index.js';
 import { stockKlineService } from './stockKline.service.js';
+import { stockHolderService } from './stockHolder.service.js';
+import { stockMarginService } from './stockMargin.service.js';
 import {
   calcStockIndicators,
   calcRsi,
@@ -40,6 +42,8 @@ import {
 import { channelService } from './channel.service.js';
 import { investmentEventService } from './investmentEvent.service.js';
 import { watchlistService } from './watchlist.service.js';
+import { BUILTIN_STRATEGY_KEYS } from '../constants/assessmentStrategies.js';
+import { BUILTIN_STRATEGY_REGISTRY } from '../constants/strategyContract.js';
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {
@@ -84,6 +88,19 @@ type StrategySignals = {
   prevDiffPct?: number | null;
   /** 较昨日：放大/缩小/持平 */
   diffChange?: '放大' | '缩小' | '持平' | null;
+};
+
+/** 启用战法元数据（strategies 表，AI 战法维度唯一事实来源） */
+type EnabledStrategyMeta = {
+  strategyKey: string;
+  strategyName: string;
+  description: string | null;
+};
+
+/** 内置战法维度说明文案（与内置信号计算实现一一对应；自建战法回退用名称+描述） */
+const BUILTIN_STRATEGY_DIM_DESC: Record<string, string> = {
+  pullbackLine: '回跌线套餐（默认，警戒/撤离线触发状态）',
+  ma3ma8: '38战法（MA3/MA8 上下关系与金叉/死叉信号）',
 };
 
 /** 归一化为 YYYY-MM-DD */
@@ -1389,6 +1406,52 @@ export class ReviewService {
   }
 
   /**
+   * 查询用户启用战法清单（strategies 表 enabled=1，按 sort/id 升序）。
+   * AI 战法维度唯一事实来源：启用战法决定快照文本、权威回写数组与 AI 提示词维度清单。
+   * 查询失败或表异常时回退内置战法（pullbackLine/ma3ma8），保证 AI 主流程不阻断。
+   */
+  private async getEnabledStrategyMetas(userId: number): Promise<EnabledStrategyMeta[]> {
+    try {
+      const db = getDb();
+      const rows = await db
+        .select({
+          strategyKey: strategies.strategyKey,
+          strategyName: strategies.strategyName,
+          description: strategies.description,
+        })
+        .from(strategies)
+        .where(and(eq(strategies.userId, userId), eq(strategies.enabled, true), isNull(strategies.deletedAt)))
+        .orderBy(asc(strategies.sort), asc(strategies.id));
+      if (rows.length === 0) return [];
+      return rows.map((r) => ({
+        strategyKey: r.strategyKey,
+        strategyName: r.strategyName,
+        description: r.description || null,
+      }));
+    } catch (error: any) {
+      logger.warn(`查询启用战法失败，回退内置战法: ${error?.message || error}`);
+      return BUILTIN_STRATEGY_KEYS.map((k) => ({
+        strategyKey: k,
+        strategyName: k === 'ma3ma8' ? '均线38战法' : '回跌线套餐',
+        description: null,
+      }));
+    }
+  }
+
+  /**
+   * 构建【战法维度说明】提示词段：内置战法用固定文案，自建战法用「名称（描述）」。
+   * 无启用战法时返回空串（调用方 filter(Boolean) 自动剔除）。
+   */
+  private buildStrategyDimHint(metas: EnabledStrategyMeta[]): string {
+    if (!metas.length) return '';
+    const parts = metas.map((m) => {
+      const builtinDesc = BUILTIN_STRATEGY_DIM_DESC[m.strategyKey];
+      return `${m.strategyKey}=${builtinDesc || (m.description ? `${m.strategyName}（${m.description}）` : m.strategyName)}`;
+    });
+    return `【战法维度说明】strategyAnalysis dimension 含义：${parts.join('；')}。`;
+  }
+
+  /**
    * 构建单只股票的技术指标权威快照（BOLL/MACD/KDJ/SKDJ + RSI/ATR/Supertrend/Volume/Fibonacci/SMC + 战法维度）
    * 供逐股 AI 复盘注入：模型必须基于数值判断，禁止编造指标；
    * 日K拉取失败或窗口不足返回空串（调用方注入占位，不阻断 AI）
@@ -1401,6 +1464,7 @@ export class ReviewService {
     stockCode: string,
     userId: number,
     h?: { warningPrice?: any; withdrawalPrice?: any },
+    strategyMetas: EnabledStrategyMeta[] = [],
   ): Promise<{ text: string; signals: StrategySignals | null }> {
     try {
       const klines = await stockKlineService.getDailyKline(stockCode, 120);
@@ -1513,28 +1577,20 @@ export class ReviewService {
         if (parts.length) lines.push(`SMC: ${parts.join('，')}`);
       }
 
-      // ===== 战法维度权威快照 =====
+      // ===== 战法维度权威快照（动态：仅输出启用且有内置计算实现的战法） =====
       const close = Number(klines[klines.length - 1]?.close);
-      lines.push('【战法维度权威快照｜必须基于以下信号判断，禁止编造】');
+      const enabledStrategyKeys = new Set(strategyMetas.map((s) => s.strategyKey));
 
       // 回跌线套餐（默认）：优先 review_holdings 固化值，缺失回退 stock_pool 实时值
       let warningPrice = h?.warningPrice != null ? Number(h.warningPrice) : Number.NaN;
       let withdrawalPrice = h?.withdrawalPrice != null ? Number(h.withdrawalPrice) : Number.NaN;
-      if (!Number.isFinite(warningPrice) || !Number.isFinite(withdrawalPrice)) {
+      if (enabledStrategyKeys.has('pullbackLine') && (!Number.isFinite(warningPrice) || !Number.isFinite(withdrawalPrice))) {
         const pool = await stockPoolService.getByStockCode(userId, stockCode);
         if (pool) {
           if (!Number.isFinite(warningPrice)) warningPrice = Number(pool.warningPrice);
           if (!Number.isFinite(withdrawalPrice)) withdrawalPrice = Number(pool.withdrawalPrice);
         }
       }
-      const pullbackParts: string[] = [];
-      if (Number.isFinite(close) && Number.isFinite(warningPrice)) {
-        pullbackParts.push(`警戒线=${warningPrice.toFixed(2)}，现价${close.toFixed(2)}${close <= warningPrice ? '，触发警戒' : '，高于警戒线'}`);
-      }
-      if (Number.isFinite(close) && Number.isFinite(withdrawalPrice)) {
-        pullbackParts.push(`撤离线=${withdrawalPrice.toFixed(2)}，现价${close.toFixed(2)}${close <= withdrawalPrice ? '，触发撤离' : '，高于撤离线'}`);
-      }
-      lines.push(`回跌线套餐（默认）: ${pullbackParts.length ? pullbackParts.join('；') : '数据不足（未配置回跌线）'}`);
 
       // 38战法：MA3/MA8 最新值 + 交叉状态
       const { ma3, ma8 } = calcMa3Ma8(klines);
@@ -1543,7 +1599,7 @@ export class ReviewService {
       let ma3Ma8State: string | null = null;
       let ma3Ma8Cross: string | null = null;
       let diffPct: number | null = null;
-      if (ma3V && ma8V && Number.isFinite(close)) {
+      if (enabledStrategyKeys.has('ma3ma8') && ma3V && ma8V && Number.isFinite(close)) {
         ma3Ma8State = ma3V.value > ma8V.value
           ? '3日线位于8日线上方（多头，可继续持有）'
           : ma3V.value < ma8V.value
@@ -1552,7 +1608,26 @@ export class ReviewService {
         ma3Ma8Cross = this.detectMa3Ma8Cross(ma3, ma8);
         // MA3 相对 MA8 相差百分比（正=多头/3日线在上方，负=空头）
         diffPct = ma8V.value !== 0 ? ((ma3V.value - ma8V.value) / ma8V.value) * 100 : null;
-        lines.push(`38战法: MA3=${ma3V.value.toFixed(2)} MA8=${ma8V.value.toFixed(2)}，相差${diffPct != null ? `${diffPct.toFixed(2)}%` : '?'}，${ma3Ma8State}${ma3Ma8Cross ? `；${ma3Ma8Cross}` : ''}`);
+      }
+
+      // 按启用战法拼装快照文本行（停用战法不出现在快照与 AI 提示词中）
+      const strategyLines: string[] = [];
+      if (enabledStrategyKeys.has('pullbackLine')) {
+        const pullbackParts: string[] = [];
+        if (Number.isFinite(close) && Number.isFinite(warningPrice)) {
+          pullbackParts.push(`警戒线=${warningPrice.toFixed(2)}，现价${close.toFixed(2)}${close <= warningPrice ? '，触发警戒' : '，高于警戒线'}`);
+        }
+        if (Number.isFinite(close) && Number.isFinite(withdrawalPrice)) {
+          pullbackParts.push(`撤离线=${withdrawalPrice.toFixed(2)}，现价${close.toFixed(2)}${close <= withdrawalPrice ? '，触发撤离' : '，高于撤离线'}`);
+        }
+        strategyLines.push(`回跌线套餐（默认）: ${pullbackParts.length ? pullbackParts.join('；') : '数据不足（未配置回跌线）'}`);
+      }
+      if (enabledStrategyKeys.has('ma3ma8') && ma3V && ma8V && Number.isFinite(close)) {
+        strategyLines.push(`38战法: MA3=${ma3V.value.toFixed(2)} MA8=${ma8V.value.toFixed(2)}，相差${diffPct != null ? `${diffPct.toFixed(2)}%` : '?'}，${ma3Ma8State}${ma3Ma8Cross ? `；${ma3Ma8Cross}` : ''}`);
+      }
+      if (strategyLines.length) {
+        lines.push('【战法维度权威快照｜必须基于以下信号判断，禁止编造】');
+        lines.push(...strategyLines);
       }
 
       const signals: StrategySignals = {
@@ -1652,6 +1727,39 @@ export class ReviewService {
   }
 
   /** 落库 aiReviewResult（含 progress），边跑边写 */
+  /**
+   * 判断 AI analysis 是否为无信息量占位文案（如「暂无权威支撑位数据」）。
+   * 只匹配开头，避免误伤「前期暂无支撑、现回落至XX」这类含真实判断的文案。
+   */
+  private isPlaceholderAnalysis(text: unknown): boolean {
+    if (typeof text !== 'string') return true;
+    return /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用)/.test(text.trim());
+  }
+
+  /**
+   * 清洗 AI 输出的结构化分析字段（兜底）：
+   * indicatorAnalysis/strategyAnalysis 每项 analysis 为空或占位文案 → 置 null，
+   * 前端按 null 显示「-」，杜绝「暂无权威XX数据」类文案误导为数据源缺失。
+   * 为什么放在服务端：模型可能不服从「占位输出 null」指令（系统提示词表达规则冲突），
+   * 落库前统一清洗保证展示口径一致，历史脏数据也可通过重跑 AI 覆盖。
+   */
+  private sanitizeAiAnalysisFields(matched: Record<string, any>): void {
+    if (Array.isArray(matched.indicatorAnalysis)) {
+      matched.indicatorAnalysis = matched.indicatorAnalysis.map((it: any) =>
+        it && typeof it === 'object'
+          ? { ...it, analysis: this.isPlaceholderAnalysis(it?.analysis) ? null : it.analysis }
+          : it,
+      );
+    }
+    if (Array.isArray(matched.strategyAnalysis)) {
+      matched.strategyAnalysis = matched.strategyAnalysis.map((it: any) =>
+        it && typeof it === 'object'
+          ? { ...it, analysis: this.isPlaceholderAnalysis(it?.analysis) ? null : it.analysis }
+          : it,
+      );
+    }
+  }
+
   private async persistAiReviewResult(
     userId: number,
     reviewId: number,
@@ -1862,6 +1970,10 @@ export class ReviewService {
         ? overallAnalysis.slice(0, 200)
         : JSON.stringify(summary || {}).slice(0, 200);
 
+      // 启用战法清单（AI 战法维度唯一事实来源：strategies 表；一次拉取，逐股复用）
+      const enabledStrategyMetas = await this.getEnabledStrategyMetas(userId);
+      const strategyKeyList = enabledStrategyMetas.map((s) => s.strategyKey).join('|');
+
       for (let i = 0; i < holdings.length; i++) {
         const h = holdings[i];
         const code = String(h.stockCode || '');
@@ -1908,7 +2020,7 @@ export class ReviewService {
           // 关联事件分析上下文（当前标的）
           const stockEventsContext = await this.buildEventsContext(userId, [code]);
           // 技术指标权威快照（功能维度 + 战法维度，先获取日K再计算后注入，禁止模型编造指标）
-          const indicator = await this.buildIndicatorAuthorityBlock(code, userId, h);
+          const indicator = await this.buildIndicatorAuthorityBlock(code, userId, h, enabledStrategyMetas);
           const indicatorBlock = indicator.text;
 
           const input = [
@@ -1917,8 +2029,11 @@ export class ReviewService {
             `【关注点】${SECURITY_TYPE_FOCUS[type]}`,
             '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该标的。',
             'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis,strategyAnalysis。',
-            'indicatorAnalysis 为数组：6 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 trend|support|reversal|volatility|volume|divergence（含义与对应指标见下方「指标维度说明」）；仅基于输入权威技术指标快照判断，某维度快照不可用时该项 analysis 输出 null，禁止编造。',
-            'strategyAnalysis 为数组：2 个战法维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 pullbackLine|ma3ma8（含义见下方「战法维度说明」）；仅基于输入【战法维度权威快照】判断，快照缺失或数值缺失时该项 analysis 输出 null；数值（警戒/撤离价、MA3/MA8）由服务端权威回写，AI 禁止编造。',
+            'indicatorAnalysis 为数组：6 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 trend|support|reversal|volatility|volume|divergence（含义与对应指标见下方「指标维度说明」）；仅基于输入权威技术指标快照判断，某维度快照不可用时该项 analysis 输出 null，禁止编造。该规则优先级高于系统提示词中的表达规则；禁止输出「暂无权威XX数据」「暂无法确认」等占位文案，快照可用时必须基于数值判断。',
+            // 战法维度动态：数量与键清单由「战法管理」启用战法驱动；无启用战法时整段剔除
+            enabledStrategyMetas.length
+              ? `strategyAnalysis 为数组：${enabledStrategyMetas.length} 个战法维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }（统一信号契约，signal 与 values 字段由服务端回填，你无需输出）；dimension 仅限固定键 ${strategyKeyList}（含义见下方「战法维度说明」）；仅基于输入【战法维度权威快照】判断，快照缺失或数值缺失时该项 analysis 输出 null；数值（警戒/撤离价、MA3/MA8）由服务端权威回写，AI 禁止编造。该规则优先级高于系统提示词中的表达规则；禁止输出「暂无权威XX数据」「暂无法确认」等占位文案。`
+              : '',
             'assessment/advice/reason 各不超过 80 字；禁止编造行情数字。',
             `【总览摘要】${summaryHint || '无'}`,
             '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
@@ -1926,7 +2041,7 @@ export class ReviewService {
             tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
             stockEventsContext,
             '【指标维度说明】dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)；support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)；reversal=超买/超卖反转(RSI/KDJ/BOLL)；volatility=波动率/止损(ATR/BOLL/Supertrend)；volume=资金/量能验证(Volume量比)；divergence=背离判断(RSI/MACD/Volume/KDJ)。',
-            '【战法维度说明】strategyAnalysis dimension 含义：pullbackLine=回跌线套餐（默认，警戒/撤离线触发状态）；ma3ma8=38战法（MA3/MA8 上下关系与金叉/死叉信号）。',
+            this.buildStrategyDimHint(enabledStrategyMetas),
             indicatorBlock || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 各维度 analysis 请输出 null。',
           ].filter(Boolean).join('\n');
 
@@ -1945,40 +2060,58 @@ export class ReviewService {
           // 权威回写战法维度数值（AI 只负责 analysis 白话，数值一律以后端为准）
           if (indicator.signals) {
             const sig = indicator.signals;
-            // 持久化 MA3/MA8 相差值历史，并计算「较昨日放大/缩小」（best-effort，失败不阻塞）
-            await this.persistMaDiffHistory(userId, code, (h as any).stockName, tradeDateHint, sig);
+            const enabledKeys = new Set(enabledStrategyMetas.map((s) => s.strategyKey));
+            // 持久化 MA3/MA8 相差值历史，并计算「较昨日放大/缩小」（38战法启用时才持久化；best-effort，失败不阻塞）
+            if (enabledKeys.has('ma3ma8')) {
+              await this.persistMaDiffHistory(userId, code, (h as any).stockName, tradeDateHint, sig);
+            }
             const src = Array.isArray(matched.strategyAnalysis) ? matched.strategyAnalysis : [];
             const analysisOf = (dim: string) => {
               const it = (src as any[]).find((x) => x?.dimension === dim);
               return it && typeof it.analysis === 'string' && it.analysis.trim() ? it.analysis : null;
             };
-            matched.strategyAnalysis = [
-              {
-                dimension: 'pullbackLine',
-                analysis: analysisOf('pullbackLine'),
-                warningPrice: sig.pullbackWarningPrice,
-                withdrawalPrice: sig.pullbackWithdrawalPrice,
-                close: sig.close,
-              },
-              {
-                dimension: 'ma3ma8',
-                analysis: analysisOf('ma3ma8'),
-                ma3: sig.ma3,
-                ma8: sig.ma8,
-                close: sig.close,
-                state: sig.ma3Ma8State,
-                cross: sig.ma3Ma8Cross,
-                diffPct: sig.diffPct ?? null,
-                prevDiffPct: sig.prevDiffPct ?? null,
-                diffChange: sig.diffChange ?? null,
-              },
-            ];
+            // 按统一信号契约回写：strategyAnalysis 每项 = { dimension, analysis, signal, values }
+            // 算法的值可以不同，接口形状必须统一；内置战法经注册表产出权威 signal+values，
+            // 自建战法无内置计算实现，signal=null、values={}（AI 仅写 analysis）
+            matched.strategyAnalysis = enabledStrategyMetas.map((s) => {
+              const builtin = BUILTIN_STRATEGY_REGISTRY[s.strategyKey];
+              const analysis = analysisOf(s.strategyKey);
+              if (builtin) {
+                const { signal, values } = builtin.build(sig);
+                return { dimension: s.strategyKey, analysis, signal, values };
+              }
+              return { dimension: s.strategyKey, analysis, signal: null, values: {} };
+            });
           }
+          // 占位文案清洗兜底：无论模型是否服从 null 规则，无信息量文案一律转 null 再落库
+          this.sanitizeAiAnalysisFields(matched);
           return { ...result.parseResult, stocks: [matched] };
         });
 
         await this.applyAuthoritativeQuotesToAiResult(stockParsed, [h], tradeDateHint);
         const matched = stockParsed.stocks[0];
+
+        // 权威快照回写：股东户数 + 融资融券（仅 A 股拉取，ETF/CB 无对应数据源；
+        // 失败/缺失为 null，不阻断逐股主流程，遵循降级惯例；妙想未配置 key 时两融走东财兜底）
+        if (type === 'STOCK') {
+          const [holder, margin] = await Promise.all([
+            stockHolderService.getHolderInfo(code).catch(() => null),
+            stockMarginService.getMarginInfo(code, (h as any).stockName).catch(() => null),
+          ]);
+          if (holder) {
+            matched.holderNum = holder.holderNum;
+            matched.holderNumChange = holder.changeNum;
+            matched.holderNumRatio = holder.changeRatio;
+            matched.holderDataDate = holder.endDate;
+          }
+          if (margin) {
+            matched.marginBalance = margin.marginBalance;
+            matched.marginBalanceChangePct = margin.marginBalanceChangePct;
+            matched.marginBuy = margin.marginBuy;
+            matched.shortBalance = margin.shortBalance;
+            matched.marginDataDate = margin.dataDate;
+          }
+        }
 
         // 更新内存 stocks 列表（同 code 覆盖）
         const idx = stocks.findIndex((s) => String(s?.code) === code);
@@ -2096,6 +2229,205 @@ export class ReviewService {
       logger.warn(`续跑AI分析失败(后台): reviewId=${id}, error=${error.message}`);
     });
     return this.getReviewById(userId, id);
+  }
+
+  /**
+   * 单股 AI 分析核心（与 runAiAnalysis 逐股段口径一致）
+   * 仅负责：生成单股的 AiStockAssessment 结构（含权威指标/行情/指标/两融兜底与战法权威回写），
+   * 并写回 review_holdings 的 aiAnalysis/aiSuggestion；不做 progress 落库（单股同步等待，前端按钮 loading）。
+   * @param typeMode 已按证券类型解析的 AI 模式
+   * @param model 默认 AI 模型
+   * @param enabledStrategyMetas 启用战法清单（战法维度唯一事实来源）
+   * @returns 该股 code 与最终 matched（含 holder/margin 等回写字段）
+   */
+  private async analyzeSingleHoldingCore(
+    userId: number,
+    h: AiHoldingRow,
+    typeMode: any,
+    model: any,
+    enabledStrategyMetas: EnabledStrategyMeta[],
+    summaryHint: string,
+    tradeDateHint: string,
+  ): Promise<{ code: string; type: string; matched: any }> {
+    const code = String(h.stockCode || '');
+    const type = classifySecurityType(code);
+    const strategyKeyList = enabledStrategyMetas.map((s) => s.strategyKey).join('|');
+
+    const stockParsed = await this.runAiStepWithRetry(`个股 ${code}`, async () => {
+      // 关联事件分析上下文（当前标的）
+      const stockEventsContext = await this.buildEventsContext(userId, [code]);
+      // 技术指标权威快照（功能维度 + 战法维度，先获取日K再计算后注入，禁止模型编造指标）
+      const indicator = await this.buildIndicatorAuthorityBlock(code, userId, h, enabledStrategyMetas);
+      const indicatorBlock = indicator.text;
+
+      const input = [
+        `【任务】仅复盘单只标的 ${code}（${h.stockName}）。`,
+        `【证券类型】${SECURITY_TYPE_LABEL[type]}（${type}）`,
+        `【关注点】${SECURITY_TYPE_FOCUS[type]}`,
+        '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该标的。',
+        'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis,strategyAnalysis。',
+        'indicatorAnalysis 为数组：6 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 trend|support|reversal|volatility|volume|divergence（含义与对应指标见下方「指标维度说明」）；仅基于输入权威技术指标快照判断，某维度快照不可用时该项 analysis 输出 null，禁止编造。该规则优先级高于系统提示词中的表达规则；禁止输出「暂无权威XX数据」「暂无法确认」等占位文案，快照可用时必须基于数值判断。',
+        // 战法维度动态：数量与键清单由「战法管理」启用战法驱动；无启用战法时整段剔除
+        enabledStrategyMetas.length
+          ? `strategyAnalysis 为数组：${enabledStrategyMetas.length} 个战法维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }（统一信号契约，signal 与 values 字段由服务端回填，你无需输出）；dimension 仅限固定键 ${strategyKeyList}（含义见下方「战法维度说明」）；仅基于输入【战法维度权威快照】判断，快照缺失或数值缺失时该项 analysis 输出 null；数值（警戒/撤离价、MA3/MA8）由服务端权威回写，AI 禁止编造。该规则优先级高于系统提示词中的表达规则；禁止输出「暂无权威XX数据」「暂无法确认」等占位文案。`
+          : '',
+        'assessment/advice/reason 各不超过 80 字；禁止编造行情数字。',
+        `【总览摘要】${summaryHint || '无'}`,
+        '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
+        this.buildHoldingAuthorityLine(h),
+        tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
+        stockEventsContext,
+        '【指标维度说明】dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)；support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)；reversal=超买/超卖反转(RSI/KDJ/BOLL)；volatility=波动率/止损(ATR/BOLL/Supertrend)；volume=资金/量能验证(Volume量比)；divergence=背离判断(RSI/MACD/Volume/KDJ)。',
+        this.buildStrategyDimHint(enabledStrategyMetas),
+        indicatorBlock || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 各维度 analysis 请输出 null。',
+      ].filter(Boolean).join('\n');
+
+      const result = await aiModeService.run(typeMode.id, { modelId: model.id, input });
+      if (result.parseStatus !== 'success' || !result.parseResult) {
+        throw new Error(result.errorMessage || '个股解析失败');
+      }
+      const list = Array.isArray(result.parseResult.stocks) ? result.parseResult.stocks : [];
+      const matched = list.find((s: any) => String(s?.code) === code) || list[0];
+      if (!matched) {
+        throw new Error(`个股结果缺少 stocks 项（期望 ${code}）`);
+      }
+      // 强制对齐代码，避免模型写错 code
+      matched.code = code;
+      if (!matched.name) matched.name = (h as any).stockName;
+      // 权威回写战法维度数值（AI 只负责 analysis 白话，数值一律以后端为准）
+      if (indicator.signals) {
+        const sig = indicator.signals;
+        const enabledKeys = new Set(enabledStrategyMetas.map((s) => s.strategyKey));
+        // 持久化 MA3/MA8 相差值历史，并计算「较昨日放大/缩小」（38战法启用时才持久化；best-effort，失败不阻塞）
+        if (enabledKeys.has('ma3ma8')) {
+          await this.persistMaDiffHistory(userId, code, (h as any).stockName, tradeDateHint, sig);
+        }
+        const src = Array.isArray(matched.strategyAnalysis) ? matched.strategyAnalysis : [];
+        const analysisOf = (dim: string) => {
+          const it = (src as any[]).find((x) => x?.dimension === dim);
+          return it && typeof it.analysis === 'string' && it.analysis.trim() ? it.analysis : null;
+        };
+        // 按统一信号契约回写：strategyAnalysis 每项 = { dimension, analysis, signal, values }
+        matched.strategyAnalysis = enabledStrategyMetas.map((s) => {
+          const builtin = BUILTIN_STRATEGY_REGISTRY[s.strategyKey];
+          const analysis = analysisOf(s.strategyKey);
+          if (builtin) {
+            const { signal, values } = builtin.build(sig);
+            return { dimension: s.strategyKey, analysis, signal, values };
+          }
+          return { dimension: s.strategyKey, analysis, signal: null, values: {} };
+        });
+      }
+      // 占位文案清洗兜底：无信息量文案一律转 null 再落库
+      this.sanitizeAiAnalysisFields(matched);
+      return { ...result.parseResult, stocks: [matched] };
+    });
+
+    await this.applyAuthoritativeQuotesToAiResult(stockParsed, [h], tradeDateHint);
+    const matched = stockParsed.stocks[0];
+
+    // 权威快照回写：股东户数 + 融资融券（仅 A 股拉取，ETF/CB 无对应数据源；失败/缺失为 null，不阻断）
+    if (type === 'STOCK') {
+      const [holder, margin] = await Promise.all([
+        stockHolderService.getHolderInfo(code).catch(() => null),
+        stockMarginService.getMarginInfo(code, (h as any).stockName).catch(() => null),
+      ]);
+      if (holder) {
+        matched.holderNum = holder.holderNum;
+        matched.holderNumChange = holder.changeNum;
+        matched.holderNumRatio = holder.changeRatio;
+        matched.holderDataDate = holder.endDate;
+      }
+      if (margin) {
+        matched.marginBalance = margin.marginBalance;
+        matched.marginBalanceChangePct = margin.marginBalanceChangePct;
+        matched.marginBuy = margin.marginBuy;
+        matched.shortBalance = margin.shortBalance;
+        matched.marginDataDate = margin.dataDate;
+      }
+    }
+
+    // 立刻写入该股 AI 字段
+    const db = getDb();
+    await db
+      .update(reviewHoldings)
+      .set({
+        aiAnalysis: matched.assessment ?? null,
+        aiSuggestion: matched.advice ?? null,
+        updatedAt: new Date(),
+      })
+      .where(eq(reviewHoldings.id, h.id));
+
+    h.aiAnalysis = matched.assessment ?? null;
+    h.aiSuggestion = matched.advice ?? null;
+
+    return { code, type, matched };
+  }
+
+  /**
+   * 单只个股手动 AI 分析（同步等待，前端按钮 loading）
+   * 仅重算目标持股：先生成该股 AI 分析并写回 review_holdings，
+   * 再 upsert 到 aiReviewResult.stocks（保留原 summary/overallAnalysis/eventReview/suggestions/usedAiModes/progress），
+   * 最后返回完整复盘详情供前端合并刷新。
+   */
+  async runSingleHoldingAi(userId: number, reviewId: number, holdingId: number) {
+    const review = await this.getReviewById(userId, reviewId);
+    if (!review) {
+      throw new Error('复盘记录不存在');
+    }
+
+    // 按证券类型预解析 AI 模式：单股按类型选择，未配置时回退股票模式
+    const modesByType = {
+      STOCK: await this.resolveAiReviewModeByType('STOCK', { requireEnabled: true }),
+      ETF: await this.resolveAiReviewModeByType('ETF', { requireEnabled: true }),
+      CB: await this.resolveAiReviewModeByType('CB', { requireEnabled: true }),
+    };
+    const mode = modesByType.STOCK;
+    if (!mode) {
+      throw new Error('未配置复盘AI模式，请先在常用设置中选择启用中的AI模式');
+    }
+    const model = await aiModelService.getDefaultEnabled();
+    if (!model) {
+      throw new Error('未配置可用的AI模型，请先在AI模型页配置');
+    }
+
+    const tradeDateHint = toDateStr(review.reviewTime);
+    const holdings = this.sortHoldingsForAi<AiHoldingRow>((review.holdings || []) as AiHoldingRow[]);
+    const h = holdings.find((x) => Number(x.id) === Number(holdingId));
+    if (!h || !h.id || !h.stockCode) {
+      throw new Error('该持股不存在或不属于当前复盘');
+    }
+
+    const existing = (review.aiReviewResult && typeof review.aiReviewResult === 'object')
+      ? (review.aiReviewResult as Record<string, any>)
+      : {};
+    const summaryHint = typeof existing.overallAnalysis === 'string'
+      ? existing.overallAnalysis.slice(0, 200)
+      : JSON.stringify(existing.summary || {}).slice(0, 200);
+
+    // 启用战法清单（AI 战法维度唯一事实来源：strategies 表）
+    const enabledStrategyMetas = await this.getEnabledStrategyMetas(userId);
+    const type = classifySecurityType(String(h.stockCode || ''));
+    const typeMode = modesByType[type] || modesByType.STOCK || mode;
+
+    const { code, matched } = await this.analyzeSingleHoldingCore(
+      userId,
+      h,
+      typeMode,
+      model,
+      enabledStrategyMetas,
+      summaryHint,
+      tradeDateHint,
+    );
+
+    // upsert aiReviewResult.stocks（同 code 覆盖，供前端 buildCurrentAiAssessment 匹配展示）
+    const stocks = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
+    const idx = stocks.findIndex((s) => String(s?.code) === code);
+    if (idx >= 0) stocks[idx] = matched;
+    else stocks.push(matched);
+    await this.persistAiReviewResult(userId, reviewId, { ...existing, stocks });
+
+    return this.getReviewById(userId, reviewId);
   }
 
   /**
@@ -2930,7 +3262,10 @@ export class ReviewService {
             changePct: parsed?.changePct ?? null,
             dataDate: parsed?.dataDate || null,
             aiSuggest: aiSuggest || '',
-            aiReason: parsed?.reason || parsed?.advice || '',
+            // 二次兜底：即便模型复刻了提示词示例的占位文案，也不得透出到展示层
+            aiReason: stockEvalService.cleanPlaceholderText(
+              parsed?.reason || parsed?.advice || '',
+            ),
             aiAssessment: parsed ? { ...parsed } : null,
             // 保留已有人工决策
             manualDecision: item.manualDecision || '',

@@ -57,18 +57,38 @@ interface AgentTrace {
 export class AiModeService {
   /**
    * 查询模式列表（未软删除），支持按名称关键词过滤
+   * 传入 page + pageSize 时走服务端分页（返回 { list, total }，total 供分页器使用）
+   * 不传则维持全量数组返回（兼容详情页 find-by-id 与设置页下拉）
    * 返回时聚合绑定技能详情（id/skillName/skillKey）
    */
-  async getList(params: { keyword?: string } = {}) {
+  async getList(params: { keyword?: string; page?: number; pageSize?: number } = {}) {
     const db = getDb();
     const conditions = [isNull(aiModes.deletedAt)];
     if (params.keyword) {
       conditions.push(like(aiModes.modeName, `%${params.keyword}%`) as any);
     }
+    const where = and(...conditions);
+    // 分页查询：仅返回当前页数据，并对当页执行技能聚合；total 走独立 count
+    if (params.page != null && params.pageSize != null) {
+      const [totalResult, rows] = await Promise.all([
+        db.select({ total: count() }).from(aiModes).where(where),
+        db
+          .select()
+          .from(aiModes)
+          .where(where)
+          .orderBy(aiModes.createdAt)
+          .limit(params.pageSize)
+          .offset((params.page - 1) * params.pageSize),
+      ]);
+      return {
+        list: await this.attachSkills(rows),
+        total: Number(totalResult[0]?.total || 0),
+      };
+    }
     const list = await db
       .select()
       .from(aiModes)
-      .where(and(...conditions))
+      .where(where)
       .orderBy(aiModes.createdAt);
     return this.attachSkills(list);
   }

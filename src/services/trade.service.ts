@@ -33,6 +33,7 @@ export class TradeService {
         data.stockName || '',
         new Date(data.tradeDate),
         stockSource,
+        data.strategyId,
       );
       roundId = round.id;
       logger.info(`买入交易关联轮次: ${data.stockCode} 轮次ID=${roundId}, 第${round.roundNumber}轮, 来源=${stockSource || '未知'}`);

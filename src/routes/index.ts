@@ -79,6 +79,9 @@ import { registerHomeRoutes } from './home.routes.js';
 // 导入股池跨账户同步路由注册函数
 import { registerStockPoolSyncRoutes } from './stockPoolSync.routes.js';
 
+// 导入战法管理路由注册函数
+import { registerStrategyRoutes } from './strategy.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -165,4 +168,7 @@ export function registerRoutes(app: Hono) {
 
   // 股池跨账户同步（仅 SUPER_ADMIN）
   registerStockPoolSyncRoutes(app);
+
+  // 战法管理（投资意向模块）
+  registerStrategyRoutes(app);
 }

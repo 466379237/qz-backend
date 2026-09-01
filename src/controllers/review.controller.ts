@@ -193,6 +193,43 @@ export const reviewController = {
     }
   },
 
+  async runHoldingAi(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const holdingId = parseInt(c.req.param('holdingId'));
+      if (!holdingId) {
+        return c.json(fail(1005, '持股 ID 无效'));
+      }
+      const existing = await reviewService.getReviewById(userId, id);
+      if (!existing) {
+        return c.json(fail(1005, '复盘记录不存在'));
+      }
+
+      const result = await reviewService.runSingleHoldingAi(userId, id, holdingId);
+      return c.json(success(result, '该股AI分析完成'));
+    } catch (error: any) {
+      const msg = error.message || '服务器内部错误';
+      logger.error('单股AI分析失败:', msg);
+      // 业务可恢复错误（解析/截断/未配置）返回可读文案，供前端按钮提示
+      if (
+        msg.includes('截断') ||
+        msg.includes('解析') ||
+        msg.includes('AI') ||
+        msg.includes('未配置') ||
+        msg.includes('模型') ||
+        msg.includes('JSON') ||
+        msg.includes('持股')
+      ) {
+        return c.json(fail(1001, msg));
+      }
+      return c.json(fail(5000, msg));
+    }
+  },
+
   async saveHoldingReview(c: Context) {
     try {
       const userId = getCurrentUserId(c);

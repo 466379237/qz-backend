@@ -234,6 +234,41 @@ export const tradingRounds = mysqlTable('trading_rounds', {
   closeDate: datetime('close_date'),
   /** 本轮次总盈亏 */
   totalProfit: decimal('total_profit', { precision: 12, scale: 2 }),
+  /** 关联战法ID（strategies.id，轮次级归因战法，可空兼容历史轮次） */
+  strategyId: bigint('strategy_id', { mode: 'number' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+});
+
+/**
+ * 战法管理表 strategies
+ * 战法元数据（userId 隔离），AI 战法维度唯一事实来源：
+ * 启用战法决定 AI 提示词维度清单、权威回写 strategyAnalysis 数组与前端 AI 面板战法维度行
+ */
+export const strategies = mysqlTable('strategies', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 维度键：内置 pullbackLine/ma3ma8；自建 strategy_<自定义>（STRATEGY_PREFIX 前缀） */
+  strategyKey: varchar('strategy_key', { length: 32 }).notNull(),
+  /** 战法名称（即 AI 面板维度显示名） */
+  strategyName: varchar('strategy_name', { length: 64 }).notNull(),
+  /** 战法描述 */
+  description: varchar('description', { length: 255 }),
+  /** 关键指标名，JSON 字符串数组（如 ["3日平均价","8日平均价"]） */
+  indicators: varchar('indicators', { length: 255 }),
+  /** 输入字段契约，JSON 数组 [{name,label,type,desc}]（type: number|string|bool） */
+  inputFields: text('input_fields'),
+  /** 输出字段契约，JSON 数组 [{name,label,type,desc}] */
+  outputFields: text('output_fields'),
+  /** 契约备注大文本 */
+  contractNote: text('contract_note'),
+  /** 是否启用：停用 = AI 维度整体下线 */
+  enabled: boolean('enabled').default(true).notNull(),
+  /** 排序 */
+  sort: int('sort').default(0),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),

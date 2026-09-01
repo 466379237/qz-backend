@@ -11,6 +11,14 @@ export const aiModeController = {
   async getList(c: Context) {
     try {
       const keyword = c.req.query('keyword');
+      const pageRaw = c.req.query('page');
+      // 带 page 参数时走服务端分页；否则维持全量数组返回（兼容详情页 find 与设置页下拉）
+      if (pageRaw) {
+        const page = parseInt(pageRaw, 10) || 1;
+        const pageSize = parseInt(c.req.query('pageSize') || '10', 10) || 10;
+        const { list, total } = await aiModeService.getList({ keyword, page, pageSize });
+        return c.json(paginated(list, total, page, pageSize));
+      }
       const list = await aiModeService.getList({ keyword });
       return c.json(success(list));
     } catch (error: any) {

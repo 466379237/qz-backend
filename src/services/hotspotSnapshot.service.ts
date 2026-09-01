@@ -213,6 +213,23 @@ export class HotspotSnapshotService {
   isHotspotMode(modeName: string | null | undefined): boolean {
     return String(modeName || '').trim() === '热点风向查询';
   }
+
+  /**
+   * 供其它端口（如渠道商持仓检查）复用的板块热度权威块
+   * 始终返回字符串：有快照则返回权威板块榜，无快照则返回禁止编造回退提示（永不返回 null）
+   * @param period 默认 today；`formatAuthorityBlock` 无快照时返回 null，此处统一收敛为回退文案
+   */
+  buildSectorHeatBlock(period: HotspotPeriod = 'today'): string {
+    const block = this.formatAuthorityBlock(period, {});
+    if (block) return block;
+    return [
+      '【权威行情数据】',
+      `周期：${PERIOD_LABEL[period]}（${period}）`,
+      '当前服务端无热点快照文件（data/hotspots/chart.json / recommend.json）。',
+      '板块热度与轮动维度一律标注「暂无法获取」，禁止编造板块涨跌幅与推荐标的。',
+      '【权威行情数据结束】',
+    ].join('\n');
+  }
 }
 
 export const hotspotSnapshotService = new HotspotSnapshotService();

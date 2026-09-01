@@ -844,6 +844,39 @@ async function runMigrations() {
       logger.warn('117 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 战法管理系统：strategies 表 + trading_rounds.strategy_id + 内置战法播种（幂等）
+    try {
+      const strategyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '118AddStrategies.sql'));
+      for (const stmt of strategyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('118AddStrategies.sql 迁移完成（战法管理表 strategies + trading_rounds.strategy_id + 内置战法播种）');
+    } catch (error: any) {
+      logger.warn('118 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 战法契约：strategies 加输入/输出字段/契约备注列 + 内置战法契约播种（幂等）
+    try {
+      const contractStatements = parseSqlFile(join(__dirname, '..', 'migrations', '119AddStrategyContract.sql'));
+      for (const stmt of contractStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('119AddStrategyContract.sql 迁移完成（strategies 契约列 + 内置战法契约播种）');
+    } catch (error: any) {
+      logger.warn('119 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 渠道商持仓检查 AI 模式 / 大模型常用配置（幂等）
+    try {
+      const chAiConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '120AddChannelHoldingAiModeConfig.sql'));
+      for (const stmt of chAiConfigStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('120AddChannelHoldingAiModeConfig.sql 迁移完成（channel_holding_ai_mode_id / channel_holding_ai_model_id）');
+    } catch (error: any) {
+      logger.warn('120 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
