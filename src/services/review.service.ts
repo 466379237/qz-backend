@@ -224,6 +224,7 @@ export class ReviewService {
     stopLossBasePrice?: unknown | null;
     takeProfitPrice?: unknown | null;
     isPullbackSell?: string | null;
+    pullbackSellPercent?: unknown | null;
     stopLossPrice?: unknown | null;
     orderQuantity?: unknown | null;
     pullbackSellPeak?: unknown | null;
@@ -236,6 +237,7 @@ export class ReviewService {
     gridSellQty?: unknown | null;
     gridBuyQty?: unknown | null;
     gridFrozenQty?: unknown | null;
+    gridPriceLowerLimit?: unknown | null;
     stockLock?: unknown | null;
     amountLock?: unknown | null;
   }): string[] {
@@ -675,6 +677,7 @@ export class ReviewService {
           stopLossBasePrice: stockPool.stopLossBasePrice,
           takeProfitPrice: stockPool.takeProfitPrice,
           isPullbackSell: stockPool.isPullbackSell,
+          pullbackSellPercent: stockPool.pullbackSellPercent,
           stopLossPrice: stockPool.stopLossPrice,
           orderQuantity: stockPool.orderQuantity,
           pullbackSellPeak: stockPool.pullbackSellPeak,
@@ -687,6 +690,7 @@ export class ReviewService {
           gridSellQty: stockPool.gridSellQty,
           gridBuyQty: stockPool.gridBuyQty,
           gridFrozenQty: stockPool.gridFrozenQty,
+          gridPriceLowerLimit: stockPool.gridPriceLowerLimit,
           stockLock: stockPool.stockLock,
           amountLock: stockPool.amountLock,
         })
@@ -708,6 +712,7 @@ export class ReviewService {
               stopLossBasePrice: pool.stopLossBasePrice,
               takeProfitPrice: pool.takeProfitPrice,
               isPullbackSell: pool.isPullbackSell,
+              pullbackSellPercent: pool.pullbackSellPercent,
               stopLossPrice: pool.stopLossPrice,
               orderQuantity: pool.orderQuantity,
               pullbackSellPeak: pool.pullbackSellPeak,
@@ -719,6 +724,7 @@ export class ReviewService {
               gridSellQty: pool.gridSellQty,
               gridBuyQty: pool.gridBuyQty,
               gridFrozenQty: pool.gridFrozenQty,
+              gridPriceLowerLimit: pool.gridPriceLowerLimit,
               stockLock: pool.stockLock,
               amountLock: pool.amountLock,
             })
@@ -730,6 +736,7 @@ export class ReviewService {
               stopLossBasePrice: pool.stopLossBasePrice ?? null,
               takeProfitPrice: pool.takeProfitPrice ?? null,
               isPullbackSell: pool.isPullbackSell ?? null,
+              pullbackSellPercent: pool.pullbackSellPercent ?? null,
               stopLossPrice: pool.stopLossPrice ?? null,
               orderQuantity: pool.orderQuantity ?? null,
               pullbackSellPeak: pool.pullbackSellPeak ?? null,
@@ -742,6 +749,7 @@ export class ReviewService {
               gridSellQty: pool.gridSellQty ?? null,
               gridBuyQty: pool.gridBuyQty ?? null,
               gridFrozenQty: pool.gridFrozenQty ?? null,
+              gridPriceLowerLimit: pool.gridPriceLowerLimit ?? null,
               stockLock: pool.stockLock ?? null,
               amountLock: pool.amountLock ?? null,
             }
@@ -818,6 +826,7 @@ export class ReviewService {
               stopLossBasePrice: null,
               takeProfitPrice: null,
               isPullbackSell: null,
+              pullbackSellPercent: null,
               stopLossPrice: null,
               orderQuantity: null,
               pullbackSellPeak: null,
@@ -830,6 +839,7 @@ export class ReviewService {
               gridSellQty: null,
               gridBuyQty: null,
               gridFrozenQty: null,
+              gridPriceLowerLimit: null,
               gridFreezePoints: null,
               // 锁定字段也一并清理（与 snapshot.service 口径一致）
               stockLock: null,
@@ -2555,9 +2565,8 @@ export class ReviewService {
       throw new Error('AI 复盘已失败，请先在详情页重新生成 AI 分析后再提交');
     }
 
-    // 门禁2：关注股购入检查 / 渠道商持仓检查必须已人工确认（此前这两个断言定义后从未被调用）
+    // 门禁2：关注股购入检查必须已人工确认（渠道商持仓检查仅展示 AI 分析，不再作为完成复盘门禁）
     await this.assertWatchlistPurchaseCheckConfirmed(userId, reviewId, review);
-    await this.assertChannelHoldingCheckConfirmed(userId, reviewId, review);
 
     // 批量更新 DRAFT → COMPLETED
     const holdingIds = draftHoldings.map(h => h.id).filter(Boolean) as number[];
@@ -3409,29 +3418,6 @@ export class ReviewService {
       updatedAt: this.nowIso(),
       items,
     });
-  }
-
-  /** 完成复盘前门禁（与关注股购入检查一致，由前端完成时校验） */
-  private async assertChannelHoldingCheckConfirmed(
-    userId: number,
-    reviewId: number,
-    review: { channelHoldingCheck?: unknown },
-  ) {
-    let check = this.asChannelHoldingCheck(review.channelHoldingCheck);
-    if (!check) {
-      // 尚未打开过检查面板：现场生成候选
-      const items = await this.buildChannelHoldingCandidates(userId);
-      if (items.length === 0) return;
-      throw new Error('请先完成渠道商持仓检查后再提交个人复盘');
-    }
-    if (check.items.length === 0) return;
-    if (check.status !== 'CONFIRMED') {
-      throw new Error('请先完成渠道商持仓检查（AI 分析并人工确认）后再提交个人复盘');
-    }
-    const undecided = check.items.filter((it) => !String(it.manualDecision || '').trim());
-    if (undecided.length > 0) {
-      throw new Error('渠道商持仓检查尚有未确认项，请确认后再提交');
-    }
   }
 }
 

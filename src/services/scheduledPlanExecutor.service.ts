@@ -6,6 +6,7 @@ import { logger } from '../utils/logger.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { hotspotService } from './hotspot.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
+import { hotspotFetchService } from './hotspotFetch.service.js';
 import { aiModeService } from './aiMode.service.js';
 import { isTradingDay } from '../utils/tradingDays.js';
 import type { ScheduledRecurType, ScheduledTaskType } from '../types/index.js';
@@ -220,12 +221,33 @@ export class ScheduledPlanExecutorService {
       return { status: 'ERROR', errorMessage: msg };
     }
 
-    // 组装输入：注入当日热点权威块（板块方向 top），无快照则注入禁止编造提示
+    // 组装输入：注入当日热点权威块（板块方向 top + 大盘广度），无快照则注入禁止编造提示
     const question = [
       `当前时间：${datetimeStr}`,
       `分析方向：${rule.name}`,
       '请按本方向模板完成 A 股盯盘分析，并严格返回约定 JSON 信封。',
+      '重要判断规则：必须综合【大盘广度】（涨跌家数/涨停跌停/指数/成交额）与【板块热度】综合判断 viewpoint。',
+      '若跌家数显著多于涨家数（或涨跌比 < 1、跌停明显增多、主要指数下跌），即便存在领涨板块，',
+      'viewpoint 也不得为「看多」，应判「中性/震荡」或「看空」，并在 summary 中注明结构性行情/赚钱效应差等特征。',
+      '禁止仅凭涨幅榜领涨板块判定「看多」；无大盘广度数据时标注「暂无权威数据」。',
     ].join('\n');
+
+    // ① 大盘广度实时刷新（轻量，东财盘中接口；失败保留旧 market.json 并继续分析）
+    try {
+      await hotspotFetchService.refreshMarketBreadth();
+    } catch (e: any) {
+      logger.warn(`[scheduledPlanExecutor] 大盘广度刷新失败，降级旧快照: ${e?.message || e}`);
+    }
+
+    // ② 今日板块/推荐快照保鲜：仅当今日快照缺失或非今日数据时刷新（失败降级旧快照）
+    if (!hotspotFetchService.isTodaySnapshotFresh()) {
+      try {
+        await hotspotFetchService.refreshForAiQuery('today');
+      } catch (e: any) {
+        logger.warn(`[scheduledPlanExecutor] 今日热点刷新失败，降级旧快照: ${e?.message || e}`);
+      }
+    }
+
     const userInput = hotspotSnapshotService.enrichUserInput(question, 'today');
 
     try {

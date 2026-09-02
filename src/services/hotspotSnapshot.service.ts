@@ -31,6 +31,33 @@ interface RecommendBundle {
   month?: SectorRecommend[];
 }
 
+/** 大盘指数实时行情（东财 push2 盘中数据） */
+interface MarketIndexQuote {
+  name: string;
+  /** 最新点位 */
+  point: number | null;
+  /** 涨跌幅 % */
+  changePct: number | null;
+  /** 成交额（元），取不到为 null */
+  amount: number | null;
+}
+
+/** 大盘广度快照（东财盘中实时：指数 + 涨跌家数 + 涨停跌停），与 hotspotFetch 落盘结构一致 */
+interface MarketBreadthSnapshot {
+  fetchedAt?: string;
+  source?: string;
+  dataDate?: string;
+  dataTime?: string;
+  indices: MarketIndexQuote[];
+  breadth: {
+    up: number | null;
+    down: number | null;
+    flat: number | null;
+    limitUp: number | null;
+    limitDown: number | null;
+  };
+}
+
 interface SectorRecommend {
   sectorName: string;
   /** 东财板块 BK 码，取不到为 null */
@@ -184,8 +211,67 @@ export class HotspotSnapshotService {
       });
     }
 
+    const marketBlock = this.formatMarketBreadthBlock();
+    if (marketBlock) {
+      lines.push(marketBlock);
+    }
+
     lines.push('【权威行情数据结束】');
     return lines.join('\n');
+  }
+
+  /** 读取大盘广度快照（market.json），无文件或解析失败返回 null */
+  private readMarketBreadth(): MarketBreadthSnapshot | null {
+    return this.readJson<MarketBreadthSnapshot>('market.json');
+  }
+
+  /** 格式化大盘广度区块；无快照返回 null（调用方不追加，绝不写编造值） */
+  formatMarketBreadthBlock(): string | null {
+    const market = this.readMarketBreadth();
+    if (!market) return null;
+
+    const b = market.breadth || {};
+    const hasBreadth = b.up != null || b.down != null || b.flat != null;
+    const hasLimit = b.limitUp != null || b.limitDown != null;
+    const hasIndex = Array.isArray(market.indices) && market.indices.length > 0;
+    if (!hasBreadth && !hasLimit && !hasIndex) return null;
+
+    const lines: string[] = [
+      '【大盘广度】',
+      `快照时间：${market.fetchedAt || '未知'}；来源：${market.source || 'eastmoney'}${
+        market.dataTime ? `；行情时间：${market.dataTime}` : ''
+      }`,
+    ];
+
+    if (hasBreadth) {
+      const fmt = (v: number | null) => (v == null ? 'null' : String(v));
+      lines.push(`涨跌家数：上涨 ${fmt(b.up)} / 下跌 ${fmt(b.down)} / 平盘 ${fmt(b.flat)}`);
+    }
+    if (hasLimit) {
+      const fmt = (v: number | null) => (v == null ? 'null' : String(v));
+      lines.push(`涨停/跌停：涨停 ${fmt(b.limitUp)} / 跌停 ${fmt(b.limitDown)}`);
+    }
+    if (hasIndex) {
+      const parts = market.indices.map((idx) => {
+        const pct = idx.changePct == null ? 'null' : `${idx.changePct}%`;
+        const point = idx.point == null ? '' : `（${idx.point}）`;
+        const amt = idx.amount == null ? '' : ` 成交额${this.formatAmount(idx.amount)}`;
+        return `${idx.name} ${pct}${point}${amt}`;
+      });
+      lines.push(`主要指数：${parts.join('、')}`);
+    }
+
+    lines.push('说明：上述广度数据来自东财盘中实时快照；禁止编造或改写，缺项写 null。');
+    lines.push('【大盘广度结束】');
+    return lines.join('\n');
+  }
+
+  /** 成交额（元）格式化为可读字符串（亿/万） */
+  private formatAmount(amount: number): string {
+    if (!Number.isFinite(amount) || amount <= 0) return '';
+    if (amount >= 1e8) return `${(amount / 1e8).toFixed(0)}亿`;
+    if (amount >= 1e4) return `${(amount / 1e4).toFixed(0)}万`;
+    return `${amount}`;
   }
 
   /** 把权威块拼到用户输入前；无快照则注入禁止编造提示 */

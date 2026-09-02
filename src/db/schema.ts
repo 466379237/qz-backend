@@ -108,6 +108,8 @@ export const stockPool = mysqlTable('stock_pool', {
   gridBuyQty: int('grid_buy_qty'),
   /** 网格交易-冻结数量（冻结、不参与自动买卖的股数） */
   gridFrozenQty: int('grid_frozen_qty'),
+  /** 网格交易-价格下限（网格下边界价） */
+  gridPriceLowerLimit: decimal('grid_price_lower_limit', { precision: 10, scale: 3 }),
   /** 网格交易推荐档位（系统自动计算，如 "3.2/3"） */
   gridTier: varchar('grid_tier', { length: 32 }),
   /** 网格交易-冻结点列表（JSON 字符串数组，每项含 price/sellQty/buyQty/tier/createdAt） */
@@ -128,6 +130,8 @@ export const stockPool = mysqlTable('stock_pool', {
   takeProfitPrice: decimal('take_profit_price', { precision: 10, scale: 3 }),
   /** 止盈止损-是否回落卖出（数据字典：yes_no，YES/NO） */
   isPullbackSell: varchar('is_pullback_sell', { length: 8 }),
+  /** 止盈止损-回落卖出百分比(%) */
+  pullbackSellPercent: decimal('pullback_sell_percent', { precision: 10, scale: 2 }),
   /** 止盈止损-止损价 */
   stopLossPrice: decimal('stop_loss_price', { precision: 10, scale: 3 }),
   /** 止盈止损-委托数量 */

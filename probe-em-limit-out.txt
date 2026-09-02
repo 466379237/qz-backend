@@ -1,0 +1,10 @@
+﻿---
+url: https://push2ex.eastmoney.com/getTopicZTPool
+rc: 0 data keys: [ 'tc', 'qdate', 'pool' ]
+pool 绫诲瀷: array 闀垮害: 24
+pool[0] 鏍蜂緥: {"c":"000635","m":0,"n":"鑻?鍔?鐗?,"p":7940,"zdp":9.972298622131348,"amount":73184568,"ltsz":2912549339.04,"tshare":3129420911.04,"hs":2.5127322673797607,"lbc":2,"fbt":92500,"lbt":92500,"fund":113259336,"zbc":0,"hybk":"鍖栧鍘熸枡","zttj":{"days":2,"ct":2}}
+---
+url: https://push2ex.eastmoney.com/getTopicDTPool
+rc: 0 data keys: [ 'tc', 'qdate', 'pool' ]
+pool 绫诲瀷: array 闀垮害: 1
+pool[0] 鏍蜂緥: {"c":"605179","m":1,"n":"涓€楦ｉ鍝?,"p":31200,"zdp":-10.00865364074707,"amount":87016800,"ltsz":12511200000,"tshare":12511200000,"pe":160.3536834716797,"hs":0.6955112218856812,"fund":254267520,"lbt":92503,"fba":3853661760,"days":1,"oc":0,"hybk":"楗枡涔冲搧"}

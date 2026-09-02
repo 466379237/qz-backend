@@ -14,9 +14,11 @@ export const hotspotController = {
     try {
       const chart = hotspotFetchService.readChartBundle();
       const recommend = hotspotFetchService.readRecommendBundle();
+      const market = hotspotFetchService.readMarketBreadth();
       return c.json(success({
         chart: chart || null,
         recommend: recommend || null,
+        market: market || null,
         chartFetchedAt: chart?.fetchedAt || null,
         recommendFetchedAt: recommend?.fetchedAt || null,
       }));

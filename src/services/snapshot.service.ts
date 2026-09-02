@@ -707,6 +707,7 @@ export class SnapshotService {
     stopLossBasePrice?: unknown | null;
     takeProfitPrice?: unknown | null;
     isPullbackSell?: string | null;
+    pullbackSellPercent?: unknown | null;
     stopLossPrice?: unknown | null;
     orderQuantity?: unknown | null;
     pullbackSellPeak?: unknown | null;
@@ -719,6 +720,7 @@ export class SnapshotService {
     gridSellQty?: unknown | null;
     gridBuyQty?: unknown | null;
     gridFrozenQty?: unknown | null;
+    gridPriceLowerLimit?: unknown | null;
     stockLock?: unknown | null;
     amountLock?: unknown | null;
   }): string[] {
@@ -776,6 +778,7 @@ export class SnapshotService {
         stopLossBasePrice: stockPool.stopLossBasePrice,
         takeProfitPrice: stockPool.takeProfitPrice,
         isPullbackSell: stockPool.isPullbackSell,
+        pullbackSellPercent: stockPool.pullbackSellPercent,
         stopLossPrice: stockPool.stopLossPrice,
         orderQuantity: stockPool.orderQuantity,
         pullbackSellPeak: stockPool.pullbackSellPeak,
@@ -788,6 +791,7 @@ export class SnapshotService {
         gridSellQty: stockPool.gridSellQty,
         gridBuyQty: stockPool.gridBuyQty,
         gridFrozenQty: stockPool.gridFrozenQty,
+        gridPriceLowerLimit: stockPool.gridPriceLowerLimit,
         stockLock: stockPool.stockLock,
         amountLock: stockPool.amountLock,
       })
@@ -805,6 +809,7 @@ export class SnapshotService {
       stopLossBasePrice: poolBefore.stopLossBasePrice,
       takeProfitPrice: poolBefore.takeProfitPrice,
       isPullbackSell: poolBefore.isPullbackSell,
+      pullbackSellPercent: poolBefore.pullbackSellPercent,
       stopLossPrice: poolBefore.stopLossPrice,
       orderQuantity: poolBefore.orderQuantity,
       pullbackSellPeak: poolBefore.pullbackSellPeak,
@@ -816,6 +821,7 @@ export class SnapshotService {
       gridSellQty: poolBefore.gridSellQty,
       gridBuyQty: poolBefore.gridBuyQty,
       gridFrozenQty: poolBefore.gridFrozenQty,
+      gridPriceLowerLimit: poolBefore.gridPriceLowerLimit,
       stockLock: poolBefore.stockLock,
       amountLock: poolBefore.amountLock,
     }) : [];
@@ -825,6 +831,7 @@ export class SnapshotService {
       stopLossBasePrice: poolBefore.stopLossBasePrice ?? null,
       takeProfitPrice: poolBefore.takeProfitPrice ?? null,
       isPullbackSell: poolBefore.isPullbackSell ?? null,
+      pullbackSellPercent: poolBefore.pullbackSellPercent ?? null,
       stopLossPrice: poolBefore.stopLossPrice ?? null,
       orderQuantity: poolBefore.orderQuantity ?? null,
       pullbackSellPeak: poolBefore.pullbackSellPeak ?? null,
@@ -837,6 +844,7 @@ export class SnapshotService {
       gridSellQty: poolBefore.gridSellQty ?? null,
       gridBuyQty: poolBefore.gridBuyQty ?? null,
       gridFrozenQty: poolBefore.gridFrozenQty ?? null,
+      gridPriceLowerLimit: poolBefore.gridPriceLowerLimit ?? null,
       stockLock: poolBefore.stockLock ?? null,
       amountLock: poolBefore.amountLock ?? null,
     } : null;
@@ -890,6 +898,7 @@ export class SnapshotService {
           stopLossBasePrice: null,
           takeProfitPrice: null,
           isPullbackSell: null,
+          pullbackSellPercent: null,
           stopLossPrice: null,
           orderQuantity: null,
           pullbackSellPeak: null,
@@ -902,6 +911,7 @@ export class SnapshotService {
           gridSellQty: null,
           gridBuyQty: null,
           gridFrozenQty: null,
+          gridPriceLowerLimit: null,
           gridFreezePoints: null,
           // ↓↓↓ 开新轮次时清空锁定与欠缺备注，避免旧轮锁定带到下一轮
           stockLock: null,
@@ -976,6 +986,7 @@ export class SnapshotService {
         stopLossBasePrice: stockPool.stopLossBasePrice,
         takeProfitPrice: stockPool.takeProfitPrice,
         isPullbackSell: stockPool.isPullbackSell,
+        pullbackSellPercent: stockPool.pullbackSellPercent,
         stopLossPrice: stockPool.stopLossPrice,
         orderQuantity: stockPool.orderQuantity,
         pullbackSellPeak: stockPool.pullbackSellPeak,
@@ -988,6 +999,7 @@ export class SnapshotService {
         gridSellQty: stockPool.gridSellQty,
         gridBuyQty: stockPool.gridBuyQty,
         gridFrozenQty: stockPool.gridFrozenQty,
+        gridPriceLowerLimit: stockPool.gridPriceLowerLimit,
         stockLock: stockPool.stockLock,
         amountLock: stockPool.amountLock,
       })
@@ -1016,6 +1028,7 @@ export class SnapshotService {
         stopLossBasePrice: stock.stopLossBasePrice,
         takeProfitPrice: stock.takeProfitPrice,
         isPullbackSell: stock.isPullbackSell,
+        pullbackSellPercent: stock.pullbackSellPercent,
         stopLossPrice: stock.stopLossPrice,
         orderQuantity: stock.orderQuantity,
         pullbackSellPeak: stock.pullbackSellPeak,
@@ -1027,6 +1040,7 @@ export class SnapshotService {
         gridSellQty: stock.gridSellQty,
         gridBuyQty: stock.gridBuyQty,
         gridFrozenQty: stock.gridFrozenQty,
+        gridPriceLowerLimit: stock.gridPriceLowerLimit,
         stockLock: stock.stockLock,
         amountLock: stock.amountLock,
       });
@@ -1036,6 +1050,7 @@ export class SnapshotService {
         stopLossBasePrice: stock.stopLossBasePrice ?? null,
         takeProfitPrice: stock.takeProfitPrice ?? null,
         isPullbackSell: stock.isPullbackSell ?? null,
+        pullbackSellPercent: stock.pullbackSellPercent ?? null,
         stopLossPrice: stock.stopLossPrice ?? null,
         orderQuantity: stock.orderQuantity ?? null,
         pullbackSellPeak: stock.pullbackSellPeak ?? null,
@@ -1048,6 +1063,7 @@ export class SnapshotService {
         gridSellQty: stock.gridSellQty ?? null,
         gridBuyQty: stock.gridBuyQty ?? null,
         gridFrozenQty: stock.gridFrozenQty ?? null,
+        gridPriceLowerLimit: stock.gridPriceLowerLimit ?? null,
         stockLock: stock.stockLock ?? null,
         amountLock: stock.amountLock ?? null,
       };
@@ -1118,6 +1134,7 @@ export class SnapshotService {
         stopLossBasePrice: null,
         takeProfitPrice: null,
         isPullbackSell: null,
+        pullbackSellPercent: null,
         stopLossPrice: null,
         orderQuantity: null,
         pullbackSellPeak: null,
@@ -1130,6 +1147,7 @@ export class SnapshotService {
         gridSellQty: null,
         gridBuyQty: null,
         gridFrozenQty: null,
+        gridPriceLowerLimit: null,
         gridFreezePoints: null,
         updatedAt: new Date(),
       })

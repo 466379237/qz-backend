@@ -164,6 +164,7 @@ export class StockPoolService {
         gridSellQty: data.gridSellQty ?? null,
         gridBuyQty: data.gridBuyQty ?? null,
         gridFrozenQty: data.gridFrozenQty ?? null,
+        gridPriceLowerLimit: data.gridPriceLowerLimit ?? null,
         gridFreezePoints: data.gridFreezePoints || null,
         tradingStrategy: data.tradingStrategy || null,
         stockLock: data.stockLock ?? null,
@@ -173,6 +174,7 @@ export class StockPoolService {
         stopLossBasePrice: data.stopLossBasePrice ?? null,
         takeProfitPrice: data.takeProfitPrice ?? null,
         isPullbackSell: data.isPullbackSell || null,
+        pullbackSellPercent: data.pullbackSellPercent ?? null,
         stopLossPrice: data.stopLossPrice ?? null,
         orderQuantity: data.orderQuantity ?? null,
         pullbackSellPeak: data.pullbackSellPeak ?? null,
@@ -217,6 +219,7 @@ export class StockPoolService {
     if (data.gridSellQty !== undefined) updateData.gridSellQty = data.gridSellQty;
     if (data.gridBuyQty !== undefined) updateData.gridBuyQty = data.gridBuyQty;
     if (data.gridFrozenQty !== undefined) updateData.gridFrozenQty = data.gridFrozenQty;
+    if (data.gridPriceLowerLimit !== undefined) updateData.gridPriceLowerLimit = data.gridPriceLowerLimit;
     if (data.gridFreezePoints !== undefined) updateData.gridFreezePoints = data.gridFreezePoints;
     if (data.tradingStrategy !== undefined) updateData.tradingStrategy = data.tradingStrategy;
     if (data.stockLock !== undefined) updateData.stockLock = data.stockLock;
@@ -226,6 +229,7 @@ export class StockPoolService {
     if (data.stopLossBasePrice !== undefined) updateData.stopLossBasePrice = data.stopLossBasePrice;
     if (data.takeProfitPrice !== undefined) updateData.takeProfitPrice = data.takeProfitPrice;
     if (data.isPullbackSell !== undefined) updateData.isPullbackSell = data.isPullbackSell;
+    if (data.pullbackSellPercent !== undefined) updateData.pullbackSellPercent = data.pullbackSellPercent;
     if (data.stopLossPrice !== undefined) updateData.stopLossPrice = data.stopLossPrice;
     if (data.orderQuantity !== undefined) updateData.orderQuantity = data.orderQuantity;
     if (data.pullbackSellPeak !== undefined) updateData.pullbackSellPeak = data.pullbackSellPeak;
@@ -294,12 +298,18 @@ export class StockPoolService {
       gridFrozenQty: item.gridFrozenQty != null && item.gridFrozenQty !== ''
         ? Number(item.gridFrozenQty)
         : undefined,
+      gridPriceLowerLimit: item.gridPriceLowerLimit != null && item.gridPriceLowerLimit !== ''
+        ? Number(item.gridPriceLowerLimit)
+        : undefined,
       // 止盈止损扩展字段（DECIMAL/INT/VARCHAR 转 number/string）
       stopLossBasePrice: item.stopLossBasePrice != null && item.stopLossBasePrice !== ''
         ? Number(item.stopLossBasePrice)
         : undefined,
       takeProfitPrice: item.takeProfitPrice != null && item.takeProfitPrice !== ''
         ? Number(item.takeProfitPrice)
+        : undefined,
+      pullbackSellPercent: item.pullbackSellPercent != null && item.pullbackSellPercent !== ''
+        ? Number(item.pullbackSellPercent)
         : undefined,
       stopLossPrice: item.stopLossPrice != null && item.stopLossPrice !== ''
         ? Number(item.stopLossPrice)

@@ -877,6 +877,39 @@ async function runMigrations() {
       logger.warn('120 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 止盈止损新增回落卖出百分比字段：stock_pool 新增 pullback_sell_percent 列（幂等）
+    try {
+      const pullbackPctStatements = parseSqlFile(join(__dirname, '..', 'migrations', '121AddPullbackSellPercent.sql'));
+      for (const stmt of pullbackPctStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('121AddPullbackSellPercent.sql 迁移完成（止盈止损回落卖出百分比 pullback_sell_percent）');
+    } catch (error: any) {
+      logger.warn('121 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 网格交易推荐参数：sys_configs 新增 grid_trading_amount 金额配置（幂等）
+    try {
+      const gridAmountStatements = parseSqlFile(join(__dirname, '..', 'migrations', '122AddGridAmountConfig.sql'));
+      for (const stmt of gridAmountStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('122AddGridAmountConfig.sql 迁移完成（网格交易金额 grid_trading_amount）');
+    } catch (error: any) {
+      logger.warn('122 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 网格交易价格下限：stock_pool 新增 grid_price_lower_limit 列（幂等）
+    try {
+      const gridLowerLimitStatements = parseSqlFile(join(__dirname, '..', 'migrations', '123AddGridPriceLowerLimit.sql'));
+      for (const stmt of gridLowerLimitStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('123AddGridPriceLowerLimit.sql 迁移完成（网格交易价格下限 grid_price_lower_limit）');
+    } catch (error: any) {
+      logger.warn('123 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
