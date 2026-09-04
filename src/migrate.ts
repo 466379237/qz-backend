@@ -910,6 +910,28 @@ async function runMigrations() {
       logger.warn('123 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 内置 MACD战法：strategies 播种 + 契约播种 + 评估条件字典（幂等）
+    try {
+      const macdStrategyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '124AddMacdStrategy.sql'));
+      for (const stmt of macdStrategyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('124AddMacdStrategy.sql 迁移完成（内置 MACD战法播种 + 契约 + 评估条件字典 strategy_macd）');
+    } catch (error: any) {
+      logger.warn('124 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 内置 MACD快速战法（6/13/5）：strategies 播种 + 契约播种 + 评估条件字典（幂等）
+    try {
+      const macdFastStrategyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '125AddMacdFastStrategy.sql'));
+      for (const stmt of macdFastStrategyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('125AddMacdFastStrategy.sql 迁移完成（内置 MACD快速战法播种 + 契约 + 评估条件字典 strategy_macd_fast）');
+    } catch (error: any) {
+      logger.warn('125 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

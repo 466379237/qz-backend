@@ -8,7 +8,9 @@ import { stockHolderService, type StockHolderInfo } from './stockHolder.service.
 import { stockMarginService, type StockMarginInfo } from './stockMargin.service.js';
 import { stockKlineService } from './stockKline.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
+import { strategyIndicatorService } from './strategyIndicator.service.js';
 import { calcVolumeStats, calcMa3Ma8 } from '../utils/techIndicators.js';
+import { type StrategySignalResult } from '../constants/strategyContract.js';
 import { stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -78,6 +80,8 @@ export interface StockEvalParsed {
   suggest: StockEvalSuggest | string;
   reason: string;
   roleViews: StockAiRoleViews | null;
+  /** 按战法维度的指标分析（统一信号契约，signal/values 由服务端权威回写，AI 只写 analysis） */
+  strategyAnalysis: StrategySignalResult[] | null;
   /** 股东户数（权威回写）：本次户数 */
   holderNum: number | null;
   /** 股东户数较上期增减（绝对数） */
@@ -347,6 +351,28 @@ export class StockEvalService {
       .limit(1);
     if (byName?.stockCode) {
       return { code: byName.stockCode, name: byName.stockName || kw };
+    }
+
+    // 名称兜底：stock_prices 表仅缓存少量常用股，用户输入自选/持仓股名称时
+    // 从 stock_pool 股池表（名称→代码映射）补充解析，避免权威数据（行情/战法）全空
+    const [byPoolName] = await db
+      .select({
+        stockCode: stockPool.stockCode,
+        stockName: stockPool.stockName,
+      })
+      .from(stockPool)
+      .where(
+        and(
+          isNull(stockPool.deletedAt),
+          or(
+            eq(stockPool.stockName, kw),
+            safeName ? like(stockPool.stockName, `%${safeName}%`) : eq(stockPool.stockName, kw),
+          ),
+        ),
+      )
+      .limit(1);
+    if (byPoolName?.stockCode) {
+      return { code: byPoolName.stockCode, name: byPoolName.stockName || kw };
     }
     return null;
   }
@@ -771,6 +797,9 @@ export class StockEvalService {
       suggest,
       reason: reason || advice,
       roleViews,
+      // 战法维度透传：AI 原始 strategyAnalysis（每项 { dimension, analysis }），signal/values 由服务端权威回写
+      strategyAnalysis:
+        Array.isArray(raw.strategyAnalysis) && raw.strategyAnalysis.length ? raw.strategyAnalysis : null,
       holderNum: null,
       holderNumChange: null,
       holderNumRatio: null,
@@ -809,20 +838,20 @@ export class StockEvalService {
     return { parsed, parseOk: true, parseMessage: 'ok' };
   }
 
-  async query(dto: StockEvalAiQueryDto) {
+  async query(dto: StockEvalAiQueryDto, userId: number) {
     const keyword = String(dto.keyword || '').trim();
     if (!keyword) {
       throw new Error('请输入股票名称或代码');
     }
     const mode = await this.resolveStockEvalAiMode({ requireEnabled: true });
     const model = await this.resolveStockEvalAiModel();
-    return this.runEval(keyword, mode, model);
+    return this.runEval(keyword, mode, model, undefined, userId);
   }
 
   /**
    * 关注股购入检查：按专用模式跑 AI，并将 suggest 归一为 建议购入/观望/不购入
    */
-  async queryWatchlistPurchase(keyword: string) {
+  async queryWatchlistPurchase(keyword: string, userId: number) {
     const kw = String(keyword || '').trim();
     if (!kw) {
       throw new Error('请输入股票名称或代码');
@@ -835,7 +864,7 @@ export class StockEvalService {
         'suggest 只能是：建议购入 / 观望 / 不购入（不要输出「关注/不建议」）。',
         '最终是否购入由用户确认，你只给 suggest 与 reason。',
       ],
-    });
+    }, userId);
     if (result.parsed) {
       const mapped = this.normalizePurchaseSuggest(
         String(result.parsed.suggest || result.parsed.advice || ''),
@@ -851,7 +880,7 @@ export class StockEvalService {
    * @param keyword 股票名称或代码
    * @param contextName 渠道商名称（注入 AI 上下文，帮助判断是否继续持有）
    */
-  async queryChannelHolding(keyword: string, contextName?: string) {
+  async queryChannelHolding(keyword: string, contextName: string | undefined, userId: number) {
     const kw = String(keyword || '').trim();
     if (!kw) {
       throw new Error('请输入股票名称或代码');
@@ -871,7 +900,7 @@ export class StockEvalService {
     }
     const result = await this.runEval(kw, mode, model, {
       extraLines,
-    });
+    }, userId);
     if (result.parsed) {
       const mapped = this.normalizeChannelHoldingSuggest(
         String(result.parsed.suggest || result.parsed.advice || ''),
@@ -990,12 +1019,13 @@ export class StockEvalService {
     return '【资金流向】主力资金净流入：暂无本项目可依赖的权威数据源，须在输出中标注「暂无法获取」，禁止编造净流入数值。融资融券维度沿用上方权威融资融券快照。';
   }
 
-  /** 核心测评执行：指定模式/模型 + 权威行情覆盖 */
+  /** 核心测评执行：指定模式/模型 + 权威行情覆盖 + 战法维度权威回写 */
   private async runEval(
     keyword: string,
     mode: { id: number; modeName: string },
     model: { id: number; modelName: string },
     options?: { extraLines?: string[] },
+    userId?: number,
   ) {
     const market = await this.resolveMarketSnapshot(keyword);
     // 并行拉取股东户数（季度披露）与融资融券（交易日更新），失败/缺失时为空，不阻断分析
@@ -1007,7 +1037,31 @@ export class StockEvalService {
         stockMarginService.getMarginInfo(market.identity.code, market.identity.name).catch(() => null),
       ]);
     }
+    // 战法维度：启用战法清单 + 权威快照（回跌线/38战法/MACD/MACD快速），与复盘口径一致、一处修改处处同步
+    const strategyMetas = userId ? await strategyIndicatorService.getEnabledStrategyMetas(userId) : [];
+    const code = market?.identity?.code || '';
+    const strategyBlock = code
+      ? await strategyIndicatorService.buildStrategyAuthorityBlock(
+          code,
+          userId || 0,
+          { warningPrice: undefined, withdrawalPrice: undefined },
+          strategyMetas,
+        )
+      : { text: '', signals: null };
+
     let input = this.buildUserInput({ keyword }, market, holder, margin);
+    // 战法维度提示词：快照 + 维度说明 + 输出约束（无启用战法时整段剔除）
+    if (strategyMetas.length) {
+      const keyList = strategyMetas.map((s) => s.strategyKey).join('|');
+      const strategyLines: string[] = [];
+      if (strategyBlock.text) strategyLines.push(strategyBlock.text);
+      const dimHint = strategyIndicatorService.buildStrategyDimHint(strategyMetas);
+      if (dimHint) strategyLines.push(dimHint);
+      strategyLines.push(
+        `strategyAnalysis 为数组：${strategyMetas.length} 个战法维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }（统一信号契约，signal 与 values 字段由服务端回填，你无需输出）；dimension 仅限固定键 ${keyList}（含义见「战法维度说明」）；仅基于输入【战法维度权威快照】判断，快照缺失或数值缺失时该项 analysis 输出 null；数值由服务端权威回写，AI 禁止编造。`,
+      );
+      input = `${input}\n${strategyLines.join('\n')}`;
+    }
     if (options?.extraLines?.length) {
       input = `${input}\n${options.extraLines.join('\n')}`;
     }
@@ -1032,6 +1086,38 @@ export class StockEvalService {
     const bundleWithHolder = this.applyHolderToBundle(bundle, holder);
     const parsedWithMargin = this.applyMarginToParsed(parsedWithHolder, margin);
     const bundleWithMargin = this.applyMarginToBundle(bundleWithHolder, margin);
+
+    // 战法维度权威回写（AI 只写 analysis，signal/values 由服务端回写；与复盘口径一致）
+    // 拉取失败/无 code/无启用战法时 strategyAnalysis 保持 null，不阻断 AI 主流程
+    if (strategyBlock?.signals && parsedWithMargin && strategyMetas.length) {
+      const src = Array.isArray(parsedWithMargin.strategyAnalysis) ? parsedWithMargin.strategyAnalysis : [];
+      const analysisOf = (dim: string) => {
+        const it = (src as any[]).find((x) => x?.dimension === dim);
+        return it && typeof it.analysis === 'string' && it.analysis.trim() ? it.analysis : null;
+      };
+      const strategyAnalysis = strategyIndicatorService.buildStrategyAnalysis(
+        strategyMetas,
+        strategyBlock.signals,
+        analysisOf,
+      );
+      parsedWithMargin.strategyAnalysis = strategyAnalysis;
+      // bundle.stocks[0] 同步回写（保持 parsed 与 bundle 展示一致）
+      const firstStock = bundleWithMargin?.stocks?.[0];
+      if (firstStock && typeof firstStock === 'object') {
+        firstStock.strategyAnalysis = strategyAnalysis;
+      }
+      // 38战法 MA3/MA8 相差历史持久化（best-effort，失败不阻塞）
+      const enabledKeys = new Set(strategyMetas.map((s) => s.strategyKey));
+      if (enabledKeys.has('ma3ma8') && strategyBlock.signals.ma3 != null && market?.quote?.dataDate) {
+        await strategyIndicatorService.persistMaDiffHistory(
+          userId || 0,
+          code || parsedWithMargin.code,
+          market.identity?.name || parsedWithMargin.name,
+          market.quote.dataDate,
+          strategyBlock.signals,
+        );
+      }
+    }
 
     return {
       keyword,

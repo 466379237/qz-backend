@@ -620,6 +620,13 @@ export class AiModeService {
       logger.warn(`多Agent汇总失败: modeId=${mode.id}, error=${errorMessage}`);
     }
 
+    // 汇总后：把四角色各自的单股观点确定性回填到 stocks[].roleViews。
+    // 原因：多角色模式（如「多角色持仓分析」）各角色先并行产出每只股票观点（view），
+    // 但汇总步为控制输出体量不写 roleViews；此处用角色真实产出回填，保证前端四角色块可渲染。
+    if (parseResult) {
+      this.mergeRoleViewsFromRoles(parseResult, roleResults);
+    }
+
     const requestLog = JSON.stringify({ runMode: 'multi_agent', steps: requestSteps }, null, 2);
     return this.persistRun({
       modeId: mode.id,
@@ -1098,6 +1105,43 @@ export class AiModeService {
 3. stocks[] 每项仅含：code、name、assessment、advice、suggest、reason、dangerLevel、price、changePct、dataDate；禁止 roleViews、skillQueries、sectorAnalysis、trendAnalysis、mainForceAnalysis 等长字段。
 4. assessment/advice/reason 各不超过 80 字；overallAnalysis 不超过 200 字；suggestions 最多 5 条、每条不超过 40 字。
 5. 必须覆盖输入持仓的全部股票代码；price/changePct/dataDate 使用用户输入中的权威值，禁止编造。`;
+  }
+
+  /**
+   * 将四角色各自的单股观点合并回汇总结果 stocks[].roleViews
+   * 按股票代码（缺代码时按名称）匹配，把每个成功角色的 stocks[].view 写入 roleViews[key]；
+   * 已存在的 roleViews 字段保留，角色观点覆盖同键；模板占位说明（…（白话…））跳过。
+   */
+  private mergeRoleViewsFromRoles(
+    parseResult: Record<string, any>,
+    roleResults: { role: { key: string }; trace: AgentTrace; ok: boolean }[],
+  ): void {
+    const stocks = Array.isArray(parseResult.stocks) ? parseResult.stocks : [];
+    if (!stocks.length) return;
+    const sources = roleResults
+      .filter((r) => r.ok && r.trace.parseResult && Array.isArray(r.trace.parseResult.stocks))
+      .map((r) => ({ key: r.role.key, stocks: r.trace.parseResult!.stocks as Record<string, any>[] }));
+    if (!sources.length) return;
+
+    for (const stock of stocks) {
+      const code = String(stock?.code || '').trim();
+      const name = String(stock?.name || '').trim();
+      if (!code && !name) continue;
+      const views: Record<string, string> = {};
+      for (const src of sources) {
+        const matched = src.stocks.find(
+          (s) => String(s?.code || '').trim() === code || (!code && String(s?.name || '').trim() === name),
+        );
+        const raw = matched?.view;
+        const view = raw != null ? String(raw).trim() : '';
+        // 跳过「XX观点摘要（白话）」等模板占位说明，避免透出到前端
+        if (!view || view === 'null' || /^[\u4e00-\u9fa5A-Za-z（）·]+（白话[^）]*）$/.test(view)) continue;
+        views[src.key] = view;
+      }
+      if (!Object.keys(views).length) continue;
+      const existing = stock.roleViews && typeof stock.roleViews === 'object' ? stock.roleViews : {};
+      stock.roleViews = { ...existing, ...views };
+    }
   }
 
   /** 截断过长文本 */

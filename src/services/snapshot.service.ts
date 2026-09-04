@@ -1574,12 +1574,28 @@ export class SnapshotService {
     // 3. 计算最高价（三者取最大）
     const highestPrice = Math.max(dbHighestPrice, previousHighestPrice, latestPrice);
 
-    // 4. 用本次快照的实际盈亏（市值-成本总额）与历史最高比较取最大值
-    const existingHighestProfit = existing.length > 0 ? Number(existing[0].highestProfit) || 0 : 0;
+    // 4.5 轮次判定：以最近一条 quantity=0 快照为界，清仓后重新买入视为新一轮
+    //     与 calcRoundHoldingCost 的轮次划分保持一致，避免继承上一轮的最高盈利/最大亏损
+    const latestCleared = await db
+      .select({ snapshotDate: holdingSnapshots.snapshotDate })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        eq(holdingSnapshots.stockCode, stockCode),
+        eq(holdingSnapshots.quantity, 0),
+      ))
+      .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
+      .limit(1);
+    // 本次有持仓且最近一次快照为清仓 → 重新买入（新轮次），不继承历史最高盈利/最大亏损
+    const isNewRound = quantity > 0 && latestCleared.length > 0;
+
+    // 5. 用本次快照的实际盈亏（市值-成本总额）与历史最高比较取最大值
+    //    重新买入时从当前浮盈重新起算（等效于首次买入），不继承上一轮残留值
+    const existingHighestProfit = (!isNewRound && existing.length > 0) ? Number(existing[0].highestProfit) || 0 : 0;
     const highestProfit = Math.max(existingHighestProfit, unrealizedPnl);
     // 历史最大亏损（与 highestProfit 对称，单调向负累积）：
     // 取历史最低值与本次盈亏的较小者；未亏损前保持 0
-    const existingLowestProfit = existing.length > 0 ? Number(existing[0].lowestProfit) || 0 : 0;
+    const existingLowestProfit = (!isNewRound && existing.length > 0) ? Number(existing[0].lowestProfit) || 0 : 0;
     const lowestProfit = Math.min(existingLowestProfit, unrealizedPnl);
 
     // 6. 计算当前跌落（基于最高盈利和当前盈利的差距）

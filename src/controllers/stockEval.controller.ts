@@ -2,6 +2,7 @@ import { Context } from 'hono';
 import { stockEvalService } from '../services/stockEval.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
+import { getCurrentUserId } from '../utils/auth.js';
 
 /**
  * 股票测评控制器
@@ -15,7 +16,7 @@ export const stockEvalController = {
       if (!keyword || !String(keyword).trim()) {
         return c.json(fail(1001, 'keyword 不能为空'));
       }
-      const data = await stockEvalService.query({ keyword: String(keyword).trim() });
+      const data = await stockEvalService.query({ keyword: String(keyword).trim() }, getCurrentUserId(c));
       return c.json(success(data));
     } catch (error: any) {
       logger.error('股票测评 AI 查询失败:', error.message);

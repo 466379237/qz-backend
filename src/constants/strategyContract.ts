@@ -51,6 +51,34 @@ export interface BuiltinSignalInput {
   diffPct?: number | null;
   /** 较昨日：放大/缩小/持平 */
   diffChange?: '放大' | '缩小' | '持平' | null;
+  /** MACD战法：最新 DIF（速度） */
+  dif?: number | null;
+  /** MACD战法：最新 DEA（速度的趋势/平均车速） */
+  dea?: number | null;
+  /** MACD战法：最新 MACD柱（加速度/动能） */
+  macdBar?: number | null;
+  /** MACD战法：零轴档位（零轴上方（D档）/零轴下方（R档）） */
+  macdZone?: string | null;
+  /** MACD战法：金叉/死叉/无 */
+  macdCross?: string | null;
+  /** MACD战法：交叉位置（水上金叉/水下金叉/水上死叉/水下死叉/无） */
+  macdCrossZone?: string | null;
+  /** MACD战法：柱变化（红柱放大/缩短、绿柱缩短/放大、走平） */
+  macdBarChange?: string | null;
+  /** MACD快速战法（6/13/5）：最新 DIF（速度） */
+  difFast?: number | null;
+  /** MACD快速战法（6/13/5）：最新 DEA（速度的趋势/平均车速） */
+  deaFast?: number | null;
+  /** MACD快速战法（6/13/5）：最新 MACD柱（加速度/动能） */
+  macdBarFast?: number | null;
+  /** MACD快速战法（6/13/5）：零轴档位（零轴上方（D档）/零轴下方（R档）） */
+  macdFastZone?: string | null;
+  /** MACD快速战法（6/13/5）：金叉/死叉/无 */
+  macdFastCross?: string | null;
+  /** MACD快速战法（6/13/5）：交叉位置（水上金叉/水下金叉/水上死叉/水下死叉/无） */
+  macdFastCrossZone?: string | null;
+  /** MACD快速战法（6/13/5）：柱变化（红柱放大/缩短、绿柱缩短/放大、走平） */
+  macdFastBarChange?: string | null;
 }
 
 /** 内置战法契约项：声明输入/输出字段 + 从权威信号产出统一契约 */
@@ -63,6 +91,61 @@ export interface BuiltinStrategyContract {
 
 const f = (name: string, label: string, type: StrategyFieldType, desc?: string): StrategyField =>
   desc ? { name, label, type, desc } : { name, label, type };
+
+/**
+ * MACD 系列契约工厂（macd / macdFast 共享输出字段与 build 逻辑）
+ * 仅输入字段 desc（EMA 周期参数不同）与 pick 选择器不同；build 统一由
+ * 零轴档位 + 交叉位置 + 柱变化拼接 signal，values 输出 dif/dea/macdBar/zone/cross/crossZone/barChange
+ * @param pick 从权威信号（BuiltinSignalInput）中取出本战法对应的信号字段
+ */
+function createMacdContract(opts: {
+  difDesc: string;
+  deaDesc: string;
+  macdBarDesc: string;
+  pick: (sig: BuiltinSignalInput) => {
+    dif: number | null;
+    dea: number | null;
+    macdBar: number | null;
+    zone: string | null;
+    cross: string | null;
+    crossZone: string | null;
+    barChange: string | null;
+  };
+}): BuiltinStrategyContract {
+  return {
+    inputFields: [
+      f('close', '现价', 'number', '最新收盘价'),
+      f('dif', 'DIF', 'number', opts.difDesc),
+      f('dea', 'DEA', 'number', opts.deaDesc),
+      f('macdBar', 'MACD柱', 'number', opts.macdBarDesc),
+    ],
+    outputFields: [
+      f('signal', '信号', 'string', '零轴档位+交叉位置+柱变化拼接'),
+      f('dif', 'DIF', 'number'),
+      f('dea', 'DEA', 'number'),
+      f('macdBar', 'MACD柱', 'number'),
+      f('zone', '零轴档位', 'string', '零轴上方（D档）/零轴下方（R档）'),
+      f('cross', '交叉', 'string', '金叉/死叉/无'),
+      f('crossZone', '交叉位置', 'string', '水上金叉（强势买入）/水下金叉（反弹，谨慎）/水上死叉（强势股回调）/水下死叉（弱势看空）/无'),
+      f('barChange', '柱变化', 'string', '红柱放大（动能增强）/红柱缩短（动能减弱）/绿柱缩短（动能减弱）/绿柱放大（动能增强）/柱走平'),
+    ],
+    build(sig) {
+      const { dif, dea, macdBar, zone, cross, crossZone, barChange } = opts.pick(sig);
+      const signal = [zone, crossZone, barChange].filter(Boolean).join('；') || null;
+      const values = {
+        close: sig.close,
+        dif,
+        dea,
+        macdBar,
+        zone,
+        cross,
+        crossZone,
+        barChange,
+      };
+      return { signal, values };
+    },
+  };
+}
 
 /**
  * 内置战法注册表（key 与 BUILTIN_STRATEGY_KEYS 一一对应）
@@ -132,4 +215,36 @@ export const BUILTIN_STRATEGY_REGISTRY: Record<string, BuiltinStrategyContract> 
       return { signal, values };
     },
   },
+
+  // MACD战法：零轴档位（方向看零轴）+ 金叉死叉（油门刹车）+ 柱动能（反转看柱子），标准参数 12/26/9
+  macd: createMacdContract({
+    difDesc: 'EMA(12)-EMA(26)，速度；>0为D档 <0为R档',
+    deaDesc: 'EMA(DIF,9)，速度的趋势（平均车速）',
+    macdBarDesc: '(DIF-DEA)*2，加速度（动能增减）',
+    pick: (sig) => ({
+      dif: sig.dif ?? null,
+      dea: sig.dea ?? null,
+      macdBar: sig.macdBar ?? null,
+      zone: sig.macdZone ?? null,
+      cross: sig.macdCross ?? null,
+      crossZone: sig.macdCrossZone ?? null,
+      barChange: sig.macdBarChange ?? null,
+    }),
+  }),
+
+  // MACD快速战法：参考 MACD 战法延伸的快周期版本，参数 6/13/5，以 6 天为周期更快反应行情变化
+  macdFast: createMacdContract({
+    difDesc: 'EMA(6)-EMA(13)，速度；>0为D档 <0为R档',
+    deaDesc: 'EMA(DIF,5)，速度的趋势（平均车速）',
+    macdBarDesc: '(DIF-DEA)*2，加速度（动能增减）',
+    pick: (sig) => ({
+      dif: sig.difFast ?? null,
+      dea: sig.deaFast ?? null,
+      macdBar: sig.macdBarFast ?? null,
+      zone: sig.macdFastZone ?? null,
+      cross: sig.macdFastCross ?? null,
+      crossZone: sig.macdFastCrossZone ?? null,
+      barChange: sig.macdFastBarChange ?? null,
+    }),
+  }),
 };

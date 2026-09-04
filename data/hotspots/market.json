@@ -1,14 +1,14 @@
 {
-  "fetchedAt": "2026-09-02 10:02:06",
+  "fetchedAt": "2026-09-03 14:35:17",
   "source": "eastmoney",
-  "dataDate": "2026-09-02",
-  "dataTime": "10:02:06",
+  "dataDate": "2026-09-03",
+  "dataTime": "14:35:17",
   "indices": [],
   "breadth": {
     "up": null,
     "down": null,
     "flat": null,
-    "limitUp": 30,
+    "limitUp": 41,
     "limitDown": 0
   }
 }

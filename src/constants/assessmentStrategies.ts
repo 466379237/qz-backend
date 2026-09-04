@@ -33,6 +33,6 @@ export function strategyName(value: string): string | null {
  * 在战法管理中受保护：strategy_key 不可改、不可删除、可启停。
  * 注意：自建战法 strategy_key 也会以 STRATEGY_PREFIX 开头但不在本清单中。
  */
-export const BUILTIN_STRATEGY_KEYS = ['pullbackLine', 'ma3ma8'] as const;
+export const BUILTIN_STRATEGY_KEYS = ['pullbackLine', 'ma3ma8', 'macd', 'macdFast'] as const;
 
 export type BuiltinStrategyKey = (typeof BUILTIN_STRATEGY_KEYS)[number];

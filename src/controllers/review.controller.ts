@@ -230,6 +230,39 @@ export const reviewController = {
     }
   },
 
+  /**
+   * 保存单股 AI 分析结果到复盘记录
+   * 分析本身由前端统一走测评接口 ai-query（只读），此处仅把解析结果写回 aiReviewResult.stocks
+   */
+  async saveHoldingAiResult(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const holdingId = parseInt(c.req.param('holdingId'));
+      if (!holdingId) {
+        return c.json(fail(1005, '持股 ID 无效'));
+      }
+      const body = await c.req.json().catch(() => ({}));
+      const stock = body?.stock || null;
+      if (!stock || typeof stock !== 'object' || !String(stock.code || '').trim()) {
+        return c.json(fail(1001, 'AI 结果缺少股票代码，无法保存'));
+      }
+
+      const result = await reviewService.saveHoldingAiResult(userId, id, holdingId, stock);
+      return c.json(success(result, '该股AI分析已保存'));
+    } catch (error: any) {
+      const msg = error.message || '服务器内部错误';
+      logger.error('保存单股AI分析结果失败:', msg);
+      if (msg.includes('复盘') || msg.includes('持股') || msg.includes('股票代码')) {
+        return c.json(fail(1005, msg));
+      }
+      return c.json(fail(5000, msg));
+    }
+  },
+
   async saveHoldingReview(c: Context) {
     try {
       const userId = getCurrentUserId(c);
