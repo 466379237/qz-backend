@@ -111,6 +111,43 @@ export class HotspotPoolSyncService {
     );
     return result;
   }
+
+  /**
+   * 热度榜板块补充：把今日涨幅前10 + 跌幅前10 板块（chart.json heatRefs）
+   * upsert 进用户概念板块库，解决 month-sectors 板块不全问题。
+   * 去重：upsertFromHotspot 按 BK 码优先、名称兜底，命中已有概念则更新不新建；
+   * 仅建概念（不带成分股），避免为跌幅板块额外调用选股 API。
+   */
+  async syncHeatRanking(userId: number): Promise<{ conceptsCreated: number; conceptsUpdated: number; errors: string[] }> {
+    const out = { conceptsCreated: 0, conceptsUpdated: 0, errors: [] as string[] };
+    const heatRefs = hotspotFetchService.readChartBundle()?.today?.heatRefs || [];
+    if (!heatRefs.length) {
+      logger.warn('[hotspotPoolSync:heat] 今日榜 heatRefs 为空，跳过概念板块补充');
+      return out;
+    }
+    for (const ref of heatRefs) {
+      const name = String(ref.name || '').trim();
+      if (!name) continue;
+      try {
+        const upsert = await conceptBoardService.upsertFromHotspot(userId, {
+          name,
+          boardCode: ref.code ?? null,
+          remark: `热度榜自动补充${ref.code ? ` ${ref.code}` : ''}`,
+          stocks: [],
+        });
+        if (upsert.created) out.conceptsCreated += 1;
+        else out.conceptsUpdated += 1;
+      } catch (e: any) {
+        const msg = `热度板块「${name}」补充失败: ${e?.message || e}`;
+        logger.warn(msg);
+        out.errors.push(msg);
+      }
+    }
+    logger.info(
+      `[hotspotPoolSync:heat] user=${userId} 热度榜补充 concepts+${out.conceptsCreated}/~${out.conceptsUpdated} errors=${out.errors.length}`,
+    );
+    return out;
+  }
 }
 
 export const hotspotPoolSyncService = new HotspotPoolSyncService();

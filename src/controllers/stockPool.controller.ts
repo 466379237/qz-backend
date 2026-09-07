@@ -82,6 +82,21 @@ export const stockPoolController = {
     }
   },
 
+  /**
+   * 批量补齐板块：对板块为空的股票从东财拉取所属板块
+   * 路由：POST /stockPool/backfill-sectors（需注册在 /:stockCode 之前）
+   */
+  async backfillSectors(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const result = await stockPoolService.backfillSectors(userId);
+      return c.json(success(result, `补齐完成：${result.filled}/${result.checked}`));
+    } catch (error: any) {
+      logger.error('批量补齐板块失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
   async getByStockCode(c: Context) {
     try {
       const userId = getCurrentUserId(c);

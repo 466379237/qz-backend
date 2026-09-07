@@ -257,13 +257,45 @@ export class ScheduledPlanService {
   }
 
   /**
-   * 列表（当前用户）；首次为空时自动补种默认热点 / 内置交割日 / 默认月度规则 / 盘中AI分析
+   * 补种内置「周分析·交易日10点汇总」规则
+   * 幂等：仅当该用户不存在任何未删除的 WEEKLY_ANALYSIS 规则时创建（老用户也能补种）
+   */
+  private async ensureDefaultWeeklyAnalysisRule(userId: number) {
+    const db = getDb();
+    const existing = await db
+      .select({ id: scheduledPlans.id })
+      .from(scheduledPlans)
+      .where(
+        and(
+          eq(scheduledPlans.userId, userId),
+          eq(scheduledPlans.taskType, 'WEEKLY_ANALYSIS'),
+          isNull(scheduledPlans.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (existing.length > 0) return;
+
+    await this.create(userId, {
+      name: '周分析·交易日10点汇总',
+      enabled: true,
+      taskType: 'WEEKLY_ANALYSIS',
+      recurType: 'WORKDAY',
+      recurValue: '',
+      runTime: '10:00',
+      action: 'WATCH',
+    });
+    logger.info(`已为用户 ${userId} 种子周分析定时规则（交易日 10:00）`);
+  }
+
+  /**
+   * 列表（当前用户）；首次为空时自动补种默认热点 / 内置交割日 / 默认月度规则 / 盘中AI分析 / 周分析
    */
   async list(userId: number, params: { enabled?: boolean; recurType?: string; taskType?: string; name?: string } = {}) {
     await this.ensureDefaultHotspotRule(userId);
     await this.ensureDefaultDeliveryRules(userId);
     await this.ensureDefaultMonthlyRules(userId);
     await this.ensureDefaultAiAnalysisRules(userId);
+    await this.ensureDefaultWeeklyAnalysisRule(userId);
     await scheduledPlanTrigger.refreshTodayStatusForUser(userId);
 
     const db = getDb();
@@ -431,15 +463,15 @@ export class ScheduledPlanService {
   async create(userId: number, data: CreateScheduledPlanDto) {
     const db = getDb();
     const taskType: ScheduledTaskType = data.taskType || 'PLAN';
-    // AI 盯盘分析强制交易日周期
+    // AI 盯盘分析 / 周分析汇总强制交易日周期
     const recurType: ScheduledRecurType =
-      taskType === 'AI_ANALYSIS' ? 'WORKDAY' : data.recurType;
+      taskType === 'AI_ANALYSIS' || taskType === 'WEEKLY_ANALYSIS' ? 'WORKDAY' : data.recurType;
     const recurValue = this.normalizeRecur(taskType, recurType, data.recurValue);
     const runTime = normalizeRunTime(data.runTime);
-    if ((taskType === 'HOTSPOT_REFRESH' || taskType === 'AI_ANALYSIS') && !runTime) {
+    if ((taskType === 'HOTSPOT_REFRESH' || taskType === 'AI_ANALYSIS' || taskType === 'WEEKLY_ANALYSIS') && !runTime) {
       throw new Error('该任务类型须指定执行时刻');
     }
-    const isNoStockTask = taskType === 'HOTSPOT_REFRESH' || taskType === 'AI_ANALYSIS';
+    const isNoStockTask = taskType === 'HOTSPOT_REFRESH' || taskType === 'AI_ANALYSIS' || taskType === 'WEEKLY_ANALYSIS';
     const action = data.action || 'WATCH';
     const todayStr = formatDate(new Date());
 

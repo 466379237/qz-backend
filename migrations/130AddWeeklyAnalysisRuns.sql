@@ -1,0 +1,25 @@
+-- 周分析定时汇总结果表：每交易日10点定时生成 + 手动生成落库，供首页「周分析」卡片读取最近一份
+CREATE TABLE IF NOT EXISTS weekly_analysis_runs (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  uuid VARCHAR(36) NOT NULL UNIQUE,
+  user_id BIGINT NOT NULL,
+  plan_date DATE NOT NULL COMMENT '执行日 YYYY-MM-DD（每用户每天一份，判重用）',
+  run_time VARCHAR(5) COMMENT '规则配置时刻 HH:mm，手动为 NULL',
+  source VARCHAR(16) NOT NULL DEFAULT 'SCHEDULE' COMMENT 'SCHEDULE=定时 / MANUAL=手动',
+  rule_id BIGINT COMMENT '关联 scheduled_plans.id，手动为 NULL',
+  data_fetched_at VARCHAR(32) COMMENT '权威数据时间（来自 refreshForAiQuery）',
+  data_source VARCHAR(16) COMMENT 'live / stale_snapshot',
+  mode_id BIGINT,
+  mode_name VARCHAR(64),
+  model_id BIGINT,
+  model_name VARCHAR(64),
+  report JSON COMMENT 'parseResult（WeeklyAnalysisReportData 固定 JSON）',
+  raw_result TEXT COMMENT 'responseLog 原文，JSON 解析失败时降级展示',
+  status VARCHAR(16) NOT NULL DEFAULT 'PENDING' COMMENT 'DONE / ERROR',
+  error_message TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  deleted_at DATETIME,
+  KEY idx_user_date (user_id, plan_date),
+  KEY idx_user_status (user_id, status, plan_date)
+);

@@ -1,4 +1,4 @@
-import { eq, and, asc, desc, count, isNull, like, sql } from 'drizzle-orm';
+import { eq, and, or, asc, desc, count, isNull, like, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { stockPool, stockRoundRecords, holdingSnapshots } from '../db/schema.js';
@@ -6,6 +6,7 @@ import { logger } from '../utils/logger.js';
 import type { StockPoolItem, SaveStockPoolDto, StockRoundRecord, SaveStockRoundRecordDto } from '../types/index.js';
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
+import { stockSectorService } from './stockSector.service.js';
 
 /**
  * 股池服务 — CRUD + 批量查询
@@ -66,7 +67,13 @@ export class StockPoolService {
     if (params.stockCode) conditions.push(like(stockPool.stockCode, `%${params.stockCode}%`));
     if (params.stockName) conditions.push(like(stockPool.stockName, `%${params.stockName}%`));
     if (params.securityType) conditions.push(eq(stockPool.securityType, params.securityType));
-    if (params.industry) conditions.push(like(stockPool.industry, `%${params.industry}%`));
+    // 板块多选：前端以逗号分隔传入，按值拆分后 OR 模糊匹配（任一命中即返回）
+    if (params.industry) {
+      const sectors = String(params.industry).split(',').map((s) => s.trim()).filter(Boolean);
+      if (sectors.length) {
+        conditions.push(or(...sectors.map((s) => like(stockPool.industry, `%${s}%`)))!);
+      }
+    }
     if (params.stockSource) conditions.push(eq(stockPool.stockSource, params.stockSource));
 
     const where = and(...conditions);
@@ -141,6 +148,12 @@ export class StockPoolService {
     const db = getDb();
     // 从数据字典读取回跌线默认值
     const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
+    // 板块未填且为股票时，自动从东财拉取个股所属板块补齐（失败不阻断创建）
+    let industry = data.industry || null;
+    if (!industry && (data.securityType || 'STOCK') === 'STOCK') {
+      const names = await stockSectorService.fetchSectorNames(data.stockCode);
+      if (names.length) industry = stockSectorService.joinSectorNames(names);
+    }
     const result = await db
       .insert(stockPool)
       .values({
@@ -152,7 +165,8 @@ export class StockPoolService {
         warningLine: data.warningLine?.toString() || pullbackDefaults.warningLine,
         withdrawalLine: data.withdrawalLine?.toString() || pullbackDefaults.withdrawalLine,
         stockStatus: data.stockStatus || '持有',
-        industry: data.industry || null,
+        stockType: data.stockType || 'NORMAL',
+        industry,
         note: data.note || null,
         stockSource: data.stockSource || null,
         channelBuyRange: data.channelBuyRange || null,
@@ -202,6 +216,7 @@ export class StockPoolService {
     if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
     if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;
+    if (data.stockType !== undefined) updateData.stockType = data.stockType;
     if (data.dkStatus !== undefined) updateData.dkStatus = data.dkStatus || null;
     if (data.bollStatus !== undefined) updateData.bollStatus = data.bollStatus || null;
     if (data.skdjStatus !== undefined) updateData.skdjStatus = data.skdjStatus || null;
@@ -232,6 +247,7 @@ export class StockPoolService {
     if (data.pullbackSellPercent !== undefined) updateData.pullbackSellPercent = data.pullbackSellPercent;
     if (data.stopLossPrice !== undefined) updateData.stopLossPrice = data.stopLossPrice;
     if (data.orderQuantity !== undefined) updateData.orderQuantity = data.orderQuantity;
+    if (data.stopLossSource !== undefined) updateData.stopLossSource = data.stopLossSource;
     if (data.pullbackSellPeak !== undefined) updateData.pullbackSellPeak = data.pullbackSellPeak;
     if (data.pullbackSellCumulative !== undefined) updateData.pullbackSellCumulative = data.pullbackSellCumulative;
     if (data.bounceBuyLow !== undefined) updateData.bounceBuyLow = data.bounceBuyLow;
@@ -259,6 +275,44 @@ export class StockPoolService {
       .where(and(eq(stockPool.id, id), eq(stockPool.userId, userId)));
     logger.info(`股池删除: id=${id}`);
     return { id, deletedAt: deletedAt.toISOString() };
+  }
+
+  /**
+   * 批量补齐板块：对当前用户板块为空的股票逐条从东财拉取所属板块写入
+   * 串行 + 200ms 间隔，避免高频请求被东财限流
+   */
+  async backfillSectors(userId: number): Promise<{ checked: number; filled: number; failed: number }> {
+    const db = getDb();
+    const rows = await db
+      .select({ id: stockPool.id, stockCode: stockPool.stockCode })
+      .from(stockPool)
+      .where(
+        and(
+          eq(stockPool.userId, userId),
+          eq(stockPool.securityType, 'STOCK'),
+          isNull(stockPool.deletedAt),
+          or(isNull(stockPool.industry), eq(stockPool.industry, '')),
+        ),
+      );
+
+    let filled = 0;
+    let failed = 0;
+    for (const row of rows) {
+      const names = await stockSectorService.fetchSectorNames(row.stockCode);
+      if (names.length) {
+        await db
+          .update(stockPool)
+          .set({ industry: stockSectorService.joinSectorNames(names), updatedAt: new Date() })
+          .where(and(eq(stockPool.id, row.id), eq(stockPool.userId, userId)));
+        filled += 1;
+      } else {
+        failed += 1;
+      }
+      // 间隔 200ms 控制请求频率
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    logger.info(`[backfillSectors] userId=${userId} checked=${rows.length} filled=${filled} failed=${failed}`);
+    return { checked: rows.length, filled, failed };
   }
 
   /** 格式化 Decimal/Numeric 字段为 number */

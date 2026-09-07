@@ -3,6 +3,7 @@ import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { monthlySectorSelections, conceptBoards } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
+import { sectorHeatService } from './sectorHeat.service.js';
 import type { SaveMonthlySectorSelectionDto } from '../types/index.js';
 
 /** 每月最少/最多可选板块数 */
@@ -101,6 +102,30 @@ export class MonthlySectorService {
 
     logger.info(`本月投资板块已保存: userId=${userId}, year=${year}, month=${month}, count=${conceptIds.length}`);
     return this.getByMonth(userId, year, month);
+  }
+
+  /**
+   * 概念板块热度列表：把有效期窗口内的板块热度积分挂到用户概念板块上
+   * 匹配：BK 码命中 sector_code 优先，名称兜底；未命中 heat 为 null
+   */
+  async getSectorHeat(userId: number) {
+    const db = getDb();
+    const concepts = await db
+      .select({
+        id: conceptBoards.id,
+        name: conceptBoards.name,
+        boardCode: conceptBoards.boardCode,
+      })
+      .from(conceptBoards)
+      .where(and(eq(conceptBoards.userId, userId), isNull(conceptBoards.deletedAt)))
+      .orderBy(desc(conceptBoards.createdAt));
+    const heatMap = await sectorHeatService.attachHeat(concepts);
+    return concepts.map((row) => ({
+      conceptId: row.id,
+      name: row.name,
+      boardCode: row.boardCode ?? null,
+      heat: heatMap[row.id] ?? null,
+    }));
   }
 }
 

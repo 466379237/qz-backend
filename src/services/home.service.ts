@@ -20,12 +20,75 @@ export class HomeService {
       this.getWatchStocks(userId),
     ]);
 
+    // 临近止损风险清单：首页 L1③「重点亏损/临近止损」模块数据源
+    const riskStocks = await this.getRiskStocks(userId);
+
     return {
       pendingPlans,
       holdings: holdingData.holdings,
       sourceRatios: holdingData.sourceRatios,
       watchStocks,
+      riskStocks,
     };
+  }
+
+  /**
+   * 临近止损风险清单（亏损持仓中设置了止损价的股票）
+   * 口径：quantity>0、未删、unrealizedPnl<0、stopLossPrice>0（未设止损价无法计算距离，不纳入）
+   * 距止损% = (最新价 - 止损价) / 最新价 × 100，升序（越近越危险）
+   */
+  private async getRiskStocks(userId: number): Promise<any[]> {
+    const db = getDb();
+
+    const records = await db
+      .select({
+        stockCode: stockPool.stockCode,
+        stockName: stockPool.stockName,
+        securityType: stockPool.securityType,
+        latestPrice: stockPool.latestPrice,
+        stopLossPrice: stockPool.stopLossPrice,
+        warningPrice: stockPool.warningPrice,
+        withdrawalPrice: stockPool.withdrawalPrice,
+        unrealizedPnl: stockPool.unrealizedPnl,
+        pnlRatio: stockPool.pnlRatio,
+        dangerLevel: stockPool.dangerLevel,
+        trendType: stockPool.trendType,
+        trendDays: stockPool.trendDays,
+      })
+      .from(stockPool)
+      .where(and(
+        eq(stockPool.userId, userId),
+        sql`${stockPool.quantity} > 0`,
+        sql`${stockPool.unrealizedPnl} < 0`,
+        sql`${stockPool.stopLossPrice} > 0`,
+        isNull(stockPool.deletedAt),
+      ));
+
+    return records
+      .map((r) => {
+        const latestPrice = Number(r.latestPrice) || 0;
+        const stopLossPrice = Number(r.stopLossPrice) || 0;
+        // latestPrice 异常为 0 时无法计算距离，按 0 处理（前端仍可见该股，距止损显示 0%）
+        const distanceToStopLossPct = latestPrice > 0
+          ? Math.round(((latestPrice - stopLossPrice) / latestPrice) * 10000) / 100
+          : 0;
+        return {
+          stockCode: r.stockCode,
+          stockName: r.stockName,
+          securityType: r.securityType || 'STOCK',
+          latestPrice,
+          stopLossPrice,
+          warningPrice: Number(r.warningPrice) || null,
+          withdrawalPrice: Number(r.withdrawalPrice) || null,
+          unrealizedPnl: Number(r.unrealizedPnl) || 0,
+          pnlRatio: Number(r.pnlRatio) || 0,
+          dangerLevel: r.dangerLevel || null,
+          trendType: r.trendType || null,
+          trendDays: r.trendDays ?? null,
+          distanceToStopLossPct,
+        };
+      })
+      .sort((a, b) => a.distanceToStopLossPct - b.distanceToStopLossPct);
   }
 
   /**
@@ -95,6 +158,13 @@ export class HomeService {
         unrealizedPnl: stockPool.unrealizedPnl,
         pnlRatio: stockPool.pnlRatio,
         stockSource: stockPool.stockSource,
+        // 止损/趋势字段：首页风险相关展示复用（与 riskStocks 同口径）
+        stopLossPrice: stockPool.stopLossPrice,
+        warningPrice: stockPool.warningPrice,
+        withdrawalPrice: stockPool.withdrawalPrice,
+        dangerLevel: stockPool.dangerLevel,
+        trendType: stockPool.trendType,
+        trendDays: stockPool.trendDays,
       })
       .from(stockPool)
       .where(and(
@@ -121,6 +191,12 @@ export class HomeService {
           latestPrice: Number(r.latestPrice) || 0,
           unrealizedPnl: pnl,
           pnlRatio: Number(r.pnlRatio) || 0,
+          stopLossPrice: Number(r.stopLossPrice) || null,
+          warningPrice: Number(r.warningPrice) || null,
+          withdrawalPrice: Number(r.withdrawalPrice) || null,
+          dangerLevel: r.dangerLevel || null,
+          trendType: r.trendType || null,
+          trendDays: r.trendDays ?? null,
           _marketValue: marketValue,
           _totalCost: cost,
         };

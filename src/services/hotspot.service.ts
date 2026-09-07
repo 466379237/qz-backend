@@ -1,6 +1,7 @@
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, desc } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { aiModes, aiModels } from '../db/schema.js';
+import { aiModes, aiModels, weeklyAnalysisRuns } from '../db/schema.js';
+import { generateUuid } from '../utils/uuid.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
 import {
@@ -475,6 +476,20 @@ export class HotspotService {
       };
     }
 
+    // 今日榜额外补充：涨幅前10+跌幅前10 板块进概念板块库（month-sectors 补全，upsert 去重）
+    if (period === 'today') {
+      try {
+        const heatSync = await hotspotPoolSyncService.syncHeatRanking(userId);
+        if (poolSync) {
+          poolSync.conceptsCreated += heatSync.conceptsCreated;
+          poolSync.conceptsUpdated += heatSync.conceptsUpdated;
+          poolSync.errors.push(...heatSync.errors);
+        }
+      } catch (e: any) {
+        logger.warn(`热度榜概念板块补充失败: ${e?.message || e}`);
+      }
+    }
+
     const input = this.buildUserInput(dto, {
       dataSource: refresh.dataSource,
       liveError: refresh.liveError,
@@ -500,6 +515,108 @@ export class HotspotService {
       usedAiMode: { id: mode.id, modeName: mode.modeName },
       usedAiModel: { id: model.id, modelName: model.modelName },
       result,
+    };
+  }
+
+  /**
+   * 周分析结果落库（定时/手动共用）：每用户每天一份——当日已有记录则覆盖更新，保证 latest 语义简单
+   * @param out queryWeeklyAnalysis 返回值；传 null 表示生成失败（仅 errorMessage 有效）
+   */
+  async saveWeeklyAnalysisRun(
+    userId: number,
+    out: Awaited<ReturnType<HotspotService['queryWeeklyAnalysis']>> | null,
+    options: { source: 'SCHEDULE' | 'MANUAL'; ruleId?: number | null; runTime?: string | null; errorMessage?: string | null },
+  ) {
+    const db = getDb();
+    const today = new Date();
+    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+
+    const parseResult = out?.result?.parseResult || null;
+    const responseLog = out?.result?.responseLog || null;
+    const status = parseResult ? 'DONE' : 'ERROR';
+    const errorMessage = options.errorMessage
+      || (status === 'ERROR' ? (parseResult ? null : 'AI 未按约定输出 JSON') : null);
+
+    const values = {
+      planDate: todayStr as any,
+      runTime: options.runTime || null,
+      source: options.source,
+      ruleId: options.ruleId || null,
+      dataFetchedAt: out?.dataFetchedAt || null,
+      dataSource: out?.dataSource || null,
+      modeId: out?.usedAiMode?.id || null,
+      modeName: out?.usedAiMode?.modeName || null,
+      modelId: out?.usedAiModel?.id || null,
+      modelName: out?.usedAiModel?.modelName || null,
+      report: parseResult,
+      rawResult: responseLog,
+      status,
+      errorMessage: errorMessage || null,
+      updatedAt: new Date(),
+    };
+
+    const existing = await db
+      .select({ id: weeklyAnalysisRuns.id })
+      .from(weeklyAnalysisRuns)
+      .where(
+        and(
+          eq(weeklyAnalysisRuns.userId, userId),
+          eq(weeklyAnalysisRuns.planDate, todayStr as any),
+          isNull(weeklyAnalysisRuns.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (existing.length > 0) {
+      await db
+        .update(weeklyAnalysisRuns)
+        .set(values as any)
+        .where(eq(weeklyAnalysisRuns.id, existing[0].id));
+      logger.info(`周分析结果已更新落库: userId=${userId}, date=${todayStr}, source=${options.source}, status=${status}`);
+      return existing[0].id;
+    }
+
+    const inserted = await db
+      .insert(weeklyAnalysisRuns)
+      .values({ uuid: generateUuid(), userId, createdAt: new Date(), ...values } as any)
+      .$returningId();
+    logger.info(`周分析结果已新增落库: userId=${userId}, date=${todayStr}, source=${options.source}, status=${status}`);
+    return inserted[0]?.id || null;
+  }
+
+  /** 读取最近一次周分析报告（定时/手动落库结果），无记录返回 null */
+  async getLatestWeeklyAnalysisRun(userId: number) {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(weeklyAnalysisRuns)
+      .where(
+        and(
+          eq(weeklyAnalysisRuns.userId, userId),
+          isNull(weeklyAnalysisRuns.deletedAt),
+        ),
+      )
+      .orderBy(desc(weeklyAnalysisRuns.planDate), desc(weeklyAnalysisRuns.createdAt))
+      .limit(1);
+    const row = rows[0];
+    if (!row) return null;
+    // date 列经驱动可能序列化为 UTC ISO，统一规范化为 YYYY-MM-DD（本地时区）
+    const planDateStr =
+      row.planDate instanceof Date
+        ? `${row.planDate.getFullYear()}-${String(row.planDate.getMonth() + 1).padStart(2, '0')}-${String(row.planDate.getDate()).padStart(2, '0')}`
+        : String(row.planDate).slice(0, 10);
+    return {
+      planDate: planDateStr,
+      source: row.source,
+      dataFetchedAt: row.dataFetchedAt,
+      dataSource: row.dataSource,
+      usedAiMode: row.modeId ? { id: row.modeId, modeName: row.modeName || '' } : null,
+      usedAiModel: row.modelId ? { id: row.modelId, modelName: row.modelName || '' } : null,
+      report: row.report,
+      rawResult: row.rawResult,
+      status: row.status,
+      errorMessage: row.errorMessage,
+      generatedAt: row.createdAt,
     };
   }
 }

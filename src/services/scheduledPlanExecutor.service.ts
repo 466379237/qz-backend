@@ -1,12 +1,13 @@
 import { eq, and, isNull } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { scheduledPlans, weeklyPlans, scheduledAiRuns } from '../db/schema.js';
+import { scheduledPlans, weeklyPlans, scheduledAiRuns, weeklyAnalysisRuns } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { hotspotService } from './hotspot.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
 import { hotspotFetchService } from './hotspotFetch.service.js';
+import { marketBreadthService } from './marketBreadth.service.js';
 import { aiModeService } from './aiMode.service.js';
 import { isTradingDay } from '../utils/tradingDays.js';
 import type { ScheduledRecurType, ScheduledTaskType } from '../types/index.js';
@@ -69,6 +70,10 @@ export class ScheduledPlanExecutorService {
     }
     if (taskType === 'AI_ANALYSIS') {
       const result = await this.executeAiAnalysis(userId, rule);
+      return { taskType, result };
+    }
+    if (taskType === 'WEEKLY_ANALYSIS') {
+      const result = await this.executeWeeklyAnalysis(userId, rule);
       return { taskType, result };
     }
     return this.executePlan(userId, rule, role, dateStr);
@@ -232,20 +237,19 @@ export class ScheduledPlanExecutorService {
       '禁止仅凭涨幅榜领涨板块判定「看多」；无大盘广度数据时标注「暂无权威数据」。',
     ].join('\n');
 
-    // ① 大盘广度实时刷新（轻量，东财盘中接口；失败保留旧 market.json 并继续分析）
+    // ① 大盘广度实时刷新（关键公共接口，东财盘中数据 + 完整性校验/10 次重试；失败保留旧 market.json 并继续分析）
     try {
-      await hotspotFetchService.refreshMarketBreadth();
+      await marketBreadthService.refresh();
     } catch (e: any) {
       logger.warn(`[scheduledPlanExecutor] 大盘广度刷新失败，降级旧快照: ${e?.message || e}`);
     }
 
-    // ② 今日板块/推荐快照保鲜：仅当今日快照缺失或非今日数据时刷新（失败降级旧快照）
-    if (!hotspotFetchService.isTodaySnapshotFresh()) {
-      try {
-        await hotspotFetchService.refreshForAiQuery('today');
-      } catch (e: any) {
-        logger.warn(`[scheduledPlanExecutor] 今日热点刷新失败，降级旧快照: ${e?.message || e}`);
-      }
+    // ② 今日板块/推荐快照刷新：每次定时任务均重拉板块涨跌并重新打分
+    // （同日分值 upsert 覆盖为最新涨跌幅，保证热度与午后行情同步；失败降级旧快照不阻断分析）
+    try {
+      await hotspotFetchService.refreshForAiQuery('today');
+    } catch (e: any) {
+      logger.warn(`[scheduledPlanExecutor] 今日热点刷新失败，降级旧快照: ${e?.message || e}`);
     }
 
     const userInput = hotspotSnapshotService.enrichUserInput(question, 'today');
@@ -271,6 +275,54 @@ export class ScheduledPlanExecutorService {
     } catch (e: any) {
       const msg = e?.message || String(e);
       await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+      return { status: 'ERROR', errorMessage: msg };
+    }
+  }
+
+  /**
+   * 周分析定时汇总（每交易日 10:00 生成周度复盘报告并落库，供首页卡片读取）
+   * - 交易日门禁：非交易日（周末+法定节假日）直接 skipped，不落库
+   * - 每用户每天一份：当日已有记录（定时/手动）则跳过
+   */
+  private async executeWeeklyAnalysis(userId: number, rule: ScheduledPlanRow) {
+    const db = getDb();
+    const todayStr = formatDate(new Date());
+
+    // 交易日门禁（trigger 的 WORKDAY 只排周末，法定节假日由此兜底）
+    if (!isTradingDay(todayStr)) {
+      return { status: 'SKIP', reason: '非交易日' };
+    }
+
+    // 判重：当日已有周分析记录（不区分 ruleId，每用户每天一份）
+    const existed = await db
+      .select({ id: weeklyAnalysisRuns.id })
+      .from(weeklyAnalysisRuns)
+      .where(
+        and(
+          eq(weeklyAnalysisRuns.userId, userId),
+          eq(weeklyAnalysisRuns.planDate, todayStr as any),
+          isNull(weeklyAnalysisRuns.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (existed.length > 0) {
+      return { status: 'SKIP', reason: '今日已生成周分析' };
+    }
+
+    try {
+      const out = await hotspotService.queryWeeklyAnalysis(userId, {});
+      await hotspotService.saveWeeklyAnalysisRun(userId, out, {
+        source: 'SCHEDULE',
+        ruleId: rule.id,
+        runTime: rule.runTime || null,
+      });
+      return { status: out.result?.parseResult ? 'DONE' : 'ERROR', dataFetchedAt: out.dataFetchedAt };
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      logger.error(`周分析定时生成失败 ruleId=${rule.id}: ${msg}`);
+      await hotspotService
+        .saveWeeklyAnalysisRun(userId, null, { source: 'SCHEDULE', ruleId: rule.id, runTime: rule.runTime || null, errorMessage: msg })
+        .catch((e2: any) => logger.error(`周分析失败记录落库异常: ${e2?.message || e2}`));
       return { status: 'ERROR', errorMessage: msg };
     }
   }

@@ -1,7 +1,7 @@
-import { eq, and, isNull, desc } from 'drizzle-orm';
+import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { watchlist, stockPrices } from '../db/schema.js';
+import { watchlist, stockPrices, stockAssessmentConditions, dataDicts } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { CreateWatchlistDto, UpdateWatchlistDto, PromoteDto } from '../types/index.js';
 
@@ -9,7 +9,23 @@ import type { CreateWatchlistDto, UpdateWatchlistDto, PromoteDto } from '../type
 function isBrokenStockName(name: string): boolean {
   const s = String(name || '').trim();
   if (!s) return true;
-  return s.includes('?') || s.includes('�');
+  return s.includes('?') || s.includes('');
+}
+
+/** 关注股自动退出阈值：累计积分 <= -5 时自动软删除退出关注列表 */
+export const WATCH_EXIT_SCORE = -5;
+
+/**
+ * 由累计积分派生关注级别（三档）
+ * - >=2  → ACTIVE  积极关注
+ * - 0~1  → NORMAL  普通关注
+ * - <=-1 → CAUTION 谨慎观察
+ * @param score 累计积分
+ */
+export function deriveWatchLevel(score: number): string {
+  if (score >= 2) return 'ACTIVE';
+  if (score >= 0) return 'NORMAL';
+  return 'CAUTION';
 }
 
 /**
@@ -27,11 +43,49 @@ export class WatchlistService {
     if (status) conditions.push(eq(watchlist.status, status));
     if (stockCode) conditions.push(eq(watchlist.stockCode, stockCode));
 
-    return db
+    const rows = await db
       .select()
       .from(watchlist)
       .where(and(...conditions))
       .orderBy(desc(watchlist.createdAt));
+
+    // 附带每只关注股的「符合」评估条件（关注/持有原因）及其字典标签
+    if (!rows.length) return rows;
+    const codes = [...new Set(rows.map(r => r.stockCode))];
+    const condRows = await db
+      .select({
+        stockCode: stockAssessmentConditions.stockCode,
+        conditionValue: stockAssessmentConditions.conditionValue,
+      })
+      .from(stockAssessmentConditions)
+      .where(and(
+        eq(stockAssessmentConditions.userId, userId),
+        eq(stockAssessmentConditions.isMet, true),
+        inArray(stockAssessmentConditions.stockCode, codes),
+      ));
+
+    // 按股票代码聚合符合条件值
+    const condByCode: Record<string, string[]> = {};
+    for (const c of condRows) {
+      if (!condByCode[c.stockCode]) condByCode[c.stockCode] = [];
+      condByCode[c.stockCode].push(c.conditionValue);
+    }
+
+    // 解析字典标签（缺失时回退条件值本身）
+    const labelMap: Record<string, string> = {};
+    const allValues = [...new Set(condRows.map(c => c.conditionValue))];
+    if (allValues.length) {
+      const dictRows = await db
+        .select({ dictValue: dataDicts.dictValue, dictLabel: dataDicts.dictLabel })
+        .from(dataDicts)
+        .where(and(eq(dataDicts.dictKey, 'assessment_condition'), inArray(dataDicts.dictValue, allValues)));
+      for (const d of dictRows) labelMap[d.dictValue] = d.dictLabel;
+    }
+
+    return rows.map(r => ({
+      ...r,
+      assessmentMet: (condByCode[r.stockCode] || []).map(v => ({ value: v, label: labelMap[v] || v })),
+    }));
   }
 
   /** 从股价表解析证券名称 */
@@ -185,6 +239,56 @@ export class WatchlistService {
       .where(and(eq(watchlist.id, id), eq(watchlist.userId, userId)));
 
     logger.info(`关注已删除: id=${id}`);
+  }
+
+  /**
+   * 应用关注股积分（每日复盘「关注股购入检查」确认时调用）
+   * 规则：建议购入+1 / 观望0 / 不购入-1，累计到 watch_score；
+   * 积分 <= WATCH_EXIT_SCORE(-5) 时自动软删除退出关注列表（deletedBy='auto_score'，可追溯/恢复）。
+   * 仅对 status='WATCHING' 且未删除的记录生效。
+   * @param userId 用户ID
+   * @param deltas 每只关注股的积分增量 [{ watchlistId, delta }]
+   * @returns { exited } 本次达标被自动退出的关注股列表 [{ stockCode, stockName, score }]
+   */
+  async applyDecisionScores(
+    userId: number,
+    deltas: Array<{ watchlistId: number; delta: number }>,
+  ): Promise<{ exited: Array<{ stockCode: string; stockName: string; score: number }> }> {
+    const db = getDb();
+    const exited: Array<{ stockCode: string; stockName: string; score: number }> = [];
+    for (const { watchlistId, delta } of deltas) {
+      const [row] = await db
+        .select()
+        .from(watchlist)
+        .where(and(
+          eq(watchlist.id, watchlistId),
+          eq(watchlist.userId, userId),
+          eq(watchlist.status, 'WATCHING'),
+          isNull(watchlist.deletedAt),
+        ))
+        .limit(1);
+      if (!row) continue;
+      const newScore = (Number(row.watchScore) || 0) + (Number(delta) || 0);
+      if (newScore <= WATCH_EXIT_SCORE) {
+        await db
+          .update(watchlist)
+          .set({ deletedAt: new Date(), deletedBy: 'auto_score', updatedAt: new Date() })
+          .where(eq(watchlist.id, watchlistId));
+        exited.push({ stockCode: row.stockCode, stockName: row.stockName, score: newScore });
+        logger.info(`关注股积分达 ${WATCH_EXIT_SCORE} 自动退出: watchlist=${watchlistId}, ${row.stockCode} ${row.stockName}`);
+      } else {
+        await db
+          .update(watchlist)
+          .set({
+            watchScore: newScore,
+            watchLevel: deriveWatchLevel(newScore),
+            updatedAt: new Date(),
+          })
+          .where(eq(watchlist.id, watchlistId));
+        logger.info(`关注股积分更新: watchlist=${watchlistId}, ${row.stockCode} score=${newScore} level=${deriveWatchLevel(newScore)}`);
+      }
+    }
+    return { exited };
   }
 
   /**

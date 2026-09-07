@@ -932,6 +932,83 @@ async function runMigrations() {
       logger.warn('125 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 板块热度积分表 + 有效期配置播种（幂等）
+    try {
+      const sectorHeatStatements = parseSqlFile(join(__dirname, '..', 'migrations', '127CreateSectorHeatScores.sql'));
+      for (const stmt of sectorHeatStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('127CreateSectorHeatScores.sql 迁移完成（sector_heat_scores 表 + sector_heat_valid_days=16 配置）');
+    } catch (error: any) {
+      logger.warn('127 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 止盈止损-止损价来源字段（个人复盘一键填充记忆，幂等）
+    try {
+      const stopLossSourceStatements = parseSqlFile(join(__dirname, '..', 'migrations', '128AddStopLossSource.sql'));
+      for (const stmt of stopLossSourceStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('128AddStopLossSource.sql 迁移完成（stock_pool.stop_loss_source 列）');
+    } catch (error: any) {
+      logger.warn('128 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 周分析定时汇总结果表（每交易日10点定时生成 + 手动落库，幂等）
+    try {
+      const weeklyAnalysisStatements = parseSqlFile(join(__dirname, '..', 'migrations', '130AddWeeklyAnalysisRuns.sql'));
+      for (const stmt of weeklyAnalysisStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('130AddWeeklyAnalysisRuns.sql 迁移完成（weekly_analysis_runs 表）');
+    } catch (error: any) {
+      logger.warn('130 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 板块改造：stock_pool.industry 扩列为 varchar(512)，语义由行业字典改为板块名多选（幂等）
+    try {
+      const sectorStatements = parseSqlFile(join(__dirname, '..', 'migrations', '131ExtendIndustryToSector.sql'));
+      for (const stmt of sectorStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('131ExtendIndustryToSector.sql 迁移完成（stock_pool.industry 行业→板块，varchar(512)）');
+    } catch (error: any) {
+      logger.warn('131 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 关注股评分分级：watchlist 新增 watch_score 累计积分 + watch_level 派生级别（幂等）
+    try {
+      const watchScoreStatements = parseSqlFile(join(__dirname, '..', 'migrations', '132AddWatchScore.sql'));
+      for (const stmt of watchScoreStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('132AddWatchScore.sql 迁移完成（关注股评分分级 watch_score/watch_level）');
+    } catch (error: any) {
+      logger.warn('132 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 股票类型数据字典（stock_type：普通股票/主力股票，幂等）
+    try {
+      const stockTypeDictStatements = parseSqlFile(join(__dirname, '..', 'migrations', '133AddStockTypeDict.sql'));
+      for (const stmt of stockTypeDictStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('133AddStockTypeDict.sql 迁移完成（股票类型数据字典 stock_type）');
+    } catch (error: any) {
+      logger.warn('133 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // stock_pool 新增股票类型列（stock_type，默认普通股票 NORMAL，幂等）
+    try {
+      const stockTypeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '134AddStockTypeToStockPool.sql'));
+      for (const stmt of stockTypeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('134AddStockTypeToStockPool.sql 迁移完成（stock_pool.stock_type 列）');
+    } catch (error: any) {
+      logger.warn('134 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

@@ -3,6 +3,7 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import axios from 'axios';
 import { logger } from '../utils/logger.js';
+import { sectorHeatService, pickHeatItems } from './sectorHeat.service.js';
 import type { HotspotPeriod } from './hotspotSnapshot.service.js';
 
 const MX_QUERY_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/query';
@@ -46,6 +47,8 @@ interface PeriodChart {
   topNames?: string[];
   /** 与 categories / topNames 同序的板块 BK 码，取不到为 null */
   codes?: Array<string | null>;
+  /** 今日榜热度引用：涨幅前10 + 跌幅后10（供热度打分与概念板块补充，仅 today 图写入） */
+  heatRefs?: Array<{ name: string; code: string | null; changePct: number }>;
 }
 
 interface ChartBundle {
@@ -78,34 +81,11 @@ interface RecommendBundle {
   month?: SectorRecommend[];
 }
 
-/** 大盘指数实时行情（东财 push2 盘中数据） */
-export interface MarketIndexQuote {
-  name: string;
-  /** 最新点位 */
-  point: number | null;
-  /** 涨跌幅 % */
-  changePct: number | null;
-  /** 成交额（元），取不到为 null */
-  amount: number | null;
-}
-
-/** 大盘广度快照（东财盘中实时：指数 + 涨跌家数 + 涨停跌停） */
-export interface MarketBreadthSnapshot {
-  fetchedAt?: string;
-  source?: string;
-  /** 行情日期 YYYY-MM-DD */
-  dataDate?: string;
-  /** 行情时间 HH:mm:ss */
-  dataTime?: string;
-  indices: MarketIndexQuote[];
-  breadth: {
-    up: number | null;
-    down: number | null;
-    flat: number | null;
-    limitUp: number | null;
-    limitDown: number | null;
-  };
-}
+/**
+ * 大盘广度类型已迁至 marketBreadth.service.ts（关键公共接口）；
+ * 此处 re-export 保持既有 import 路径（hotspotSnapshot.service.ts 等）不破坏。
+ */
+export type { MarketIndexQuote, MarketBreadthSnapshot } from './marketBreadth.service.js';
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -325,7 +305,11 @@ export class HotspotFetchService {
     return { dates: bestDates, seriesMap: bestMap, codeMap: bestCodeMap, title: bestTitle };
   }
 
-  private async rankToday(apiKey: string): Promise<SectorSnapshotItem[]> {
+  /**
+   * 拉取 SECTOR_UNIVERSE 全部板块当日涨跌幅，按降序返回完整列表（不截断）。
+   * 供热度打分取「涨幅前10 + 跌幅后10」；chart 今日图仍只展示涨幅前10。
+   */
+  private async rankTodayFull(apiKey: string): Promise<SectorSnapshotItem[]> {
     const merged = new Map<string, SectorSnapshotItem>();
     for (const batch of chunks(SECTOR_UNIVERSE, BATCH_SIZE)) {
       const query = `${batch.join('、')}板块最新涨跌幅`;
@@ -344,7 +328,11 @@ export class HotspotFetchService {
       }
       await sleep(SLEEP_MS);
     }
-    return [...merged.values()].sort((a, b) => b.changePct - a.changePct).slice(0, TOP_N);
+    return [...merged.values()].sort((a, b) => b.changePct - a.changePct);
+  }
+
+  private async rankToday(apiKey: string): Promise<SectorSnapshotItem[]> {
+    return (await this.rankTodayFull(apiKey)).slice(0, TOP_N);
   }
 
   private async fetchUniverseSeries(period: 'week' | 'month', apiKey: string) {
@@ -382,8 +370,11 @@ export class HotspotFetchService {
   }
 
   private async buildToday(apiKey: string): Promise<PeriodChart> {
-    const top = await this.rankToday(apiKey);
+    // 完整降序列表：图表仍只展示涨幅前10，但热度打分/补充需要跌幅板块，故取全量派生 heatRefs
+    const full = await this.rankTodayFull(apiKey);
+    const top = full.slice(0, TOP_N);
     const names = top.map((x) => x.name);
+    const heatRefs = pickHeatItems(full).map((x) => ({ name: x.name, code: x.code, changePct: x.changePct }));
     return {
       chartType: 'bar',
       dates: [],
@@ -393,6 +384,7 @@ export class HotspotFetchService {
       rankMetric: '今日涨跌幅',
       topNames: names,
       codes: top.map((x) => x.code),
+      heatRefs,
     };
   }
 
@@ -618,6 +610,19 @@ export class HotspotFetchService {
     };
     this.writeJson('chart.json', chartBundle);
 
+    // 今日榜成功后记录板块热度分值（涨正跌负，有效期由 sector_heat_valid_days 控制）
+    // 失败仅告警不阻断主流程：热度积分为旁路数据，不影响热点图表
+    if (period === 'today' && periodChart.heatRefs?.length) {
+      try {
+        const d = new Date();
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const tradeDate = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        await sectorHeatService.recordDailyScores(periodChart.heatRefs, tradeDate);
+      } catch (e: any) {
+        logger.warn(`[hotspotFetch:heat] 板块热度分值落库失败: ${e?.message || e}`);
+      }
+    }
+
     const codes = periodChart.codes || topNames.map(() => null);
     const sectorRefs = topNames.map((name, i) => ({ name, code: codes[i] ?? null }));
     const recommends = await this.buildPeriodRecommends(sectorRefs, apiKey);
@@ -642,128 +647,6 @@ export class HotspotFetchService {
   /** 读取图表快照整包 */
   readChartBundle(): ChartBundle | null {
     return this.readJson<ChartBundle>('chart.json');
-  }
-
-  /** 读取大盘广度快照 */
-  readMarketBreadth(): MarketBreadthSnapshot | null {
-    return this.readJson<MarketBreadthSnapshot>('market.json');
-  }
-
-  /** 回写推荐快照整包（用于 AI 分析字段落盘） */
-  writeRecommendBundle(bundle: RecommendBundle) {
-    this.writeJson('recommend.json', bundle);
-  }
-
-  /**
-   * 大盘广度实时拉取（东财 push2 盘中数据，无需 MX_APIKEY）
-   * - ulist：上证/深证/创业板 点位、涨跌幅、成交额 + 各市场涨跌家数
-   * - 涨停池/跌停池：当日涨停/跌停数量
-   * 任一步失败仅对应字段为 null，不阻断；全部为空时抛错由调用方降级旧快照。
-   */
-  async refreshMarketBreadth(): Promise<{ fetchedAt: string }> {
-    const fetchedAt = nowFetchedAt();
-    const d = new Date();
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-
-    let indices: MarketIndexQuote[] = [];
-    let up: number | null = null;
-    let down: number | null = null;
-    let flat: number | null = null;
-
-    // ① 指数 + 各市场涨跌家数
-    try {
-      const url =
-        'https://push2.eastmoney.com/api/qt/ulist.np/get' +
-        '?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2' +
-        '&fields=f2,f3,f6,f12,f14,f104,f105,f106&secids=1.000001,0.399001,0.399006';
-      const resp = await fetch(url, { headers: { Referer: 'https://quote.eastmoney.com/' } });
-      const json = (await resp.json()) as any;
-      const diff = Array.isArray(json?.data?.diff) ? json.data.diff : [];
-      indices = diff
-        .map((item: any) => ({
-          name: String(item?.f14 || '').trim(),
-          point: this.toNum(item?.f2),
-          changePct: this.toNum(item?.f3),
-          amount: this.toNum(item?.f6),
-        }))
-        .filter((x: MarketIndexQuote) => x.name && x.point != null && x.point > 0);
-
-      // 两市涨跌家数 = 上证指数(沪) + 深证成指(深)；创业板指属深市，不叠加
-      const byName = (n: string) =>
-        diff.find((it: any) => String(it?.f14 || '').trim() === n);
-      const sh = byName('上证指数');
-      const sz = byName('深证成指');
-      up = this.addOrNull(this.toNum(sh?.f104), this.toNum(sz?.f104));
-      down = this.addOrNull(this.toNum(sh?.f105), this.toNum(sz?.f105));
-      flat = this.addOrNull(this.toNum(sh?.f106), this.toNum(sz?.f106));
-    } catch (e: any) {
-      logger.warn(`[hotspotFetch:market] 东财指数/涨跌家数拉取失败: ${e?.message || e}`);
-    }
-
-    // ② 涨停/跌停池（best-effort，失败置 null）
-    let limitUp: number | null = null;
-    let limitDown: number | null = null;
-    try {
-      limitUp = await this.fetchLimitPoolCount('zt', dateStr);
-    } catch (e: any) {
-      logger.warn(`[hotspotFetch:market] 涨停池拉取失败: ${e?.message || e}`);
-    }
-    try {
-      limitDown = await this.fetchLimitPoolCount('dt', dateStr);
-    } catch (e: any) {
-      logger.warn(`[hotspotFetch:market] 跌停池拉取失败: ${e?.message || e}`);
-    }
-
-    if (
-      !indices.length &&
-      up == null &&
-      down == null &&
-      limitUp == null &&
-      limitDown == null
-    ) {
-      throw new Error('大盘广度拉取结果为空');
-    }
-
-    const snapshot: MarketBreadthSnapshot = {
-      fetchedAt,
-      source: 'eastmoney',
-      dataDate: dateStr,
-      dataTime: timeStr,
-      indices,
-      breadth: { up, down, flat, limitUp, limitDown },
-    };
-    this.writeJson('market.json', snapshot);
-    return { fetchedAt };
-  }
-
-  /** 东财涨停(zt)/跌停(dt)池当日数量 */
-  private async fetchLimitPoolCount(type: 'zt' | 'dt', dateStr: string): Promise<number> {
-    const poolType = type === 'zt' ? 'ZT' : 'DT';
-    const url =
-      `https://push2ex.eastmoney.com/getTopic${poolType}Pool` +
-      `?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=500` +
-      `&sort=fbt%3Aasc&date=${dateStr.replace(/-/g, '')}`;
-    const resp = await fetch(url, { headers: { Referer: 'https://quote.eastmoney.com/' } });
-    const json = (await resp.json()) as any;
-    const pool = json?.data?.pool;
-    if (!Array.isArray(pool)) {
-      throw new Error(`${type === 'zt' ? '涨停' : '跌停'}池无数据`);
-    }
-    return pool.length;
-  }
-
-  /** 数字归一化：非有限值返回 null；0 视有效（涨跌幅为 0 有意义） */
-  private toNum(raw: unknown): number | null {
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : null;
-  }
-
-  /** 两个可为空数值相加，均为空返回 null */
-  private addOrNull(a: number | null, b: number | null): number | null {
-    if (a == null && b == null) return null;
-    return (a || 0) + (b || 0);
   }
 
   /** 回写推荐快照整包（用于 AI 分析字段落盘） */

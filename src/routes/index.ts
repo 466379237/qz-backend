@@ -82,6 +82,9 @@ import { registerStockPoolSyncRoutes } from './stockPoolSync.routes.js';
 // 导入战法管理路由注册函数
 import { registerStrategyRoutes } from './strategy.routes.js';
 
+// 导入东方财富自选管理路由注册函数
+import { registerMxSelfSelectRoutes } from './mxSelfSelect.routes.js';
+
 /**
  * 路由汇总注册
  * v1.0基础路由 + v1.1增量路由
@@ -171,4 +174,7 @@ export function registerRoutes(app: Hono) {
 
   // 战法管理（投资意向模块）
   registerStrategyRoutes(app);
+
+  // 东方财富自选管理（公共接口）
+  registerMxSelfSelectRoutes(app);
 }

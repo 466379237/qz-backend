@@ -72,6 +72,8 @@ export const stockPool = mysqlTable('stock_pool', {
   withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   /** 持股状态：持有/试探/稳定/紧急/撤离 */
   stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
+  /** 股票类型（数据字典：stock_type，NORMAL普通股票/MAIN主力股票） */
+  stockType: varchar('stock_type', { length: 16 }).default('NORMAL'),
   /** DK状态（D/K，用户在策略配置中手动设置，数据字典：dk_status） */
   dkStatus: varchar('dk_status', { length: 16 }),
   /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：boll_status） */
@@ -86,8 +88,8 @@ export const stockPool = mysqlTable('stock_pool', {
   isProfit: boolean('is_profit').default(false).notNull(),
   /** 危险等级：safe/warning/danger */
   dangerLevel: varchar('danger_level', { length: 16 }).default('safe'),
-  /** 行业（多选，多个值用英文逗号分隔，数据字典：industry） */
-  industry: varchar('industry', { length: 255 }),
+  /** 板块（多选，英文逗号分隔板块名；来源：东财个股所属板块/用户手填） */
+  industry: varchar('industry', { length: 512 }),
   /** 备注 */
   note: text('note'),
   /** 股票来源（数据字典：stock_source） */
@@ -136,6 +138,8 @@ export const stockPool = mysqlTable('stock_pool', {
   stopLossPrice: decimal('stop_loss_price', { precision: 10, scale: 3 }),
   /** 止盈止损-委托数量 */
   orderQuantity: int('order_quantity'),
+  /** 止盈止损-止损价来源（WARNING=警戒线/WITHDRAWAL=撤离线/MA8=三八战法8日均线/CUSTOM=自定义），供下次复盘回显选中项 */
+  stopLossSource: varchar('stop_loss_source', { length: 16 }),
   /** 回落卖出-顶点价 */
   pullbackSellPeak: decimal('pullback_sell_peak', { precision: 10, scale: 3 }),
   /** 回落卖出-累计回落百分比 */
@@ -513,6 +517,10 @@ export const watchlist = mysqlTable('watchlist', {
   /** 测评时间 */
   evaluatedAt: datetime('evaluated_at'),
   status: mysqlEnum('status', ['WATCHING', 'HOLDING', 'PAST_HOLDING']).default('WATCHING').notNull(),
+  /** 关注股累计积分（默认0，随每日复盘「关注股购入检查」人工决策增减：建议购入+1/观望0/不购入-1） */
+  watchScore: int('watch_score').notNull().default(0),
+  /** 派生关注级别：ACTIVE积极关注/ NORMAL普通关注/ CAUTION谨慎观察（由 watch_score 计算） */
+  watchLevel: varchar('watch_level', { length: 16 }).notNull().default('NORMAL'),
   promotedTradeId: bigint('promoted_trade_id', { mode: 'number' }),
   promotedAt: datetime('promoted_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -786,6 +794,42 @@ export const scheduledAiRuns = mysqlTable('scheduled_ai_runs', {
   input: text('input'),
   result: text('result'),
   parseResult: json('parse_result'),
+  status: varchar('status', { length: 16 }).default('PENDING').notNull(),
+  errorMessage: text('error_message'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+});
+
+/**
+ * 周分析汇总结果表 weekly_analysis_runs
+ * 每交易日 10:00 定时生成（WEEKLY_ANALYSIS 规则）+ 手动生成落库，供首页「周分析」卡片读取最近一份
+ */
+export const weeklyAnalysisRuns = mysqlTable('weekly_analysis_runs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 执行日 YYYY-MM-DD（每用户每天一份，判重用） */
+  planDate: date('plan_date').notNull(),
+  /** 规则配置时刻 HH:mm，手动为 NULL */
+  runTime: varchar('run_time', { length: 5 }),
+  /** SCHEDULE=定时 / MANUAL=手动 */
+  source: varchar('source', { length: 16 }).default('SCHEDULE').notNull(),
+  /** 关联 scheduled_plans.id，手动为 NULL */
+  ruleId: bigint('rule_id', { mode: 'number' }),
+  /** 权威数据时间（来自 refreshForAiQuery） */
+  dataFetchedAt: varchar('data_fetched_at', { length: 32 }),
+  /** live / stale_snapshot */
+  dataSource: varchar('data_source', { length: 16 }),
+  modeId: bigint('mode_id', { mode: 'number' }),
+  modeName: varchar('mode_name', { length: 64 }),
+  modelId: bigint('model_id', { mode: 'number' }),
+  modelName: varchar('model_name', { length: 64 }),
+  /** parseResult（周分析固定 JSON 报告） */
+  report: json('report'),
+  /** responseLog 原文，JSON 解析失败时降级展示 */
+  rawResult: text('raw_result'),
+  /** DONE / ERROR */
   status: varchar('status', { length: 16 }).default('PENDING').notNull(),
   errorMessage: text('error_message'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -1323,4 +1367,85 @@ export const stockMaDiffHistory = mysqlTable('stock_ma_diff_history', {
 }, (table) => ({
   ukUserStockDate: unique().on(table.userId, table.stockCode, table.tradeDate),
   idxUserStockDate: index('idx_user_stock_date').on(table.userId, table.stockCode, table.tradeDate),
+}));
+
+/**
+ * 筹码分布每日快照表 chip_snapshots
+ * 打开筹码峰卡片时自动 upsert 当日筹码分布（按 股票+交易日 幂等）+ 东财最新披露期股东户数
+ * 数据为公开行情衍生（日K+流通股本+股东户数），全局共享可覆盖，无需 user_id 隔离
+ */
+export const chipSnapshots = mysqlTable('chip_snapshots', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 6 }).notNull(),
+  /** 证券名称（冗余方便查看） */
+  stockName: varchar('stock_name', { length: 64 }),
+  /** 交易日（筹码现价对应K线收盘日） */
+  snapshotDate: date('snapshot_date', { mode: 'string' }).notNull(),
+  /** 估算窗口（交易日数） */
+  windowDays: int('window_days').notNull().default(250),
+  /** 流通股本（股） */
+  floatShares: bigint('float_shares', { mode: 'number' }),
+  /** 现价（前复权） */
+  currentPrice: decimal('current_price', { precision: 10, scale: 3 }),
+  /** 加权平均成本（元） */
+  avgCost: decimal('avg_cost', { precision: 10, scale: 3 }),
+  /** 主峰价位（元） */
+  peakPrice: decimal('peak_price', { precision: 10, scale: 3 }),
+  /** 获利比例 % */
+  profitRatio: decimal('profit_ratio', { precision: 6, scale: 2 }),
+  /** 90%筹码集中度 % */
+  concentration90: decimal('concentration90', { precision: 6, scale: 2 }),
+  /** 90%筹码成本下沿 */
+  costLow90: decimal('cost_low90', { precision: 10, scale: 3 }),
+  /** 90%筹码成本上沿 */
+  costHigh90: decimal('cost_high90', { precision: 10, scale: 3 }),
+  /** 阶段键 BUILD/PUMP/WASH/BREAK/EXIT/WATCH */
+  stage: varchar('stage', { length: 20 }),
+  /** 阶段中文标签 */
+  stageLabel: varchar('stage_label', { length: 32 }),
+  /** 阶段命中依据（≤3条） */
+  stageReasons: json('stage_reasons'),
+  /** 阶段判读核心指标快照 */
+  stageMetrics: json('stage_metrics'),
+  /** 完整筹码分布（含bins） */
+  distribution: json('distribution').notNull(),
+  /** 股东户数（东财最新披露期） */
+  holderNum: bigint('holder_num', { mode: 'number' }),
+  /** 股东户数较上期增减 */
+  holderNumChange: bigint('holder_num_change', { mode: 'number' }),
+  /** 股东户数环比 %（负=筹码集中） */
+  holderNumRatio: decimal('holder_num_ratio', { precision: 8, scale: 2 }),
+  /** 股东户数统计截止日 */
+  holderDataDate: date('holder_data_date', { mode: 'string' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull().$onUpdate(() => new Date()),
+}, (table) => ({
+  ukStockDate: unique().on(table.stockCode, table.snapshotDate),
+  idxSnapshotDate: index('idx_snapshot_date').on(table.snapshotDate),
+}));
+
+/**
+ * 板块热度积分表 sector_heat_scores
+ * 每交易日记录涨幅前10/跌幅前10板块当日涨跌幅（涨正跌负=分值），
+ * 热度总分 = 有效期窗口内分值之和（可为负）；同日重复刷新 upsert 覆盖（天然去重）
+ */
+export const sectorHeatScores = mysqlTable('sector_heat_scores', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 交易日 */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  /** 板块名称 */
+  sectorName: varchar('sector_name', { length: 64 }).notNull(),
+  /** 东财板块BK码（如 BK1408），可空 */
+  sectorCode: varchar('sector_code', { length: 16 }),
+  /** 当日涨跌幅百分比=当日分值（涨正跌负） */
+  changePct: decimal('change_pct', { precision: 8, scale: 4 }).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull().$onUpdate(() => new Date()),
+}, (table) => ({
+  ukTradeDateSectorName: unique().on(table.tradeDate, table.sectorName),
+  idxSectorCode: index('idx_sector_code').on(table.sectorCode),
+  idxSectorName: index('idx_sector_name').on(table.sectorName),
 }));

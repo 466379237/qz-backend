@@ -131,6 +131,10 @@ export type WatchlistPurchaseCheckItem = {
   aiAssessment?: Record<string, any> | null;
   manualDecision?: WatchlistPurchaseSuggest | '' | null;
   manualNote?: string | null;
+  /** 关注股当前累计积分（用于卡片展示当前级别/积分，仅提示用） */
+  watchScore?: number | null;
+  /** 关注股当前派生级别（ACTIVE/NORMAL/CAUTION，仅提示用） */
+  watchLevel?: string | null;
 };
 
 /** 关注股购入检查整体 */
@@ -138,6 +142,10 @@ export type WatchlistPurchaseCheck = {
   status: WatchlistPurchaseCheckStatus;
   updatedAt: string;
   items: WatchlistPurchaseCheckItem[];
+  /** 已累计过积分标志：确认真人决策后置 true，避免同一复盘重复确认时重复累计（幂等） */
+  scoreApplied?: boolean;
+  /** 本次确认后达标被自动退出的关注股（仅确认响应返回，不持久化） */
+  exitedStocks?: Array<{ stockCode: string; stockName: string; score: number }>;
   /** 今日清零提醒（仅当天动态生成，不持久化到 review_records.watchlistPurchaseCheck）：
    *  从 cleared_holdings_history 查询今日清零且 cleared_condition_types 非空的记录，
    *  生成「xxx 已清仓转入关注，条件交易类型 yyy 已自动清空」文案供前端横幅展示 */
@@ -1796,6 +1804,11 @@ export class ReviewService {
           continue;
         }
 
+        // 筹码概览趋势（仅 A 股；AI 调用前拉取，注入提示词并复用到跑完后的权威回写，避免重复请求）
+        const holderTrend = type === 'STOCK'
+          ? await stockHolderService.getHolderTrend(code).catch(() => null)
+          : null;
+
         const stockParsed = await this.runAiStepWithRetry(`个股 ${code}`, async (attempt) => {
           await this.persistAiReviewResult(
             userId,
@@ -1833,6 +1846,10 @@ export class ReviewService {
             '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
             this.buildHoldingAuthorityLine(h),
             tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
+            // 筹码概览块（仅 A 股；ETF/CB 无数据源不注入）
+            type === 'STOCK'
+              ? stockHolderService.buildChipContextBlock(holderTrend)
+              : '',
             stockEventsContext,
             '【指标维度说明】dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)；support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)；reversal=超买/超卖反转(RSI/KDJ/BOLL)；volatility=波动率/止损(ATR/BOLL/Supertrend)；volume=资金/量能验证(Volume量比)；divergence=背离判断(RSI/MACD/Volume/KDJ)。',
             strategyIndicatorService.buildStrategyDimHint(enabledStrategyMetas),
@@ -1878,10 +1895,9 @@ export class ReviewService {
         // 权威快照回写：股东户数 + 融资融券（仅 A 股拉取，ETF/CB 无对应数据源；
         // 失败/缺失为 null，不阻断逐股主流程，遵循降级惯例；妙想未配置 key 时两融走东财兜底）
         if (type === 'STOCK') {
-          const [holder, margin] = await Promise.all([
-            stockHolderService.getHolderInfo(code).catch(() => null),
-            stockMarginService.getMarginInfo(code, (h as any).stockName).catch(() => null),
-          ]);
+          // 股东户数复用 AI 调用前已拉取的筹码趋势（避免重复请求）；两融仍按需拉取
+          const holder = holderTrend?.latest ?? null;
+          const margin = await stockMarginService.getMarginInfo(code, (h as any).stockName).catch(() => null);
           if (holder) {
             matched.holderNum = holder.holderNum;
             matched.holderNumChange = holder.changeNum;
@@ -2037,6 +2053,11 @@ export class ReviewService {
     const type = classifySecurityType(code);
     const strategyKeyList = enabledStrategyMetas.map((s) => s.strategyKey).join('|');
 
+    // 筹码概览趋势（仅 A 股；AI 调用前拉取，注入提示词并复用到跑完后的权威回写，避免重复请求）
+    const holderTrend = type === 'STOCK'
+      ? await stockHolderService.getHolderTrend(code).catch(() => null)
+      : null;
+
     const stockParsed = await this.runAiStepWithRetry(`个股 ${code}`, async () => {
       // 关联事件分析上下文（当前标的）
       const stockEventsContext = await this.buildEventsContext(userId, [code]);
@@ -2060,6 +2081,10 @@ export class ReviewService {
         '【权威行情｜代码 | 名称 | 数量 | 成本价 | 现价】',
         this.buildHoldingAuthorityLine(h),
         tradeDateHint ? `复盘交易日=${tradeDateHint}` : '',
+        // 筹码概览块（仅 A 股；ETF/CB 无数据源不注入）
+        type === 'STOCK'
+          ? stockHolderService.buildChipContextBlock(holderTrend)
+          : '',
         stockEventsContext,
         '【指标维度说明】dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)；support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)；reversal=超买/超卖反转(RSI/KDJ/BOLL)；volatility=波动率/止损(ATR/BOLL/Supertrend)；volume=资金/量能验证(Volume量比)；divergence=背离判断(RSI/MACD/Volume/KDJ)。',
         strategyIndicatorService.buildStrategyDimHint(enabledStrategyMetas),
@@ -2102,12 +2127,11 @@ export class ReviewService {
     await this.applyAuthoritativeQuotesToAiResult(stockParsed, [h], tradeDateHint);
     const matched = stockParsed.stocks[0];
 
-    // 权威快照回写：股东户数 + 融资融券（仅 A 股拉取，ETF/CB 无对应数据源；失败/缺失为 null，不阻断）
+    // 权威快照回写：股东户数 + 融资融券（仅 A 股，ETF/CB 无对应数据源；失败/缺失为 null，不阻断）
     if (type === 'STOCK') {
-      const [holder, margin] = await Promise.all([
-        stockHolderService.getHolderInfo(code).catch(() => null),
-        stockMarginService.getMarginInfo(code, (h as any).stockName).catch(() => null),
-      ]);
+      // 股东户数复用 AI 调用前已拉取的筹码趋势（避免重复请求）；两融仍按需拉取
+      const holder = holderTrend?.latest ?? null;
+      const margin = await stockMarginService.getMarginInfo(code, (h as any).stockName).catch(() => null);
       if (holder) {
         matched.holderNum = holder.holderNum;
         matched.holderNumChange = holder.changeNum;
@@ -2412,6 +2436,7 @@ export class ReviewService {
       status: (obj.status as WatchlistPurchaseCheckStatus) || 'PENDING',
       updatedAt: String(obj.updatedAt || ''),
       items: obj.items as WatchlistPurchaseCheckItem[],
+      scoreApplied: obj.scoreApplied === true,
       todayClearedReminders: Array.isArray(obj.todayClearedReminders)
         ? (obj.todayClearedReminders as string[])
         : undefined,
@@ -2526,6 +2551,8 @@ export class ReviewService {
         aiAssessment: null,
         manualDecision: '',
         manualNote: '',
+        watchScore: row.watchScore,
+        watchLevel: row.watchLevel,
       }));
   }
 
@@ -2756,12 +2783,29 @@ export class ReviewService {
         const names = undecided.map((it) => `${it.stockName}(${it.stockCode})`).join('、');
         throw new Error(`以下关注股尚未确认购入决策：${names}`);
       }
+
+      // 关注股累计积分（幂等）：同一复盘仅在首次确认时累计一次，避免重复确认重复加减分
+      const alreadyScored = check.scoreApplied === true;
+      const exitedStocks: Array<{ stockCode: string; stockName: string; score: number }> = [];
+      if (!alreadyScored) {
+        // 人工决策 → 积分增量映射：建议购入+1 / 观望0 / 不购入-1
+        const DECISION_DELTA: Record<string, number> = { '建议购入': 1, '观望': 0, '不购入': -1 };
+        const deltas = items.map((it) => ({
+          watchlistId: Number(it.watchlistId),
+          delta: DECISION_DELTA[String(it.manualDecision || '')] ?? 0,
+        }));
+        const res = await watchlistService.applyDecisionScores(userId, deltas);
+        exitedStocks.push(...res.exited);
+      }
+
       const saved = await this.saveWatchlistPurchaseCheck(reviewId, {
         status: 'CONFIRMED',
         updatedAt: this.nowIso(),
         items,
+        scoreApplied: true,
       });
-      return { ...saved, todayClearedReminders };
+      // 已累计过积分时本次无新增退出（不携带退出名单）
+      return { ...saved, todayClearedReminders, exitedStocks };
     }
 
     // 未显式 confirm：仅保存草稿决策；若已全部决策且 AI 已完成则升为 CONFIRMED

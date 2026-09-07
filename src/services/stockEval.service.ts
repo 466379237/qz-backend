@@ -4,7 +4,7 @@ import { aiModes, aiModels, stockPrices } from '../db/schema.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
 import { stockPriceService, type StockRealtimeQuote } from './stockPrice.service.js';
-import { stockHolderService, type StockHolderInfo } from './stockHolder.service.js';
+import { stockHolderService, type StockHolderInfo, type StockHolderTrend } from './stockHolder.service.js';
 import { stockMarginService, type StockMarginInfo } from './stockMargin.service.js';
 import { stockKlineService } from './stockKline.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
@@ -400,7 +400,7 @@ export class StockEvalService {
   buildUserInput(
     dto: StockEvalAiQueryDto,
     market?: { identity: { code: string; name: string } | null; quote: StockRealtimeQuote | null },
-    holder?: StockHolderInfo | null,
+    holderTrend?: StockHolderTrend | null,
     margin?: StockMarginInfo | null,
   ): string {
     const keyword = String(dto.keyword || '').trim();
@@ -428,24 +428,8 @@ export class StockEvalService {
     } else {
       lines.push('【权威行情】暂未取到实时行情：price/changePct/volume/dataDate 填 null 或「暂无权威数据」，禁止编造。');
     }
-    if (holder?.holderNum != null) {
-      lines.push(
-        [
-          '【权威股东户数快照｜仅供 mainForceAnalysis/assessment 参考，不要编造】',
-          `股东户数=${holder.holderNum}`,
-          `较上期(上次 ${holder.preHolderNum ?? '未知'})变化 ${holder.changeNum ?? 0}（${holder.changeRatio ?? 0}%）`,
-          holder.intervalChrate != null ? `区间涨跌幅=${holder.intervalChrate}%` : '',
-          holder.avgHoldNum != null ? `户均持股=${holder.avgHoldNum}` : '',
-          holder.endDate ? `统计截至=${holder.endDate}` : '',
-          '筹码分析规则：股东户数越多→筹码越分散→主力越难拉升（偏空）；股东户数环比下降→筹码集中（偏多）；环比上升→筹码分散派发（偏空）。',
-          '请将该维度计入主力分析与综合评估，但最终建议以整体为准。',
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      );
-    } else {
-      lines.push('【权威股东户数】暂无该股股东户数数据，不得编造户数，若需提及请说明数据缺失。');
-    }
+    // 筹码概览块（多期股东户数趋势 + 筹码集中度 + 户均持股金额，统一提示词）
+    lines.push(stockHolderService.buildChipContextBlock(holderTrend ?? null));
     if (margin?.marginBalance != null || margin?.marginBuy != null || margin?.shortBalance != null) {
       lines.push(
         [
@@ -1009,8 +993,8 @@ export class StockEvalService {
   /** 板块热度上下文块（含无快照禁止编造回退） */
   private buildSectorHeatContext(industry: string | null): string {
     const industryLine = industry
-      ? `【个股板块归属】行业/概念=${industry}（来自股池，联动判断板块热度；若下方热点榜未出现该板块，须标注该板块当前未入榜、热度待观察）`
-      : '【个股板块归属】未获取到该股行业/概念（stock_pool.industry 为空），板块联动维度须标注「暂无法获取」。';
+      ? `【个股板块归属】板块=${industry}（来自股池，联动判断板块热度；若下方热点榜未出现该板块，须标注该板块当前未入榜、热度待观察）`
+      : '【个股板块归属】未获取到该股板块（stock_pool.industry 为空），板块联动维度须标注「暂无法获取」。';
     return `${hotspotSnapshotService.buildSectorHeatBlock('today')}\n${industryLine}\n解读：若个股所属板块进入涨幅榜或在推荐板块内→板块热度高、利于续持；否则标注该板块未入榜。`;
   }
 
@@ -1028,15 +1012,16 @@ export class StockEvalService {
     userId?: number,
   ) {
     const market = await this.resolveMarketSnapshot(keyword);
-    // 并行拉取股东户数（季度披露）与融资融券（交易日更新），失败/缺失时为空，不阻断分析
-    let holder: StockHolderInfo | null = null;
+    // 并行拉取筹码概览趋势（多期股东户数，季度披露）与融资融券（交易日更新），失败/缺失时为空，不阻断分析
+    let holderTrend: StockHolderTrend | null = null;
     let margin: StockMarginInfo | null = null;
     if (market?.identity?.code) {
-      [holder, margin] = await Promise.all([
-        stockHolderService.getHolderInfo(market.identity.code).catch(() => null),
+      [holderTrend, margin] = await Promise.all([
+        stockHolderService.getHolderTrend(market.identity.code).catch(() => null),
         stockMarginService.getMarginInfo(market.identity.code, market.identity.name).catch(() => null),
       ]);
     }
+    const holder = holderTrend?.latest ?? null;
     // 战法维度：启用战法清单 + 权威快照（回跌线/38战法/MACD/MACD快速），与复盘口径一致、一处修改处处同步
     const strategyMetas = userId ? await strategyIndicatorService.getEnabledStrategyMetas(userId) : [];
     const code = market?.identity?.code || '';
@@ -1049,7 +1034,7 @@ export class StockEvalService {
         )
       : { text: '', signals: null };
 
-    let input = this.buildUserInput({ keyword }, market, holder, margin);
+    let input = this.buildUserInput({ keyword }, market, holderTrend, margin);
     // 战法维度提示词：快照 + 维度说明 + 输出约束（无启用战法时整段剔除）
     if (strategyMetas.length) {
       const keyList = strategyMetas.map((s) => s.strategyKey).join('|');

@@ -3,6 +3,7 @@ import { holdingController } from '../controllers/holding.controller.js';
 import { assessmentConditionController } from '../controllers/assessment-condition.controller.js';
 import { snapshotController } from '../controllers/snapshot.controller.js';
 import { stockKlineController } from '../controllers/stockKline.controller.js';
+import { chipDistributionController } from '../controllers/chipDistribution.controller.js';
 
 /**
  * 持仓查询路由（含快照路由，合并到同一 Hono 实例避免路由冲突）
@@ -27,6 +28,11 @@ export function registerHoldingRoutes(app: Hono) {
   holding.delete('/snapshot-batches/:batchId', (c) => snapshotController.deleteBatch(c));
   // GET /api/v1/holdings/kline/:stockCode - 获取股票历史K线（腾讯日K OHLC）
   holding.get('/kline/:stockCode', (c) => stockKlineController.getKline(c));
+  // GET /api/v1/holdings/chip-distribution/history/:stockCode - 筹码快照历史（静态段须在参数路由前注册）
+  holding.get('/chip-distribution/history/:stockCode', (c) => chipDistributionController.getChipHistory(c));
+  // GET /api/v1/holdings/chip-distribution/:stockCode - 筹码分布估算 + 阶段判断
+  // 注意：静态前缀路由须注册在 /:stockCode 兜底路由之前，避免被参数路由吞掉
+  holding.get('/chip-distribution/:stockCode', (c) => chipDistributionController.getChipOverview(c));
 
   // GET /api/holdings - 查询当前持仓
   holding.get('/', (c) => holdingController.getHoldings(c));

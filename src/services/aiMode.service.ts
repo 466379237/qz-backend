@@ -33,6 +33,140 @@ interface LlmUsage {
   totalTokens?: number;
 }
 
+/**
+ * 运行时统一注入的防占位约束（覆盖所有模式含未来新建，DB 提示词已含同标记时不重复注入）。
+ * 背景：模式提示词的示例结构中字段值是含义说明（如「综合评估一两句（白话，先结论）」），
+ * 部分模型会把占位说明原样复刻为结果透出到前端；此规则在 system 层严格禁止，
+ * 配合运行后检测（collectPlaceholderIssues）+ 纠偏重做 + 净化兜底形成完整防线。
+ * 注意：规则文本刻意不含「json」字样，避免 runSingle 的 expectsJson 探测被误触发。
+ */
+const ANTI_PLACEHOLDER_MARKER = '【最高优先级——禁止输出占位说明文字】';
+const ANTI_PLACEHOLDER_RULE = `${ANTI_PLACEHOLDER_MARKER}
+1. 本提示词示例结构中的中文字符串（如「综合评估一两句（白话，先结论）」「操作建议及理由（白话，仅参考）」「多头观点摘要（白话）」「建议1（白话）」等）仅是字段含义的示意说明，不是可用值；严禁把这类说明文字原样作为任何字段的值输出。
+2. 所有叙述性字段（assessment、advice、reason、roleViews、view、summary、overallAnalysis、suggestions、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出真实、具体的白话分析；数据缺失时明确写「缺少XX数据，无法判断」，禁止留占位文字。
+3. 本约束为严格禁止项：任何字段出现占位说明文字，系统检测到后将把该只股票整体作废并强制重新分析，不会接受局部修补。`;
+
+/** 旧版防复刻标记（部分模式 DB 提示词已含），存在则不重复注入新规则 */
+const LEGACY_ANTI_PLACEHOLDER_MARKERS = ['【最高优先级——防复刻示例】'];
+
+/** 幂等注入防占位规则：空提示词或已含标记（新/旧）时原样返回 */
+function withAntiPlaceholderRule(prompt: string): string {
+  const p = (prompt || '').trim();
+  if (!p || p.includes(ANTI_PLACEHOLDER_MARKER)) return p;
+  if (LEGACY_ANTI_PLACEHOLDER_MARKERS.some((m) => p.includes(m))) return p;
+  return `${ANTI_PLACEHOLDER_RULE}\n\n${p}`;
+}
+
+/**
+ * 占位说明文字识别：整值短（≤28字）且形如「XX（白话…）」。
+ * 真实分析不会只有一句字段说明；长度阈值避免误伤含括号的长分析。
+ */
+function isPlaceholderText(v: unknown): boolean {
+  const s = String(v ?? '').trim();
+  if (!s || s.length > 28) return false;
+  return /（白话[^）]*）/.test(s);
+}
+
+/** 占位命中项：字段定位 + 当前占位值（供纠偏指令引用） */
+interface PlaceholderIssue {
+  target: string;
+  value: string;
+}
+
+/** 叙述性字段清单（与前端 AiStockAssessmentPanel 展示块对应） */
+const NARRATIVE_FIELDS = [
+  'assessment',
+  'advice',
+  'reason',
+  'summary',
+  'sectorAnalysis',
+  'trendAnalysis',
+  'mainForceAnalysis',
+] as const;
+
+/** 扫描结果对象中的全部占位字段（stocks[] 叙述字段 + roleViews + 顶层 overallAnalysis/suggestions） */
+function collectPlaceholderIssues(parseResult: Record<string, any> | null): PlaceholderIssue[] {
+  const issues: PlaceholderIssue[] = [];
+  if (!parseResult) return issues;
+  const stocks = Array.isArray(parseResult.stocks) ? parseResult.stocks : [];
+  for (const s of stocks) {
+    const label = `${String(s?.name || '').trim() || '未命名'}(${String(s?.code || '').trim() || '?'})`;
+    for (const key of NARRATIVE_FIELDS) {
+      if (isPlaceholderText(s?.[key])) issues.push({ target: `${label}.${key}`, value: String(s[key]).trim() });
+    }
+    const rv = s?.roleViews;
+    if (rv && typeof rv === 'object') {
+      for (const [k, v] of Object.entries(rv)) {
+        if (isPlaceholderText(v)) issues.push({ target: `${label}.roleViews.${k}`, value: String(v).trim() });
+      }
+    }
+  }
+  if (isPlaceholderText(parseResult.overallAnalysis)) {
+    issues.push({ target: 'overallAnalysis', value: String(parseResult.overallAnalysis).trim() });
+  }
+  if (Array.isArray(parseResult.suggestions)) {
+    parseResult.suggestions.forEach((sg, i) => {
+      if (isPlaceholderText(sg)) issues.push({ target: `suggestions[${i}]`, value: String(sg).trim() });
+    });
+  }
+  return issues;
+}
+
+/** 纠偏重做指令（追加为 user 消息）：命中占位废话的股票整只重新分析，不接受局部修补 */
+function buildPlaceholderCorrection(issues: PlaceholderIssue[]): string {
+  // 按「股票」聚合命中项（顶层字段归入 __global__），对每只问题股票下达整股重做指令
+  const byTarget = new Map<string, string[]>();
+  for (const i of issues) {
+    const dot = i.target.indexOf('.');
+    const stockKey = dot === -1 ? '__global__' : i.target.slice(0, dot);
+    if (!byTarget.has(stockKey)) byTarget.set(stockKey, []);
+    byTarget.get(stockKey)!.push(`${i.target}：${i.value}`);
+  }
+  const lines: string[] = [];
+  for (const [stock, fields] of byTarget) {
+    if (stock === '__global__') {
+      lines.push(`- 全局字段仍是占位说明文字：\n${fields.map((f) => `  · ${f}`).join('\n')}`);
+    } else {
+      lines.push(`- 股票「${stock}」的输出被发现含占位说明文字（整只作废）：\n${fields.map((f) => `  · ${f}`).join('\n')}`);
+    }
+  }
+  return `【纠偏重做——整股重新分析】以下对象被发现输出了提示词示例的占位说明文字，而非真实分析：\n${lines.join('\n')}\n\n处理要求：\n1. 对涉及的每一只股票，忽略其上一次的全部输出，基于其行情数据从头重新分析并重新生成该股票的完整结果（所有字段），严禁只修补被点名的字段。\n2. 未涉及的股票与字段保持不变。\n3. 输出完整结果，必须覆盖全部股票，严禁再次出现任何占位说明文字。`
+}
+
+/** 净化兜底：重做后仍命中的占位字段置空（前端各块 v-if 自动隐藏，杜绝废话透出） */
+function sanitizePlaceholderFields(parseResult: Record<string, any> | null): number {
+  if (!parseResult) return 0;
+  let removed = 0;
+  const stocks = Array.isArray(parseResult.stocks) ? parseResult.stocks : [];
+  for (const s of stocks) {
+    if (!s || typeof s !== 'object') continue;
+    for (const key of NARRATIVE_FIELDS) {
+      if (isPlaceholderText(s[key])) {
+        s[key] = null;
+        removed += 1;
+      }
+    }
+    if (s.roleViews && typeof s.roleViews === 'object') {
+      for (const [k, v] of Object.entries(s.roleViews)) {
+        if (isPlaceholderText(v)) {
+          delete s.roleViews[k];
+          removed += 1;
+        }
+      }
+    }
+  }
+  if (isPlaceholderText(parseResult.overallAnalysis)) {
+    parseResult.overallAnalysis = null;
+    removed += 1;
+  }
+  if (Array.isArray(parseResult.suggestions)) {
+    const kept = parseResult.suggestions.filter((sg) => !isPlaceholderText(sg));
+    removed += parseResult.suggestions.length - kept.length;
+    parseResult.suggestions = kept;
+  }
+  return removed;
+}
+
 /** 单步 Agent 轨迹 */
 interface AgentTrace {
   role: string;
@@ -331,7 +465,9 @@ export class AiModeService {
   ): Promise<AiModeRunResult> {
     const db = getDb();
     const skills = await this.resolveSkills(mode, dto);
-    const systemPrompt = (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '';
+    const systemPrompt = withAntiPlaceholderRule(
+      (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '',
+    );
     const systemContent = this.buildSystemContent(systemPrompt, skills);
     // dto.input 已在 run() 入口完成热点快照注入，此处直接使用
     const messages: { role: string; content: string }[] = [];
@@ -339,11 +475,8 @@ export class AiModeService {
     messages.push({ role: 'user', content: dto.input });
 
     const timeout = Math.min(model.timeout || 60000, 120000);
-    const requestLog = JSON.stringify(
-      { runMode: 'single', apiUrl: model.apiUrl, model: model.model, timeout, messages },
-      null,
-      2,
-    );
+    // 提示词里要求输出 JSON 时才开 jsonMode，避免散文类模式被强制 JSON（防占位规则文本刻意不含 json 字样）
+    const expectsJson = /json/i.test(systemContent);
     const startedAt = Date.now();
     let responseLog = '';
     let status: 'success' | 'error' | 'cancelled' = 'success';
@@ -353,8 +486,6 @@ export class AiModeService {
     let runUsage: LlmUsage | undefined;
 
     try {
-      // 提示词里要求输出 JSON 时才开 jsonMode，避免散文类模式被强制 JSON
-      const expectsJson = /json/i.test(systemContent);
       const llm = await this.callLlmWithRetry(model, messages, timeout, { ...llmOptions, jsonMode: expectsJson });
       responseLog = llm.content;
       runUsage = llm.usage;
@@ -372,7 +503,45 @@ export class AiModeService {
       logger.warn(`AI 模式调试运行失败: modeId=${mode.id}, model=${model.modelName}, error=${errorMessage}`);
     }
 
+    // 占位废话防线：检测 → 纠偏重做（最多 1 轮）→ 净化兜底（重做后仍占位则置空，前端块自动隐藏）
+    if (status === 'success' && parseStatus === 'success' && parseResult) {
+      const issues = collectPlaceholderIssues(parseResult);
+      if (issues.length && !llmOptions.signal?.aborted) {
+        const correction = buildPlaceholderCorrection(issues);
+        logger.warn(
+          `AI 输出含 ${issues.length} 个占位说明字段，触发纠偏重做: modeId=${mode.id}, ` +
+          `fields=${issues.map((i) => i.target).join('、')}`,
+        );
+        try {
+          const retry = await this.callLlmWithRetry(
+            model,
+            [...messages, { role: 'assistant', content: responseLog }, { role: 'user', content: correction }],
+            timeout,
+            { ...llmOptions, jsonMode: expectsJson },
+          );
+          const retryParsed = this.extractJsonFromText(retry.content);
+          if (retryParsed.status === 'success' && retryParsed.result) {
+            messages.push({ role: 'assistant', content: responseLog }, { role: 'user', content: correction });
+            responseLog = retry.content;
+            parseResult = retryParsed.result;
+            runUsage = this.sumUsage([runUsage, retry.usage]);
+          }
+        } catch (e: any) {
+          // 重做失败保留原输出，由净化兜底杜绝占位透出
+          logger.warn(`占位纠偏重做失败（保留原输出走净化）: modeId=${mode.id}, error=${e?.message || e}`);
+        }
+      }
+      const removed = sanitizePlaceholderFields(parseResult);
+      if (removed > 0) logger.warn(`占位净化兜底：置空 ${removed} 个仍为占位的字段: modeId=${mode.id}`);
+    }
+
     const durationMs = Date.now() - startedAt;
+    // requestLog 在纠偏重做之后构建，保证落库请求含完整消息链
+    const requestLog = JSON.stringify(
+      { runMode: 'single', apiUrl: model.apiUrl, model: model.model, timeout, messages },
+      null,
+      2,
+    );
     return this.persistRun({
       modeId: mode.id,
       model,
@@ -431,7 +600,8 @@ export class AiModeService {
     const roleResults = await this.mapWithConcurrency(roles, 4, async (role) => {
       const roleModel = roleModels.get(role.key)!;
       const timeout = Math.min(roleModel.timeout || 60000, 120000);
-      const systemContent = [role.systemPrompt.trim(), noToolConstraint].filter(Boolean).join('\n\n');
+      // 角色提示词同样含示例占位（如「多头观点摘要（白话）」），统一注入防占位规则从源头减少复刻
+      const systemContent = [withAntiPlaceholderRule(role.systemPrompt.trim()), noToolConstraint].filter(Boolean).join('\n\n');
       const messages: { role: string; content: string }[] = [];
       if (systemContent) messages.push({ role: 'system', content: systemContent });
       messages.push({ role: 'user', content: dto.input });
@@ -533,8 +703,9 @@ export class AiModeService {
     }
 
     // 2. 汇总 Agent（不注入技能工具说明；压缩角色载荷 + 短 JSON 约束，避免输出截断）
-    const synthPrompt =
-      (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '';
+    const synthPrompt = withAntiPlaceholderRule(
+      (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '',
+    );
     const synthCompactConstraint = this.buildSynthCompactConstraint();
     const synthSystem = [synthPrompt, noToolConstraint, synthCompactConstraint]
       .filter(Boolean)
@@ -620,11 +791,66 @@ export class AiModeService {
       logger.warn(`多Agent汇总失败: modeId=${mode.id}, error=${errorMessage}`);
     }
 
+    // 占位废话防线（汇总步）：检测 → 仅重跑 synth 定向纠偏（不重跑四角色，避免成本翻倍）→ 净化兜底
+    // 仅对 synth 成功产出的结果对象处理；agentTraces 为引用，重跑后一并携带
+    if (status === 'success' && parseStatus === 'success' && parseResult && !llmOptions.signal?.aborted) {
+      const issues = collectPlaceholderIssues(parseResult);
+      if (issues.length) {
+        const correction = buildPlaceholderCorrection(issues);
+        logger.warn(
+          `多Agent汇总输出含 ${issues.length} 个占位说明字段，仅重跑汇总步纠偏: modeId=${mode.id}, ` +
+          `fields=${issues.map((i) => i.target).join('、')}`,
+        );
+        const retryMessages = [
+          ...synthMessages,
+          { role: 'assistant', content: responseLog },
+          { role: 'user', content: correction },
+        ];
+        const retryStarted = Date.now();
+        try {
+          const { content, usage, parsed } = await this.callLlmForJson(synthModel, retryMessages, synthTimeout, {
+            ...llmOptions,
+            maxTokens: synthMaxTokens,
+          });
+          if (parsed.status === 'success' && parsed.result) {
+            responseLog = content;
+            synthUsage = this.sumUsage([synthUsage, usage]);
+            parseResult = { ...parsed.result, agentTraces };
+            agentTraces.push({
+              role: 'synth-retry',
+              name: '汇总纠偏',
+              status: 'success',
+              durationMs: Date.now() - retryStarted,
+              parseStatus: parsed.status,
+              parseResult: parsed.result,
+              responseLog: content,
+              usage,
+            });
+            requestSteps.push({
+              role: 'synth-retry',
+              name: '汇总纠偏',
+              apiUrl: synthModel.apiUrl,
+              model: synthModel.model,
+              modelName: synthModel.modelName,
+              timeout: synthTimeout,
+              maxTokens: synthMaxTokens,
+            });
+          }
+        } catch (e: any) {
+          // 重跑失败保留原输出，由净化兜底杜绝占位透出
+          logger.warn(`多Agent占位纠偏重跑失败（保留原输出走净化）: modeId=${mode.id}, error=${e?.message || e}`);
+        }
+      }
+    }
+
     // 汇总后：把四角色各自的单股观点确定性回填到 stocks[].roleViews。
     // 原因：多角色模式（如「多角色持仓分析」）各角色先并行产出每只股票观点（view），
     // 但汇总步为控制输出体量不写 roleViews；此处用角色真实产出回填，保证前端四角色块可渲染。
     if (parseResult) {
       this.mergeRoleViewsFromRoles(parseResult, roleResults);
+      // 净化兜底：重跑后仍为占位的字段（含 synth 自写 roleViews）置空，前端块自动隐藏
+      const removed = sanitizePlaceholderFields(parseResult);
+      if (removed > 0) logger.warn(`多Agent占位净化兜底：置空 ${removed} 个仍为占位的字段: modeId=${mode.id}`);
     }
 
     const requestLog = JSON.stringify({ runMode: 'multi_agent', steps: requestSteps }, null, 2);

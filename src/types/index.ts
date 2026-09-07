@@ -1011,6 +1011,8 @@ export interface StockPoolItem {
   /** 撤离价格（highestPrice * (100 - withdrawalLine) / 100） */
   withdrawalPrice?: number;
   stockStatus?: string;
+  /** 股票类型（数据字典：stock_type，NORMAL普通股票/MAIN主力股票） */
+  stockType?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
   /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，数据字典：boll_status） */
@@ -1066,6 +1068,8 @@ export interface StockPoolItem {
   stopLossPrice?: number;
   /** 止盈止损-委托数量 */
   orderQuantity?: number;
+  /** 止盈止损-止损价来源（WARNING/WITHDRAWAL/MA8/CUSTOM） */
+  stopLossSource?: string;
   /** 回落卖出-顶点价 */
   pullbackSellPeak?: number;
   /** 回落卖出-累计回落百分比 */
@@ -1095,6 +1099,8 @@ export interface SaveStockPoolDto {
   warningLine?: number;
   withdrawalLine?: number;
   stockStatus?: string;
+  /** 股票类型（数据字典：stock_type，NORMAL普通股票/MAIN主力股票） */
+  stockType?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
   /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，数据字典：boll_status） */
@@ -1105,6 +1111,7 @@ export interface SaveStockPoolDto {
   macdStatus?: string;
   /** 量能状态（数据字典：volume_status） */
   volumeStatus?: string;
+  /** 板块（多选，英文逗号分隔板块名；来源：东财个股所属板块/用户手填） */
   industry?: string;
   note?: string;
   /** 股票来源（数据字典：stock_source） */
@@ -1151,6 +1158,8 @@ export interface SaveStockPoolDto {
   stopLossPrice?: number;
   /** 止盈止损-委托数量 */
   orderQuantity?: number;
+  /** 止盈止损-止损价来源（WARNING/WITHDRAWAL/MA8/CUSTOM） */
+  stopLossSource?: string;
   /** 回落卖出-顶点价 */
   pullbackSellPeak?: number;
   /** 回落卖出-累计回落百分比 */
@@ -1304,7 +1313,7 @@ export interface UploadHoldingDataDto {
 export type ScheduledRecurType = 'WEEKLY' | 'MONTHLY' | 'DELIVERY' | 'WORKDAY';
 
 /** 定时计划任务类型 */
-export type ScheduledTaskType = 'PLAN' | 'HOTSPOT_REFRESH' | 'AI_ANALYSIS';
+export type ScheduledTaskType = 'PLAN' | 'HOTSPOT_REFRESH' | 'AI_ANALYSIS' | 'WEEKLY_ANALYSIS';
 
 /** 定时计划当日执行状态（仅控制自动调度，手动执行不影响） */
 export type ScheduledRunStatus = 'PENDING' | 'DONE';
@@ -1481,6 +1490,14 @@ export interface SaveMonthlySectorSelectionDto {
   year: number;
   month: number;
   conceptIds: number[];
+}
+
+/** 概念板块热度项（有效期窗口内积分，可为负；未命中为 null） */
+export interface SectorHeatItem {
+  conceptId: number;
+  name: string;
+  boardCode: string | null;
+  heat: number | null;
 }
 
 // --- 渠道商管理 ---

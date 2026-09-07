@@ -1,6 +1,7 @@
 import { Context } from 'hono';
 import { hotspotService } from '../services/hotspot.service.js';
 import { hotspotFetchService } from '../services/hotspotFetch.service.js';
+import { marketBreadthService } from '../services/marketBreadth.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getCurrentUserId } from '../utils/auth.js';
@@ -14,7 +15,7 @@ export const hotspotController = {
     try {
       const chart = hotspotFetchService.readChartBundle();
       const recommend = hotspotFetchService.readRecommendBundle();
-      const market = hotspotFetchService.readMarketBreadth();
+      const market = marketBreadthService.read();
       return c.json(success({
         chart: chart || null,
         recommend: recommend || null,
@@ -28,6 +29,43 @@ export const hotspotController = {
     }
   },
 
+  /**
+   * GET /api/v1/investment/market/breadth
+   * 大盘广度公共接口：读取已落盘快照（指数/涨跌家数/涨停跌停），无快照 data=null
+   */
+  async marketBreadth(c: Context) {
+    try {
+      const market = marketBreadthService.read();
+      return c.json(success({ market: market || null }));
+    } catch (error: any) {
+      logger.error('读取大盘广度快照失败:', error.message);
+      return c.json(fail(5000, error?.message || '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/v1/investment/market/breadth/refresh
+   * 大盘广度公共接口：强制实时刷新（含完整性校验 + 最多 10 次重试）；
+   * 刷新失败时降级返回旧快照并标记 stale=true，无旧快照才报错。
+   */
+  async marketBreadthRefresh(c: Context) {
+    const staleFallback = (err: string) => {
+      const market = marketBreadthService.read();
+      if (market) return c.json(success({ market, stale: true, error: err }));
+      return c.json(fail(5001, `大盘广度拉取失败且无可用快照：${err}`));
+    };
+    try {
+      await marketBreadthService.refresh();
+      const market = marketBreadthService.read();
+      if (!market) return staleFallback('刷新后快照读取为空');
+      return c.json(success({ market, stale: false }));
+    } catch (error: any) {
+      const msg = error?.message || '服务器内部错误';
+      logger.warn(`大盘广度刷新失败，尝试降级旧快照: ${msg}`);
+      return staleFallback(msg);
+    }
+  },
+
   /** POST /api/v1/investment/hotspots/weekly-analysis */
   async weeklyAnalysis(c: Context) {
     try {
@@ -36,6 +74,12 @@ export const hotspotController = {
       const data = await hotspotService.queryWeeklyAnalysis(userId, {
         question: body?.question,
       });
+      // 手动生成结果同步落库（source=MANUAL，当日覆盖），供首页卡片 latest 接口读取
+      try {
+        await hotspotService.saveWeeklyAnalysisRun(userId, data, { source: 'MANUAL' });
+      } catch (e: any) {
+        logger.warn(`周分析手动结果落库失败: ${e?.message || e}`);
+      }
       return c.json(success(data));
     } catch (error: any) {
       logger.error('周分析 AI 查询失败:', error.message);
@@ -45,6 +89,18 @@ export const hotspotController = {
         ? 4001
         : 5000;
       return c.json(fail(code, msg));
+    }
+  },
+
+  /** GET /api/v1/investment/hotspots/weekly-analysis/latest —— 最近一次周分析报告（定时/手动） */
+  async weeklyAnalysisLatest(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const run = await hotspotService.getLatestWeeklyAnalysisRun(userId);
+      return c.json(success({ run }));
+    } catch (error: any) {
+      logger.error('读取周分析最近结果失败:', error.message);
+      return c.json(fail(5000, error?.message || '服务器内部错误'));
     }
   },
 
