@@ -25,20 +25,6 @@ function formatDate(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-function isWeekend(date: Date): boolean {
-  const day = date.getDay();
-  return day === 0 || day === 6;
-}
-
-/** 下一工作日（跳过周末） */
-function nextWorkday(date: Date): Date {
-  const result = new Date(date);
-  while (isWeekend(result)) {
-    result.setDate(result.getDate() + 1);
-  }
-  return result;
-}
-
 /** 校验 HH:mm */
 function normalizeRunTime(runTime?: string | null): string | null {
   if (runTime == null || String(runTime).trim() === '') return null;
@@ -524,6 +510,7 @@ export class ScheduledPlanService {
    * 预生成当月剩余任务日计划（保存规则后立即可见于日历）
    * 仅 PLAN + MONTHLY 生效；HOTSPOT 及其余周期返回 []
    * 对每个未过期的任务日生成 TASK 计划；开启提醒时同时生成到期日前一个工作日的 REMIND 计划
+   * 核心生成逻辑委托 scheduledPlanExecutor.ensureMonthlyGenerated，与调度器跨月预生成共用
    */
   async previewGenerate(userId: number, ruleId: number) {
     const rule = await this.getById(userId, ruleId);
@@ -531,41 +518,14 @@ export class ScheduledPlanService {
     const taskType = ((rule as { taskType?: string }).taskType || 'PLAN') as ScheduledTaskType;
     if (taskType === 'HOTSPOT_REFRESH' || rule.recurType !== 'MONTHLY') return [];
 
-    const today = new Date();
-    const todayStr = formatDate(today);
-    const year = today.getFullYear();
-    const month = today.getMonth();
-    const lastDay = new Date(year, month + 1, 0).getDate();
-    const days = (rule.recurValue || '')
-      .split(',')
-      .map((s) => parseInt(s.trim(), 10))
-      .filter((n) => n >= 1 && n <= 31);
-
-    const created: unknown[] = [];
-    for (const d of days) {
-      const target = new Date(year, month, Math.min(d, lastDay));
-      const due = nextWorkday(target); // 周末顺延
-      const dueStr = formatDate(due);
-      if (dueStr <= todayStr) continue; // 已过期/今天，跳过（今天由调度器兜底）
-
-      const taskOut = await scheduledPlanExecutor.execute(userId, rule, 'TASK', dueStr);
-      created.push(taskOut);
-
-      if (rule.remindWorkdayBefore) {
-        const remind = new Date(due);
-        remind.setDate(due.getDate() - 1);
-        while (isWeekend(remind)) {
-          remind.setDate(remind.getDate() - 1);
-        }
-        const remindStr = formatDate(remind);
-        if (remindStr > todayStr) {
-          const remindOut = await scheduledPlanExecutor.execute(userId, rule, 'REMIND', remindStr);
-          created.push(remindOut);
-        }
-      }
-    }
-    logger.info(`定时计划预生成完成: id=${ruleId}, 生成 ${created.length} 条`);
-    return created;
+    const now = new Date();
+    await scheduledPlanExecutor.ensureMonthlyGenerated(
+      userId,
+      rule as ScheduledPlanRow,
+      now.getFullYear(),
+      now.getMonth(),
+    );
+    return [];
   }
 
   /**

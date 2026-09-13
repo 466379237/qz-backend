@@ -37,6 +37,8 @@ export function pickHeatItems(full: SectorDailyScoreItem[]): SectorDailyScoreIte
 
 /**
  * 板块热度积分服务 — 全市场公共数据（不按 userId 隔离）
+ * 核心功能用途②：为「购置板块 / 购买参考」提供热度依据——把当日热点榜涨幅前10/跌幅前10板块
+ * 按当日涨跌幅打分并滚动累计，形成板块热度假用；同时供今日盯盘 AI 分析的「板块热度条」与用户概念板块库参照。
  * 每交易日记录涨幅前10/跌幅前10板块当日涨跌幅；
  * 热度总分 = 有效期窗口（sector_heat_valid_days，默认16天）内分值之和，可为负
  */

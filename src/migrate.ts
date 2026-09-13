@@ -1009,6 +1009,50 @@ async function runMigrations() {
       logger.warn('134 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 板块38战法评分表（sector_ma38_score，个人复盘落库+板块综合排序，幂等）
+    try {
+      const ma38ScoreStatements = parseSqlFile(join(__dirname, '..', 'migrations', '135AddSectorMa38Score.sql'));
+      for (const stmt of ma38ScoreStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('135AddSectorMa38Score.sql 迁移完成（板块38战法评分表 sector_ma38_score）');
+    } catch (error: any) {
+      logger.warn('135 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 定时AI盯盘 direction 列加宽：LLM 可能输出超 32 字的方向长文本，VARCHAR(32) 触发 Data too long（幂等）
+    try {
+      const dirWidthStatements = parseSqlFile(join(__dirname, '..', 'migrations', '136AddScheduledAiRunDirectionWidth.sql'));
+      for (const stmt of dirWidthStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('136AddScheduledAiRunDirectionWidth.sql 迁移完成（scheduled_ai_runs.direction → varchar(255)）');
+    } catch (error: any) {
+      logger.warn('136 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 板块38战法评分表新增板块K线序列列（点击板块名弹窗渲染K线+MA3/MA8，幂等）
+    try {
+      const ma38KlineStatements = parseSqlFile(join(__dirname, '..', 'migrations', '137AddSectorMa38Kline.sql'));
+      for (const stmt of ma38KlineStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('137AddSectorMa38Kline.sql 迁移完成（sector_ma38_score.kline_json 列）');
+    } catch (error: any) {
+      logger.warn('137 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 概念板块新增全市场真实成分股数列（板块38面板显示真实成分数，缺失自动回填）
+    try {
+      const stockCountStatements = parseSqlFile(join(__dirname, '..', 'migrations', '138AddConceptBoardStockCount.sql'));
+      for (const stmt of stockCountStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('138AddConceptBoardStockCount.sql 迁移完成（concept_boards.stock_count 列）');
+    } catch (error: any) {
+      logger.warn('138 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

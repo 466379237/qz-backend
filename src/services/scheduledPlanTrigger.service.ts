@@ -218,6 +218,24 @@ export class ScheduledPlanTriggerService {
       try {
         const rule = await this.ensureTodayStatus(rawRule, today);
 
+        // 月度翻页预生成：本月尚未生成固定计划的 MONTHLY 规则，先补全当月日历
+        // （幂等：ensureMonthlyGenerated 内部按「该规则当月是否已有计划」判定，只会生成一次）
+        if (
+          ((rule as { taskType?: string }).taskType || 'PLAN') === 'PLAN'
+          && rule.recurType === 'MONTHLY'
+        ) {
+          try {
+            await scheduledPlanExecutor.ensureMonthlyGenerated(
+              rule.userId,
+              rule,
+              today.getFullYear(),
+              today.getMonth(),
+            );
+          } catch (err: any) {
+            logger.error(`月度计划预生成失败 id=${rule.id}: ${err.message}`);
+          }
+        }
+
         const role = this.getDueRole(rule, today);
         if (!role) {
           summary.skipped += 1;

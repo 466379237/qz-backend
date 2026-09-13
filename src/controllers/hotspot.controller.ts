@@ -45,24 +45,23 @@ export const hotspotController = {
 
   /**
    * POST /api/v1/investment/market/breadth/refresh
-   * 大盘广度公共接口：强制实时刷新（含完整性校验 + 最多 10 次重试）；
-   * 刷新失败时降级返回旧快照并标记 stale=true，无旧快照才报错。
+   * 大盘广度公共接口：强制实时刷新（多主机/多接口新鲜链 + 完整性校验 + 最多 10 次重试）。
+   * 降级原则：不用旧快照充当兜底；refresh 恒落盘最新一次结果（字段可能为 null），读取即最新。
    */
   async marketBreadthRefresh(c: Context) {
-    const staleFallback = (err: string) => {
-      const market = marketBreadthService.read();
-      if (market) return c.json(success({ market, stale: true, error: err }));
-      return c.json(fail(5001, `大盘广度拉取失败且无可用快照：${err}`));
-    };
+    const noSnapshot = (err: string) => c.json(fail(5001, `大盘广度拉取失败且无可用快照：${err}`));
     try {
       await marketBreadthService.refresh();
       const market = marketBreadthService.read();
-      if (!market) return staleFallback('刷新后快照读取为空');
+      if (!market) return noSnapshot('刷新后快照读取为空');
       return c.json(success({ market, stale: false }));
     } catch (error: any) {
       const msg = error?.message || '服务器内部错误';
-      logger.warn(`大盘广度刷新失败，尝试降级旧快照: ${msg}`);
-      return staleFallback(msg);
+      logger.warn(`大盘广度刷新失败: ${msg}`);
+      // 不返回旧快照冒充当前；只读最新一次落盘结果（refresh 恒写盘，可能字段为 null）
+      const latest = marketBreadthService.read();
+      if (latest) return c.json(success({ market: latest, stale: false }));
+      return noSnapshot(msg);
     }
   },
 

@@ -1,7 +1,7 @@
 import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, or, sql, lt, asc } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks } from '../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
@@ -38,10 +38,12 @@ import {
   type WatchlistPurchaseSuggest,
   type ChannelHoldingSuggest,
 } from './stockEval.service.js';
+import { isLikelyGarbledName } from './stockPrice.service.js';
 import { channelService } from './channel.service.js';
 import { investmentEventService } from './investmentEvent.service.js';
 import { watchlistService } from './watchlist.service.js';
 import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from './strategyIndicator.service.js';
+import { boardMa38ScoreService } from './boardMa38Score.service.js';
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {
@@ -868,11 +870,37 @@ export class ReviewService {
     this.runAiAnalysis(userId, reviewId).catch((error: any) => {
       logger.warn(`创建复盘后AI分析失败(后台): reviewId=${reviewId}, error=${error.message}`);
     });
+    // 创建复盘时后端一次性跑完 5 类复盘：总览+个人（上方 runAiAnalysis）+ 板块/关注股/渠道商（本编排）
+    this.runCreationReviewBatch(userId, reviewId).catch((error: any) => {
+      logger.warn(`创建复盘-批量复盘编排失败(后台): reviewId=${reviewId}, error=${error.message}`);
+    });
 
     const detail = await this.getReviewById(userId, reviewId);
     // conditionOrderReminders 已废弃：当日提醒改由 getWatchlistPurchaseCheck 从 cleared_holdings_history 动态生成，
     // 确保仅清零当天显示，次日自动消失
     return { ...detail, aiStatus: 'running', conditionOrderReminders: [] as string[] };
+  }
+
+  /**
+   * 创建复盘时一次性后端跑完 5 类复盘（总览+个人已由 runAiAnalysis 覆盖，此处补剩余 3 类）：
+   * 1) 板块复盘：计算并落库用户当日板块38战法评分（与个人复盘板块面板 / 月板块页同源，供直接展示）
+   * 2) 关注股票复盘：后台异步任务，进度边跑边写库，前端轮询消费
+   * 3) 渠道商股票复盘：同上，幂等；若确认环节增清单后新增股票，由确认步骤既有刷新/「AI 分析」按钮兜底
+   * 三者串行，避免同时并发触发对 AI 配额/外部数据接口的瞬时压力；任一步失败仅告警不阻断
+   */
+  private async runCreationReviewBatch(userId: number, reviewId: number) {
+    // 板块复盘：计算并落库板块38战法评分（best-effort，失败仅告警）
+    await boardMa38ScoreService.getAllIndicators(userId).catch((e: any) =>
+      logger.warn(`创建复盘-板块评分失败(不阻断): reviewId=${reviewId}, error=${e?.message}`)
+    );
+    // 关注股票复盘（幂等：status AI_RUNNING / 或进程内标记时自动跳过，重复调用不重复消费 AI）
+    await this.runWatchlistPurchaseCheckAi(userId, reviewId).catch((e: any) =>
+      logger.warn(`创建复盘-关注股票复盘失败(不阻断): reviewId=${reviewId}, error=${e?.message}`)
+    );
+    // 渠道商股票复盘（幂等同上）
+    await this.runChannelHoldingCheckAi(userId, reviewId).catch((e: any) =>
+      logger.warn(`创建复盘-渠道商股票复盘失败(不阻断): reviewId=${reviewId}, error=${e?.message}`)
+    );
   }
 
   /**
@@ -982,9 +1010,9 @@ export class ReviewService {
   async deleteReview(userId: number, id: number) {
     const db = getDb();
 
-    // 1. 查询该复盘关联的 batchId（用于级联清理快照）
+    // 1. 查询该复盘关联的 batchId 与复盘日期（用于级联清理快照 + 恢复板块评分）
     const [review] = await db
-      .select({ batchId: reviewRecords.batchId })
+      .select({ batchId: reviewRecords.batchId, reviewTime: reviewRecords.reviewTime })
       .from(reviewRecords)
       .where(and(eq(reviewRecords.id, id), eq(reviewRecords.userId, userId)))
       .limit(1);
@@ -1003,6 +1031,26 @@ export class ReviewService {
         .where(and(eq(holdingSnapshots.userId, userId), eq(holdingSnapshots.batchId, review.batchId)));
       const deletedCount = Number((snapshotResult as any)?.affectedRows ?? (snapshotResult as any)?.[0]?.affectedRows ?? 0);
       logger.info(`删除复盘 id=${id} 级联清理快照: batchId=${review.batchId}, 影响行数=${deletedCount}`);
+    }
+
+    // 4. 恢复该复盘添加的板块评分：按 user_id + 复盘日期删除整批 sector_ma38_score，并失效内存缓存
+    if (review?.reviewTime) {
+      const scoreDate = toDateStr(review.reviewTime as any);
+      try {
+        const scoreResult = await db
+          .delete(sectorMa38Score)
+          .where(and(
+            eq(sectorMa38Score.userId, userId),
+            eq(sectorMa38Score.tradeDate, scoreDate),
+          ));
+        const removed = Number((scoreResult as any)?.affectedRows ?? (scoreResult as any)?.[0]?.affectedRows ?? 0);
+        if (removed > 0) {
+          logger.info(`删除复盘 id=${id} 已恢复板块评分: userId=${userId}, tradeDate=${scoreDate}, 影响行数=${removed}`);
+        }
+        boardMa38ScoreService.invalidateCache(userId);
+      } catch (error: any) {
+        logger.warn(`删除复盘 id=${id} 恢复板块评分失败(不阻断): ${error?.message || error}`);
+      }
     }
 
     logger.info(`复盘记录已删除: id=${id}`);
@@ -2672,7 +2720,8 @@ export class ReviewService {
           );
           items[i] = {
             ...item,
-            stockName: parsed?.name || item.stockName,
+            // 用 AI 回填名称时先过滤乱码，异常则保留原库表名称（防止新浪 GBK 乱码覆盖）
+            stockName: parsed?.name && !isLikelyGarbledName(parsed.name) ? parsed.name : item.stockName,
             price: parsed?.price ?? null,
             changePct: parsed?.changePct ?? null,
             dataDate: parsed?.dataDate || null,
@@ -3116,7 +3165,8 @@ export class ReviewService {
           );
           items[i] = {
             ...item,
-            stockName: parsed?.name || item.stockName,
+            // 用 AI 回填名称时先过滤乱码，异常则保留原库表名称（防止新浪 GBK 乱码覆盖）
+            stockName: parsed?.name && !isLikelyGarbledName(parsed.name) ? parsed.name : item.stockName,
             price: parsed?.price ?? null,
             changePct: parsed?.changePct ?? null,
             dataDate: parsed?.dataDate || null,

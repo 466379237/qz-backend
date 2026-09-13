@@ -72,6 +72,10 @@ export interface ChipSnapshotHistoryRow {
 
 /** 东财 push2 stock/get 免鉴权 ut 参数（与 stockPrice.service 兜底源一致） */
 const EASTMONEY_PUSH2_URL = 'https://push2.eastmoney.com/api/qt/stock/get';
+/** 东财 push2delay 备用主机（push2 被 WAF/风控拦截时的降级，同参数同返回结构） */
+const EASTMONEY_PUSH2_DELAY_URL = 'https://push2delay.eastmoney.com/api/qt/stock/get';
+/** 腾讯行情引用接口（流通市值/现价兜底流通股本，GBK 文本） */
+const TENCENT_QUOTE_URL = 'https://qt.gtimg.cn/q=';
 
 /** 内存缓存 TTL：流通股本变动频率低，6 小时内无需重复请求（模式同 stockHolder） */
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -89,8 +93,68 @@ export class ChipDistributionService {
   private floatCache = new Map<string, { time: number; shares: number | null }>();
 
   /**
-   * 获取流通股本（东财 push2 stock/get f85，实测 000063→40.28 亿股）
-   * 失败/无数据返回 null（降级惯例）
+   * 请求东财 stock/get 接口获取流通股本（f85），可指定主机
+   * @param host push2 / push2delay 主机
+   */
+  private async fetchFloatFromEastmoney(
+    host: string,
+    secidMarket: number,
+    code: string,
+  ): Promise<number | null> {
+    const url =
+      `${host}` +
+      `?ut=fa5fd1943c7b386f172d6893dbfba10b&invt=2&fltt=2&secure=1` +
+      `&fields=f57,f58,f84,f85&secid=${secidMarket}.${code}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(url, {
+        headers: { Referer: 'https://quote.eastmoney.com/' },
+        signal: controller.signal,
+      });
+      const json: any = await response.json();
+      const shares = Number(json?.data?.f85);
+      return Number.isFinite(shares) && shares > 0 ? shares : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 腾讯 qt.gtimg.cn 兜底获取流通股本：流通市值(亿)×1e8÷现价（与东财 f85 数值一致）
+   * 返回文本为 GBK，但所需字段均为 ASCII 数字，按 " 分隔取行情串即可
+   */
+  private async fetchFloatFromTencent(code: string): Promise<number | null> {
+    const url = `${TENCENT_QUOTE_URL}${getMarketPrefix(code)}${code}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(url, {
+        headers: { Referer: 'https://gu.qq.com/' },
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      const quote = text.split('"')[1];
+      if (!quote) return null;
+      const arr = quote.split('~');
+      // 约定字段：arr[44]=流通市值(亿)，arr[3]=现价
+      const floatMv = Number(arr[44]);
+      const price = Number(arr[3]);
+      if (!(floatMv > 0) || !(price > 0)) return null;
+      return (floatMv * 1e8) / price;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 获取流通股本（多源兜底：东财 push2 → push2delay → 腾讯 qt.gtimg，实测 000063→40.28 亿股）
+   * 全源失败/无数据返回 null（降级惯例）
    */
   async getFloatShares(stockCode: string): Promise<number | null> {
     const code = String(stockCode || '').trim();
@@ -101,40 +165,28 @@ export class ChipDistributionService {
       return cached.shares;
     }
 
-    try {
-      const secidMarket = getMarketPrefix(code) === 'sh' ? 1 : 0;
-      const url =
-        `${EASTMONEY_PUSH2_URL}` +
-        `?ut=fa5fd1943c7b386f172d6893dbfba10b&invt=2&fltt=2&secure=1` +
-        `&fields=f57,f58,f84,f85&secid=${secidMarket}.${code}`;
+    const secidMarket = getMarketPrefix(code) === 'sh' ? 1 : 0;
+    // 多源兜底：push2 被 WAF 拦截时依次降级（与大盘广度/日K 多源链一致）
+    const sources: Array<{ name: string; fn: () => Promise<number | null> }> = [
+      { name: '东财 push2', fn: () => this.fetchFloatFromEastmoney(EASTMONEY_PUSH2_URL, secidMarket, code) },
+      { name: '东财 push2delay', fn: () => this.fetchFloatFromEastmoney(EASTMONEY_PUSH2_DELAY_URL, secidMarket, code) },
+      { name: '腾讯 qt.gtimg', fn: () => this.fetchFloatFromTencent(code) },
+    ];
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      let json: any;
-      try {
-        const response = await fetch(url, {
-          headers: { Referer: 'https://quote.eastmoney.com/' },
-          signal: controller.signal,
-        });
-        json = await response.json();
-      } finally {
-        clearTimeout(timer);
-      }
-
-      const shares = Number(json?.data?.f85);
-      const result = Number.isFinite(shares) && shares > 0 ? shares : null;
-      this.floatCache.set(code, { time: Date.now(), shares: result });
+    let result: number | null = null;
+    for (const source of sources) {
+      result = await source.fn();
       if (result) {
-        logger.info(`获取 ${code} 流通股本成功（东财 f85）: ${result}`);
-      } else {
-        logger.warn(`获取 ${code} 流通股本无效: ${json?.data?.f85}`);
+        logger.info(`获取 ${code} 流通股本成功（${source.name}）: ${result}`);
+        break;
       }
-      return result;
-    } catch (e: any) {
-      logger.warn(`获取 ${code} 流通股本失败: ${e?.message || e}`);
-      this.floatCache.set(code, { time: Date.now(), shares: null });
-      return null;
     }
+
+    this.floatCache.set(code, { time: Date.now(), shares: result });
+    if (!result) {
+      logger.warn(`获取 ${code} 流通股本失败（全源不可用）`);
+    }
+    return result;
   }
 
   /**

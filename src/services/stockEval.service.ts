@@ -3,7 +3,7 @@ import { getDb } from '../config/database.js';
 import { aiModes, aiModels, stockPrices } from '../db/schema.js';
 import { aiModeService } from './aiMode.service.js';
 import { aiModelService } from './aiModel.service.js';
-import { stockPriceService, type StockRealtimeQuote } from './stockPrice.service.js';
+import { stockPriceService, isLikelyGarbledName, type StockRealtimeQuote } from './stockPrice.service.js';
 import { stockHolderService, type StockHolderInfo, type StockHolderTrend } from './stockHolder.service.js';
 import { stockMarginService, type StockMarginInfo } from './stockMargin.service.js';
 import { stockKlineService } from './stockKline.service.js';
@@ -463,13 +463,14 @@ export class StockEvalService {
   ): StockEvalParsed | null {
     if (!parsed) return parsed;
     if (identity?.code) parsed.code = identity.code;
-    if (identity?.name) parsed.name = identity.name || parsed.name;
+    // 覆盖名称前先过滤乱码，避免外部行情（如新浪 GBK）乱码覆盖库表正确名称
+    if (identity?.name && !isLikelyGarbledName(identity.name)) parsed.name = identity.name || parsed.name;
     if (!quote) return parsed;
     parsed.price = quote.price;
     parsed.changePct = quote.changePct;
     if (quote.volumeText) parsed.volume = quote.volumeText;
     if (quote.dataDate) parsed.dataDate = quote.dataDate;
-    if (quote.name && !parsed.name) parsed.name = quote.name;
+    if (quote.name && !parsed.name && !isLikelyGarbledName(quote.name)) parsed.name = quote.name;
     return parsed;
   }
 
@@ -481,14 +482,15 @@ export class StockEvalService {
     if (!bundle?.stocks?.length) return bundle;
     const stock = bundle.stocks[0];
     if (identity?.code) stock.code = identity.code;
-    if (identity?.name) stock.name = identity.name || stock.name;
+    // 覆盖名称前先过滤乱码，避免外部行情（如新浪 GBK）乱码覆盖库表正确名称
+    if (identity?.name && !isLikelyGarbledName(identity.name)) stock.name = identity.name || stock.name;
     if (quote) {
       stock.price = quote.price;
       stock.currentPrice = quote.price;
       stock.changePct = quote.changePct;
       stock.volume = quote.volumeText || quote.volume;
       stock.dataDate = quote.dataDate;
-      if (quote.name) stock.name = quote.name;
+      if (quote.name && !isLikelyGarbledName(quote.name)) stock.name = quote.name;
     }
     return bundle;
   }

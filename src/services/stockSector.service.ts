@@ -11,10 +11,23 @@ const MAX_JOINED_LENGTH = 500;
  */
 export class StockSectorService {
   /**
-   * 拉取个股所属板块名列表（按东财返回序，去空去重，最多 30 个）
+   * 拉取个股所属板块列表（按东财返回序，去空去重，最多 30 个）
    * @param stockCode 6 位证券代码；6 开头为沪市(secid=1.)，其余深市(secid=0.)
    */
+  async fetchSectors(stockCode: string): Promise<Array<{ code: string | null; name: string }>> {
+    return this.requestSectors(stockCode);
+  }
+
+  /**
+   * 拉取个股所属板块名列表（按东财返回序，去空去重，最多 30 个）
+   * 兼容既有调用（如 stock_pool.industry 补板块，只需中文名）
+   */
   async fetchSectorNames(stockCode: string): Promise<string[]> {
+    return (await this.requestSectors(stockCode)).map((s) => s.name);
+  }
+
+  /** 请求东财 slist，返回板块 code(f12)+name(f14)，失败返回 [] 不抛出 */
+  private async requestSectors(stockCode: string): Promise<Array<{ code: string | null; name: string }>> {
     const code = String(stockCode || '').trim();
     if (!/^\d{6}$/.test(code)) return [];
     const secid = `${code.startsWith('6') ? '1' : '0'}.${code}`;
@@ -34,16 +47,17 @@ export class StockSectorService {
       if (!resp.ok) throw new Error(`东财板块接口 HTTP ${resp.status}`);
       const json = (await resp.json()) as any;
       const diff = Array.isArray(json?.data?.diff) ? json.data.diff : [];
-      const names: string[] = [];
+      const result: Array<{ code: string | null; name: string }> = [];
       const seen = new Set<string>();
       for (const item of diff) {
         const name = String(item?.f14 || '').trim();
         if (!name || seen.has(name)) continue;
         seen.add(name);
-        names.push(name);
-        if (names.length >= MAX_SECTORS) break;
+        const rawCode = String(item?.f12 || '').trim();
+        result.push({ code: rawCode || null, name });
+        if (result.length >= MAX_SECTORS) break;
       }
-      return names;
+      return result;
     } catch (error: any) {
       logger.warn(`[stockSector] 拉取 ${code} 所属板块失败: ${error?.message || error}`);
       return [];

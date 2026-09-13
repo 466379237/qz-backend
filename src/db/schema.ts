@@ -789,7 +789,8 @@ export const scheduledAiRuns = mysqlTable('scheduled_ai_runs', {
   planDate: date('plan_date').notNull(),
   runTime: varchar('run_time', { length: 5 }),
   name: varchar('name', { length: 64 }).notNull(),
-  direction: varchar('direction', { length: 32 }),
+  /** 分析方向（LLM 可能输出长文本，列已加宽到 255） */
+  direction: varchar('direction', { length: 255 }),
   template: text('template'),
   input: text('input'),
   result: text('result'),
@@ -1175,6 +1176,8 @@ export const conceptBoards = mysqlTable('concept_boards', {
   name: varchar('name', { length: 64 }).notNull(),
   /** 东财板块码（如 BK1408），可空 */
   boardCode: varchar('board_code', { length: 16 }),
+  /** 全市场真实成分股数（服务层东财板块成分接口回填，非用户私有归类数） */
+  stockCount: int('stock_count'),
   /** 备注 */
   remark: text('remark'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -1448,4 +1451,51 @@ export const sectorHeatScores = mysqlTable('sector_heat_scores', {
   ukTradeDateSectorName: unique().on(table.tradeDate, table.sectorName),
   idxSectorCode: index('idx_sector_code').on(table.sectorCode),
   idxSectorName: index('idx_sector_name').on(table.sectorName),
+}));
+
+/**
+ * 板块38战法评分表 sector_ma38_score
+ * 个人复盘时对概念板块按38战法（3日/8日均线）批量评分，复盘完成后按 trade_date 幂等 upsert
+ * 各评分项单列（金叉/趋势/趋势放大缩小/创新高新低/高低点），可持续加项
+ */
+export const sectorMa38Score = mysqlTable('sector_ma38_score', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 概念板块ID */
+  conceptId: bigint('concept_id', { mode: 'number' }).notNull(),
+  /** 板块名称（冗余快照） */
+  conceptName: varchar('concept_name', { length: 64 }).notNull(),
+  /** 东财板块BK码（可空） */
+  conceptCode: varchar('concept_code', { length: 16 }),
+  /** 评分对应交易日 */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  /** 总分 = 各评分项之和 */
+  totalScore: decimal('total_score', { precision: 8, scale: 4 }).notNull(),
+  /** 金叉/死叉评分 */
+  goldenCross: decimal('golden_cross', { precision: 8, scale: 4 }),
+  /** 趋势（多头/空头）评分 */
+  trend: decimal('trend', { precision: 8, scale: 4 }),
+  /** 趋势扩大/缩小评分 */
+  trendScope: decimal('trend_scope', { precision: 8, scale: 4 }),
+  /** 创新高/新低评分 */
+  newHighLow: decimal('new_high_low', { precision: 8, scale: 4 }),
+  /** 高点/低点评分 */
+  highLow: decimal('high_low', { precision: 8, scale: 4 }),
+  /** 最新收盘价（原始指标，便于追溯） */
+  closePrice: decimal('close_price', { precision: 14, scale: 4 }),
+  /** 当日 MA3 */
+  ma3: decimal('ma3', { precision: 14, scale: 4 }),
+  /** 当日 MA8 */
+  ma8: decimal('ma8', { precision: 14, scale: 4 }),
+  /** 当日 (ma3-ma8)/ma8*100，用于强度排序 */
+  diffPct: decimal('diff_pct', { precision: 10, scale: 4 }),
+  /** 板块日K序列 JSON（[{date,open,close,high,low,volume,amount}]），点击板块名弹窗渲染K线+MA3/MA8 用 */
+  klineJson: json('kline_json'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull().$onUpdate(() => new Date()),
+}, (table) => ({
+  ukUserConceptDate: unique().on(table.userId, table.conceptId, table.tradeDate),
+  idxUserDate: index('idx_user_date').on(table.userId, table.tradeDate),
 }));

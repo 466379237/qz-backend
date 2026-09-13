@@ -4,6 +4,7 @@ import { getDb } from '../config/database.js';
 import { monthlySectorSelections, conceptBoards } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { sectorHeatService } from './sectorHeat.service.js';
+import { boardMa38ScoreService } from './boardMa38Score.service.js';
 import type { SaveMonthlySectorSelectionDto } from '../types/index.js';
 
 /** 每月最少/最多可选板块数 */
@@ -107,6 +108,7 @@ export class MonthlySectorService {
   /**
    * 概念板块热度列表：把有效期窗口内的板块热度积分挂到用户概念板块上
    * 匹配：BK 码命中 sector_code 优先，名称兜底；未命中 heat 为 null
+   * 并回填最近一次38战法评分（score + scores 明细），供综合排序
    */
   async getSectorHeat(userId: number) {
     const db = getDb();
@@ -120,12 +122,27 @@ export class MonthlySectorService {
       .where(and(eq(conceptBoards.userId, userId), isNull(conceptBoards.deletedAt)))
       .orderBy(desc(conceptBoards.createdAt));
     const heatMap = await sectorHeatService.attachHeat(concepts);
-    return concepts.map((row) => ({
-      conceptId: row.id,
-      name: row.name,
-      boardCode: row.boardCode ?? null,
-      heat: heatMap[row.id] ?? null,
-    }));
+    const scoreMap = await boardMa38ScoreService.getLatestByConceptIds(userId);
+    return concepts.map((row) => {
+      const score = scoreMap.get(row.id) ?? null;
+      return {
+        conceptId: row.id,
+        name: row.name,
+        boardCode: row.boardCode ?? null,
+        heat: heatMap[row.id] ?? null,
+        score: score ? score.totalScore : null,
+        scores: score
+          ? {
+              goldenCross: score.goldenCross,
+              trend: score.trend,
+              trendScope: score.trendScope,
+              newHighLow: score.newHighLow,
+              highLow: score.highLow,
+            }
+          : null,
+        scoreTradeDate: score?.tradeDate ?? null,
+      };
+    });
   }
 }
 

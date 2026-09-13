@@ -5,8 +5,11 @@ import { logger } from '../utils/logger.js';
 
 /**
  * 大盘广度关键公共接口（东财 push2 盘中实时数据，无需 MX_APIKEY）
+ * 核心功能用途①：为「今日盯盘 AI 分析（定时大盘动向）」提供实时大盘广度数据。
  * - ulist：上证/深证/创业板 点位、涨跌幅、成交额 + 两市涨跌家数
  * - 涨停池/跌停池：当日涨停/跌停数量（以接口返回的 tc 总数为权威校验）
+ * 数据优先级：妙想（mx-*，权威；广度仅收盘口径）优先 → 免费开放接口兜底；
+ * 降级原则：不用旧快照充当兜底，一律改请求其他接口取新鲜数据（详见 refresh 内新鲜多源链）。
  * 供盯盘 AI、热点快照、前端展示及未来任何模块统一复用；
  * 其他模块使用方式：
  *   import { marketBreadthService } from '../services/marketBreadth.service.js'
@@ -21,6 +24,13 @@ const BREADTH_MAX_ATTEMPTS = 10;
 const BREADTH_RETRY_DELAY_MS = 800;
 /** 两市涨跌家数合计合理下限（沪+深约 5100+ 家，留停牌/退市缓冲），低于此值视为数据不全 */
 const BREADTH_MIN_UP_DOWN_TOTAL = 4500;
+/** 指数+涨跌家数候选主机（主源优先）。push2 常被 WAF 拦截，push2delay 为延迟镜像、本机实测可达，
+ *  二者同为 ulist 接口，但属于「其他主机请求」，避免单点 WAF 即断供涨跌家数。 */
+const BREADTH_QUOTE_HOSTS = ['push2.eastmoney.com', 'push2delay.eastmoney.com'];
+/** clist 全市场 A 股筛选条件（沪深主板+创业板+科创板），用于「不同接口」聚合涨跌家数 */
+const BREADTH_CLIST_FS = 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23';
+/** clist 每页条数 */
+const BREADTH_CLIST_PZ = 500;
 
 /** 大盘指数实时行情（东财 push2 盘中数据） */
 export interface MarketIndexQuote {
@@ -94,7 +104,8 @@ export class MarketBreadthService {
 
   /**
    * 公共读取入口：有新鲜快照直接返回，否则实时刷新。
-   * 刷新失败时降级返回旧快照（可能为 null），不抛错，便于各模块一行调用。
+   * 刷新失败时不返回旧快照（降级原则：不用旧快照充当兜底，改请求其他接口），
+   * 而是返回最新一次落盘结果（新鲜源全部失败时为可能带 null 字段的新快照）。
    */
   async getOrRefresh(opts?: {
     force?: boolean;
@@ -115,30 +126,31 @@ export class MarketBreadthService {
       return { snapshot: this.read(), refreshed: true };
     } catch (e: any) {
       const msg = e?.message || String(e);
-      logger.warn(`大盘广度刷新失败，降级旧快照: ${msg}`);
-      return { snapshot: existing, refreshed: false, error: msg };
+      logger.warn(`大盘广度刷新失败: ${msg}`);
+      // 不返回旧快照：返回最新一次落盘结果（可能是字段为 null 的新快照），避免「过期数据冒充当前」
+      return { snapshot: this.read(), refreshed: false, error: msg };
     }
   }
 
   /**
    * 大盘广度实时拉取（含完整性校验 + 最多 10 次重试）并落盘 market.json。
-   * 任一步最终失败仅对应字段为 null，不阻断；全部为空时抛错由调用方降级旧快照。
+   * 降级原则：不用旧快照充当兜底，一律改请求其他接口取新鲜数据；全部新鲜源失败时对应字段为 null，
+   * 每次均刷新并落盘（宁可显示「-」也不展示过期数据）。本次全部字段均为 null 时不抛错，normal 落盘。
    */
   async refresh(): Promise<{ fetchedAt: string }> {
     const fetchedAt = nowFetchedAt();
-    // 读取旧快照：东财 ulist 间歇失败导致字段缺失时，字段级继承旧值，避免面板留白
-    const prev = this.read();
     const sourceParts: string[] = ['eastmoney'];
     const d = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
     const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
-    // ① 指数 + 两市涨跌家数（校验合计覆盖度，最多 BREADTH_MAX_ATTEMPTS 次）
+    // ① 指数 + 两市涨跌家数（多主机轮换 + 完整性校验，最多 BREADTH_MAX_ATTEMPTS 轮）
     let indices: MarketIndexQuote[] = [];
     let up: number | null = null;
     let down: number | null = null;
     let flat: number | null = null;
+    let usedHost = 'eastmoney';
     let lastPartial: { indices: MarketIndexQuote[]; up: number | null; down: number | null; flat: number | null } | null = null;
 
     for (let attempt = 1; attempt <= BREADTH_MAX_ATTEMPTS; attempt++) {
@@ -151,6 +163,7 @@ export class MarketBreadthService {
         ) {
           lastPartial = result;
         }
+        usedHost = result.host || usedHost;
         const total = (result.up || 0) + (result.down || 0) + (result.flat || 0);
         if (result.up != null && result.down != null && total >= BREADTH_MIN_UP_DOWN_TOTAL) {
           indices = result.indices;
@@ -174,6 +187,7 @@ export class MarketBreadthService {
       up = lastPartial.up;
       down = lastPartial.down;
       flat = lastPartial.flat;
+      usedHost = (lastPartial as any).host || usedHost;
       logger.warn('[marketBreadth] 涨跌家数重试后仍不完整，采用最后一次结果');
     }
 
@@ -197,34 +211,26 @@ export class MarketBreadthService {
       if (tencent.length) {
         indices = tencent;
         sourceParts.push('tencent');
-        logger.warn(`[marketBreadth] 东财指数拉取失败，已使用腾讯实时指数兜底（${tencent.length} 条）`);
+        logger.warn('[marketBreadth] 东财指数拉取失败，已使用腾讯实时指数兜底');
       }
     }
-    // 腾讯也未拿届时，暂用上次索引占位（否则「主要指数」区隐藏）
-    if (!indices.length && prev?.indices?.length) {
-      indices = prev.indices;
-      sourceParts.push('stale-index');
+
+    // ④ 涨跌家数新鲜补充：ulist 缺失时改用「不同接口」clist 全市场按涨跌幅聚合（不采用旧快照）
+    if (up == null || down == null || flat == null) {
+      const cl = await this.fetchBreadthViaClist();
+      if (cl) {
+        up = cl.up;
+        down = cl.down;
+        flat = cl.flat;
+        sourceParts.push('clist');
+        logger.warn(`[marketBreadth] ulist 涨跌家数缺失，改用 clist 聚合（up=${up} down=${down} flat=${flat}）`);
+      } else {
+        logger.warn('[marketBreadth] clist 聚合亦失败，涨跌家数置空（不展示过期数据）');
+      }
     }
 
-    // ④ 涨跌家数字段级继承：本次缺失且旧快照有值 → 沿用旧值，避免显示「-」
-    // （东财 up/down/flat 无腾讯等价源，只能继承最近一次成功值）
-    const bPrev = prev?.breadth;
-    let usedOldBreadth = false;
-    if (up == null && bPrev?.up != null) { up = bPrev.up; usedOldBreadth = true; }
-    if (down == null && bPrev?.down != null) { down = bPrev.down; usedOldBreadth = true; }
-    if (flat == null && bPrev?.flat != null) { flat = bPrev.flat; usedOldBreadth = true; }
-    if (usedOldBreadth) {
-      logger.warn('[marketBreadth] 东财涨跌家数拉取失败，沿用上次快照值');
-    }
-
-    if (
-      !indices.length &&
-      up == null &&
-      down == null &&
-      limitUp == null &&
-      limitDown == null
-    ) {
-      throw new Error('大盘广度拉取结果为空');
+    if (usedHost && !sourceParts.includes(usedHost)) {
+      sourceParts.unshift(usedHost);
     }
 
     const snapshot: MarketBreadthSnapshot = {
@@ -288,56 +294,131 @@ export class MarketBreadthService {
     up: number | null;
     down: number | null;
     flat: number | null;
+    /** 成功解析数据的 host；仅关系信息用于 source 标记 */
+    host: string;
   } | null> {
-    try {
-      const url =
-        'https://push2.eastmoney.com/api/qt/ulist.np/get' +
-        '?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2' +
-        '&fields=f2,f3,f6,f12,f14,f104,f105,f106&secids=1.000001,0.399001,0.399006';
-      const resp = await fetch(url, {
-        // 尽量带全浏览器头，减少被东财限流/阻断的概率
-        headers: {
-          Referer: 'https://quote.eastmoney.com/',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-        },
-      });
-      const json = (await resp.json()) as any;
-      const diff = Array.isArray(json?.data?.diff) ? json.data.diff : [];
-      const indices = diff
-        .map((item: any) => ({
-          name: String(item?.f14 || '').trim(),
-          point: this.toNum(item?.f2),
-          changePct: this.toNum(item?.f3),
-          amount: this.toNum(item?.f6),
-        }))
-        .filter((x: MarketIndexQuote) => x.name && x.point != null && x.point > 0);
+    // 多主机轮换：push2 常被 WAF 拦截，逐台尝试；任一成功拿到 完整 数据即返回
+    let lastParsed: {
+      indices: MarketIndexQuote[];
+      up: number | null;
+      down: number | null;
+      flat: number | null;
+      host: string;
+    } | null = null;
+    for (const host of BREADTH_QUOTE_HOSTS) {
+      try {
+        const url =
+          `https://${host}/api/qt/ulist.np/get` +
+          '?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2' +
+          '&fields=f2,f3,f6,f12,f14,f104,f105,f106&secids=1.000001,0.399001,0.399006';
+        const resp = await fetch(url, {
+          // 尽量带全浏览器头，减少被东财限流/阻断的概率
+          headers: {
+            Referer: 'https://quote.eastmoney.com/',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+          },
+        });
+        const json = (await resp.json()) as any;
+        const diff = Array.isArray(json?.data?.diff) ? json.data.diff : [];
+        const indices = diff
+          .map((item: any) => ({
+            name: String(item?.f14 || '').trim(),
+            point: this.toNum(item?.f2),
+            changePct: this.toNum(item?.f3),
+            amount: this.toNum(item?.f6),
+          }))
+          .filter((x: MarketIndexQuote) => x.name && x.point != null && x.point > 0);
 
-      const byName = (n: string) => diff.find((it: any) => String(it?.f14 || '').trim() === n);
-      // 沪市：优先上证指数，上证A股兜底；深市：深证成指优先，创业板指兜底（同属深市）
-      const sh = byName('上证指数') || byName('上证A股');
-      const sz = byName('深证成指') || byName('创业板指');
+        const byName = (n: string) => diff.find((it: any) => String(it?.f14 || '').trim() === n);
+        // 沪市：优先上证指数，上证A股兜底；深市：深证成指优先，创业板指兜底（同属深市）
+        const sh = byName('上证指数') || byName('上证A股');
+        const sz = byName('深证成指') || byName('创业板指');
 
-      const shUp = this.toNum(sh?.f104);
-      const shDown = this.toNum(sh?.f105);
-      const shFlat = this.toNum(sh?.f106);
-      const szUp = this.toNum(sz?.f104);
-      const szDown = this.toNum(sz?.f105);
-      const szFlat = this.toNum(sz?.f106);
+        const shUp = this.toNum(sh?.f104);
+        const shDown = this.toNum(sh?.f105);
+        const shFlat = this.toNum(sh?.f106);
+        const szUp = this.toNum(sz?.f104);
+        const szDown = this.toNum(sz?.f105);
+        const szFlat = this.toNum(sz?.f106);
 
-      // 两市场价格都拿到才给值，避免单市场数据被当作全两市（误导）
-      const sum = (a: number | null, b: number | null): number | null =>
-        a != null && b != null ? a + b : null;
-      return {
-        indices,
-        up: sum(shUp, szUp),
-        down: sum(shDown, szDown),
-        flat: sum(shFlat, szFlat),
-      };
-    } catch (e: any) {
-      logger.warn(`[marketBreadth] 东财指数/涨跌家数拉取失败: ${e?.message || e}`);
-      return null;
+        // 两市场价格都拿到才给值，避免单市场数据被当作全两市（误导）
+        const sum = (a: number | null, b: number | null): number | null =>
+          a != null && b != null ? a + b : null;
+        const parsed = {
+          indices,
+          up: sum(shUp, szUp),
+          down: sum(shDown, szDown),
+          flat: sum(shFlat, szFlat),
+          host,
+        };
+        // 保留信息最多的一次（供上层 lastPartial 用）
+        if (
+          !lastParsed ||
+          (parsed.up != null && parsed.down != null && (lastParsed.up == null || lastParsed.down == null))
+        ) {
+          lastParsed = parsed;
+        }
+        // 完整数据直接返回，减少无谓请求
+        const total = (parsed.up || 0) + (parsed.down || 0) + (parsed.flat || 0);
+        if (parsed.up != null && parsed.down != null && total >= BREADTH_MIN_UP_DOWN_TOTAL) {
+          return parsed;
+        }
+      } catch (e: any) {
+        logger.warn(`[marketBreadth] ulist 主机 ${host} 拉取失败: ${e?.message || e}`);
+      }
     }
+    return lastParsed;
+  }
+
+  /**
+   * 涨跌家数新鲜补充（不同接口）：东财 clist 全市场 A 股，按涨跌幅符号统计 up/down/flat。
+   * 用于 ulist 的 f104/f105/f106 缺失时替代「旧快照继承」，保证始终为新鲜数据。
+   * 返回 null 表示全部主机聚合失败/家数不足。
+   */
+  private async fetchBreadthViaClist(): Promise<{ up: number; down: number; flat: number } | null> {
+    for (const host of BREADTH_QUOTE_HOSTS) {
+      let up = 0;
+      let down = 0;
+      let flat = 0;
+      let total = Infinity;
+      try {
+        for (let pn = 1; pn <= Math.ceil(total / BREADTH_CLIST_PZ); pn++) {
+          const url =
+            `https://${host}/api/qt/clist/get` +
+            `?pn=${pn}&pz=${BREADTH_CLIST_PZ}&po=1&np=1&fltt=2&invt=2&fid=f3` +
+            `&fs=${BREADTH_CLIST_FS}&fields=f3&_=${Date.now()}`;
+          const resp = await fetch(url, {
+            headers: {
+              Referer: 'https://quote.eastmoney.com/',
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+            },
+          });
+          const json = (await resp.json()) as any;
+          const diff = Array.isArray(json?.data?.diff) ? json.data.diff : [];
+          const totalNum = Number(json?.data?.total);
+          if (Number.isFinite(totalNum) && totalNum > 0) total = totalNum;
+          for (const d of diff) {
+            const pct = this.toNum(d?.f3);
+            if (pct == null) continue;
+            if (pct > 0.001) up++;
+            else if (pct < -0.001) down++;
+            else flat++;
+          }
+          if (diff.length < BREADTH_CLIST_PZ) break;
+        }
+        const counted = up + down + flat;
+        if (counted >= BREADTH_MIN_UP_DOWN_TOTAL) {
+          logger.warn(`[marketBreadth] clist 聚合主机 ${host} 成功：up=${up} down=${down} flat=${flat}`);
+          return { up, down, flat };
+        }
+        logger.warn(`[marketBreadth] clist 聚合主机 ${host} 家数不足：${counted} < ${BREADTH_MIN_UP_DOWN_TOTAL}`);
+      } catch (e: any) {
+        logger.warn(`[marketBreadth] clist 聚合主机 ${host} 拉取失败: ${e?.message || e}`);
+      }
+    }
+    return null;
   }
 
   /**

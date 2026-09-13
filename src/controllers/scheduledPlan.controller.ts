@@ -148,7 +148,8 @@ export const scheduledPlanController = {
 
   /**
    * POST /api/v1/scheduledPlans/:id/run
-   * 手动立刻执行一次（不改今日定时状态 run_status）
+   * 手动立刻执行一次（不改今日定时状态 run_status）。
+   * body: { force?: boolean } —— 对 AI_ANALYSIS 规则传 force=true 会软删当日既有结果后强制重跑（双击卡片标题触发）。
    */
   async run(c: Context) {
     try {
@@ -157,7 +158,9 @@ export const scheduledPlanController = {
       const existing = await scheduledPlanService.getById(userId, id);
       if (!existing) return c.json(fail(1005, '定时计划不存在'));
 
-      const result = await scheduledPlanExecutor.execute(userId, existing);
+      const body = await c.req.json().catch(() => ({}));
+      const force = body?.force === true;
+      const result = await scheduledPlanExecutor.execute(userId, existing, 'TASK', undefined, { force });
       await scheduledPlanExecutor.markLastRunDate(id);
       return c.json(success({ ruleId: id, ...result }, '执行完成'));
     } catch (error: any) {

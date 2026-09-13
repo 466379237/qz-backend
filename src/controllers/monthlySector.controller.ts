@@ -2,6 +2,7 @@ import { Context } from 'hono';
 import { getCurrentUserId } from '../utils/auth.js';
 import { monthlySectorService } from '../services/monthlySector.service.js';
 import { sectorHeatService } from '../services/sectorHeat.service.js';
+import { boardMa38ScoreService } from '../services/boardMa38Score.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 
@@ -52,6 +53,55 @@ export const monthlySectorController = {
       return c.json({ ...success(result), lastScoredAt: meta.lastScoredAt });
     } catch (error: any) {
       logger.error('查询板块热度失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 全部概念板块38指标（个人复盘先板块后个股的板块评分总览）
+   *  stockCodes：当前持仓代码（可空）；force=1|true 时强制重算（绕过读库优先），供前端「手动查询」按钮 */
+  async ma38Indicators(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      // 当前持仓股代码（逗号分隔，可空）：后端据此判定 owned（板块是否被持仓股所属），供前端拆「当前持仓板块」
+      const rawCodes = String(c.req.query('stockCodes') || '').trim();
+      const stockCodes = rawCodes ? rawCodes.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      const rawForce = String(c.req.query('force') || '').trim().toLowerCase();
+      const force = rawForce === '1' || rawForce === 'true';
+      const result = await boardMa38ScoreService.getAllIndicators(userId, stockCodes, force);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询板块38指标失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 查询某板块最近一条已落库的K线序列（点击板块名弹窗渲染K线+MA3/MA8） */
+  async ma38Kline(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const conceptId = parseInt(c.req.query('conceptId') || '');
+      if (!Number.isInteger(conceptId)) return c.json(fail(4001, 'conceptId 无效'));
+      const result = await boardMa38ScoreService.getStoredKline(userId, conceptId);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询板块38K线失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 保存全部概念板块38评分（个人复盘完成后落库，幂等） */
+  async ma38Scores(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body: any = await c.req.json();
+      const tradeDate = String(body?.tradeDate || '').slice(0, 10);
+      const items = Array.isArray(body?.items) ? body.items : [];
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return c.json(fail(4001, 'tradeDate 无效'));
+      if (!items.length) return c.json(fail(4001, 'items 不能为空'));
+      const written = await boardMa38ScoreService.saveScores(userId, tradeDate, items);
+      return c.json(success({ written, tradeDate }));
+    } catch (error: any) {
+      logger.error('保存板块38评分失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

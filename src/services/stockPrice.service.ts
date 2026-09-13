@@ -37,6 +37,19 @@ function formatVolumeText(volumeShares: number): string {
 }
 
 /**
+ * 判断名称串是否疑似乱码（mojibake）
+ * 允许的合法字符：CJK 汉字、全角标点、ASCII 字母/数字/常用符号；
+ * 出现其他字符（替换符、希伯来/希腊/西里尔等由编码错乱产生的码点）即判定为乱码。
+ * 用于拦截外部行情（如新浪 GBK 被按 UTF-8 解码）产生的乱码名称，防止其覆盖库表正确名称。
+ */
+export function isLikelyGarbledName(s: string | null | undefined): boolean {
+  if (!s) return true; // 空串视为异常，交由调用方回退
+  if (s.includes('\uFFFD')) return true; // U+FFFD 替换符必为乱码
+  // eslint-disable-next-line no-misleading-character-class
+  return /[^\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u0020-\u007E·—・（）()、，。！？：；《》％°×/]/g.test(s);
+}
+
+/**
  * 股价同步服务 - 从新浪财经获取实时股价
  */
 export class StockPriceService {
@@ -79,7 +92,15 @@ export class StockPriceService {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
       },
     });
-    const text = await response.text();
+    // 新浪报文为 GBK 编码，直接用 response.text()（默认 UTF-8）会解码成莫吉乱码；
+    // 改为按 GBK 解码（Node full-icu 内置支持 TextDecoder('gbk')），解码失败时回退 UTF-8。
+    const raw = await response.arrayBuffer();
+    let text: string;
+    try {
+      text = new TextDecoder('gbk').decode(raw);
+    } catch {
+      text = new TextDecoder('utf-8').decode(raw);
+    }
     // var hq_str_sz000333="名称,开盘,昨收,最新价,...,成交量,...,日期,时间,..."
     const match = text.match(/="([^"]*)"/);
     if (!match?.[1]) {
@@ -98,9 +119,9 @@ export class StockPriceService {
         : 0;
     const dataDate = String(parts[30] || '').trim();
     const dataTime = String(parts[31] || '').trim();
-    // 新浪报文多为 GBK，Node 默认解码易乱码；无中文则视为无效，由调用方用库表/关键词补全
+    // 新浪报文 GBK 经上面转码后应为正常中文；仍套乱码检测兜底，异常时置空由调用方用库表/关键词补全
     const rawName = String(parts[0] || '').trim();
-    const name = /[\u4e00-\u9fff]/.test(rawName) ? rawName : '';
+    const name = !isLikelyGarbledName(rawName) ? rawName : '';
 
     const quote: StockRealtimeQuote = {
       code,

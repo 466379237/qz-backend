@@ -40,6 +40,15 @@ function prevWorkday(date: Date): Date {
   return result;
 }
 
+/** 下一工作日（跳过周末） */
+function nextWorkday(date: Date): Date {
+  const result = new Date(date);
+  while (isWeekend(result)) {
+    result.setDate(result.getDate() + 1);
+  }
+  return result;
+}
+
 export interface ScheduledPlanExecuteResult {
   taskType: ScheduledTaskType;
   skipped?: boolean;
@@ -62,6 +71,7 @@ export class ScheduledPlanExecutorService {
     rule: ScheduledPlanRow,
     role: 'TASK' | 'REMIND' = 'TASK',
     dateStr?: string,
+    opts?: { force?: boolean },
   ): Promise<ScheduledPlanExecuteResult> {
     const taskType = ((rule as { taskType?: string }).taskType || 'PLAN') as ScheduledTaskType;
     if (taskType === 'HOTSPOT_REFRESH') {
@@ -69,7 +79,7 @@ export class ScheduledPlanExecutorService {
       return { taskType, result };
     }
     if (taskType === 'AI_ANALYSIS') {
-      const result = await this.executeAiAnalysis(userId, rule);
+      const result = await this.executeAiAnalysis(userId, rule, opts);
       return { taskType, result };
     }
     if (taskType === 'WEEKLY_ANALYSIS') {
@@ -77,6 +87,68 @@ export class ScheduledPlanExecutorService {
       return { taskType, result };
     }
     return this.executePlan(userId, rule, role, dateStr);
+  }
+
+  /**
+   * 月度翻页预生成：确保规则在目标月份已生成固定计划
+   * - 幂等：目标月（plan_year/plan_month，含软删）已存在该规则计划 → 直接跳过，避免每月重复生成
+   * - 未生成则补全当月剩余任务日（TASK）与提前提醒（REMIND），与 previewGenerate 逻辑一致
+   * - 逐日生成由 execute 的 scheduledPlanId+planDate 判重兜底（含软删），天然防重复/防复活
+   * @param year 目标年份
+   * @param month 目标月份（0-based，与 JS Date 一致）
+   */
+  async ensureMonthlyGenerated(
+    userId: number,
+    rule: ScheduledPlanRow,
+    year: number,
+    month: number,
+  ): Promise<boolean> {
+    const db = getDb();
+    const month1 = month + 1; // weekly_plans.plan_month 为 1-based
+
+    // 当月已生成过（含软删，避免「日历删除单条后复活」）则跳过
+    const existed = await db
+      .select({ id: weeklyPlans.id })
+      .from(weeklyPlans)
+      .where(
+        and(
+          eq(weeklyPlans.userId, userId),
+          eq(weeklyPlans.scheduledPlanId, rule.id),
+          eq(weeklyPlans.planYear, year),
+          eq(weeklyPlans.planMonth, month1),
+        ),
+      )
+      .limit(1);
+    if (existed.length > 0) return false;
+
+    const todayStr = formatDate(new Date());
+    const lastDay = new Date(year, month + 1, 0).getDate();
+    const days = (rule.recurValue || '')
+      .split(',')
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => n >= 1 && n <= 31);
+
+    for (const d of days) {
+      const target = new Date(year, month, Math.min(d, lastDay));
+      const due = nextWorkday(target); // 周末顺延
+      const dueStr = formatDate(due);
+      if (dueStr <= todayStr) continue; // 已过期/今天，跳过（今天由调度器兜底）
+
+      await this.execute(userId, rule, 'TASK', dueStr);
+
+      if (rule.remindWorkdayBefore) {
+        const remind = new Date(due);
+        remind.setDate(remind.getDate() - 1);
+        while (isWeekend(remind)) {
+          remind.setDate(remind.getDate() - 1);
+        }
+        const remindStr = formatDate(remind);
+        if (remindStr > todayStr) {
+          await this.execute(userId, rule, 'REMIND', remindStr);
+        }
+      }
+    }
+    return true;
   }
 
   /**
@@ -178,11 +250,14 @@ export class ScheduledPlanExecutorService {
   }
 
   /**
-   * AI 盯盘分析（情绪/方向/变化/信号 四方向，仅 A 股交易日执行，结果落库展示）
+   * AI 盯盘分析（核心功能：定时分析大盘动向 + 板块热度，情绪/方向/变化/信号 四方向，仅 A 股交易日执行）
+   * 数据流：大盘广度(marketBreadthService 新鲜多源链) + 板块热度(refreshForAiQuery) 注入 →
+   *        LLM 按 aiTemplate 生成四方向分析 → 落库 scheduled_ai_runs → 前端「今日盯盘」卡片结构化展示。
    * - 交易日门禁：非交易日（周末+法定节假日）直接 skipped，不落库
-   * - 同一规则同一天仅执行一次（判重）
+   * - 判重：同一规则同一天仅执行一次（定时自动执行默认 SKIP，避免重复消耗 LLM）
+   * - force：手动强制重跑时传入，先软删当日该规则旧记录再写入新版本（覆盖「今日已分析」）
    */
-  private async executeAiAnalysis(userId: number, rule: ScheduledPlanRow) {
+  private async executeAiAnalysis(userId: number, rule: ScheduledPlanRow, opts?: { force?: boolean }) {
     const db = getDb();
     const todayStr = formatDate(new Date());
     const aiTemplate = ((rule as { aiTemplate?: string | null }).aiTemplate || '').trim();
@@ -192,7 +267,7 @@ export class ScheduledPlanExecutorService {
       return { status: 'SKIP', reason: '非交易日' };
     }
 
-    // 判重：同一规则同一天只跑一次
+    // 判重：同一规则同一天只跑一次；force=true 时不做 SKIP，而是软删旧记录后重跑（手动重新执行）
     const existed = await db
       .select({ id: scheduledAiRuns.id })
       .from(scheduledAiRuns)
@@ -205,11 +280,27 @@ export class ScheduledPlanExecutorService {
         ),
       )
       .limit(1);
-    if (existed.length > 0) {
+    if (existed.length > 0 && !opts?.force) {
       return { status: 'SKIP', reason: '今日已分析' };
     }
     if (!aiTemplate) {
       return { status: 'ERROR', errorMessage: '未配置AI提示词模板' };
+    }
+
+    // 手动强制重跑：软删当日已有该规则的旧结果，避免同 ruleId+planDate 出现多版本脏数据（前端按槽位取最新）
+    if (opts?.force && existed.length > 0) {
+      await db
+        .update(scheduledAiRuns)
+        .set({ deletedAt: new Date(), updatedAt: new Date() } as any)
+        .where(
+          and(
+            eq(scheduledAiRuns.userId, userId),
+            eq(scheduledAiRuns.ruleId, rule.id),
+            eq(scheduledAiRuns.planDate, todayStr as any),
+            isNull(scheduledAiRuns.deletedAt),
+          ),
+        );
+      logger.info(`[scheduledPlanExecutor] 手动强制重跑 AI 盯盘：软删旧结果 ruleId=${rule.id}, date=${todayStr}`);
     }
 
     const now = new Date();
