@@ -39,6 +39,10 @@ export const DATA_SOURCES: DataSourceMeta[] = [
   { id: 'eastmoney-push2delay', level: 'L3', host: 'push2delay.eastmoney.com', priority: 20, timeoutMs: 8000, retry: 0, remark: '东财 push2 延迟镜像' },
   // ---- L4 合成兜底：无直接接口时的推算 ----
   { id: 'synthetic', level: 'L4', host: '-', priority: 30, timeoutMs: 0, retry: 0, remark: '成分股等权合成 / 昨收推算涨跌幅' },
+  // ---- 本地/引擎数据（非外部行情，但统一入注册表便于 source 标注） ----
+  { id: 'local-db', level: 'L2', host: 'local', priority: 1, timeoutMs: 0, retry: 0, remark: '本地库查询（代码/名称精确匹配）' },
+  { id: 'eastmoney-datacenter', level: 'L2', host: 'datacenter-web.eastmoney.com', priority: 12, timeoutMs: 8000, retry: 0, remark: '东财 datacenter（股东户数/融资融券）' },
+  { id: 'eastmoney-f10', level: 'L2', host: 'emweb.securities.eastmoney.com', priority: 16, timeoutMs: 8000, retry: 0, remark: '东财 F10 股东研究（holder 兜底）' },
 ];
 
 /** 按 id 取数据源元信息，未注册返回 undefined */

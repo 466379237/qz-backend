@@ -1,5 +1,5 @@
 import { Context } from 'hono';
-import { stockNewsService } from '../services/stockNews.service.js';
+import { dataFetch } from '../modules/data-fetch/index.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 
@@ -21,8 +21,12 @@ export const stockNewsController = {
       const daysRaw = parseInt(String(c.req.query('days') || '3'), 10);
       const days = Number.isFinite(daysRaw) ? Math.min(7, Math.max(1, daysRaw)) : 3;
 
-      const result = await stockNewsService.fetchRecentNews(stockCode, days);
-      return c.json(success(result));
+      // 统一经 data-fetch 门面查询近 N 天公告（妙想权威）
+      const result = await dataFetch.news.fetchRecentNews(stockCode, days);
+      if (!result.success || !result.data) {
+        throw new Error(result.message || '公告查询失败');
+      }
+      return c.json(success(result.data));
     } catch (error: any) {
       logger.error(`查询股票近3天公告失败: ${error?.message || error}`);
       return c.json(fail(5000, '服务器内部错误'));
