@@ -9,7 +9,7 @@ import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { operationRecords, reviewRecords, holdingSnapshots } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
-import { snapshotService } from './snapshot.service.js';
+import { snapshotService } from '../modules/data-analysis/providers/business/snapshot.provider.js';
 import {
   assertConsecutiveTradingDays,
   nextTradingDay,

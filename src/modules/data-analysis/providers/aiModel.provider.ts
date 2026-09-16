@@ -1,10 +1,10 @@
 import { eq, and, isNull } from 'drizzle-orm';
 import axios from 'axios';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { aiModels } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
-import type { SaveAiModelDto } from '../types/index.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import { getDb } from '../../../config/database.js';
+import { aiModels } from '../../../db/schema.js';
+import { logger } from '../../../utils/logger.js';
+import type { SaveAiModelDto } from '../../../types/index.js';
 
 /**
  * AI 大模型配置服务 — 多模型管理

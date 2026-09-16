@@ -5,7 +5,7 @@
  * 数据源：腾讯 web.ifzq.gtimg.cn（主源）→ proxy.finance.qq.com → 新浪 quotes.sina.cn。
  */
 
-import { stockKlineService } from '../../../services/stockKline.service.js';
+import { stockKlineService } from './stockKline.provider.js';
 import { resolveSource } from '../sources.js';
 import type { CloseQuote, DataSourceLevel, FetchResult, KlineBar, KlineQuery } from '../types.js';
 

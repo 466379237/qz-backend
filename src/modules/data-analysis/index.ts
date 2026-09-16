@@ -29,6 +29,6 @@ export type {
   TrendResult,
   PriceTrendResult,
 } from './types.js';
-export type { StrategySignals } from '../../services/strategyIndicator.service.js';
+export type { StrategySignals } from './providers/strategyIndicator.provider.js';
 
 export { detectPriceTrend } from './providers/priceTrend.provider.js';

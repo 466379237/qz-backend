@@ -1,9 +1,9 @@
 import { eq, and, isNull, like, desc, or } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { aiSkills, aiSkillVersions } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
-import type { SaveAiSkillDto } from '../types/index.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import { getDb } from '../../../config/database.js';
+import { aiSkills, aiSkillVersions } from '../../../db/schema.js';
+import { logger } from '../../../utils/logger.js';
+import type { SaveAiSkillDto } from '../../../types/index.js';
 
 /**
  * AI 技能服务 — CRUD + 版本管理

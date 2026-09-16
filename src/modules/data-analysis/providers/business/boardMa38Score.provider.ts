@@ -1,12 +1,12 @@
 import { eq, and, isNull, isNotNull, lte, max, desc, count, inArray } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { conceptBoards, conceptBoardStocks, sectorMa38Score, stockPool } from '../db/schema.js';
-import { calcMa3Ma8 } from '../utils/techIndicators.js';
-import { stockSectorService } from './stockSector.service.js';
-import { logger } from '../utils/logger.js';
+import { generateUuid } from '../../../../utils/uuid.js';
+import { getDb } from '../../../../config/database.js';
+import { conceptBoards, conceptBoardStocks, sectorMa38Score, stockPool } from '../../../../db/schema.js';
+import { calcMa3Ma8 } from '../../../../utils/techIndicators.js';
+import { stockSectorService } from '../../../data-fetch/providers/stockSector.provider.js';
+import { logger } from '../../../../utils/logger.js';
 // 板块K线/成分股/妙想涨跌幅/合成K线的对外拉取已下沉到 data-fetch 门面（评分计算 computeIndicators 仍留在本服务）
-import { boardKlineProvider } from '../modules/data-fetch/providers/boardKline.provider.js';
+import { boardKlineProvider } from '../../../data-fetch/providers/boardKline.provider.js';
 
 /**
  * 板块38战法评分服务

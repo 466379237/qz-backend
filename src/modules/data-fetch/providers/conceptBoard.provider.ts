@@ -1,13 +1,13 @@
 import { eq, and, isNull, like, desc, count, inArray, ne } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { conceptBoards, conceptBoardStocks } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import { getDb } from '../../../config/database.js';
+import { conceptBoards, conceptBoardStocks } from '../../../db/schema.js';
+import { logger } from '../../../utils/logger.js';
 import type {
   CreateConceptBoardDto,
   UpdateConceptBoardDto,
   SaveConceptBoardStockDto,
-} from '../types/index.js';
+} from '../../../types/index.js';
 
 /** 归一化为 BK**** */
 function normalizeBoardCode(raw: unknown): string | null {

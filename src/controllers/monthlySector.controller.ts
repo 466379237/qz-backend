@@ -1,8 +1,8 @@
 import { Context } from 'hono';
 import { getCurrentUserId } from '../utils/auth.js';
 import { monthlySectorService } from '../services/monthlySector.service.js';
-import { sectorHeatService } from '../services/sectorHeat.service.js';
-import { boardMa38ScoreService } from '../services/boardMa38Score.service.js';
+import { sectorHeatService } from '../modules/data-fetch/providers/sectorHeat.provider.js';
+import { boardMa38ScoreService } from '../modules/data-analysis/providers/business/boardMa38Score.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 

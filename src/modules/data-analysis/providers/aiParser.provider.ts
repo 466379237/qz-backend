@@ -1,7 +1,7 @@
 import axios from 'axios';
-import { CONFIG } from '../config/index.js';
-import { logger } from '../utils/logger.js';
-import { aiModelService } from './aiModel.service.js';
+import { CONFIG } from '../../../config/index.js';
+import { logger } from '../../../utils/logger.js';
+import { aiModelService } from './aiModel.provider.js';
 
 /**
  * AI解析结果类型

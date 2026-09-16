@@ -2,9 +2,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import axios from 'axios';
-import { logger } from '../utils/logger.js';
-import { sectorHeatService, pickHeatItems } from './sectorHeat.service.js';
-import type { HotspotPeriod } from './hotspotSnapshot.service.js';
+import { logger } from '../../../utils/logger.js';
+import { sectorHeatService, pickHeatItems } from './sectorHeat.provider.js';
+import type { HotspotPeriod } from './hotspotSnapshot.provider.js';
 
 const MX_QUERY_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/query';
 const MX_XUANGU_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/stock-screen';
@@ -85,7 +85,7 @@ interface RecommendBundle {
  * 大盘广度类型已迁至 marketBreadth.service.ts（关键公共接口）；
  * 此处 re-export 保持既有 import 路径（hotspotSnapshot.service.ts 等）不破坏。
  */
-export type { MarketIndexQuote, MarketBreadthSnapshot } from './marketBreadth.service.js';
+export type { MarketIndexQuote, MarketBreadthSnapshot } from './marketBreadth.provider.js';
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));

@@ -5,9 +5,9 @@
  * 业务方通过门面访问，不直接依赖底层 service。
  */
 
-import { aiModelService } from '../../../services/aiModel.service.js';
-import { aiModeService } from '../../../services/aiMode.service.js';
-import { aiSkillsService } from '../../../services/aiSkills.service.js';
+import { aiModelService } from '../providers/aiModel.provider.js';
+import { aiModeService } from '../providers/aiMode.provider.js';
+import { aiSkillsService } from '../providers/aiSkills.provider.js';
 
 export const ai = {
   /** 大模型管理（多模型 CRUD、默认互斥、Key 脱敏） */

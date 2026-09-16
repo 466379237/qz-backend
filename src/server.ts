@@ -4,7 +4,7 @@ import app from './app.js';
 import { initDatabase } from './config/database.js';
 import { logger } from './utils/logger.js';
 import { startScheduledPlanRunner } from './jobs/scheduledPlanRunner.js';
-import { aiModeService } from './services/aiMode.service.js';
+import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 

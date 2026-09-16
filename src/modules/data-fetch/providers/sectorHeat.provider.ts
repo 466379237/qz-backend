@@ -1,9 +1,9 @@
 import { gt, sql } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { sectorHeatScores } from '../db/schema.js';
-import { sysConfigService } from './sysConfig.service.js';
-import { logger } from '../utils/logger.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import { getDb } from '../../../config/database.js';
+import { sectorHeatScores } from '../../../db/schema.js';
+import { sysConfigService } from '../../../services/sysConfig.service.js';
+import { logger } from '../../../utils/logger.js';
 
 /** 有效期配置缺失/非法时的兜底天数 */
 const VALID_DAYS_FALLBACK = 16;

@@ -1,6 +1,6 @@
-import { logger } from '../utils/logger.js';
+import { logger } from '../../../utils/logger.js';
 // 市场前缀转换收敛至 data-fetch 模块（唯一事实来源）
-import { getMarketPrefix } from '../modules/data-fetch/utils.js';
+import { getMarketPrefix } from '../utils.js';
 
 /**
  * 股票历史K线服务

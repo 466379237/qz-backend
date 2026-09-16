@@ -1,26 +1,26 @@
 import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, or, sql, lt, asc } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
-import { aiModeService } from './aiMode.service.js';
-import { aiModelService } from './aiModel.service.js';
+import { generateUuid } from '../../../../utils/uuid.js';
+import { getDb } from '../../../../config/database.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score } from '../../../../db/schema.js';
+import { logger } from '../../../../utils/logger.js';
+import { aiModeService } from '../aiMode.provider.js';
+import { aiModelService } from '../aiModel.provider.js';
 import {
   REVIEW_AI_MODE_CONFIG_KEY,
   STOCK_AI_MODE_CONFIG_KEY,
   ETF_AI_MODE_CONFIG_KEY,
   CB_AI_MODE_CONFIG_KEY,
   sysConfigService,
-} from './sysConfig.service.js';
+} from '../../../../services/sysConfig.service.js';
 import {
   classifySecurityType,
   SECURITY_TYPE_LABEL,
   SECURITY_TYPE_FOCUS,
-} from '../utils/securityType.js';
-import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../types/index.js';
-import { stockKlineService } from './stockKline.service.js';
-import { stockHolderService } from './stockHolder.service.js';
-import { stockMarginService } from './stockMargin.service.js';
+} from '../../../../utils/securityType.js';
+import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../../../../types/index.js';
+import { stockKlineService } from '../../../data-fetch/providers/stockKline.provider.js';
+import { stockHolderService } from '../../../data-fetch/providers/stockHolder.provider.js';
+import { stockMarginService } from '../../../data-fetch/providers/stockMargin.provider.js';
 import {
   calcStockIndicators,
   calcRsi,
@@ -29,21 +29,21 @@ import {
   calcVolumeStats,
   calcFibonacciLevels,
   calcSmcSnapshot,
-} from '../utils/techIndicators.js';
-import { stockPoolService } from './stockPool.service.js';
+} from '../../../../utils/techIndicators.js';
+import { stockPoolService } from '../../../../services/stockPool.service.js';
 import {
   stockEvalService,
   WATCHLIST_PURCHASE_SUGGEST_VALUES,
   CHANNEL_HOLDING_SUGGEST_VALUES,
   type WatchlistPurchaseSuggest,
   type ChannelHoldingSuggest,
-} from './stockEval.service.js';
-import { isLikelyGarbledName } from './stockPrice.service.js';
-import { channelService } from './channel.service.js';
-import { investmentEventService } from './investmentEvent.service.js';
-import { watchlistService } from './watchlist.service.js';
-import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from './strategyIndicator.service.js';
-import { boardMa38ScoreService } from './boardMa38Score.service.js';
+} from './stockEval.provider.js';
+import { isLikelyGarbledName } from '../../../data-fetch/providers/stockPrice.provider.js';
+import { channelService } from '../../../../services/channel.service.js';
+import { investmentEventService } from '../../../../services/investmentEvent.service.js';
+import { watchlistService } from '../../../../services/watchlist.service.js';
+import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from '../strategyIndicator.provider.js';
+import { boardMa38ScoreService } from './boardMa38Score.provider.js';
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {

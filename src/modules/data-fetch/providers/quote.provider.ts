@@ -5,7 +5,7 @@
  * 数据源：新浪 hq.sinajs.cn（主源，GBK 解码）→ 东财 push2（兜底）。
  */
 
-import { stockPriceService } from '../../../services/stockPrice.service.js';
+import { stockPriceService } from './stockPrice.provider.js';
 import { resolveSource } from '../sources.js';
 import { classifySecurity } from '../utils.js';
 import type { DataSourceLevel, FetchResult, QuoteData, QuoteQuery, SecurityType } from '../types.js';

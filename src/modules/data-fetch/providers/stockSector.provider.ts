@@ -1,4 +1,4 @@
-import { logger } from '../utils/logger.js';
+import { logger } from '../../../utils/logger.js';
 
 /** 每股最多保留板块数（东财 slist 含行业+概念，尾部多为指数/风格类，取前 30 足够） */
 const MAX_SECTORS = 30;

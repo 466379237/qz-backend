@@ -6,7 +6,7 @@ import { logger } from '../utils/logger.js';
 import type { StockPoolItem, SaveStockPoolDto, StockRoundRecord, SaveStockRoundRecordDto } from '../types/index.js';
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
-import { stockSectorService } from './stockSector.service.js';
+import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
 
 /**
  * 股池服务 — CRUD + 批量查询

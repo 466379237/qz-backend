@@ -5,7 +5,7 @@
  * 数据源：本地库（代码精确）→ 新浪 suggest → 本地库（名称模糊）。
  */
 
-import { stockLookupService } from '../../../services/stockLookup.service.js';
+import { stockLookupService } from './stockLookup.provider.js';
 import type { DataSourceLevel, FetchResult } from '../types.js';
 
 export interface LookupItem {

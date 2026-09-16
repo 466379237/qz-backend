@@ -1,17 +1,17 @@
 import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne, asc } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb, mysql } from '../config/database.js';
-import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs, clearedHoldingsHistory, channels, channelStocks } from '../db/schema.js';
-import { parseMdTable } from '../utils/mdParser.js';
-import { logger } from '../utils/logger.js';
-import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem, SnapshotDateCheckResult } from '../types/index.js';
-import { dataDictService } from './dataDict.service.js';
-import { sysConfigService } from './sysConfig.service.js';
-import { stockKlineService } from './stockKline.service.js';
-import { watchlistService } from './watchlist.service.js';
-import { classifySecurityType } from '../utils/securityType.js';
+import { generateUuid } from '../../../../utils/uuid.js';
+import { getDb, mysql } from '../../../../config/database.js';
+import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs, clearedHoldingsHistory, channels, channelStocks } from '../../../../db/schema.js';
+import { parseMdTable } from '../../../../utils/mdParser.js';
+import { logger } from '../../../../utils/logger.js';
+import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem, SnapshotDateCheckResult } from '../../../../types/index.js';
+import { dataDictService } from '../../../../services/dataDict.service.js';
+import { sysConfigService } from '../../../../services/sysConfig.service.js';
+import { stockKlineService } from '../../../data-fetch/providers/stockKline.provider.js';
+import { watchlistService } from '../../../../services/watchlist.service.js';
+import { classifySecurityType } from '../../../../utils/securityType.js';
 // 连涨/连跌/横盘趋势判定纯内核（第四批：已抽入 data-analysis）
-import { detectPriceTrend } from '../modules/data-analysis/providers/priceTrend.provider.js';
+import { detectPriceTrend } from '../priceTrend.provider.js';
 
 /** 使用本地时区格式化日期为 YYYY-MM-DD */
 function formatLocalDate(d: Date): string {

@@ -5,8 +5,8 @@
  * 数据源：东财 datacenter → F10 ShareholderResearch（进程级缓存，命中缓存时 source 标注 'cache'）。
  */
 
-import { stockHolderService } from '../../../services/stockHolder.service.js';
-import type { StockHolderInfo, StockHolderTrend } from '../../../services/stockHolder.service.js';
+import { stockHolderService } from './stockHolder.provider.js';
+import type { StockHolderInfo, StockHolderTrend } from './stockHolder.provider.js';
 import type { DataSourceLevel, FetchResult } from '../types.js';
 
 function ok<T>(data: T, source: string, level: DataSourceLevel): FetchResult<T> {
@@ -17,7 +17,7 @@ function fail<T = never>(message: string): FetchResult<T> {
   return { success: false, data: null, source: null, sourceLevel: null, fetchedAt: new Date().toISOString(), message };
 }
 
-export type { StockHolderInfo, StockHolderTrend } from '../../../services/stockHolder.service.js';
+export type { StockHolderInfo, StockHolderTrend } from './stockHolder.provider.js';
 
 /** 股东户数（东财 datacenter → F10 兜底，L2，进程缓存） */
 export const holderProvider = {

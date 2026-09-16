@@ -3,8 +3,8 @@ import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { monthlySectorSelections, conceptBoards } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
-import { sectorHeatService } from './sectorHeat.service.js';
-import { boardMa38ScoreService } from './boardMa38Score.service.js';
+import { sectorHeatService } from '../modules/data-fetch/providers/sectorHeat.provider.js';
+import { boardMa38ScoreService } from '../modules/data-analysis/providers/business/boardMa38Score.provider.js';
 import type { SaveMonthlySectorSelectionDto } from '../types/index.js';
 
 /** 每月最少/最多可选板块数 */

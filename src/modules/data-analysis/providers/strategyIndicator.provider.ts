@@ -1,13 +1,13 @@
 import { and, asc, desc, eq, inArray, isNull, lt } from 'drizzle-orm';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { strategies, stockMaDiffHistory, stockStrategyDirection } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
-import { stockKlineService } from './stockKline.service.js';
-import { stockPoolService } from './stockPool.service.js';
-import { calcStockIndicators, calcMa3Ma8, calcMacd } from '../utils/techIndicators.js';
-import { BUILTIN_STRATEGY_KEYS } from '../constants/assessmentStrategies.js';
-import { BUILTIN_STRATEGY_REGISTRY, type StrategySignalResult } from '../constants/strategyContract.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import { getDb } from '../../../config/database.js';
+import { strategies, stockMaDiffHistory, stockStrategyDirection } from '../../../db/schema.js';
+import { logger } from '../../../utils/logger.js';
+import { stockKlineService } from '../../data-fetch/providers/stockKline.provider.js';
+import { stockPoolService } from '../../../services/stockPool.service.js';
+import { calcStockIndicators, calcMa3Ma8, calcMacd } from '../../../utils/techIndicators.js';
+import { BUILTIN_STRATEGY_KEYS } from '../../../constants/assessmentStrategies.js';
+import { BUILTIN_STRATEGY_REGISTRY, type StrategySignalResult } from '../../../constants/strategyContract.js';
 
 /**
  * 战法维度权威信号（后端计算，禁止 AI 编造数值）

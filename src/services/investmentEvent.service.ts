@@ -2,9 +2,9 @@ import { eq, and, isNull, like, desc, count, or, inArray, notInArray } from 'dri
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { investmentEvents, investmentEventStocks, aiModes, aiModels } from '../db/schema.js';
-import { aiModeService } from './aiMode.service.js';
-import { aiModelService } from './aiModel.service.js';
-import { stockPriceService } from './stockPrice.service.js';
+import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
+import { aiModelService } from '../modules/data-analysis/providers/aiModel.provider.js';
+import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
 import {
   EVENT_AI_MODE_CONFIG_KEY,
   EVENT_AI_MODEL_CONFIG_KEY,

@@ -1,5 +1,5 @@
 import { Context } from 'hono';
-import { aiModeService } from '../services/aiMode.service.js';
+import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
 import { success, fail, paginated } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 

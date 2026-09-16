@@ -1,12 +1,12 @@
 import { eq, and, isNull, like, desc, inArray, count, gte, sql } from 'drizzle-orm';
 import axios from 'axios';
-import { generateUuid } from '../utils/uuid.js';
-import { getDb } from '../config/database.js';
-import { aiModes, aiModeRuns, aiSkills, aiModeSkills } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
-import { aiModelService } from './aiModel.service.js';
-import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
-import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../types/index.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import { getDb } from '../../../config/database.js';
+import { aiModes, aiModeRuns, aiSkills, aiModeSkills } from '../../../db/schema.js';
+import { logger } from '../../../utils/logger.js';
+import { aiModelService } from './aiModel.provider.js';
+import { hotspotSnapshotService } from '../../data-fetch/providers/hotspotSnapshot.provider.js';
+import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../../../types/index.js';
 
 /** 多 Agent 角色配置 */
 interface AgentRoleConfig {

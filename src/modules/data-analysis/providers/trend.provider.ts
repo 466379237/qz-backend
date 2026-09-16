@@ -6,7 +6,7 @@
  * 金叉即 MA3 上穿 MA8）。
  */
 
-import { stockKlineService } from '../../../services/stockKline.service.js';
+import { stockKlineService } from '../../data-fetch/providers/stockKline.provider.js';
 import { calcMa3Ma8 } from '../../../utils/techIndicators.js';
 import type { AnalysisResult, TrendAnalysisQuery, TrendResult } from '../types.js';
 

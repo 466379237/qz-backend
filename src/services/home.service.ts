@@ -3,7 +3,7 @@ import { getDb } from '../config/database.js';
 import { stockPool } from '../db/schema.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { watchlistService } from './watchlist.service.js';
-import { strategyIndicatorService } from './strategyIndicator.service.js';
+import { strategyIndicatorService } from '../modules/data-analysis/providers/strategyIndicator.provider.js';
 
 /**
  * 首页聚合数据服务

@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { logger } from '../utils/logger.js';
+import { logger } from '../../../utils/logger.js';
 
 /**
  * 融资融券数据服务 — 复用妙想 mx-data 直连方式获取单只股票融资情况

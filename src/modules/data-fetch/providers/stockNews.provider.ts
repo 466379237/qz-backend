@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
-import { getDb } from '../config/database.js';
-import { stockPrices, stockPool } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
+import { getDb } from '../../../config/database.js';
+import { stockPrices, stockPool } from '../../../db/schema.js';
+import { logger } from '../../../utils/logger.js';
 
 /**
  * 妙想资讯搜索专用接口（与 mx-search skill 对齐）

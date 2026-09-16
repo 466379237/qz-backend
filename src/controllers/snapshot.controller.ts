@@ -1,6 +1,6 @@
 import { Context } from 'hono';
 import { getCurrentUserId } from '../utils/auth.js';
-import { snapshotService } from '../services/snapshot.service.js';
+import { snapshotService } from '../modules/data-analysis/providers/business/snapshot.provider.js';
 import { holdingService } from '../services/holding.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';

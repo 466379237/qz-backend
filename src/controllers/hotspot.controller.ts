@@ -1,7 +1,7 @@
 import { Context } from 'hono';
 import { hotspotService } from '../services/hotspot.service.js';
-import { hotspotFetchService } from '../services/hotspotFetch.service.js';
-import { marketBreadthService } from '../services/marketBreadth.service.js';
+import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
+import { marketBreadthService } from '../modules/data-fetch/providers/marketBreadth.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getCurrentUserId } from '../utils/auth.js';

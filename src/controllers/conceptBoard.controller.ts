@@ -1,6 +1,6 @@
 import { Context } from 'hono';
 import { getCurrentUserId } from '../utils/auth.js';
-import { conceptBoardService } from '../services/conceptBoard.service.js';
+import { conceptBoardService } from '../modules/data-fetch/providers/conceptBoard.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 

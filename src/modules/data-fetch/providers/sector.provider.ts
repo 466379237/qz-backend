@@ -5,7 +5,7 @@
  * 数据源：东财 push2 slist（spt=3 行业+概念，无需 MX_APIKEY）。
  */
 
-import { stockSectorService } from '../../../services/stockSector.service.js';
+import { stockSectorService } from './stockSector.provider.js';
 import { classifySecurity } from '../utils.js';
 import type { DataSourceLevel, FetchResult, SecurityType } from '../types.js';
 

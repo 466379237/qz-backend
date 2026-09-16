@@ -2,8 +2,8 @@ import { eq, and, isNull, desc } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { aiModes, aiModels, weeklyAnalysisRuns } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
-import { aiModeService } from './aiMode.service.js';
-import { aiModelService } from './aiModel.service.js';
+import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
+import { aiModelService } from '../modules/data-analysis/providers/aiModel.provider.js';
 import {
   HOTSPOT_AI_MODE_CONFIG_KEY,
   HOTSPOT_AI_MODEL_CONFIG_KEY,
@@ -11,10 +11,10 @@ import {
   WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY,
   sysConfigService,
 } from './sysConfig.service.js';
-import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
-import { hotspotFetchService } from './hotspotFetch.service.js';
+import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
+import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { hotspotPoolSyncService, type HotspotPoolSyncResult } from './hotspotPoolSync.service.js';
-import { stockPriceService } from './stockPrice.service.js';
+import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
 import { logger } from '../utils/logger.js';
 import type { AiModeRunResult } from '../types/index.js';
 

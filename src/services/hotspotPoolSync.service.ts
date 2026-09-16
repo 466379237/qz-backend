@@ -1,8 +1,8 @@
-import { conceptBoardService } from './conceptBoard.service.js';
+import { conceptBoardService } from '../modules/data-fetch/providers/conceptBoard.provider.js';
 import { stockPoolService } from './stockPool.service.js';
-import { hotspotFetchService } from './hotspotFetch.service.js';
+import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { logger } from '../utils/logger.js';
-import type { HotspotPeriod } from './hotspotSnapshot.service.js';
+import type { HotspotPeriod } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
 
 export interface HotspotPoolSyncResult {
   conceptsCreated: number;

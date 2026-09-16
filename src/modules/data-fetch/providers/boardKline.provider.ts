@@ -13,7 +13,7 @@
  */
 
 import axios from 'axios';
-import { stockKlineService } from '../../../services/stockKline.service.js';
+import { stockKlineService } from './stockKline.provider.js';
 import { logger } from '../../../utils/logger.js';
 import { eastmoneyHosts, sourceTimeoutMs } from '../sources.js';
 

@@ -5,8 +5,8 @@
  * 数据源：妙想 mkapi2（需 MX_APIKEY，权威 L1）→ 东财 datacenter（兜底，1h 进程缓存）。
  */
 
-import { stockMarginService } from '../../../services/stockMargin.service.js';
-import type { StockMarginInfo } from '../../../services/stockMargin.service.js';
+import { stockMarginService } from './stockMargin.provider.js';
+import type { StockMarginInfo } from './stockMargin.provider.js';
 import type { DataSourceLevel, FetchResult } from '../types.js';
 
 function ok<T>(data: T, source: string, level: DataSourceLevel): FetchResult<T> {
@@ -17,7 +17,7 @@ function fail<T = never>(message: string): FetchResult<T> {
   return { success: false, data: null, source: null, sourceLevel: null, fetchedAt: new Date().toISOString(), message };
 }
 
-export type { StockMarginInfo } from '../../../services/stockMargin.service.js';
+export type { StockMarginInfo } from './stockMargin.provider.js';
 
 /** 融资融券（妙想权威 → 东财兜底，1h 缓存） */
 export const marginProvider = {

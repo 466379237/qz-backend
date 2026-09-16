@@ -1,5 +1,5 @@
 import { Context } from 'hono';
-import { aiSkillsService } from '../services/aiSkills.service.js';
+import { aiSkillsService } from '../modules/data-analysis/providers/aiSkills.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 

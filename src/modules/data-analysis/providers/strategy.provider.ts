@@ -6,9 +6,9 @@
  * 数据流：拉取日K → 计算指标 → 输出权威数值（禁止 AI 编造）。
  */
 
-import { strategyIndicatorService } from '../../../services/strategyIndicator.service.js';
+import { strategyIndicatorService } from './strategyIndicator.provider.js';
 import type { AnalysisResult, StrategyAnalysisQuery } from '../types.js';
-import type { StrategySignals } from '../../../services/strategyIndicator.service.js';
+import type { StrategySignals } from './strategyIndicator.provider.js';
 
 function ok<T>(data: T, analyzer: string): AnalysisResult<T> {
   return { success: true, data, analyzer, analyzedAt: new Date().toISOString() };

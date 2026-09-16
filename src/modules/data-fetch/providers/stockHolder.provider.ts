@@ -1,4 +1,4 @@
-import { logger } from '../utils/logger.js';
+import { logger } from '../../../utils/logger.js';
 
 /**
  * 股东户数权威快照（东财 datacenter RPT_HOLDERNUMLATEST 归一化）

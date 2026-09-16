@@ -3,7 +3,7 @@ import { eq, and, sql, isNull } from 'drizzle-orm';
 import { getCurrentUserId } from '../utils/auth.js';
 import { holdingService } from '../services/holding.service.js';
 import { dataFetch } from '../modules/data-fetch/index.js';
-import { snapshotService } from '../services/snapshot.service.js';
+import { snapshotService } from '../modules/data-analysis/providers/business/snapshot.provider.js';
 import { tradeService } from '../services/trade.service.js';
 import { getDb } from '../config/database.js';
 import { stockPrices, stockPool } from '../db/schema.js';

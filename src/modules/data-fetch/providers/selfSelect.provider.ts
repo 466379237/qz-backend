@@ -5,8 +5,8 @@
  * 数据源：妙想 self-select/manage API（需 MX_APIKEY）。
  */
 
-import { mxSelfSelectService } from '../../../services/mxSelfSelect.service.js';
-import type { SelfSelectAddResult, SelfSelectStock } from '../../../services/mxSelfSelect.service.js';
+import { mxSelfSelectService } from './mxSelfSelect.provider.js';
+import type { SelfSelectAddResult, SelfSelectStock } from './mxSelfSelect.provider.js';
 import type { DataSourceLevel, FetchResult } from '../types.js';
 
 function ok<T>(data: T, source: string, level: DataSourceLevel): FetchResult<T> {
@@ -17,7 +17,7 @@ function fail<T = never>(message: string): FetchResult<T> {
   return { success: false, data: null, source: null, sourceLevel: null, fetchedAt: new Date().toISOString(), message };
 }
 
-export { type SelfSelectAddResult, type SelfSelectStock, type SelfSelectResultItem } from '../../../services/mxSelfSelect.service.js';
+export { type SelfSelectAddResult, type SelfSelectStock, type SelfSelectResultItem } from './mxSelfSelect.provider.js';
 
 /** 东方财富自选管理（妙想权威，L1） */
 export const selfSelectProvider = {

@@ -1,19 +1,19 @@
 import { eq, and, isNull, like, or } from 'drizzle-orm';
-import { getDb } from '../config/database.js';
-import { aiModes, aiModels, stockPrices } from '../db/schema.js';
-import { aiModeService } from './aiMode.service.js';
-import { aiModelService } from './aiModel.service.js';
-import { stockPriceService, isLikelyGarbledName, type StockRealtimeQuote } from './stockPrice.service.js';
-import { stockHolderService, type StockHolderInfo, type StockHolderTrend } from './stockHolder.service.js';
-import { stockMarginService, type StockMarginInfo } from './stockMargin.service.js';
-import { stockKlineService } from './stockKline.service.js';
-import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
-import { strategyIndicatorService } from './strategyIndicator.service.js';
-import { dataAnalysis } from '../modules/data-analysis/index.js';
-import { calcVolumeStats, calcMa3Ma8 } from '../utils/techIndicators.js';
-import { type StrategySignalResult } from '../constants/strategyContract.js';
-import { stockPool } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
+import { getDb } from '../../../../config/database.js';
+import { aiModes, aiModels, stockPrices } from '../../../../db/schema.js';
+import { stockPool } from '../../../../db/schema.js';
+import { aiModeService } from '../aiMode.provider.js';
+import { aiModelService } from '../aiModel.provider.js';
+import { stockPriceService, isLikelyGarbledName, type StockRealtimeQuote } from '../../../data-fetch/providers/stockPrice.provider.js';
+import { stockHolderService, type StockHolderInfo, type StockHolderTrend } from '../../../data-fetch/providers/stockHolder.provider.js';
+import { stockMarginService, type StockMarginInfo } from '../../../data-fetch/providers/stockMargin.provider.js';
+import { stockKlineService } from '../../../data-fetch/providers/stockKline.provider.js';
+import { hotspotSnapshotService } from '../../../data-fetch/providers/hotspotSnapshot.provider.js';
+import { strategyIndicatorService } from '../strategyIndicator.provider.js';
+import { dataAnalysis } from '../../index.js';
+import { calcVolumeStats, calcMa3Ma8 } from '../../../../utils/techIndicators.js';
+import { type StrategySignalResult } from '../../../../constants/strategyContract.js';
+import { logger } from '../../../../utils/logger.js';
 import {
   STOCK_AI_MODE_CONFIG_KEY,
   STOCK_EVAL_AI_MODE_CONFIG_KEY,
@@ -23,7 +23,7 @@ import {
   CHANNEL_HOLDING_AI_MODE_CONFIG_KEY,
   CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY,
   sysConfigService,
-} from './sysConfig.service.js';
+} from '../../../../services/sysConfig.service.js';
 
 /** 共用多 Agent 模式名 */
 const SHARED_STOCK_AI_MODE_NAME = '股票AI测评（多角色）';

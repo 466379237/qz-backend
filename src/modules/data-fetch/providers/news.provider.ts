@@ -5,8 +5,8 @@
  * 数据源：妙想 /news-search（需 MX_APIKEY，L1 权威）。
  */
 
-import { stockNewsService } from '../../../services/stockNews.service.js';
-import type { StockRecentNewsResult } from '../../../services/stockNews.service.js';
+import { stockNewsService } from './stockNews.provider.js';
+import type { StockRecentNewsResult } from './stockNews.provider.js';
 import type { DataSourceLevel, FetchResult } from '../types.js';
 
 function ok<T>(data: T, source: string, level: DataSourceLevel): FetchResult<T> {
@@ -20,7 +20,7 @@ function fail<T = never>(message: string): FetchResult<T> {
 export type {
   StockRecentNewsResult,
   StockRecentNewsItem,
-} from '../../../services/stockNews.service.js';
+} from './stockNews.provider.js';
 
 export const newsProvider = {
   /**

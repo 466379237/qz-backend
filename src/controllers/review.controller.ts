@@ -1,7 +1,7 @@
 import { Context } from 'hono';
 import { eq, and, isNull } from 'drizzle-orm';
 import { getCurrentUserId } from '../utils/auth.js';
-import { reviewService } from '../services/review.service.js';
+import { reviewService } from '../modules/data-analysis/providers/business/review.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getDb } from '../config/database.js';

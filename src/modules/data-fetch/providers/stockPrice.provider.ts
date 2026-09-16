@@ -1,6 +1,6 @@
-import { logger } from '../utils/logger.js';
+import { logger } from '../../../utils/logger.js';
 // 市场前缀转换 / 乱码检测收敛至 data-fetch 模块（唯一事实来源），此处 re-export 保持外部 import 兼容
-import { getMarketPrefix, isLikelyGarbledName } from '../modules/data-fetch/utils.js';
+import { getMarketPrefix, isLikelyGarbledName } from '../utils.js';
 export { isLikelyGarbledName };
 
 /** 新浪实时行情快照（供测评/展示回填） */

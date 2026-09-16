@@ -1,6 +1,6 @@
 import { Context } from 'hono';
-import { stockEvalService } from '../services/stockEval.service.js';
-import { strategyIndicatorService } from '../services/strategyIndicator.service.js';
+import { stockEvalService } from '../modules/data-analysis/providers/business/stockEval.provider.js';
+import { strategyIndicatorService } from '../modules/data-analysis/providers/strategyIndicator.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getCurrentUserId } from '../utils/auth.js';

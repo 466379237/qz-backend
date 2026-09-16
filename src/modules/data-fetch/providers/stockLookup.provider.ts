@@ -1,7 +1,7 @@
 import { eq, like } from 'drizzle-orm';
-import { getDb } from '../config/database.js';
-import { stockPrices, stockPool } from '../db/schema.js';
-import { logger } from '../utils/logger.js';
+import { getDb } from '../../../config/database.js';
+import { stockPrices, stockPool } from '../../../db/schema.js';
+import { logger } from '../../../utils/logger.js';
 
 /** 股票查询结果项（代码/名称互查） */
 export interface StockLookupItem {

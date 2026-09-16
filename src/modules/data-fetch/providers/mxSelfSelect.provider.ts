@@ -1,4 +1,4 @@
-import { logger } from '../utils/logger.js';
+import { logger } from '../../../utils/logger.js';
 
 /** 待添加自选的股票项 */
 export interface SelfSelectStock {

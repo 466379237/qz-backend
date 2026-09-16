@@ -3,8 +3,8 @@ import { logger } from '../utils/logger.js';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { chipSnapshots } from '../db/schema.js';
-import { stockKlineService } from './stockKline.service.js';
-import { stockHolderService } from './stockHolder.service.js';
+import { stockKlineService } from '../modules/data-fetch/providers/stockKline.provider.js';
+import { stockHolderService } from '../modules/data-fetch/providers/stockHolder.provider.js';
 import {
   calcChipDistribution,
   classifyStage,

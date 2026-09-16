@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { logger } from '../utils/logger.js';
+import { logger } from '../../../utils/logger.js';
 // 东财主机降级链统一来源（sources 注册表）
-import { eastmoneyBareHosts } from '../modules/data-fetch/sources.js';
+import { eastmoneyBareHosts } from '../sources.js';
 
 /**
  * 大盘广度关键公共接口（东财 push2 盘中实时数据，无需 MX_APIKEY）
@@ -14,7 +14,7 @@ import { eastmoneyBareHosts } from '../modules/data-fetch/sources.js';
  * 降级原则：不用旧快照充当兜底，一律改请求其他接口取新鲜数据（详见 refresh 内新鲜多源链）。
  * 供盯盘 AI、热点快照、前端展示及未来任何模块统一复用；
  * 其他模块使用方式：
- *   import { marketBreadthService } from '../services/marketBreadth.service.js'
+ *   import { marketBreadthService } from '../modules/data-fetch/providers/marketBreadth.provider.js'
  *   - 需要最新数据：await marketBreadthService.refresh() 或 getOrRefresh()
  *   - 仅读已落盘快照：marketBreadthService.read()
  * HTTP 公共端点：GET/POST /api/v1/investment/market/breadth[/refresh]
