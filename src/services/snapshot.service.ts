@@ -10,6 +10,8 @@ import { sysConfigService } from './sysConfig.service.js';
 import { stockKlineService } from './stockKline.service.js';
 import { watchlistService } from './watchlist.service.js';
 import { classifySecurityType } from '../utils/securityType.js';
+// 连涨/连跌/横盘趋势判定纯内核（第四批：已抽入 data-analysis）
+import { detectPriceTrend } from '../modules/data-analysis/providers/priceTrend.provider.js';
 
 /** 使用本地时区格式化日期为 YYYY-MM-DD */
 function formatLocalDate(d: Date): string {
@@ -1770,38 +1772,9 @@ export class SnapshotService {
       currentLatestPrice,
     ];
 
-    // 1. 连涨：统计连续上涨的次数（每次后一个价格严格大于前一个）
-    // 语义：upDays 表示"上涨次数"，即 N+1 个数据点依次递增对应 upDays=N
-    // 例：3 个数据点 A<B<C → upDays=2（2 次上涨）
-    let upDays = 0;
-    for (let i = prices.length - 1; i > 0; i--) {
-      if (prices[i] > prices[i - 1]) upDays++;
-      else break;
-    }
-    if (upDays >= 2) return { trendType: '连涨', trendDays: upDays };
-
-    // 2. 连跌：统计连续下跌的次数（每次后一个价格严格小于前一个）
-    // 语义：downDays 表示"下跌次数"，与 upDays 同理
-    let downDays = 0;
-    for (let i = prices.length - 1; i > 0; i--) {
-      if (prices[i] < prices[i - 1]) downDays++;
-      else break;
-    }
-    if (downDays >= 2) return { trendType: '连跌', trendDays: downDays };
-
-    // 3. 横盘：从末尾往前累计窗口，振幅 (max-min)/min ≤ flatThreshold
-    // flatDays 表示"横盘天数"，至少 3 天才判定为横盘
-    let flatDays = 1;
-    for (let i = prices.length - 1; i > 0; i--) {
-      const window = prices.slice(i - 1); // 包含当前及之前所有候选
-      const max = Math.max(...window);
-      const min = Math.min(...window);
-      if (min > 0 && (max - min) / min * 100 <= flatThreshold) flatDays++;
-      else break;
-    }
-    if (flatDays >= 3) return { trendType: '横盘', trendDays: flatDays };
-
-    return { trendType: '无', trendDays: 0 };
+    // 连涨/连跌/横盘判定：统一走 data-analysis 纯内核（无 DB、可单测，语义与原实现逐条一致）
+    const { trendType, trendDays } = detectPriceTrend(prices, flatThreshold);
+    return { trendType, trendDays };
   }
 
   /**

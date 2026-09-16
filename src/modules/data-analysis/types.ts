@@ -54,3 +54,11 @@ export interface TrendResult {
   /** 最新收盘价 */
   close: number | null;
 }
+
+/** 价格趋势判定结果（连涨/连跌/横盘，纯内核输出） */
+export interface PriceTrendResult {
+  /** 趋势类型：连涨 / 连跌 / 横盘 / 无 */
+  trendType: string;
+  /** 趋势天数（连涨/连跌=连续变化次数，横盘=横盘天数；首次无历史为 0） */
+  trendDays: number;
+}
