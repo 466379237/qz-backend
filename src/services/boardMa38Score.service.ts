@@ -1,21 +1,18 @@
 import { eq, and, isNull, isNotNull, lte, max, desc, count, inArray } from 'drizzle-orm';
-import axios from 'axios';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { conceptBoards, conceptBoardStocks, sectorMa38Score, stockPool } from '../db/schema.js';
 import { calcMa3Ma8 } from '../utils/techIndicators.js';
-import { stockKlineService } from './stockKline.service.js';
 import { stockSectorService } from './stockSector.service.js';
 import { logger } from '../utils/logger.js';
+// 板块K线/成分股/妙想涨跌幅/合成K线的对外拉取已下沉到 data-fetch 门面（评分计算 computeIndicators 仍留在本服务）
+import { boardKlineProvider } from '../modules/data-fetch/providers/boardKline.provider.js';
 
 /**
  * 板块38战法评分服务
  * 数据源优先级：东财 push2 板块指数日K → 妙想「板块近N日每日涨跌幅」→ 成分股腾讯日K等权合成；
  * 个人复盘时返回全部概念板块的38指标供前端展示，复盘完成后 saveScores 幂等落库
  */
-const EASTMONEY_UT = 'bd1d9ddb04089700cf9c27f6f7426281';
-const UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 const KLINE_LIMIT = 60;
 /** 首批并发拉取板块K线的并发数（兼顾提速与东财/腾讯 WAF 风控，避免过高被拦截） */
 const CONCURRENCY = 5;
@@ -32,13 +29,6 @@ const EXCLUDED_SECTOR_KEYWORDS = [
   '风格', '先进制造', '新疆', '西藏', '青海', '宁夏', '甘肃', '内蒙古', '雄安',
   '京津冀', '长三角', '粤港澳', '海南自贸', '西部大开发',
 ];
-
-/** 妙想查询协议（与 hotspotFetch.service 同口径） */
-const MX_QUERY_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/query';
-/** 38 战法需 ≥8 根，取 60 覆盖前移 20 日窗口 */
-const MX_BOARD_SERIES_DAYS = 60;
-const MX_BATCH_SIZE = 5;
-const MX_SLEEP_MS = 350;
 
 /** 38战法各评分项权重（前后端以本常量保持一致） */
 export const MA38_SCORE_WEIGHTS = {
@@ -114,40 +104,17 @@ let indicatorCache: { key: string; data: Array<{
   indicators: Ma38Indicators | null;
 }> } | null = null;
 
-/**
- * 全量重算单飞标记（核心加固）：
+/** 全量重算单飞标记（核心加固）：
  * key = `u${userId}|${targetDate||''}`，用于「创建复盘后台批次」与「页面 load 读库未命中兜底」之间去重，
  * 避免同一 userId+复盘日期出现多份满负荷全量并发拉K线（进程崩溃/反复刷新的资源风暴来源）。
  */
 let computingKey: string | null = null;
 let computingPromise: Promise<Ma38SectorResult[]> | null = null;
 
-/** 妙想板块涨跌幅序列缓存（全市场公共数据，不按 userId 隔离） */
-let mxBoardSeriesCache: { map: Map<string, MxBoardSeries> } | null = null;
-
-/** 东财板块真实成分数缓存（boardCode -> total，全市场公共数据，不按 userId 隔离） */
-const memberCountCache = new Map<string, number>();
-
-/** 东财板块真实成分股代码缓存（boardCode -> string[]，全市场公共数据，不按 userId 隔离） */
-const memberStocksCache = new Map<string, string[]>();
-
-function sleep(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function chunks<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
-}
-
-function parsePct(raw: unknown): number | null {
-  try {
-    const n = parseFloat(String(raw ?? '').replace(/%/g, '').replace(/,/g, '').trim());
-    return Number.isFinite(n) ? n : null;
-  } catch {
-    return null;
-  }
 }
 
 /** 板块名去后缀（板块/概念），与妙想返回的键名对齐 */
@@ -160,120 +127,21 @@ function cleanSectorName(name: unknown): string {
     .trim();
 }
 
-/** 归一化日期为 YYYY-MM-DD；无法解析返回空串（由调用方回退） */
-function normalizeDate(raw: unknown): string {
-  const s = String(raw ?? '').trim();
-  let m = s.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/);
-  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
-  m = s.match(/^(\d{8})$/);
-  if (m) return `${m[1].slice(0, 4)}-${m[1].slice(4, 6)}-${m[1].slice(6, 8)}`;
-  m = s.match(/^(\d{1,2})[-/](\d{1,2})$/);
-  if (m) return `${new Date().getFullYear()}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
-  return '';
-}
-
 export class BoardMa38ScoreService {
-  /** 东财板块指数日K（secid=90.BKxxxx），失败返回 null */
+  /** 东财板块指数日K（secid=90.BKxxxx），失败返回 null → 委托 data-fetch boardKline */
   async fetchBoardKline(boardCode: string): Promise<KlineBar[] | null> {
-    const code = String(boardCode || '').trim().toUpperCase();
-    if (!/^BK\d+$/.test(code)) return null;
-    const url =
-      'https://push2.eastmoney.com/api/qt/stock/kline/get' +
-      `?secid=90.${code}` +
-      '&fields1=f1,f2,f3,f4,f5,f6' +
-      '&fields2=f51,f52,f53,f54,f55,f56,f57,f58' +
-      `&klt=101&fqt=1&beg=0&end=20500101&lmt=${KLINE_LIMIT}&ut=${EASTMONEY_UT}`;
-    try {
-      const res = await fetch(url, {
-        headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as any;
-      const lines = Array.isArray(json?.data?.klines) ? json.data.klines : [];
-      if (!lines.length) return null;
-      // 每根: 日期,开,收,高,低,量,额,振幅
-      const bars: KlineBar[] = lines.map((line: string) => {
-        const p = String(line).split(',');
-        const close = Number(p[2]);
-        return {
-          date: p[0],
-          open: Number(p[1]),
-          close,
-          high: Number(p[3]),
-          low: Number(p[4]),
-          volume: Number(p[5]) || 0,
-          amount: Number(p[6]) || 0,
-        };
-      });
-      return bars.sort((a, b) => (a.date < b.date ? -1 : 1));
-    } catch (error: any) {
-      logger.warn(`[ma38] 东财拉取板块 ${code} K线失败: ${error?.message || error}`);
-      return null;
-    }
+    const bars = await boardKlineProvider.getBoardKline(boardCode, KLINE_LIMIT);
+    return bars ? (bars as KlineBar[]) : null;
   }
 
-  /** 东财板块真实成分股数（clist fs=b:BKxxxx pz=1 取 total），失败返回 null
-   *  多源兜底：push2 主域常被本机 WAF 拦截，依次降级 push2delay 镜像（同 clist 接口同返回），
-   *  任一成功即缓存并返回；全部失败返回 null（不缓存失败，下次可重试） */
+  /** 东财板块真实成分股数（clist fs=b:BKxxxx pz=1 取 total）→ 委托 data-fetch boardKline */
   async fetchBoardMemberCount(boardCode: string): Promise<number | null> {
-    const code = String(boardCode || '').trim().toUpperCase();
-    if (!/^BK\d+$/.test(code)) return null;
-    if (memberCountCache.has(code)) return memberCountCache.get(code)!;
-    const clistPath =
-      `api/qt/clist/get?fid=f12&po=1&pz=1&pn=1&np=1&fltt=2&invt=2&ut=${EASTMONEY_UT}` +
-      `&fs=b:${code}&fields=f12`;
-    for (const host of ['https://push2.eastmoney.com', 'https://push2delay.eastmoney.com']) {
-      try {
-        const res = await fetch(`${host}/${clistPath}`, {
-          headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
-          signal: AbortSignal.timeout(10000),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as any;
-        const total = Number(json?.data?.total);
-        if (Number.isFinite(total) && total > 0) {
-          memberCountCache.set(code, total);
-          return total;
-        }
-        // 接口可达但 total 无效（如 0），继续尝试下一个源
-      } catch (error: any) {
-        logger.warn(`[ma38] 东财拉取板块 ${code} 成分数失败(${host}): ${error?.message || error}`);
-      }
-    }
-    return null;
+    return boardKlineProvider.getMemberCount(boardCode);
   }
 
-  /** 东财板块真实成分股代码列表（clist fs=b:BKxxxx pz=200 取 diff[].f12）
-   *  供「无私有成分股」的板块走腾讯日K等权合成兜底；进程级缓存，成功才缓存，失败返回 null */
+  /** 东财板块真实成分股代码列表（clist fs=b:BKxxxx pz=200）→ 委托 data-fetch boardKline */
   async fetchBoardMemberStocks(boardCode: string): Promise<string[] | null> {
-    const code = String(boardCode || '').trim().toUpperCase();
-    if (!/^BK\d+$/.test(code)) return null;
-    if (memberStocksCache.has(code)) return memberStocksCache.get(code)!;
-    const clistPath =
-      `api/qt/clist/get?fid=f12&po=1&pz=200&pn=1&np=1&fltt=2&invt=2&ut=${EASTMONEY_UT}` +
-      `&fs=b:${code}&fields=f12`;
-    for (const host of ['https://push2.eastmoney.com', 'https://push2delay.eastmoney.com']) {
-      try {
-        const res = await fetch(`${host}/${clistPath}`, {
-          headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
-          signal: AbortSignal.timeout(10000),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as any;
-        const diff = Array.isArray(json?.data?.diff) ? json.data.diff : [];
-        const codes = diff
-          .map((it: any) => String(it?.f12 ?? '').trim())
-          .filter((c: string) => /^\d{6}$/.test(c));
-        if (codes.length) {
-          memberStocksCache.set(code, codes);
-          return codes;
-        }
-      } catch (error: any) {
-        logger.warn(`[ma38] 东财拉取板块 ${code} 成分股列表失败(${host}): ${error?.message || error}`);
-      }
-    }
-    return null;
+    return boardKlineProvider.getMemberStocks(boardCode);
   }
 
   /**
@@ -324,131 +192,33 @@ export class BoardMa38ScoreService {
         .from(conceptBoardStocks)
         .where(and(eq(conceptBoardStocks.userId, userId), eq(conceptBoardStocks.conceptId, conceptId)));
       if (!stocks.length && boardCode) {
+        // 无私有成分股时，拉东财真实成分股代码（委托 data-fetch boardKline）
         const codes = await this.fetchBoardMemberStocks(boardCode);
         if (codes?.length) stocks = codes.map((stockCode) => ({ stockCode }));
       }
       if (!stocks.length) return null;
-
-      const perDate = new Map<string, number[]>();
-      for (const s of stocks) {
-        try {
-          const klines = await stockKlineService.getDailyKline(s.stockCode, KLINE_LIMIT);
-          for (const k of klines) {
-            const arr = perDate.get(k.date) || [];
-            arr.push(k.close);
-            perDate.set(k.date, arr);
-          }
-        } catch {
-          // 单只失败跳过，不影响合成
-        }
-      }
-      if (!perDate.size) return null;
-      const dates = [...perDate.keys()].sort();
-      return dates.map((date) => {
-        const closes = perDate.get(date)!;
-        const avg = closes.reduce((a, b) => a + b, 0) / closes.length;
-        return { date, open: avg, close: avg, high: avg, low: avg, volume: 0, amount: 0 };
-      });
+      // 合成逻辑也委托 data-fetch boardKline（纯合成，无 DB/落库）
+      const bars = await boardKlineProvider.syntheticKline(stocks.map((s) => s.stockCode), KLINE_LIMIT);
+      return bars ? (bars as KlineBar[]) : null;
     } catch (error: any) {
       logger.warn(`[ma38] 合成板块 ${conceptId} K线失败: ${error?.message || error}`);
       return null;
     }
   }
 
-  /** 读取妙想 API Key（未配置时该级兜底直接跳过） */
-  private getApiKey(): string {
-    return String(process.env.MX_APIKEY || '').trim();
-  }
-
-  /** 妙想 claw 查询（与 hotspotFetch.service 同口径） */
-  private async mxQuery(toolQuery: string, apiKey: string): Promise<any> {
-    const resp = await axios.post(
-      MX_QUERY_URL,
-      { toolQuery },
-      {
-        headers: { 'Content-Type': 'application/json', apikey: apiKey },
-        timeout: 90000,
-      },
-    );
-    return resp.data;
-  }
-
-  /** 从妙想查询结果解析 Map<板块名, 日涨跌幅序列(旧→新)> */
-  private parseSeriesTables(result: any): Map<string, MxBoardSeries> {
-    const out = new Map<string, MxBoardSeries>();
-    const inner = result?.data?.data?.searchDataResultDTO || {};
-    const tables = Array.isArray(inner.dataTableDTOList) ? inner.dataTableDTOList : [];
-    for (const tableDto of tables) {
-      const table = tableDto?.table || {};
-      const heads: string[] = (Array.isArray(table.headName) ? table.headName : []).map((h: any) => String(h ?? ''));
-      for (const [key, values] of Object.entries(table)) {
-        if (key === 'headName') continue;
-        const name = cleanSectorName(key);
-        if (!name) continue;
-        const vals = Array.isArray(values) ? values : [values];
-        // 妙想多新→旧，反转为旧→新以便与日期对齐
-        const reversedPcts = [...vals].reverse();
-        const reversedDates = [...heads].reverse();
-        const pcts: number[] = [];
-        const dates: string[] = [];
-        for (let i = 0; i < reversedPcts.length; i++) {
-          const p = parsePct(reversedPcts[i]);
-          if (p == null) continue;
-          pcts.push(p);
-          dates.push(normalizeDate(reversedDates[i]));
-        }
-        if (pcts.length >= 8) out.set(name, { pcts, dates });
-      }
-    }
-    return out;
-  }
-
   /**
-   * 妙想拉取板块近N日涨跌幅序列（分批查询 + 进程级缓存）。
+   * 妙想拉取板块近N日涨跌幅序列（分批查询 + 进程级缓存）→ 委托 data-fetch boardKline。
    * 板块涨跌幅为全市场公共数据，不按 userId 隔离，命中缓存直接复用。
    */
   private async fetchBoardSeriesViaMx(names: string[]): Promise<Map<string, MxBoardSeries>> {
-    const apiKey = this.getApiKey();
-    if (!apiKey || !names.length) return new Map();
-    if (mxBoardSeriesCache) return mxBoardSeriesCache.map;
-
-    const merged = new Map<string, MxBoardSeries>();
-    for (const batch of chunks(names, MX_BATCH_SIZE)) {
-      const query = `${batch.join('、')}板块近${MX_BOARD_SERIES_DAYS}个交易日每日涨跌幅`;
-      try {
-        const result = await this.mxQuery(query, apiKey);
-        const parsed = this.parseSeriesTables(result);
-        for (const [name, series] of parsed) {
-          if (!merged.has(name)) merged.set(name, series);
-        }
-      } catch (error: any) {
-        logger.warn(`[ma38] 妙想拉取板块涨跌幅失败: ${error?.message || error}`);
-      }
-      await sleep(MX_SLEEP_MS);
-    }
-
-    if (merged.size) mxBoardSeriesCache = { map: merged };
-    return merged;
+    const map = await boardKlineProvider.getMxBoardSeries(names);
+    return map as Map<string, MxBoardSeries>;
   }
 
-  /** 日涨跌幅累计还原为合成收盘序列（base=100），供 38 评分相对比较 */
+  /** 日涨跌幅累计还原为合成收盘序列（base=100），供 38 评分相对比较 → 委托 data-fetch boardKline */
   private reconstructCloseFromPct(series: MxBoardSeries): KlineBar[] {
-    const { pcts, dates } = series;
-    const bars: KlineBar[] = [];
-    let close = 100;
-    for (let i = 0; i < pcts.length; i++) {
-      close = close * (1 + pcts[i] / 100);
-      bars.push({
-        date: dates[i] || '',
-        open: close,
-        close,
-        high: close,
-        low: close,
-        volume: 0,
-        amount: 0,
-      });
-    }
-    return bars;
+    const bars = boardKlineProvider.reconstructCloseFromPct(series);
+    return bars as KlineBar[];
   }
 
   /** 计算板块38指标 + 各评分项 */

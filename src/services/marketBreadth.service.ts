@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { logger } from '../utils/logger.js';
+// 东财主机降级链统一来源（sources 注册表）
+import { eastmoneyBareHosts } from '../modules/data-fetch/sources.js';
 
 /**
  * 大盘广度关键公共接口（东财 push2 盘中实时数据，无需 MX_APIKEY）
@@ -25,8 +27,9 @@ const BREADTH_RETRY_DELAY_MS = 800;
 /** 两市涨跌家数合计合理下限（沪+深约 5100+ 家，留停牌/退市缓冲），低于此值视为数据不全 */
 const BREADTH_MIN_UP_DOWN_TOTAL = 4500;
 /** 指数+涨跌家数候选主机（主源优先）。push2 常被 WAF 拦截，push2delay 为延迟镜像、本机实测可达，
- *  二者同为 ulist 接口，但属于「其他主机请求」，避免单点 WAF 即断供涨跌家数。 */
-const BREADTH_QUOTE_HOSTS = ['push2.eastmoney.com', 'push2delay.eastmoney.com'];
+ *  二者同为 ulist 接口，但属于「其他主机请求」，避免单点 WAF 即断供涨跌家数。
+ *  主机清单由 data-fetch sources 注册表统一提供（东财 push2 → push2delay 降级链） */
+const BREADTH_QUOTE_HOSTS = eastmoneyBareHosts();
 /** clist 全市场 A 股筛选条件（沪深主板+创业板+科创板），用于「不同接口」聚合涨跌家数 */
 const BREADTH_CLIST_FS = 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23';
 /** clist 每页条数 */

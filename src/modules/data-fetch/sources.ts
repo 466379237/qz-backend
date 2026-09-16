@@ -49,3 +49,34 @@ export const DATA_SOURCES: DataSourceMeta[] = [
 export function resolveSource(id: string): DataSourceMeta | undefined {
   return DATA_SOURCES.find((s) => s.id === id);
 }
+
+/**
+ * 东财板块/成分股类请求的候选主机（含可选延迟镜像兜底）
+ * push2 主域常被 WAF 拦截，push2delay 为同构延迟镜像。返回 [主源, ...镜像]，
+ * 供降级链按序尝试；超时默认取注册表（8000）。
+ */
+export function eastmoneyHosts(opts: { includeDelay?: boolean } = {}): string[] {
+  const hosts = ['https://push2.eastmoney.com'];
+  if (opts.includeDelay !== false) hosts.push('https://push2delay.eastmoney.com');
+  return hosts;
+}
+
+/** eastmoneyHosts 的无协议版本（仅主机名），供拼 URL 时用 */
+export function eastmoneyBareHosts(opts: { includeDelay?: boolean } = {}): string[] {
+  const hosts = ['push2.eastmoney.com'];
+  if (opts.includeDelay !== false) hosts.push('push2delay.eastmoney.com');
+  return hosts;
+}
+
+/** 东财 datacenter 指标列主源 + F10 兜底主机（股东户数/融资融券），返回 [主源, ...兜底] */
+export function eastmoneyDatacenters(): string[] {
+  return ['https://datacenter-web.eastmoney.com', 'https://emweb.securities.eastmoney.com'];
+}
+
+/**
+ * 取指定数据源默认超时（毫秒）；未注册返回 fallback。
+ * 供降级链统一从注册表读取超时，避免各服务硬编码。
+ */
+export function sourceTimeoutMs(id: string, fallback = 8000): number {
+  return resolveSource(id)?.timeoutMs ?? fallback;
+}

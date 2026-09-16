@@ -17,6 +17,7 @@ import { newsProvider } from './providers/news.provider.js';
 import { lookupProvider } from './providers/lookup.provider.js';
 import { selfSelectProvider } from './providers/selfSelect.provider.js';
 import { sectorProvider } from './providers/sector.provider.js';
+import { boardKlineProvider } from './providers/boardKline.provider.js';
 import { DATA_SOURCES, resolveSource } from './sources.js';
 
 export const dataFetch = {
@@ -34,6 +35,8 @@ export const dataFetch = {
   selfSelect: selfSelectProvider,
   /** 个股所属板块 */
   sector: sectorProvider,
+  /** 板块K线/成分股/妙想涨跌幅/合成K线（纯获取，评分由 data-analysis 负责） */
+  boardKline: boardKlineProvider,
   /** 数据源等级注册表（只读元信息） */
   sources: {
     list: () => DATA_SOURCES,
@@ -67,5 +70,6 @@ export type {
   StockRecentNewsResult,
   StockRecentNewsItem,
 } from './providers/news.provider.js';
+export type { BoardKlineBar, MxBoardSeries } from './providers/boardKline.provider.js';
 
 export { classifySecurity, getMarketPrefix, isLikelyGarbledName } from './utils.js';
