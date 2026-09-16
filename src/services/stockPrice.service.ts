@@ -1,4 +1,7 @@
 import { logger } from '../utils/logger.js';
+// 市场前缀转换 / 乱码检测收敛至 data-fetch 模块（唯一事实来源），此处 re-export 保持外部 import 兼容
+import { getMarketPrefix, isLikelyGarbledName } from '../modules/data-fetch/utils.js';
+export { isLikelyGarbledName };
 
 /** 新浪实时行情快照（供测评/展示回填） */
 export interface StockRealtimeQuote {
@@ -16,14 +19,6 @@ export interface StockRealtimeQuote {
   dataTime: string;
 }
 
-/** 市场前缀：6/5 沪，0/3/1 深，其余北交所；沪市可转债（110/111/113/118）单独归 sh */
-function getMarketPrefix(stockCode: string): string {
-  if (/^11[0138]/.test(stockCode)) return 'sh';
-  if (/^[56]/.test(stockCode)) return 'sh';
-  if (/^[013]/.test(stockCode)) return 'sz';
-  return 'bj';
-}
-
 function formatVolumeText(volumeShares: number): string {
   if (!Number.isFinite(volumeShares) || volumeShares <= 0) return '';
   // 1 万手 = 100 万股
@@ -34,19 +29,6 @@ function formatVolumeText(volumeShares: number): string {
     return `${(volumeShares / 100).toFixed(0)}手`;
   }
   return `${volumeShares}股`;
-}
-
-/**
- * 判断名称串是否疑似乱码（mojibake）
- * 允许的合法字符：CJK 汉字、全角标点、ASCII 字母/数字/常用符号；
- * 出现其他字符（替换符、希伯来/希腊/西里尔等由编码错乱产生的码点）即判定为乱码。
- * 用于拦截外部行情（如新浪 GBK 被按 UTF-8 解码）产生的乱码名称，防止其覆盖库表正确名称。
- */
-export function isLikelyGarbledName(s: string | null | undefined): boolean {
-  if (!s) return true; // 空串视为异常，交由调用方回退
-  if (s.includes('\uFFFD')) return true; // U+FFFD 替换符必为乱码
-  // eslint-disable-next-line no-misleading-character-class
-  return /[^\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u0020-\u007E·—・（）()、，。！？：；《》％°×/]/g.test(s);
 }
 
 /**

@@ -9,6 +9,7 @@ import { stockMarginService, type StockMarginInfo } from './stockMargin.service.
 import { stockKlineService } from './stockKline.service.js';
 import { hotspotSnapshotService } from './hotspotSnapshot.service.js';
 import { strategyIndicatorService } from './strategyIndicator.service.js';
+import { dataAnalysis } from '../modules/data-analysis/index.js';
 import { calcVolumeStats, calcMa3Ma8 } from '../utils/techIndicators.js';
 import { type StrategySignalResult } from '../constants/strategyContract.js';
 import { stockPool } from '../db/schema.js';
@@ -1027,13 +1028,13 @@ export class StockEvalService {
     // 战法维度：启用战法清单 + 权威快照（回跌线/38战法/MACD/MACD快速），与复盘口径一致、一处修改处处同步
     const strategyMetas = userId ? await strategyIndicatorService.getEnabledStrategyMetas(userId) : [];
     const code = market?.identity?.code || '';
+    // 统一经 data-analysis 门面获取战法权威快照（text + signals），与原 buildStrategyAuthorityBlock 语义等价
     const strategyBlock = code
-      ? await strategyIndicatorService.buildStrategyAuthorityBlock(
+      ? (await dataAnalysis.strategy.analyzeBlock({
           code,
-          userId || 0,
-          { warningPrice: undefined, withdrawalPrice: undefined },
-          strategyMetas,
-        )
+          userId: userId || 0,
+          strategyKeys: strategyMetas,
+        }))
       : { text: '', signals: null };
 
     let input = this.buildUserInput({ keyword }, market, holderTrend, margin);

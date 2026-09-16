@@ -1,4 +1,6 @@
 import { logger } from '../utils/logger.js';
+// 市场前缀转换收敛至 data-fetch 模块（唯一事实来源）
+import { getMarketPrefix } from '../modules/data-fetch/utils.js';
 
 /**
  * 股票历史K线服务
@@ -20,14 +22,6 @@ export interface KlineRow {
   low: number;
   volume: number;
   amount: number;
-}
-
-/** 市场前缀映射：6/5 开头沪市(sh)，0/3/1 开头深市(sz)，其余(4/8/9)北交所(bj)；可转债按交易所单独判断 */
-function getMarketPrefix(stockCode: string): string {
-  if (/^11[0138]/.test(stockCode)) return 'sh'; // 沪市可转债（110/111/113/118 开头）
-  if (/^[56]/.test(stockCode)) return 'sh';  // 沪市 A 股 + 沪市基金/ETF（510/512/513/515/588…）
-  if (/^[013]/.test(stockCode)) return 'sz'; // 深市 A 股 + 深市基金/ETF（159…）+ 深市可转债（123/127/128）
-  return 'bj';                               // 北交所（4/8/9 开头）
 }
 
 /** 腾讯 K 线接口返回结构（qfqday/day 均可），每根 [日期,开盘,收盘,最高,最低,成交量(手)] */

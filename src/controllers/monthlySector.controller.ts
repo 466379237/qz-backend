@@ -84,6 +84,27 @@ export const monthlySectorController = {
     }
   },
 
+  /** 单/多板块手动重算（前端对「无法获取数据」板块点重试时调用）
+   *  body: { conceptIds: number[], date?: string }；按该日期精确重算并落库 */
+  async ma38Retry(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body: any = await c.req.json();
+      const conceptIds = Array.isArray(body?.conceptIds)
+        ? body.conceptIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+        : [];
+      if (!conceptIds.length) return c.json(fail(4001, 'conceptIds 不能为空'));
+      const rawDate = String(body?.date || '').trim();
+      if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return c.json(fail(4001, 'date 无效'));
+      const targetDate = rawDate || undefined;
+      const result = await boardMa38ScoreService.retryScores(userId, conceptIds, targetDate);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('板块38重试失败:', error.stack || error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
   /** 查询某板块已落库的K线序列（点击板块名弹窗渲染K线+MA3/MA8）
    *  date：复盘日期（YYYY-MM-DD，可空）。提供时取 ≤ 该日期的最新一条（跳过K线为空的记录） */
   async ma38Kline(c: Context) {

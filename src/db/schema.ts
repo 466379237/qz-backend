@@ -1514,6 +1514,8 @@ export const sectorMa38Score = mysqlTable('sector_ma38_score', {
   newHighLow: decimal('new_high_low', { precision: 8, scale: 4 }),
   /** 高点/低点评分 */
   highLow: decimal('high_low', { precision: 8, scale: 4 }),
+  /** 数据状态：'ok'=评分计算成功；'no_data'=该复盘日三源均取不到K线（占位，总分0，保证读库覆盖全板块避免每次全量重算） */
+  dataStatus: varchar('data_status', { length: 8 }).notNull().default('ok'),
   /** 最新收盘价（原始指标，便于追溯） */
   closePrice: decimal('close_price', { precision: 14, scale: 4 }),
   /** 当日 MA3 */

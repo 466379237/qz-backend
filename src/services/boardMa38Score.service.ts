@@ -101,6 +101,8 @@ type Ma38SectorResult = {
   stockCount: number;
   indicators: Ma38Indicators | null;
   owned: boolean;
+  /** 数据状态：'ok'=评分成功；'no_data'=取不到K线(或K线不足)无法评分，前端归入「可手动重试」区 */
+  dataStatus: 'ok' | 'no_data';
 };
 
 /** 当日内存缓存（避免一次复盘内反复拉K线） */
@@ -548,6 +550,7 @@ export class BoardMa38ScoreService {
       stockCount: number;
       indicators: Ma38Indicators | null;
       owned: boolean;
+      dataStatus: 'ok' | 'no_data';
     }> | null
   > {
     const db = getDb();
@@ -596,35 +599,41 @@ export class BoardMa38ScoreService {
       const ma8 = num(r.ma8);
       const totalScore = num(r.totalScore);
       const s = (v: unknown): number => num(v) ?? 0;
+      // no_data 占位行：总分0不可作为有效评分，读库时一律返回 indicators=null，前端归「可手动重试」
+      const dataStatus = String(r.dataStatus ?? 'ok') === 'no_data' ? 'no_data' : 'ok';
       return {
         conceptId: Number(r.conceptId),
         name: String(r.conceptName ?? ''),
         boardCode: r.conceptCode ? String(r.conceptCode).toUpperCase() : null,
         stockCount: realCount.get(Number(r.conceptId)) ?? countMap.get(Number(r.conceptId)) ?? 0,
-        indicators: {
-          close,
-          ma3,
-          ma8,
-          diffPct: num(r.diffPct),
-          prevMa3: null,
-          prevMa8: null,
-          prevDiffPct: null,
-          high20: null,
-          low20: null,
-          prevHigh20: null,
-          prevLow20: null,
-          tradeDate: r.tradeDate ?? null,
-          ok: totalScore != null,
-          scores: {
-            goldenCross: s(r.goldenCross),
-            trend: s(r.trend),
-            trendScope: s(r.trendScope),
-            newHighLow: s(r.newHighLow),
-            highLow: s(r.highLow),
-            total: totalScore ?? 0,
-          },
-        },
+        indicators:
+          dataStatus === 'no_data'
+            ? null
+            : {
+                close,
+                ma3,
+                ma8,
+                diffPct: num(r.diffPct),
+                prevMa3: null,
+                prevMa8: null,
+                prevDiffPct: null,
+                high20: null,
+                low20: null,
+                prevHigh20: null,
+                prevLow20: null,
+                tradeDate: r.tradeDate ?? null,
+                ok: totalScore != null,
+                scores: {
+                  goldenCross: s(r.goldenCross),
+                  trend: s(r.trend),
+                  trendScope: s(r.trendScope),
+                  newHighLow: s(r.newHighLow),
+                  highLow: s(r.highLow),
+                  total: totalScore ?? 0,
+                },
+              },
         owned: false,
+        dataStatus,
       };
     });
   }
@@ -642,16 +651,7 @@ export class BoardMa38ScoreService {
     force = false,
     targetDate?: string,
     readOnly = false,
-  ): Promise<
-    Array<{
-      conceptId: number;
-      name: string;
-      boardCode: string | null;
-      stockCount: number;
-      indicators: Ma38Indicators | null;
-      owned: boolean;
-    }>
-  > {
+  ): Promise<Array<Ma38SectorResult>> {
     const db = getDb();
     // 只读路径（首页板块评分卡片用）：跳过 backfill 与全量计算，仅返回已落库最近一次评分，
     // 无数据返回 []。绝不触发东财/腾讯/妙想外部请求与并发重算，避免首页加载引发资源风暴崩溃。
@@ -722,6 +722,9 @@ export class BoardMa38ScoreService {
       diffPct?: number | null;
       klineJson?: string | null;
     }> = [];
+    // 三源均取不到K线（或合成K线不足）的板块：单独收集，作为 no_data 占位落库，
+    // 保证读库优先可覆盖全板块，避免因少数板块取不到数据而每次进入都全量重算
+    const noDataItems: Array<{ conceptId: number; conceptName: string; conceptCode?: string | null }> = [];
     let tradeDate: string | null = null;
 
     // 分批并发：每批 CONCURRENCY 个板块并行拉K线，Promise.all 保持每批内输入顺序
@@ -742,32 +745,41 @@ export class BoardMa38ScoreService {
         }),
       );
       for (const { concept, indicators, klines } of batchRes) {
+        const scored = !!(indicators?.scores);
         result.push({
           conceptId: concept.id,
           name: concept.name,
           boardCode: concept.boardCode ?? null,
           // 真实成分数优先，缺失回退私有成分数
           stockCount: realCount.get(Number(concept.id)) ?? countMap.get(Number(concept.id)) ?? 0,
-          indicators,
+          // 取不到K线/评分不了的板块统一返回 null，前端据此归入「可手动重试」区，不再混入主网格
+          indicators: scored ? indicators : null,
         });
-        // 有评分才落库（与前端 buildPayload 过滤口径一致），K线序列一并落库供点击板块名弹窗渲染
-        if (indicators?.scores) {
-          if (!tradeDate && indicators.tradeDate) tradeDate = indicators.tradeDate;
+        if (scored) {
+          // 有评分才按 ok 落库（与前端 buildPayload 过滤口径一致），K线序列一并落库供点击板块名弹窗渲染
+          if (!tradeDate && indicators!.tradeDate) tradeDate = indicators!.tradeDate;
           saveItems.push({
             conceptId: concept.id,
             conceptName: concept.name,
             conceptCode: concept.boardCode ?? null,
-            totalScore: indicators.scores.total,
-            goldenCross: indicators.scores.goldenCross,
-            trend: indicators.scores.trend,
-            trendScope: indicators.scores.trendScope,
-            newHighLow: indicators.scores.newHighLow,
-            highLow: indicators.scores.highLow,
-            closePrice: indicators.close,
-            ma3: indicators.ma3,
-            ma8: indicators.ma8,
-            diffPct: indicators.diffPct,
+            totalScore: indicators!.scores!.total,
+            goldenCross: indicators!.scores!.goldenCross,
+            trend: indicators!.scores!.trend,
+            trendScope: indicators!.scores!.trendScope,
+            newHighLow: indicators!.scores!.newHighLow,
+            highLow: indicators!.scores!.highLow,
+            closePrice: indicators!.close,
+            ma3: indicators!.ma3,
+            ma8: indicators!.ma8,
+            diffPct: indicators!.diffPct,
             klineJson: klines ? JSON.stringify(klines) : null,
+          });
+        } else {
+          // 无评分 → 记 no_data 占位（不写入 ok 快照）
+          noDataItems.push({
+            conceptId: concept.id,
+            conceptName: concept.name,
+            conceptCode: concept.boardCode ?? null,
           });
         }
       }
@@ -783,9 +795,25 @@ export class BoardMa38ScoreService {
         logger.warn(`[ma38] 板块评分直接落库失败: ${error?.message || error}`);
       }
     }
+    // no_data 占位落库：让读库优先能覆盖全板块（归并到同一 saveDay）
+    if (saveDay && noDataItems.length) {
+      try {
+        await this.saveNoData(userId, saveDay, noDataItems);
+      } catch (error: any) {
+        logger.warn(`[ma38] 板块no_data占位落库失败: ${error?.message || error}`);
+      }
+    }
 
-    indicatorCache = { key: `u${userId}`, data: result.map((r) => ({ ...r, owned: false })) };
-    return result.map((r) => ({ ...r, owned: false }));
+    indicatorCache = {
+      key: `u${userId}`,
+      data: result.map((r) => ({ ...r, owned: false })),
+    };
+    return result.map((r) => ({
+      ...r,
+      owned: false,
+      // 与返回主体的 indicators 一致：由上面 result 已决定，这里补 dataStatus 字段
+      dataStatus: r.indicators ? 'ok' : 'no_data',
+    }));
   }
 
   /**
@@ -906,6 +934,7 @@ export class BoardMa38ScoreService {
           ma8: numOrNull(item.ma8),
           diffPct: numOrNull(item.diffPct),
           klineJson: item.klineJson ?? null,
+          dataStatus: 'ok',
         } as any)
         .onDuplicateKeyUpdate({
           set: {
@@ -924,6 +953,8 @@ export class BoardMa38ScoreService {
             // 仅当调用方显式携带K线时才更新该列：前端复盘落库不带 klineJson，
             // 若固定写 null 会把全量计算路径已落库的K线覆盖为空
             ...(item.klineJson != null ? { klineJson: item.klineJson } : {}),
+            // 重试命中后由 no_data 恢复为 ok，避免陈旧状态
+            dataStatus: 'ok',
             updatedAt: new Date(),
           } as any,
         });
@@ -933,11 +964,224 @@ export class BoardMa38ScoreService {
     return written;
   }
 
+  /** no_data 占位落库：三源均取不到K线的板块也写一条（总分0、data_status='no_data'），
+   *  使读库优先可覆盖全板块，避免因少数板块取不到数据而每次进入都全量重算。upsert 幂等。
+   *  该板块当天由「无数据 → 有数据」时，会走 saveScores 把 data_status 覆盖回 'ok'。 */
+  private async saveNoData(
+    userId: number,
+    tradeDate: string,
+    items: Array<{ conceptId: number; conceptName: string; conceptCode?: string | null }>,
+  ): Promise<number> {
+    if (!items.length) return 0;
+    const day = String(tradeDate || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return 0;
+    const db = getDb();
+    let written = 0;
+    for (const item of items) {
+      const conceptId = Number(item.conceptId);
+      if (!Number.isInteger(conceptId)) continue;
+      await db
+        .insert(sectorMa38Score)
+        .values({
+          uuid: generateUuid(),
+          userId,
+          conceptId,
+          conceptName: String(item.conceptName || '').slice(0, 64),
+          conceptCode: item.conceptCode?.toUpperCase() || null,
+          tradeDate: day,
+          totalScore: '0.0000',
+          goldenCross: null,
+          trend: null,
+          trendScope: null,
+          newHighLow: null,
+          highLow: null,
+          closePrice: null,
+          ma3: null,
+          ma8: null,
+          diffPct: null,
+          klineJson: null,
+          dataStatus: 'no_data',
+        } as any)
+        .onDuplicateKeyUpdate({
+          set: {
+            conceptName: String(item.conceptName || '').slice(0, 64),
+            conceptCode: item.conceptCode?.toUpperCase() || null,
+            totalScore: '0.0000',
+            goldenCross: null,
+            trend: null,
+            trendScope: null,
+            newHighLow: null,
+            highLow: null,
+            closePrice: null,
+            ma3: null,
+            ma8: null,
+            diffPct: null,
+            klineJson: null,
+            dataStatus: 'no_data',
+            updatedAt: new Date(),
+          } as any,
+        });
+      written += 1;
+    }
+    logger.info(`[ma38] userId=${userId} tradeDate=${day} 板块no_data占位落库 ${written} 条`);
+    return written;
+  }
+
   /** 失效该用户的板块指标内存缓存（删除复盘恢复评分时调用；未指定或非该用户缓存则清空） */
   invalidateCache(userId?: number) {
     if (userId == null || indicatorCache?.key === `u${userId}`) {
       indicatorCache = null;
     }
+  }
+
+  /** 单/多板块手动重算（前端对「无法获取数据」板块点重试时调用）。
+   *  仅对传入 conceptIds 走与全量计算相同的数据源链（东财 → 妙想 → 成分股腾讯合成），
+   *  按 targetDate 截断后 computeIndicators；成功 upsert 为 ok，仍失败则维持/写回 no_data。
+   *  分批并发防止单板块重触发风暴；返回这些板块的最新结构供前端就地更新。 */
+  async retryScores(
+    userId: number,
+    conceptIdList: number[],
+    targetDate?: string,
+  ): Promise<Array<Ma38SectorResult>> {
+    const db = getDb();
+    const rawIds = (conceptIdList || [])
+      .map((v) => Number(v))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (!rawIds.length) return [];
+
+    const concepts = await db
+      .select({
+        id: conceptBoards.id,
+        name: conceptBoards.name,
+        boardCode: conceptBoards.boardCode,
+        stockCount: conceptBoards.stockCount,
+      })
+      .from(conceptBoards)
+      .where(
+        and(
+          eq(conceptBoards.userId, userId),
+          isNull(conceptBoards.deletedAt),
+          inArray(conceptBoards.id, rawIds),
+        ),
+      );
+
+    // 私有成分数（与 getAllIndicators 同一口径，作为 stockCount 兜底）
+    const countRows = concepts.length
+      ? await db
+          .select({ conceptId: conceptBoardStocks.conceptId, n: count() })
+          .from(conceptBoardStocks)
+          .where(
+            and(eq(conceptBoardStocks.userId, userId), inArray(conceptBoardStocks.conceptId, concepts.map((c) => Number(c.id)))),
+          )
+          .groupBy(conceptBoardStocks.conceptId)
+      : [];
+    const countMap = new Map<number, number>();
+    for (const r of countRows) countMap.set(Number(r.conceptId), Number(r.n));
+
+    // 妙想涨跌幅序列（批量兜底）
+    const conceptNames = [...new Set(concepts.map((c) => String(c.name || '').trim()).filter(Boolean))];
+    const mxSeriesMap = await this.fetchBoardSeriesViaMx(conceptNames);
+
+    const result: Array<Ma38SectorResult> = [];
+    const okItems: Array<{
+      conceptId: number;
+      conceptName: string;
+      conceptCode?: string | null;
+      totalScore: number;
+      goldenCross?: number | null;
+      trend?: number | null;
+      trendScope?: number | null;
+      newHighLow?: number | null;
+      highLow?: number | null;
+      closePrice?: number | null;
+      ma3?: number | null;
+      ma8?: number | null;
+      diffPct?: number | null;
+      klineJson?: string | null;
+    }> = [];
+    const noDataItems: Array<{ conceptId: number; conceptName: string; conceptCode?: string | null }> = [];
+    let tradeDate: string | null = null;
+
+    for (const batch of chunks(concepts, CONCURRENCY)) {
+      const batchRes = await Promise.all(
+        batch.map(async (concept) => {
+          let klines: KlineBar[] | null = null;
+          if (concept.boardCode) klines = await this.fetchBoardKline(concept.boardCode);
+          if (!klines) {
+            const series = mxSeriesMap.get(cleanSectorName(concept.name));
+            if (series) klines = this.reconstructCloseFromPct(series);
+          }
+          if (!klines) klines = await this.fetchSyntheticKline(userId, concept.id, concept.boardCode);
+          if (klines && targetDate) klines = klines.filter((k) => String(k.date) <= targetDate);
+          const indicators = klines ? this.computeIndicators(klines) : null;
+          return { concept, indicators, klines };
+        }),
+      );
+      for (const { concept, indicators, klines } of batchRes) {
+        const scored = !!(indicators?.scores);
+        result.push({
+          conceptId: concept.id,
+          name: concept.name,
+          boardCode: concept.boardCode ?? null,
+          stockCount: countMap.get(Number(concept.id)) ?? 0,
+          indicators: scored ? indicators : null,
+          owned: false,
+          dataStatus: scored ? 'ok' : 'no_data',
+        });
+        if (scored) {
+          if (!tradeDate && indicators!.tradeDate) tradeDate = indicators!.tradeDate;
+          okItems.push({
+            conceptId: concept.id,
+            conceptName: concept.name,
+            conceptCode: concept.boardCode ?? null,
+            totalScore: indicators!.scores!.total,
+            goldenCross: indicators!.scores!.goldenCross,
+            trend: indicators!.scores!.trend,
+            trendScope: indicators!.scores!.trendScope,
+            newHighLow: indicators!.scores!.newHighLow,
+            highLow: indicators!.scores!.highLow,
+            closePrice: indicators!.close,
+            ma3: indicators!.ma3,
+            ma8: indicators!.ma8,
+            diffPct: indicators!.diffPct,
+            klineJson: klines ? JSON.stringify(klines) : null,
+          });
+        } else {
+          noDataItems.push({
+            conceptId: concept.id,
+            conceptName: concept.name,
+            conceptCode: concept.boardCode ?? null,
+          });
+        }
+      }
+    }
+
+    const saveDay = targetDate ?? tradeDate;
+    if (saveDay) {
+      if (okItems.length) {
+        try {
+          await this.saveScores(userId, saveDay, okItems);
+        } catch (error: any) {
+          logger.warn(`[ma38] 重试板块评分落库失败: ${error?.message || error}`);
+        }
+      }
+      if (noDataItems.length) {
+        try {
+          await this.saveNoData(userId, saveDay, noDataItems);
+        } catch (error: any) {
+          logger.warn(`[ma38] 重试板块no_data落库失败: ${error?.message || error}`);
+        }
+      }
+    }
+
+    // 就地更新该用户的读取缓存，避免重试后仍命中旧值
+    if (indicatorCache?.key === `u${userId}`) {
+      const map = new Map(indicatorCache.data.map((it) => [it.conceptId, it]));
+      for (const it of result) map.set(it.conceptId, it);
+      indicatorCache = { key: `u${userId}`, data: Array.from(map.values()) };
+    }
+
+    return result;
   }
 
   /** 获取各概念板块最近一条评分（供板块列表综合排序 LEFT JOIN，取当日最新） */

@@ -2,7 +2,7 @@ import { Context } from 'hono';
 import { eq, and, sql, isNull } from 'drizzle-orm';
 import { getCurrentUserId } from '../utils/auth.js';
 import { holdingService } from '../services/holding.service.js';
-import { stockPriceService } from '../services/stockPrice.service.js';
+import { dataFetch } from '../modules/data-fetch/index.js';
 import { snapshotService } from '../services/snapshot.service.js';
 import { tradeService } from '../services/trade.service.js';
 import { getDb } from '../config/database.js';
@@ -191,7 +191,12 @@ export const holdingController = {
       }
 
       const stockCodes = holdings.map(h => h.stockCode);
-      const realtimePrices = await stockPriceService.getBatchRealtimePrices(stockCodes);
+      // 统一经 data-fetch 门面获取批量实时行情
+      const result = await dataFetch.quote.getBatch(stockCodes);
+      if (!result.success || !result.data) {
+        throw new Error(result.message || '批量行情获取失败');
+      }
+      const realtimePrices = result.data;
 
       const syncResults = [];
       for (const h of holdings) {
