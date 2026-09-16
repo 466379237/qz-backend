@@ -1093,6 +1093,15 @@ export class StockEvalService {
       if (firstStock && typeof firstStock === 'object') {
         firstStock.strategyAnalysis = strategyAnalysis;
       }
+      // 战法方向落库（每股×每战法最新一条，供个股详情/首页多空模块复用；best-effort）
+      await strategyIndicatorService.persistStrategyDirections(
+        userId || 0,
+        code || parsedWithMargin.code || '',
+        market.identity?.name || parsedWithMargin.name || '',
+        strategyMetas,
+        strategyBlock.signals,
+        market.quote?.dataDate || null,
+      );
       // 38战法 MA3/MA8 相差历史持久化（best-effort，失败不阻塞）
       const enabledKeys = new Set(strategyMetas.map((s) => s.strategyKey));
       if (enabledKeys.has('ma3ma8') && strategyBlock.signals.ma3 != null && market?.quote?.dataDate) {

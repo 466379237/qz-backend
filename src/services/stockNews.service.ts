@@ -48,7 +48,8 @@ interface MxNewsItem {
   insName?: string;
   informationType?: 'REPORT' | 'NEWS' | 'ANNOUNCEMENT' | string;
   rating?: string;
-  entityFullName?: string;
+  /** 原文跳转链接（实测本接口字段名为 jumpUrl） */
+  jumpUrl?: string;
   sourceUrl?: string;
   url?: string;
   [key: string]: unknown;
@@ -101,6 +102,45 @@ function normalizeInfoType(
   if (/财经|证券时报|中国证券报|券商/.test(title)) return 'INV_NEWS';
   if (t) return 'INV_NEWS';
   return 'OTHER';
+}
+
+/**
+ * 构建「与目标股票相关」判定用的名称变体。
+ * 妙想 news-search 是语义检索，会混入大盘/政策/栏目等通用资讯，
+ * 需用「标题/正文文本命中」把与该股无关的条目剔除。
+ */
+function buildNameVariants(stockName: string): string[] {
+  const raw = String(stockName || '').trim();
+  if (!raw) return [];
+  const set = new Set<string>();
+  // 原始名，如 *ST闻泰 / 机器人PH
+  set.add(raw);
+  // 去交易所前缀：*ST / ST / XD / XR / DR / N / C
+  const stripped = raw.replace(/^\*?(ST|XD|XR|DR|N|C)/i, '').trim();
+  if (stripped && stripped !== raw) set.add(stripped);
+  // ETF/基金简称常带英文后缀（机器人PH、芯片ETF）→ 追加中文主体前缀，使「机器人…ETF」类资讯算作相关
+  const cjkPrefix = raw.replace(/[A-Za-z0-9]+$/, '').trim();
+  if (cjkPrefix.length >= 2 && cjkPrefix !== raw) set.add(cjkPrefix);
+  // 过短名称不参与匹配，避免误命中
+  return [...set].filter((t) => t.length >= 2);
+}
+
+/**
+ * 归一化标题用于去重：去除空白/全角空白与常见标点、统一小写。
+ * 妙想语义检索会以不同 title/来源重复召回同一公告，需按「日期+归一标题」判重。
+ */
+function normalizeTitleForDedup(title: unknown): string {
+  return String(title ?? '')
+    .trim()
+    .replace(/[\s，。：；、·!！?？"'“”‘’（）()\[\]【】]+/g, '')
+    .toLowerCase();
+}
+
+/** 相关性判定：标题或正文命中 6 位代码，或命中任一名称变体 */
+function isRelatedToStock(item: MxNewsItem, code: string, nameVariants: string[]): boolean {
+  const blob = `${String(item.title ?? '')} ${String(item.content ?? '')}`;
+  if (blob.includes(code)) return true;
+  return nameVariants.some((t) => blob.includes(t));
 }
 
 export class StockNewsService {
@@ -173,6 +213,8 @@ export class StockNewsService {
     const started = Date.now();
     const validDates = recentDateStrings(days);
     const maxSummary = 500;
+    // 相关性判定用的名称变体（妙想返回体无关联证券字段，只能文本命中）
+    const nameVariants = buildNameVariants(stockName);
     let items: StockRecentNewsItem[] = [];
 
     try {
@@ -181,22 +223,50 @@ export class StockNewsService {
       // 妙想 /news-search 返回：{ data: { data: { llmSearchResponse: { data: MxNewsItem[] } } } }
       const llm = data?.data?.data?.llmSearchResponse;
       const rawItems: MxNewsItem[] = Array.isArray(llm?.data) ? llm.data : [];
+      let droppedIrrelevant = 0;
 
       for (const raw of rawItems) {
         const title = String(raw.title ?? '').trim();
         if (!title) continue;
         const date = normalizeDate(raw.date) ?? normalizeDate(title);
         if (!date || !validDates.has(date)) continue; // 只保留近 N 天
+        // 妙想是语义检索，会召回大盘/政策/栏目等通用资讯，需再剔除与个股无关的条目
+        if (!isRelatedToStock(raw, code, nameVariants)) {
+          droppedIrrelevant++;
+          continue;
+        }
 
         const type = normalizeInfoType(raw.informationType, title);
         let summary = String(raw.content ?? '').trim();
         if (summary.length > maxSummary) summary = summary.slice(0, maxSummary) + '…';
         const institution = String(raw.insName ?? '').trim() || null;
         const rating = String(raw.rating ?? '').trim() || null;
-        const sourceUrl = String(raw.sourceUrl ?? raw.url ?? '').trim() || null;
+        const sourceUrl = String(raw.jumpUrl ?? raw.sourceUrl ?? raw.url ?? '').trim() || null;
 
         items.push({ title, date, type, summary, institution, rating, sourceUrl });
       }
+
+      // 去重：同一公告可能被妙想以不同标题/来源重复召回，按「日期 + 归一标题」判重，保留第一条
+      const seen = new Set<string>();
+      const deduped: StockRecentNewsItem[] = [];
+      let droppedDup = 0;
+      for (const it of items) {
+        const key = `${it.date}|${normalizeTitleForDedup(it.title)}`;
+        // 归一标题为空（key 以 | 结尾）视为唯一、不参与判重，原样保留
+        if (!key.endsWith('|')) {
+          if (seen.has(key)) {
+            droppedDup++;
+            continue;
+          }
+          seen.add(key);
+        }
+        deduped.push(it);
+      }
+      items = deduped;
+
+      logger.debug(
+        `stockNews code=${code} raw=${rawItems.length} droppedIrrelevant=${droppedIrrelevant} droppedDup=${droppedDup} kept=${items.length}`,
+      );
 
       // 按日期降序，同日按 NOTICE 优先，再 RESEARCH
       items.sort((a, b) => {

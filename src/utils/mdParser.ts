@@ -32,6 +32,18 @@ function isCsvSeparatorLine(line: string): boolean {
 }
 
 /**
+ * 从证券名称字段提取纯名称：
+ * - 名称可能是 Markdown 链接（如 [科远智慧](encyclopedia://xxx)），只取链接文本「科远智慧」
+ * - 链接后若粘连源数据残留（如 [机器人](encyclopedia://xxx)PH），一并丢弃残留只取链接文本
+ */
+function extractStockName(raw: string): string {
+  const linkMatch = raw.match(/\[([^\]]+)\]\([^)]*\)/)
+  const name = linkMatch ? linkMatch[1] : raw
+  // 统一处理 \*ST → *ST（如 \*ST闻泰 → *ST闻泰）
+  return name.replace(/\\\*/g, '*').trim()
+}
+
+/**
  * 解析 Markdown 表格或 CSV 文本内容
  * @param content 表格文本
  * @returns 解析后的持仓行数组
@@ -59,8 +71,7 @@ export function parseMdTable(content: string): ParsedHoldingRow[] {
 
       // 管道格式列顺序：stockCode | stockName | quantity | latestPrice | costPrice
       const stockCode = parts[0]
-      // 统一处理 \*ST → *ST（如 \*ST闻泰 → *ST闻泰）
-      const stockName = parts[1].replace(/\\\*/g, '*')
+      const stockName = extractStockName(parts[1])
       const quantity = parseInt(parts[2], 10)
       const latestPrice = parseFloat(parts[3])
       const costPrice = parseFloat(parts[4])
@@ -81,8 +92,7 @@ export function parseMdTable(content: string): ParsedHoldingRow[] {
       if (parts.length < 3) continue
 
       const stockCode = parts[0].replace(/\D/g, '').padStart(6, '0')
-      // 统一处理 \*ST → *ST（如 \*ST闻泰 → *ST闻泰）
-      const stockName = parts[1].replace(/\\\*/g, '*')
+      const stockName = extractStockName(parts[1])
       const quantity = parseInt(parts[2], 10)
 
       // CSV 格式列顺序：stockCode | stockName | quantity | latestPrice | costPrice | ...

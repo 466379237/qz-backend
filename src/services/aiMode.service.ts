@@ -1,4 +1,4 @@
-import { eq, and, isNull, like, desc, inArray, count, gte } from 'drizzle-orm';
+import { eq, and, isNull, like, desc, inArray, count, gte, sql } from 'drizzle-orm';
 import axios from 'axios';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
@@ -1178,8 +1178,26 @@ export class AiModeService {
     const where = eq(aiModeRuns.modeId, modeId);
     const [totalResult, list] = await Promise.all([
       db.select({ total: count() }).from(aiModeRuns).where(where),
+      // 列表显式瘦投影：仅取表格展示字段；剔除 request_log/response_log/parse_result 三个 16MB mediumtext，
+      // 避免全列 + orderBy filesort 触发 ER_OUT_OF_SORTMEMORY(1038)。大字段详情走 getRunById。
+      // input_content 仅列表 ellipsis 单行展示，substring 截断即可，不必拉整段 text 定宽。
       db
-        .select()
+        .select({
+          uuid: aiModeRuns.uuid,
+          id: aiModeRuns.id,
+          modeId: aiModeRuns.modeId,
+          modelId: aiModeRuns.modelId,
+          modelName: aiModeRuns.modelName,
+          inputContent: sql<string>`substring(${aiModeRuns.inputContent}, 1, 200)`,
+          parseStatus: aiModeRuns.parseStatus,
+          status: aiModeRuns.status,
+          errorMessage: aiModeRuns.errorMessage,
+          durationMs: aiModeRuns.durationMs,
+          promptTokens: aiModeRuns.promptTokens,
+          completionTokens: aiModeRuns.completionTokens,
+          costYuan: aiModeRuns.costYuan,
+          createdAt: aiModeRuns.createdAt,
+        })
         .from(aiModeRuns)
         .where(where)
         .orderBy(desc(aiModeRuns.createdAt))

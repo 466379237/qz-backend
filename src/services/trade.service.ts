@@ -1,7 +1,7 @@
 import { eq, and, like, gte, lte, desc, asc, count, isNull, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { trades, stockPool } from '../db/schema.js';
+import { trades, stockPool, watchlist } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { tradingRoundService } from './tradingRound.service.js';
 import type { CreateTradeDto, UpdateTradeDto } from '../types/index.js';
@@ -63,11 +63,39 @@ export class TradeService {
     const tradeId = result[0]?.id;
     logger.info(`交易记录已创建: id=${tradeId}, ${data.stockCode} ${data.direction} ${data.quantity}`);
 
-    if (data.direction === 'SELL') {
+    if (data.direction === 'BUY') {
+      await this.removeWatchlistOnBuy(userId, data.stockCode, data.stockName || '');
+      await this.checkAndCloseRound(userId, data.stockCode, data.tradeDate);
+    } else if (data.direction === 'SELL') {
       await this.checkAndCloseRound(userId, data.stockCode, data.tradeDate);
     }
 
     return { id: tradeId, ...data, roundId };
+  }
+
+  /**
+   * 关注股再次买入后自动移出关注列表（软删除，deletedBy='auto_buy' 可追溯）
+   * 为什么捕获异常弱化：移除关注属于附带副作用，失败不应中断交易创建本身
+   * 为什么删除全部状态：用户已买入持股，关注/持有/过去持有任一记录都不再需要，避免重复
+   */
+  private async removeWatchlistOnBuy(userId: number, stockCode: string, stockName: string): Promise<void> {
+    const db = getDb();
+    try {
+      const result = await db
+        .update(watchlist)
+        .set({ deletedAt: new Date(), deletedBy: 'auto_buy', updatedAt: new Date() })
+        .where(and(
+          eq(watchlist.userId, userId),
+          eq(watchlist.stockCode, stockCode),
+          isNull(watchlist.deletedAt),
+        ));
+      const affected = Array.isArray(result) ? Number(result[0]?.affectedRows ?? result[0]?.changedRows ?? 0) : 0;
+      if (affected > 0) {
+        logger.info(`关注股已买入，自动移出关注列表: ${stockCode} ${stockName}`);
+      }
+    } catch (err: any) {
+      logger.error(`买入后自动移出关注列表失败: ${stockCode}`, err?.message);
+    }
   }
 
   /**

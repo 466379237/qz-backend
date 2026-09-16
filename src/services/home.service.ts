@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { stockPool } from '../db/schema.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { watchlistService } from './watchlist.service.js';
+import { strategyIndicatorService } from './strategyIndicator.service.js';
 
 /**
  * 首页聚合数据服务
@@ -217,6 +218,42 @@ export class HomeService {
       totalPnlRatio: totalCost > 0 ? Math.round((totalPnl / totalCost) * 10000) / 100 : 0,
       list,
     };
+
+    // ---- 战法方向：按股票拆分多空战法（首页「看涨/看跌」两个模块数据源） ----
+    // 每只持仓股仅列出「看涨战法名」「看跌战法名」；排序与 top5 由前端模块负责
+    const codeList = records.map((r) => r.stockCode).filter(Boolean);
+    if (codeList.length) {
+      // 自动回补：对缺方向明细的持仓股，用上一交易日K线确定性推导方向并落库（无需AI），
+      // 使多空卡片在尚未跑 AI 测评/复盘时也能展示；仅补缺失，已有明细不覆盖，best-effort
+      await strategyIndicatorService.backfillStrategyDirections(
+        userId,
+        records.map((r) => ({ stockCode: r.stockCode, stockName: r.stockName })),
+      );
+      const dirRows = await strategyIndicatorService.getLatestDirectionsByCodes(userId, codeList);
+      const dirMap = new Map<string, { bullishStrategies: string[]; bearishStrategies: string[] }>();
+      for (const code of codeList) dirMap.set(code, { bullishStrategies: [], bearishStrategies: [] });
+      for (const r of dirRows) {
+        const entry = dirMap.get(r.stockCode);
+        if (!entry) continue;
+        if (r.direction === '看涨' && r.strategyName) entry.bullishStrategies.push(r.strategyName);
+        else if (r.direction === '看跌' && r.strategyName) entry.bearishStrategies.push(r.strategyName);
+      }
+      const directions = records
+        .map((r) => {
+          const e = dirMap.get(r.stockCode);
+          return {
+            stockCode: r.stockCode,
+            stockName: r.stockName,
+            bullishStrategies: e?.bullishStrategies || [],
+            bearishStrategies: e?.bearishStrategies || [],
+          };
+        })
+        .filter((d) => d.bullishStrategies.length || d.bearishStrategies.length);
+      (holdings as any).directions = directions;
+    } else {
+      // 无持仓也固定返回空数组，保证前端字段恒存在
+      (holdings as any).directions = [];
+    }
 
     // ---- 来源占比（按持仓只数） ----
     const sourceCountMap = new Map<string, number>();

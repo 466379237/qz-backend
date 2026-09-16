@@ -4,6 +4,7 @@ import { getDb } from '../config/database.js';
 import { weeklyPlans, scheduledPlans } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { DELIVERY_TYPE_BY_NAME, type DeliveryType } from '../constants/deliveryCalendars.js';
+import { isTradingDay } from '../utils/tradingDays.js';
 import type { CreateWeeklyPlanDto, UpdateWeeklyPlanDto, UpdatePlanStatusDto, ReviewPlanDto, DeletePlanBatchDto, DeletePlanBatchResult } from '../types/index.js';
 
 /**
@@ -610,16 +611,21 @@ export class WeeklyPlanService {
   }
 
   /**
-   * 计算交割日及前 N 天（默认前 2 天）的日期列表
+   * 计算交割日之前 offset 个交易日（跳过周末与法定节假日）的提醒日期
+   * @param deliveryDate 交割日（本地 Date）
+   * @param offset 向前取的交易日个数（1 = 交割日前 1 个交易日）
    */
-  private getDeliveryReminderDates(deliveryDate: Date, daysBefore: number = 2): Date[] {
-    const dates: Date[] = [];
-    for (let i = daysBefore; i >= 0; i--) {
-      const copy = new Date(deliveryDate);
-      copy.setDate(deliveryDate.getDate() - i);
-      dates.push(copy);
+  private getTradingDayBefore(deliveryDate: Date, offset: number): Date {
+    const d = new Date(deliveryDate);
+    let skipped = 0;
+    while (skipped < offset) {
+      d.setDate(d.getDate() - 1);
+      const dateStr = this.toLocalDateStr(d);
+      if (dateStr && isTradingDay(dateStr)) {
+        skipped++;
+      }
     }
-    return dates;
+    return new Date(d);
   }
 
   /**
@@ -639,8 +645,8 @@ export class WeeklyPlanService {
         deliveryName: '股指期货交割日',
         deliveryDate: indexFutures,
         reminderDates: [
-          { date: new Date(new Date(indexFutures).setDate(indexFutures.getDate() - 2)), dayOffset: -2 },
-          { date: new Date(new Date(indexFutures).setDate(indexFutures.getDate() - 1)), dayOffset: -1 },
+          { date: this.getTradingDayBefore(indexFutures, 2), dayOffset: -2 },
+          { date: this.getTradingDayBefore(indexFutures, 1), dayOffset: -1 },
         ],
       });
     }
@@ -651,8 +657,8 @@ export class WeeklyPlanService {
         deliveryName: 'ETF期权交割日',
         deliveryDate: etfOptions,
         reminderDates: [
-          { date: new Date(new Date(etfOptions).setDate(etfOptions.getDate() - 2)), dayOffset: -2 },
-          { date: new Date(new Date(etfOptions).setDate(etfOptions.getDate() - 1)), dayOffset: -1 },
+          { date: this.getTradingDayBefore(etfOptions, 2), dayOffset: -2 },
+          { date: this.getTradingDayBefore(etfOptions, 1), dayOffset: -1 },
         ],
       });
     }
@@ -663,8 +669,8 @@ export class WeeklyPlanService {
         deliveryName: '富时A50交割日',
         deliveryDate: a50,
         reminderDates: [
-          { date: new Date(new Date(a50).setDate(a50.getDate() - 2)), dayOffset: -2 },
-          { date: new Date(new Date(a50).setDate(a50.getDate() - 1)), dayOffset: -1 },
+          { date: this.getTradingDayBefore(a50, 2), dayOffset: -2 },
+          { date: this.getTradingDayBefore(a50, 1), dayOffset: -1 },
         ],
       });
     }

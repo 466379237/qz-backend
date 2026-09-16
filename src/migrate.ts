@@ -1053,6 +1053,17 @@ async function runMigrations() {
       logger.warn('138 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 战法方向明细表（每股×每战法最新「看涨/看跌」方向，供个股详情与首页多空模块查询）
+    try {
+      const strategyDirectionStatements = parseSqlFile(join(__dirname, '..', 'migrations', '139AddStockStrategyDirection.sql'));
+      for (const stmt of strategyDirectionStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('139AddStockStrategyDirection.sql 迁移完成（stock_strategy_direction 表）');
+    } catch (error: any) {
+      logger.warn('139 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

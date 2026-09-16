@@ -1,162 +1,150 @@
 {
-  "fetchedAt": "2026-09-11 14:36:34",
+  "fetchedAt": "2026-09-16 14:36:32",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "国防军工",
-      "sectorCode": "BK1204",
+      "sectorName": "半导体",
+      "sectorCode": "BK1036",
       "stocks": [
         {
-          "code": "920008",
-          "name": "成电光信",
-          "changePct": 10.63,
+          "code": "688432",
+          "name": "有研硅",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "600184",
-          "name": "光电股份",
-          "changePct": 10.02,
+          "code": "688478",
+          "name": "晶升股份",
+          "changePct": 19.99,
           "analysis": null
         },
         {
-          "code": "600967",
-          "name": "内蒙一机",
-          "changePct": 9.99,
+          "code": "300671",
+          "name": "富满微",
+          "changePct": 15.57,
           "analysis": null
         },
         {
-          "code": "002519",
-          "name": "银河电子",
-          "changePct": 9.93,
+          "code": "688620",
+          "name": "安凯微",
+          "changePct": 14.97,
           "analysis": null
         },
         {
-          "code": "002297",
-          "name": "博云新材",
-          "changePct": 7.85,
-          "analysis": null
-        }
-      ],
-      "etfs": [
-        {
-          "code": "512810",
-          "name": "华宝中证军工交易型开放式指数证券投资基金",
-          "changePct": -0.1631
-        }
-      ]
-    },
-    {
-      "sectorName": "算力概念",
-      "sectorCode": "BK1134",
-      "stocks": [
-        {
-          "code": "002902",
-          "name": "铭普光磁",
-          "changePct": 10.02,
-          "analysis": null
-        },
-        {
-          "code": "002912",
-          "name": "中新赛克",
-          "changePct": 10.01,
-          "analysis": null
-        },
-        {
-          "code": "600410",
-          "name": "华胜天成",
-          "changePct": 9.99,
-          "analysis": null
-        },
-        {
-          "code": "600734",
-          "name": "*ST实达",
-          "changePct": 8.49,
-          "analysis": null
-        },
-        {
-          "code": "300252",
-          "name": "金信诺",
-          "changePct": 6.63,
+          "code": "688368",
+          "name": "晶丰明源",
+          "changePct": 14.91,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "通信",
-      "sectorCode": "BK1215",
+      "sectorName": "电子",
+      "sectorCode": "BK1201",
       "stocks": [
         {
-          "code": "300563",
-          "name": "神宇股份",
-          "changePct": 19.98,
+          "code": "300656",
+          "name": "民德电子",
+          "changePct": 20.01,
           "analysis": null
         },
         {
-          "code": "688143",
-          "name": "长盈通",
-          "changePct": 13.96,
+          "code": "301251",
+          "name": "威尔高",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "002902",
-          "name": "铭普光磁",
-          "changePct": 10.02,
+          "code": "301486",
+          "name": "致尚科技",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "603421",
-          "name": "鼎信通讯",
-          "changePct": 8.92,
+          "code": "688432",
+          "name": "有研硅",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "300913",
-          "name": "兆龙互连",
-          "changePct": 8.83,
+          "code": "688478",
+          "name": "晶升股份",
+          "changePct": 19.99,
           "analysis": null
         }
       ],
-      "etfs": [
-        {
-          "code": "515880",
-          "name": "国泰中证全指通信设备交易型开放式指数证券投资基金",
-          "changePct": -0.8165
-        }
-      ]
+      "etfs": []
     },
     {
-      "sectorName": "传媒",
-      "sectorCode": "BK0486",
+      "sectorName": "算力概念",
+      "sectorCode": null,
       "stocks": [
         {
-          "code": "603466",
-          "name": "风语筑",
-          "changePct": 10.03,
+          "code": "002730",
+          "name": "电光科技",
+          "changePct": 9.98,
           "analysis": null
         },
         {
-          "code": "600088",
-          "name": "中视传媒",
-          "changePct": 10.02,
+          "code": "301085",
+          "name": "亚康股份",
+          "changePct": 8.17,
           "analysis": null
         },
         {
-          "code": "603533",
-          "name": "掌阅科技",
-          "changePct": 6.3,
+          "code": "301259",
+          "name": "艾布鲁",
+          "changePct": 8.02,
           "analysis": null
         },
         {
-          "code": "300061",
-          "name": "旗天科技",
-          "changePct": 5.29,
+          "code": "688372",
+          "name": "伟测科技",
+          "changePct": 7.02,
           "analysis": null
         },
         {
-          "code": "002181",
-          "name": "粤 传 媒",
-          "changePct": 5.09,
+          "code": "301070",
+          "name": "开勒股份",
+          "changePct": 6.77,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "稀土",
+      "sectorCode": "BK1626",
+      "stocks": [
+        {
+          "code": "600206",
+          "name": "有研新材",
+          "changePct": 9.99,
+          "analysis": null
+        },
+        {
+          "code": "301265",
+          "name": "华新科技",
+          "changePct": 7.57,
+          "analysis": null
+        },
+        {
+          "code": "688571",
+          "name": "杭华股份",
+          "changePct": 5.64,
+          "analysis": null
+        },
+        {
+          "code": "002167",
+          "name": "东方锆业",
+          "changePct": 5.63,
+          "analysis": null
+        },
+        {
+          "code": "000612",
+          "name": "焦作万方",
+          "changePct": 5.33,
           "analysis": null
         }
       ],
@@ -165,148 +153,148 @@
   ],
   "week": [
     {
-      "sectorName": "农林牧渔",
-      "sectorCode": "BK0433",
+      "sectorName": "半导体",
+      "sectorCode": "BK1036",
       "stocks": [
         {
-          "code": "600371",
-          "name": "万向德农",
-          "changePct": 10.04,
+          "code": "688432",
+          "name": "有研硅",
+          "changePct": 12.08,
           "analysis": null
         },
         {
-          "code": "600359",
-          "name": "新农开发",
-          "changePct": 9.96,
+          "code": "688368",
+          "name": "晶丰明源",
+          "changePct": 10.92,
           "analysis": null
         },
         {
-          "code": "300189",
-          "name": "神农种业",
-          "changePct": 3.33,
+          "code": "003026",
+          "name": "中晶科技",
+          "changePct": 10.01,
           "analysis": null
         },
         {
-          "code": "920087",
-          "name": "秋乐种业",
-          "changePct": 2.92,
+          "code": "688478",
+          "name": "晶升股份",
+          "changePct": 6.63,
           "analysis": null
         },
         {
-          "code": "601952",
-          "name": "苏垦农发",
-          "changePct": 2.62,
+          "code": "688711",
+          "name": "宏微科技",
+          "changePct": 6.26,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "通信",
-      "sectorCode": "BK1215",
+      "sectorName": "算力概念",
+      "sectorCode": null,
       "stocks": [
         {
-          "code": "300563",
-          "name": "神宇股份",
-          "changePct": 16.89,
+          "code": "301259",
+          "name": "艾布鲁",
+          "changePct": 13.39,
           "analysis": null
         },
         {
-          "code": "300913",
-          "name": "兆龙互连",
-          "changePct": 12.07,
-          "analysis": null
-        },
-        {
-          "code": "002194",
-          "name": "武汉凡谷",
-          "changePct": 10.04,
-          "analysis": null
-        },
-        {
-          "code": "002902",
-          "name": "铭普光磁",
-          "changePct": 10.02,
-          "analysis": null
-        },
-        {
-          "code": "000070",
-          "name": "特发信息",
-          "changePct": 6.49,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "国防军工",
-      "sectorCode": "BK1204",
-      "stocks": [
-        {
-          "code": "600184",
-          "name": "光电股份",
-          "changePct": 10.02,
-          "analysis": null
-        },
-        {
-          "code": "300252",
-          "name": "金信诺",
-          "changePct": 6.96,
-          "analysis": null
-        },
-        {
-          "code": "920008",
-          "name": "成电光信",
-          "changePct": 6.34,
-          "analysis": null
-        },
-        {
-          "code": "002297",
-          "name": "博云新材",
-          "changePct": 5.3,
-          "analysis": null
-        },
-        {
-          "code": "688543",
-          "name": "国科军工",
-          "changePct": 5.22,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "航运",
-      "sectorCode": "BK1482",
-      "stocks": [
-        {
-          "code": "000993",
-          "name": "闽东电力",
+          "code": "002730",
+          "name": "电光科技",
           "changePct": 9.98,
           "analysis": null
         },
         {
-          "code": "600180",
-          "name": "*ST瑞茂",
-          "changePct": 4.73,
+          "code": "300020",
+          "name": "ST银江",
+          "changePct": 6.2,
           "analysis": null
         },
         {
-          "code": "600982",
-          "name": "宁波能源",
-          "changePct": 1.78,
+          "code": "688372",
+          "name": "伟测科技",
+          "changePct": 4.71,
           "analysis": null
         },
         {
-          "code": "600522",
-          "name": "中天科技",
-          "changePct": 1.47,
+          "code": "688168",
+          "name": "安博通",
+          "changePct": 4.61,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "电子",
+      "sectorCode": "BK1201",
+      "stocks": [
+        {
+          "code": "301251",
+          "name": "威尔高",
+          "changePct": 14.45,
           "analysis": null
         },
         {
-          "code": "002487",
-          "name": "大金重工",
-          "changePct": 0.95,
+          "code": "301486",
+          "name": "致尚科技",
+          "changePct": 13.15,
+          "analysis": null
+        },
+        {
+          "code": "688432",
+          "name": "有研硅",
+          "changePct": 12.28,
+          "analysis": null
+        },
+        {
+          "code": "688368",
+          "name": "晶丰明源",
+          "changePct": 10.91,
+          "analysis": null
+        },
+        {
+          "code": "002584",
+          "name": "西陇科学",
+          "changePct": 10.02,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "石油石化",
+      "sectorCode": "BK0464",
+      "stocks": [
+        {
+          "code": "603353",
+          "name": "和顺石油",
+          "changePct": 4.39,
+          "analysis": null
+        },
+        {
+          "code": "600506",
+          "name": "统一股份",
+          "changePct": 4.12,
+          "analysis": null
+        },
+        {
+          "code": "002377",
+          "name": "国创高新",
+          "changePct": 2.58,
+          "analysis": null
+        },
+        {
+          "code": "002629",
+          "name": "仁智股份",
+          "changePct": 2.14,
+          "analysis": null
+        },
+        {
+          "code": "002207",
+          "name": "*ST准油",
+          "changePct": 2.04,
           "analysis": null
         }
       ],

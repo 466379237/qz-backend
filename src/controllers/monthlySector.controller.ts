@@ -58,7 +58,9 @@ export const monthlySectorController = {
   },
 
   /** 全部概念板块38指标（个人复盘先板块后个股的板块评分总览）
-   *  stockCodes：当前持仓代码（可空）；force=1|true 时强制重算（绕过读库优先），供前端「手动查询」按钮 */
+   *  stockCodes：当前持仓代码（可空）；force=1|true 时强制重算（绕过读库优先），供前端「手动查询」按钮
+   *  date：复盘日期（YYYY-MM-DD，可空）。提供时按该日期精确读库/计算/落库（K线截断到该日）
+   *  readOnly=1|true：仅读已落库最近一次评分（首页板块评分卡片用），不触发任何计算/外部请求，无数据返回 [] */
   async ma38Indicators(c: Context) {
     try {
       const userId = getCurrentUserId(c);
@@ -67,21 +69,32 @@ export const monthlySectorController = {
       const stockCodes = rawCodes ? rawCodes.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
       const rawForce = String(c.req.query('force') || '').trim().toLowerCase();
       const force = rawForce === '1' || rawForce === 'true';
-      const result = await boardMa38ScoreService.getAllIndicators(userId, stockCodes, force);
+      // 只读标志（首页）：仅读已落库，跳过全量重算，避免首页加载触发资源风暴
+      const rawReadOnly = String(c.req.query('readOnly') || '').trim().toLowerCase();
+      const readOnly = rawReadOnly === '1' || rawReadOnly === 'true';
+      // 复盘日期（可空）：非法格式直接报错，避免把脏日期透传给服务层
+      const rawDate = String(c.req.query('date') || '').trim();
+      if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return c.json(fail(4001, 'date 无效'));
+      const targetDate = rawDate || undefined;
+      const result = await boardMa38ScoreService.getAllIndicators(userId, stockCodes, force, targetDate, readOnly);
       return c.json(success(result));
     } catch (error: any) {
-      logger.error('查询板块38指标失败:', error.message);
+      logger.error('查询板块38指标失败:', error.stack || error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
 
-  /** 查询某板块最近一条已落库的K线序列（点击板块名弹窗渲染K线+MA3/MA8） */
+  /** 查询某板块已落库的K线序列（点击板块名弹窗渲染K线+MA3/MA8）
+   *  date：复盘日期（YYYY-MM-DD，可空）。提供时取 ≤ 该日期的最新一条（跳过K线为空的记录） */
   async ma38Kline(c: Context) {
     try {
       const userId = getCurrentUserId(c);
       const conceptId = parseInt(c.req.query('conceptId') || '');
       if (!Number.isInteger(conceptId)) return c.json(fail(4001, 'conceptId 无效'));
-      const result = await boardMa38ScoreService.getStoredKline(userId, conceptId);
+      const rawDate = String(c.req.query('date') || '').trim();
+      if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return c.json(fail(4001, 'date 无效'));
+      const targetDate = rawDate || undefined;
+      const result = await boardMa38ScoreService.getStoredKline(userId, conceptId, targetDate);
       return c.json(success(result));
     } catch (error: any) {
       logger.error('查询板块38K线失败:', error.message);

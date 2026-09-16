@@ -1,4 +1,4 @@
-import { eq, and, isNull, max, desc, count, inArray } from 'drizzle-orm';
+import { eq, and, isNull, isNotNull, lte, max, desc, count, inArray } from 'drizzle-orm';
 import axios from 'axios';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
@@ -93,6 +93,16 @@ interface MxBoardSeries {
   dates: string[];
 }
 
+/** 板块38指标返回单条（getAllIndicators / getStoredIndicators / computingPromise 共用形状） */
+type Ma38SectorResult = {
+  conceptId: number;
+  name: string;
+  boardCode: string | null;
+  stockCount: number;
+  indicators: Ma38Indicators | null;
+  owned: boolean;
+};
+
 /** 当日内存缓存（避免一次复盘内反复拉K线） */
 let indicatorCache: { key: string; data: Array<{
   conceptId: number;
@@ -101,6 +111,14 @@ let indicatorCache: { key: string; data: Array<{
   stockCount: number;
   indicators: Ma38Indicators | null;
 }> } | null = null;
+
+/**
+ * 全量重算单飞标记（核心加固）：
+ * key = `u${userId}|${targetDate||''}`，用于「创建复盘后台批次」与「页面 load 读库未命中兜底」之间去重，
+ * 避免同一 userId+复盘日期出现多份满负荷全量并发拉K线（进程崩溃/反复刷新的资源风暴来源）。
+ */
+let computingKey: string | null = null;
+let computingPromise: Promise<Ma38SectorResult[]> | null = null;
 
 /** 妙想板块涨跌幅序列缓存（全市场公共数据，不按 userId 隔离） */
 let mxBoardSeriesCache: { map: Map<string, MxBoardSeries> } | null = null;
@@ -521,6 +539,7 @@ export class BoardMa38ScoreService {
   private async getStoredIndicators(
     userId: number,
     realCount: Map<number, number> = new Map(),
+    targetDate?: string,
   ): Promise<
     Array<{
       conceptId: number;
@@ -532,11 +551,17 @@ export class BoardMa38ScoreService {
     }> | null
   > {
     const db = getDb();
-    const [maxRow] = await db
-      .select({ maxDate: max(sectorMa38Score.tradeDate) })
-      .from(sectorMa38Score)
-      .where(eq(sectorMa38Score.userId, userId));
-    const maxDate = maxRow?.maxDate;
+    let maxDate: string | null | undefined;
+    if (targetDate) {
+      // 复盘日期口径：精确读该日快照
+      maxDate = targetDate;
+    } else {
+      const [maxRow] = await db
+        .select({ maxDate: max(sectorMa38Score.tradeDate) })
+        .from(sectorMa38Score)
+        .where(eq(sectorMa38Score.userId, userId));
+      maxDate = maxRow?.maxDate;
+    }
     if (!maxDate) return null;
     const rows = await db
       .select()
@@ -607,12 +632,16 @@ export class BoardMa38ScoreService {
   /** 全部概念板块38指标（读库优先 → 全量并发计算）
    *  stockCodes：当前持仓股代码列表；带值先 backfill 补充持仓真实板块
    *  force：为 true 时强制重算（跳过读库优先，从数据源重新并发拉取并落库），供前端「手动查询」按钮使用
-   * 读库优先：非 force 且最近一次已落库评分覆盖全部板块（stored >= concepts 数）即直接返回，不再重算；
+   *  targetDate：复盘日期（YYYY-MM-DD）。提供时按该日期精确读库/计算/落库：
+   *    K线截断到 ≤ 该日期，落库 trade_date = 该日期，保证非交易日复盘也能按日期精确命中
+   * 读库优先：非 force 且该（复盘）日期已落库评分覆盖全部板块（stored >= concepts 数）即直接返回，不再重算；
    * 未齐全则全量并发拉K线计算并落库，返回全量（含无评分，前端排后展示）。 */
   async getAllIndicators(
     userId: number,
     stockCodes?: string[],
     force = false,
+    targetDate?: string,
+    readOnly = false,
   ): Promise<
     Array<{
       conceptId: number;
@@ -624,6 +653,11 @@ export class BoardMa38ScoreService {
     }>
   > {
     const db = getDb();
+    // 只读路径（首页板块评分卡片用）：跳过 backfill 与全量计算，仅返回已落库最近一次评分，
+    // 无数据返回 []。绝不触发东财/腾讯/妙想外部请求与并发重算，避免首页加载引发资源风暴崩溃。
+    if (readOnly) {
+      return (await this.getStoredIndicators(userId, new Map(), targetDate)) ?? [];
+    }
     // 带当前持仓代码：先补充持仓股真实板块，保证板块齐全
     if (stockCodes?.length) {
       await this.backfillHeldSectors(userId, stockCodes);
@@ -641,9 +675,9 @@ export class BoardMa38ScoreService {
     // 补齐板块全市场真实成分数（含存量缺失），并得到 id -> 真实成分数映射；best-effort
     const realCount = await this.backfillStockCounts(concepts);
 
-    // 读库优先（未强制重算）：已落库最近交易日评分且覆盖全部板块 → 直接返回，不重算
+    // 读库优先（未强制重算）：该（复盘）日期已落库评分且覆盖全部板块 → 直接返回，不重算
     if (concepts.length && !force) {
-      const stored = await this.getStoredIndicators(userId, realCount);
+      const stored = await this.getStoredIndicators(userId, realCount, targetDate);
       if (stored && stored.length >= concepts.length) return stored;
     }
 
@@ -701,6 +735,8 @@ export class BoardMa38ScoreService {
             if (series) klines = this.reconstructCloseFromPct(series);
           }
           if (!klines) klines = await this.fetchSyntheticKline(userId, concept.id, concept.boardCode);
+          // 复盘日期口径：只保留 ≤ 复盘日期的K线，指标与图表均截至该日
+          if (klines && targetDate) klines = klines.filter((k) => String(k.date) <= targetDate);
           const indicators = klines ? this.computeIndicators(klines) : null;
           return { concept, indicators, klines };
         }),
@@ -738,9 +774,11 @@ export class BoardMa38ScoreService {
     }
 
     // 直接落库（best-effort：失败仅告警，不阻塞返回指标）
-    if (tradeDate && saveItems.length) {
+    // 落库日期优先用复盘日期，保证「按复盘日期」可精确命中（含非交易日复盘）
+    const saveDay = targetDate ?? tradeDate;
+    if (saveDay && saveItems.length) {
       try {
-        await this.saveScores(userId, tradeDate, saveItems);
+        await this.saveScores(userId, saveDay, saveItems);
       } catch (error: any) {
         logger.warn(`[ma38] 板块评分直接落库失败: ${error?.message || error}`);
       }
@@ -883,7 +921,9 @@ export class BoardMa38ScoreService {
             ma3: numOrNull(item.ma3),
             ma8: numOrNull(item.ma8),
             diffPct: numOrNull(item.diffPct),
-            klineJson: item.klineJson ?? null,
+            // 仅当调用方显式携带K线时才更新该列：前端复盘落库不带 klineJson，
+            // 若固定写 null 会把全量计算路径已落库的K线覆盖为空
+            ...(item.klineJson != null ? { klineJson: item.klineJson } : {}),
             updatedAt: new Date(),
           } as any,
         });
@@ -948,8 +988,10 @@ export class BoardMa38ScoreService {
     return map;
   }
 
-  /** 读取某板块最近一条已落库的K线序列（点击板块名弹窗渲染K线+MA3/MA8） */
-  async getStoredKline(userId: number, conceptId: number): Promise<{
+  /** 读取某板块已落库的K线序列（点击板块名弹窗渲染K线+MA3/MA8）
+   *  targetDate：复盘日期（YYYY-MM-DD），提供时取 ≤ 该日期的最新一条；
+   *  恒跳过 kline_json 为空的记录（被前端落库覆盖写空的历史数据），保证能取到图 */
+  async getStoredKline(userId: number, conceptId: number, targetDate?: string): Promise<{
     conceptId: number;
     conceptName: string;
     boardCode: string | null;
@@ -957,10 +999,18 @@ export class BoardMa38ScoreService {
     klines: KlineBar[] | null;
   } | null> {
     const db = getDb();
+    const conds = [
+      eq(sectorMa38Score.userId, userId),
+      eq(sectorMa38Score.conceptId, conceptId),
+      // 跳过被覆盖写空的记录，避免命中 kline_json 为 NULL 的那条导致弹窗空态
+      isNotNull(sectorMa38Score.klineJson),
+    ];
+    // 复盘日期口径：只取 ≤ 该日期的记录
+    if (targetDate) conds.push(lte(sectorMa38Score.tradeDate, targetDate));
     const rows = await db
       .select()
       .from(sectorMa38Score)
-      .where(and(eq(sectorMa38Score.userId, userId), eq(sectorMa38Score.conceptId, conceptId)))
+      .where(and(...conds))
       .orderBy(desc(sectorMa38Score.tradeDate))
       .limit(1);
     if (!rows.length) return null;

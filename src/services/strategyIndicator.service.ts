@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, isNull, lt } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lt } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { strategies, stockMaDiffHistory } from '../db/schema.js';
+import { strategies, stockMaDiffHistory, stockStrategyDirection } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { stockKlineService } from './stockKline.service.js';
 import { stockPoolService } from './stockPool.service.js';
@@ -199,9 +199,13 @@ class StrategyIndicatorService {
     userId: number,
     opts: { warningPrice?: any; withdrawalPrice?: any } = {},
     strategyMetas: EnabledStrategyMeta[] = [],
+    prefetchedKlines?: any[],
   ): Promise<{ text: string; signals: StrategySignals | null }> {
     try {
-      const klines = await stockKlineService.getDailyKline(stockCode, 120);
+      // 复用调用方已拉取的日K（如首页自动回补），避免重复请求行情源；未传则自行拉取
+      const klines = prefetchedKlines && Array.isArray(prefetchedKlines) && prefetchedKlines.length
+        ? prefetchedKlines
+        : await stockKlineService.getDailyKline(stockCode, 120);
       if (!Array.isArray(klines) || klines.length < 20) return { text: '', signals: null };
       // MACD 战法（标准 12/26/9）：取 calcStockIndicators 的 macd 组
       const { macd } = calcStockIndicators(klines);
@@ -358,8 +362,8 @@ class StrategyIndicatorService {
 
   /**
    * 按统一信号契约权威回写 strategyAnalysis：
-   * 每项 = { dimension, analysis, signal, values }；内置战法经注册表产出权威 signal+values，
-   * 自建战法无内置计算实现，signal=null、values={}（AI 仅写 analysis）。
+   * 每项 = { dimension, analysis, signal, direction, values }；内置战法经注册表产出权威 signal+values+direction，
+   * 自建战法无内置计算实现，signal=null、direction=null、values={}（AI 仅写 analysis）。
    * @param metas 启用战法清单（AI 战法维度唯一事实来源）
    * @param signals 权威信号（buildStrategyAuthorityBlock 返回值）
    * @param analysisOf 从 AI 结果中取某维度的 analysis 白话（无则 null）
@@ -373,11 +377,150 @@ class StrategyIndicatorService {
       const builtin = BUILTIN_STRATEGY_REGISTRY[s.strategyKey];
       const analysis = analysisOf(s.strategyKey);
       if (builtin) {
-        const { signal, values } = builtin.build(signals);
-        return { dimension: s.strategyKey, analysis, signal, values };
+        const { signal, values, direction } = builtin.build(signals);
+        return { dimension: s.strategyKey, analysis, signal, direction, values };
       }
-      return { dimension: s.strategyKey, analysis, signal: null, values: {} };
+      return { dimension: s.strategyKey, analysis, signal: null, direction: null, values: {} };
     });
+  }
+
+  /**
+   * 幂等 upsert 战法方向明细（每股×每战法最新一条）
+   * 测评/复盘在权威信号回写后调用，best-effort 失败不阻塞主流程。
+   * @param tradeDate 交易日 YYYY-MM-DD，可空（缺失时自动落库 null）
+   */
+  async persistStrategyDirections(
+    userId: number,
+    stockCode: string,
+    stockName: string,
+    strategyMetas: EnabledStrategyMeta[],
+    signals: StrategySignals,
+    tradeDate: string | null,
+  ): Promise<void> {
+    if (!userId || !stockCode || !strategyMetas.length) return;
+    try {
+      const db = getDb();
+      // 逐战法 upsert（唯一键 user+stock+strategyKey）；自建战法无内置实现，signal/direction 为 null
+      for (const m of strategyMetas) {
+        const builtin = BUILTIN_STRATEGY_REGISTRY[m.strategyKey];
+        const built = builtin ? builtin.build(signals) : null;
+        await db
+          .insert(stockStrategyDirection)
+          .values({
+            uuid: generateUuid(),
+            userId,
+            stockCode,
+            stockName: stockName || null,
+            strategyKey: m.strategyKey,
+            strategyName: m.strategyName,
+            signal: built?.signal ?? null,
+            direction: built?.direction ?? null,
+            tradeDate: tradeDate || null,
+          })
+          .onDuplicateKeyUpdate({
+            set: {
+              stockName: stockName || null,
+              strategyName: m.strategyName,
+              signal: built?.signal ?? null,
+              direction: built?.direction ?? null,
+              tradeDate: tradeDate || null,
+            },
+          });
+      }
+    } catch (error: any) {
+      logger.warn(`持久化战法方向失败 ${stockCode}: ${error?.message || error}`);
+    }
+  }
+
+  /**
+   * 按代码批量查询战法方向明细（个股详情 / 首页多空聚合复用）
+   * 返回每股×每战法最新一条；失败或空入参返回空数组，不阻断调用方。
+   */
+  async getLatestDirectionsByCodes(
+    userId: number,
+    codes: string[],
+  ): Promise<Array<{ stockCode: string; strategyKey: string; strategyName: string | null; signal: string | null; direction: string | null }>> {
+    if (!userId || !Array.isArray(codes) || !codes.length) return [];
+    try {
+      const db = getDb();
+      const rows = await db
+        .select({
+          stockCode: stockStrategyDirection.stockCode,
+          strategyKey: stockStrategyDirection.strategyKey,
+          strategyName: stockStrategyDirection.strategyName,
+          signal: stockStrategyDirection.signal,
+          direction: stockStrategyDirection.direction,
+        })
+        .from(stockStrategyDirection)
+        .where(and(
+          eq(stockStrategyDirection.userId, userId),
+          inArray(stockStrategyDirection.stockCode, codes),
+        ));
+      return rows;
+    } catch (error: any) {
+      logger.warn(`查询战法方向失败: ${error?.message || error}`);
+      return [];
+    }
+  }
+
+  /**
+   * 首页多空卡片自动回补：对「缺方向明细」的持仓股，用上一个交易日（最新闭盘K线）确定性推导方向并幂等落库。
+   * 仅处理 getLatestDirectionsByCodes 完全无行的持仓股；已有中性/方向明细的保留不动。
+   * best-effort：任一股失败不影响其余。
+   * @param holdings 持仓股（stockCode + stockName）
+   */
+  async backfillStrategyDirections(
+    userId: number,
+    holdings: { stockCode: string; stockName: string }[],
+  ): Promise<void> {
+    if (!userId || !Array.isArray(holdings) || !holdings.length) return;
+    let metas: EnabledStrategyMeta[];
+    try {
+      metas = await this.getEnabledStrategyMetas(userId);
+      if (!metas.length) return; // 无启用战法，无方向可推
+    } catch (e: any) {
+      logger.warn(`回补前获取启用战法失败: ${e?.message || e}`);
+      return;
+    }
+
+    const codeList = holdings.map((h) => h.stockCode).filter(Boolean);
+    if (!codeList.length) return;
+
+    // 找出当前完全无明细的持仓股，仅对缺数据者回补
+    let existing: Array<{ stockCode: string }>;
+    try {
+      existing = await this.getLatestDirectionsByCodes(userId, codeList);
+    } catch {
+      existing = [];
+    }
+    const existingCodes = new Set(existing.map((r) => r.stockCode));
+    const missing = holdings.filter((h) => h.stockCode && !existingCodes.has(h.stockCode));
+    if (!missing.length) return;
+
+    // 并发上限3，避免高频请求外部行情源被风控
+    const CONCURRENCY = 3;
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const idx = cursor++;
+        const h = missing[idx];
+        if (!h) break;
+        const code = h.stockCode;
+        try {
+          const klines = await stockKlineService.getDailyKline(code, 120);
+          // 最新闭盘日即上一个交易日（非交易日/盘中取到的是最近已收盘K线）
+          const tradeDate = klines && klines.length ? String(klines[klines.length - 1]?.date || '') || null : null;
+          const block = await this.buildStrategyAuthorityBlock(code, userId, {}, metas, klines);
+          if (block.signals?.close != null) {
+            await this.persistStrategyDirections(userId, code, h.stockName, metas, block.signals, tradeDate);
+          }
+        } catch (e: any) {
+          // best-effort：任一股失败仅记日志，不阻断其余
+          logger.warn(`自动回补战法方向失败 ${code}: ${e?.message || e}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, missing.length) }, worker));
   }
 
   /**

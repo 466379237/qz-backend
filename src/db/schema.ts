@@ -1373,6 +1373,37 @@ export const stockMaDiffHistory = mysqlTable('stock_ma_diff_history', {
 }));
 
 /**
+ * 战法方向明细表 stock_strategy_direction
+ * 存储每股×每战法最新一条「看涨/看跌/中性」方向，测评/复盘跑完后幂等 upsert；
+ * 供个股详情方向展示与首页「看涨/看跌」两个模块查询复用
+ */
+export const stockStrategyDirection = mysqlTable('stock_strategy_direction', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 证券代码 */
+  stockCode: varchar('stock_code', { length: 20 }).notNull(),
+  /** 证券名称 */
+  stockName: varchar('stock_name', { length: 64 }),
+  /** 战法键（strategies.strategy_key） */
+  strategyKey: varchar('strategy_key', { length: 32 }).notNull(),
+  /** 战法名称（strategies.strategy_name） */
+  strategyName: varchar('strategy_name', { length: 64 }),
+  /** 统一信号（权威快照） */
+  signal: text('signal'),
+  /** 方向：看涨/看跌/中性 */
+  direction: varchar('direction', { length: 16 }),
+  /** 数据交易日 */
+  tradeDate: date('trade_date', { mode: 'string' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull().$onUpdate(() => new Date()),
+}, (table) => ({
+  ukUserStockStrategy: unique().on(table.userId, table.stockCode, table.strategyKey),
+  idxUserStock: index('idx_user_stock').on(table.userId, table.stockCode),
+}));
+
+/**
  * 筹码分布每日快照表 chip_snapshots
  * 打开筹码峰卡片时自动 upsert 当日筹码分布（按 股票+交易日 幂等）+ 东财最新披露期股东户数
  * 数据为公开行情衍生（日K+流通股本+股东户数），全局共享可覆盖，无需 user_id 隔离

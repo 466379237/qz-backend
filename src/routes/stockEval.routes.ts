@@ -7,5 +7,6 @@ import { stockEvalController } from '../controllers/stockEval.controller.js';
 export function registerStockEvalRoutes(app: Hono) {
   const router = new Hono();
   router.post('/ai-query', (c) => stockEvalController.aiQuery(c));
+  router.get('/strategy-direction', (c) => stockEvalController.getStrategyDirection(c));
   app.route('/api/v1/investment/stocks', router);
 }

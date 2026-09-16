@@ -95,6 +95,23 @@ export function nextTradingDay(dateStr: string): string {
 }
 
 /**
+ * 返回 dateStr 之前的上一个交易日
+ * @param dateStr YYYY-MM-DD
+ */
+export function prevTradingDay(dateStr: string): string {
+  if (!DATE_RE.test(dateStr)) {
+    throw new Error(`日期格式无效: ${dateStr}`);
+  }
+  const d = parseDate(dateStr);
+  for (let i = 0; i < 30; i++) {
+    d.setDate(d.getDate() - 1);
+    const prev = formatDate(d);
+    if (isTradingDay(prev)) return prev;
+  }
+  throw new Error(`无法在 ${dateStr} 之前 30 天内找到上一交易日`);
+}
+
+/**
  * 校验 importDate 是否为 prevDate 的下一个交易日
  * @returns 通过时返回 null；失败返回中文错误信息
  */

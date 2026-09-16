@@ -192,8 +192,9 @@ export const stockPoolController = {
   async getRoundDetail(c: Context) {
     try {
       const userId = getCurrentUserId(c);
+      const stockCode = c.req.param('stockCode');
       const roundId = parseInt(c.req.param('roundId'));
-      const result = await tradingRoundService.getRoundDetail(userId, roundId);
+      const result = await tradingRoundService.getRoundDetail(userId, stockCode, roundId);
       if (!result) return c.json(fail(1005, '轮次记录不存在'));
       return c.json(success(result));
     } catch (error: any) {

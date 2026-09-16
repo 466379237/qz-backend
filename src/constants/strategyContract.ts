@@ -12,6 +12,9 @@
  * - 自建战法无内置算法执行环境：signal=null、values={}
  */
 
+/** 战法方向（由后端按权威信号确定性推导，AI 不参与） */
+export type StrategyDirection = '看涨' | '看跌' | '中性';
+
 /** 契约字段类型 */
 export type StrategyFieldType = 'number' | 'string' | 'bool';
 
@@ -35,6 +38,8 @@ export interface StrategySignalResult {
   analysis: string | null;
   /** 统一信号，如 高于警戒线/触发警戒/触发撤离/多头可持有；无内置计算为 null */
   signal: string | null;
+  /** 方向：看涨/看跌/中性（按权威信号确定性推导）；无内置计算为 null */
+  direction: StrategyDirection | null;
   /** 数值键值对：键 = 输出字段 name，值 = number|string|null */
   values: Record<string, number | string | null>;
 }
@@ -85,12 +90,16 @@ export interface BuiltinSignalInput {
 export interface BuiltinStrategyContract {
   inputFields: StrategyField[];
   outputFields: StrategyField[];
-  /** 从权威信号快照产出统一 signal + values（不改算法，只统一出口形状） */
-  build(sig: BuiltinSignalInput): { signal: string | null; values: Record<string, number | string | null> };
+  /** 从权威信号快照产出统一 signal + values + direction（不改算法，只统一出口形状） */
+  build(sig: BuiltinSignalInput): { signal: string | null; values: Record<string, number | string | null>; direction: StrategyDirection | null };
 }
 
 const f = (name: string, label: string, type: StrategyFieldType, desc?: string): StrategyField =>
   desc ? { name, label, type, desc } : { name, label, type };
+
+/** 判断字符串是否包含任一关键词 */
+const includesAny = (s: string | null | undefined, kws: string[]): boolean =>
+  !!s && kws.some((kw) => s.includes(kw));
 
 /**
  * MACD 系列契约工厂（macd / macdFast 共享输出字段与 build 逻辑）
@@ -142,7 +151,13 @@ function createMacdContract(opts: {
         crossZone,
         barChange,
       };
-      return { signal, values };
+      // 方向看零轴（MACD 战法方向判别主轴）：上方(D档)看涨、下方(R档)看跌、零轴附近/无 → 中性
+      let direction: StrategyDirection | null = '中性';
+      if (zone) {
+        if (zone.includes('上方')) direction = '看涨';
+        else if (zone.includes('下方')) direction = '看跌';
+      }
+      return { signal, values, direction };
     },
   };
 }
@@ -176,12 +191,15 @@ export const BUILTIN_STRATEGY_REGISTRY: Record<string, BuiltinStrategyContract> 
       };
       // 信号判定与前端展示口径一致：需现价+警戒价；撤离优先级高于警戒
       let signal: string | null = null;
+      let direction: StrategyDirection | null = null;
       if (close != null && warning != null) {
         if (withdrawal != null && close <= withdrawal) signal = '触发撤离';
         else if (close <= warning) signal = '触发警戒';
         else signal = '高于警戒线';
+        // 方向：触发警戒/撤离为看跌（跌破警戒/撤离线），高于警戒线为看涨
+        direction = close <= warning ? '看跌' : '看涨';
       }
-      return { signal, values };
+      return { signal, values, direction };
     },
   },
 
@@ -212,7 +230,13 @@ export const BUILTIN_STRATEGY_REGISTRY: Record<string, BuiltinStrategyContract> 
         diffPct: sig.diffPct ?? null,
         diffChange: sig.diffChange ?? null,
       };
-      return { signal, values };
+      // 方向：空头/死叉 → 看跌；多头/金叉 → 看涨；其余（粘合/无）→ 中性
+      const state = sig.ma3Ma8State;
+      const cross = sig.ma3Ma8Cross;
+      let direction: StrategyDirection = '中性';
+      if (includesAny(state, ['空头']) || includesAny(cross, ['死叉'])) direction = '看跌';
+      else if (includesAny(state, ['多头']) || includesAny(cross, ['金叉'])) direction = '看涨';
+      return { signal, values, direction };
     },
   },
 

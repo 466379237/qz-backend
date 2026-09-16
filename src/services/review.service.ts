@@ -297,6 +297,17 @@ export class ReviewService {
    * 为复盘列表/详情补齐 usedAiMode / usedAiModes：仅使用 aiReviewResult 内历史快照
    * 无快照则返回 null（不回退到当前常用设置，避免列表显示「当前配置」而非「当时使用」）
    */
+  /** 解析 json_extract 得到的值：mysql2 对 json_extract 已直接返回解析后的对象/数组/标量，故非字符串直接返回；字符串则尝试 JSON.parse 兜底 */
+  private parseJsonPath(v: any): any {
+    if (v == null || v === '') return undefined;
+    if (typeof v === 'string') {
+      const s = v.trim();
+      if (s === '' || s.toLowerCase() === 'null') return undefined;
+      try { return JSON.parse(s); } catch { return v; }
+    }
+    return v;
+  }
+
   private async attachUsedAiMode<T extends { aiReviewResult?: any }>(
     rows: T[],
   ): Promise<(T & { usedAiMode: UsedAiModeSummary | null; usedAiModes?: Array<{ type: 'STOCK' | 'ETF' | 'CB'; id: number; modeName: string }> })[]> {
@@ -348,17 +359,51 @@ export class ReviewService {
     const totalResult = await db.select({ total: count() }).from(reviewRecords).where(where);
     const total = totalResult[0]?.total || 0;
 
+    // 列表只需：展示字段 + ai_review_result 的三个小子串（usedAiMode/usedAiModes/progress），
+    // 避免 SELECT * 把 ai_review_result/channel_holding_check/holding_data 等超大 JSON 全行拉出，
+    // 否则 ORDER BY filesort 会因行过宽触发 ER_OUT_OF_SORTMEMORY（服务器内部错误 5000）。
     const list = await db
-      .select()
+      .select({
+        uuid: reviewRecords.uuid,
+        id: reviewRecords.id,
+        title: reviewRecords.title,
+        overallFeeling: reviewRecords.overallFeeling,
+        positionPercent: reviewRecords.positionPercent,
+        status: reviewRecords.status,
+        reviewTime: reviewRecords.reviewTime,
+        createdAt: reviewRecords.createdAt,
+        updatedAt: reviewRecords.updatedAt,
+        // json_extract 返回 JSON 文本（对象/数组）；三者均为对象/数组，故不需 json_unquote
+        usedAiModeJson: sql<string>`json_extract(${reviewRecords.aiReviewResult}, '$.usedAiMode')`,
+        usedAiModesJson: sql<string>`json_extract(${reviewRecords.aiReviewResult}, '$.usedAiModes')`,
+        progressJson: sql<string>`json_extract(${reviewRecords.aiReviewResult}, '$.progress')`,
+      })
       .from(reviewRecords)
       .where(where)
       .orderBy(desc(reviewRecords.reviewTime), desc(reviewRecords.createdAt))
       .limit(pageSize)
       .offset(offset);
 
-    // 列表补齐 usedAiMode，供前端展示「使用了哪个 AI 模式」
-    const listWithMode = await this.attachUsedAiMode(list);
-    return { list: listWithMode, total, page, pageSize };
+    // 列表组包：只暴露列表展示字段 + usedAiMode/usedAiModes/进度（前端进度条依赖 aiReviewResult.progress）
+    const listOut = list.map((r) => {
+      const usedAiModes = this.parseJsonPath(r.usedAiModesJson);
+      const usedAiMode = this.parseJsonPath(r.usedAiModeJson);
+      return {
+        uuid: r.uuid,
+        id: r.id,
+        title: r.title,
+        overallFeeling: r.overallFeeling,
+        positionPercent: r.positionPercent,
+        status: r.status,
+        reviewTime: r.reviewTime,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        usedAiMode: usedAiMode && usedAiMode.id && usedAiMode.modeName ? usedAiMode : null,
+        usedAiModes: Array.isArray(usedAiModes) ? usedAiModes : undefined,
+        aiReviewResult: { progress: this.parseJsonPath(r.progressJson) ?? null },
+      };
+    });
+    return { list: listOut, total, page, pageSize };
   }
 
   /**
@@ -871,7 +916,13 @@ export class ReviewService {
       logger.warn(`创建复盘后AI分析失败(后台): reviewId=${reviewId}, error=${error.message}`);
     });
     // 创建复盘时后端一次性跑完 5 类复盘：总览+个人（上方 runAiAnalysis）+ 板块/关注股/渠道商（本编排）
-    this.runCreationReviewBatch(userId, reviewId).catch((error: any) => {
+    // 板块评分带持仓代码+复盘日期：与个人复盘页面板请求同口径，创建时即补齐持仓板块并按复盘日期落库，进环节2读库秒回
+    this.runCreationReviewBatch(
+      userId,
+      reviewId,
+      validCodes.length ? validCodes : undefined,
+      tradeDateHint || undefined,
+    ).catch((error: any) => {
       logger.warn(`创建复盘-批量复盘编排失败(后台): reviewId=${reviewId}, error=${error.message}`);
     });
 
@@ -888,9 +939,10 @@ export class ReviewService {
    * 3) 渠道商股票复盘：同上，幂等；若确认环节增清单后新增股票，由确认步骤既有刷新/「AI 分析」按钮兜底
    * 三者串行，避免同时并发触发对 AI 配额/外部数据接口的瞬时压力；任一步失败仅告警不阻断
    */
-  private async runCreationReviewBatch(userId: number, reviewId: number) {
-    // 板块复盘：计算并落库板块38战法评分（best-effort，失败仅告警）
-    await boardMa38ScoreService.getAllIndicators(userId).catch((e: any) =>
+  private async runCreationReviewBatch(userId: number, reviewId: number, stockCodes?: string[], targetDate?: string) {
+    // 板块复盘：计算并落库板块38战法评分（best-effort，失败仅告警）；
+    // 带持仓代码触发 backfillHeldSectors 补齐持仓真实板块，targetDate 与复盘日期同口径落库（面板进环节2读库命中）
+    await boardMa38ScoreService.getAllIndicators(userId, stockCodes, false, targetDate).catch((e: any) =>
       logger.warn(`创建复盘-板块评分失败(不阻断): reviewId=${reviewId}, error=${e?.message}`)
     );
     // 关注股票复盘（幂等：status AI_RUNNING / 或进程内标记时自动跳过，重复调用不重复消费 AI）
@@ -1931,6 +1983,15 @@ export class ReviewService {
             };
             // 按统一信号契约回写（共享服务）：strategyAnalysis 每项 = { dimension, analysis, signal, values }
             matched.strategyAnalysis = strategyIndicatorService.buildStrategyAnalysis(enabledStrategyMetas, sig, analysisOf);
+            // 战法方向落库（每股×每战法最新一条，供个股详情/首页多空模块复用；best-effort）
+            await strategyIndicatorService.persistStrategyDirections(
+              userId,
+              code,
+              (h as any).stockName,
+              enabledStrategyMetas,
+              sig,
+              tradeDateHint || null,
+            );
           }
           // 占位文案清洗兜底：无论模型是否服从 null 规则，无信息量文案一律转 null 再落库
           this.sanitizeAiAnalysisFields(matched);
@@ -2629,6 +2690,27 @@ export class ReviewService {
   }
 
   /**
+   * 恢复「僵尸 AI_RUNNING」状态（进程重启后 DB 遗留 AI_RUNNING，但进程内任务已不存在）：
+   * - 所有候选均已产出 AI 建议 → 直接置 CONFIRMED 放行（复用 finalize，scoreApplied 幂等保证不重复计分、不重复跑 AI）
+   * - 否则 → 重置为 PENDING，允许 run-ai 重新触发完整分析
+   * 返回恢复后的检查对象（已落库）
+   */
+  private async recoverZombieWatchlistCheck(
+    reviewId: number,
+    check: WatchlistPurchaseCheck,
+    userId: number,
+  ): Promise<WatchlistPurchaseCheck> {
+    const allAnalyzed = check.items.length > 0 && check.items.every((it) => it.aiSuggest);
+    if (allAnalyzed) {
+      return this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, check.items, userId);
+    }
+    return this.saveWatchlistPurchaseCheck(reviewId, {
+      ...check,
+      status: 'PENDING',
+    });
+  }
+
+  /**
    * 获取关注股购入检查：已有则返回；否则按当前关注列表生成骨架并落库
    * 无候选时直接 CONFIRMED，便于完成门禁放行；
    * 所有返回路径都会注入今日清零 todayClearedReminders（动态生成，不落库）
@@ -2642,9 +2724,17 @@ export class ReviewService {
 
     const existing = this.asPurchaseCheck(review.watchlistPurchaseCheck);
     if (existing) {
-      // 已确认或 AI 进行中：直接返回；PENDING 且空列表时仍可刷新候选
-      if (existing.status === 'CONFIRMED' || existing.status === 'AI_RUNNING' || existing.status === 'AI_DONE') {
+      // 已确认或 AI 已完成：直接返回；PENDING 且空列表时仍可刷新候选
+      if (existing.status === 'CONFIRMED' || existing.status === 'AI_DONE') {
         return { ...existing, todayClearedReminders };
+      }
+      // 僵尸 AI_RUNNING 恢复：进程重启后 DB 状态遗留 AI_RUNNING，而进程内任务已不存在，
+      // 若直接返回会导致前端完成门禁永久拦截、AI 也无法重新触发（见 recoverZombieWatchlistCheck）
+      if (existing.status === 'AI_RUNNING' && !this.runningAiTasks.has(`watchlist:${reviewId}`)) {
+        return {
+          ...(await this.recoverZombieWatchlistCheck(reviewId, existing, userId)),
+          todayClearedReminders,
+        };
       }
       if (existing.items.length > 0) {
         return { ...existing, todayClearedReminders };
@@ -2664,7 +2754,8 @@ export class ReviewService {
 
   /**
    * 启动关注股购入检查 AI 任务（异步启动器，立即返回）
-   * 幂等：AI 已在运行（DB 状态或进程内标记）时直接返回当前进度，不重复启动
+   * 幂等：进程内任务真实在跑（runningAiTasks）时直接返回当前进度，不重复启动；
+   * DB 中的 AI_RUNNING 若进程内无任务，视为进程重启后的僵尸状态，先恢复（recoverZombieWatchlistCheck）再启动
    * 实际串行 AI 循环由 executeWatchlistPurchaseAiTask 在后台执行，进度边跑边写库，前端通过 GET 轮询
    */
   async runWatchlistPurchaseCheckAi(userId: number, reviewId: number) {
@@ -2681,9 +2772,19 @@ export class ReviewService {
     if (!check.items.length) {
       return { ...check, todayClearedReminders };
     }
-    // 幂等：AI 运行中直接返回当前进度（原先抛错，异步化后前端自动启动需要幂等语义）
+    // 幂等：仅当进程内任务真实存在时跳过（原先同时判断 DB 的 AI_RUNNING，
+    // 但进程重启后 DB 状态会遗留为 AI_RUNNING 的僵尸状态，照旧判断会导致 AI 永远无法重新触发，
+    // 前端完成门禁永久拦截——见 recoverZombieWatchlistCheck）
     const taskKey = `watchlist:${reviewId}`;
-    if (check.status === 'AI_RUNNING' || this.runningAiTasks.has(taskKey)) {
+    if (this.runningAiTasks.has(taskKey)) {
+      return { ...check, todayClearedReminders };
+    }
+    // 僵尸 AI_RUNNING 恢复：进程重启后遗留状态，先恢复再走正常启动流程
+    if (check.status === 'AI_RUNNING') {
+      check = await this.recoverZombieWatchlistCheck(reviewId, check, userId);
+    }
+    // 恢复后已确认（所有候选此前已完成 AI）→ 直接放行，无需重新跑 AI
+    if (check.status === 'CONFIRMED') {
       return { ...check, todayClearedReminders };
     }
 
@@ -2754,21 +2855,47 @@ export class ReviewService {
         });
       }
 
-      await this.saveWatchlistPurchaseCheck(reviewId, {
-        status: 'AI_DONE',
-        updatedAt: this.nowIso(),
-        items,
-      });
+      // AI 全部完成：自动确认（CONFIRMED）并按 AI 建议计分，放行后续环节
+      await this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, items, userId);
     } catch (err: any) {
-      await this.saveWatchlistPurchaseCheck(reviewId, {
-        status: 'AI_DONE',
-        updatedAt: this.nowIso(),
-        items,
-      });
+      await this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, items, userId);
       throw err;
     } finally {
       this.runningAiTasks.delete(taskKey);
     }
+  }
+
+  /**
+   * AI 全部完成后：状态自动置 CONFIRMED，并按 AI 建议对关注股累计积分（幂等）。
+   * 替代原「仅落 AI_DONE + 人工确认计分」流程，适配移除人工确认后的自动放行。
+   */
+  private async finalizeWatchlistPurchaseCheckConfirmed(
+    reviewId: number,
+    items: WatchlistPurchaseCheckItem[],
+    userId: number,
+  ): Promise<WatchlistPurchaseCheck> {
+    const db = getDb();
+    const review = await this.getReviewById(userId, reviewId);
+    const check = review?.watchlistPurchaseCheck
+      ? this.asPurchaseCheck(review.watchlistPurchaseCheck)
+      : null;
+    const exitedStocks: Array<{ stockCode: string; stockName: string; score: number }> = [];
+    if (check?.scoreApplied !== true) {
+      // AI 建议 → 积分增量：建议购入+1 / 观望0 / 不购入-1，未知按0
+      const DECISION_DELTA: Record<string, number> = { '建议购入': 1, '观望': 0, '不购入': -1 };
+      const deltas = items.map((it) => ({
+        watchlistId: Number(it.watchlistId),
+        delta: DECISION_DELTA[String(it.aiSuggest || '')] ?? 0,
+      }));
+      const res = await watchlistService.applyDecisionScores(userId, deltas);
+      exitedStocks.push(...res.exited);
+    }
+    return this.saveWatchlistPurchaseCheck(reviewId, {
+      status: 'CONFIRMED',
+      updatedAt: this.nowIso(),
+      items,
+      scoreApplied: true,
+    });
   }
 
   /** 保存人工决策；全部确认后 status=CONFIRMED */
@@ -2890,11 +3017,7 @@ export class ReviewService {
     }
     if (check.items.length === 0) return;
     if (check.status !== 'CONFIRMED') {
-      throw new Error('请先完成关注股票购入检查（AI 分析并人工确认）后再提交个人复盘');
-    }
-    const undecided = check.items.filter((it) => !String(it.manualDecision || '').trim());
-    if (undecided.length > 0) {
-      throw new Error('关注股票购入检查尚有未确认项，请确认后再提交');
+      throw new Error('请先完成关注股票购入检查（AI 分析）后再提交个人复盘');
     }
   }
 
@@ -3037,6 +3160,23 @@ export class ReviewService {
   }
 
   /**
+   * 恢复「僵尸 AI_RUNNING」状态（进程重启后 DB 遗留 AI_RUNNING，但进程内任务已不存在）：
+   * - 所有候选均已产出 AI 建议 → 直接置 AI_DONE（渠道商检查收尾状态，人工可重确认）
+   * - 否则 → 重置为 PENDING，允许 run-ai 重新触发完整分析
+   * 返回恢复后的检查对象（已落库）
+   */
+  private async recoverZombieChannelCheck(
+    reviewId: number,
+    check: ChannelHoldingCheck,
+  ): Promise<ChannelHoldingCheck> {
+    const allAnalyzed = check.items.length > 0 && check.items.every((it) => it.aiSuggest);
+    return this.saveChannelHoldingCheck(reviewId, {
+      ...check,
+      status: allAnalyzed ? 'AI_DONE' : 'PENDING',
+    });
+  }
+
+  /**
    * 获取渠道商持仓检查：已有则返回；否则按当前渠道商股票生成骨架并落库
    * 无渠道商或全部无股票时直接 CONFIRMED，便于完成门禁放行
    * refresh=true（新增股票后强制刷新）：重建候选并与旧缓存合并，
@@ -3057,8 +3197,13 @@ export class ReviewService {
 
     // 非刷新模式沿用缓存逻辑（AI 进行中/已完成/已有候选直接返回）
     if (!effectiveRefresh && existing) {
-      if (existing.status === 'CONFIRMED' || existing.status === 'AI_RUNNING' || existing.status === 'AI_DONE') {
+      if (existing.status === 'CONFIRMED' || existing.status === 'AI_DONE') {
         return existing;
+      }
+      // 僵尸 AI_RUNNING 恢复：进程重启后 DB 状态遗留，进程内任务已不存在时自愈
+      // （否则渠道商面板永久卡在「AI 分析中」，且 run-ai 幂等判断同样拒绝重启）
+      if (existing.status === 'AI_RUNNING' && !this.runningAiTasks.has(`channel:${reviewId}`)) {
+        return this.recoverZombieChannelCheck(reviewId, existing);
       }
       if (existing.items.length > 0) return existing;
     }
@@ -3112,7 +3257,8 @@ export class ReviewService {
 
   /**
    * 启动渠道商持仓检查 AI 任务（异步启动器，立即返回）
-   * 幂等：AI 已在运行（DB 状态或进程内标记）时直接返回当前进度，不重复启动
+   * 幂等：进程内任务真实在跑（runningAiTasks）时直接返回当前进度，不重复启动；
+   * DB 中的 AI_RUNNING 若进程内无任务，视为进程重启后的僵尸状态，先恢复（recoverZombieChannelCheck）再启动
    * 实际串行 AI 循环由 executeChannelHoldingAiTask 在后台执行，进度边跑边写库，前端通过 GET 轮询
    */
   async runChannelHoldingCheckAi(userId: number, reviewId: number) {
@@ -3126,9 +3272,17 @@ export class ReviewService {
     if (!check.items.length) {
       return check;
     }
-    // 幂等：AI 运行中直接返回当前进度（原先抛错，异步化后前端自动启动需要幂等语义）
+    // 幂等：仅当进程内任务真实存在时跳过（DB 的 AI_RUNNING 可能是进程重启后的僵尸状态，见 recoverZombieChannelCheck）
     const taskKey = `channel:${reviewId}`;
-    if (check.status === 'AI_RUNNING' || this.runningAiTasks.has(taskKey)) {
+    if (this.runningAiTasks.has(taskKey)) {
+      return check;
+    }
+    // 僵尸 AI_RUNNING 恢复：进程重启后遗留状态，先恢复再走正常启动流程
+    if (check.status === 'AI_RUNNING') {
+      check = await this.recoverZombieChannelCheck(reviewId, check);
+    }
+    // 恢复后已完成（此前所有候选均已产出 AI 结果）→ 直接返回，无需重新跑 AI
+    if (check.status === 'AI_DONE' || check.status === 'CONFIRMED') {
       return check;
     }
 
