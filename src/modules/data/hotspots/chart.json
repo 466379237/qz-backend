@@ -1,0 +1,260 @@
+{
+  "fetchedAt": "2026-09-17 14:01:41",
+  "source": "mx-data",
+  "today": {
+    "chartType": "bar",
+    "dates": [],
+    "categories": [
+      "航运",
+      "农林牧渔",
+      "汽车",
+      "传媒",
+      "医药生物",
+      "商贸零售",
+      "机器人",
+      "房地产",
+      "社会服务",
+      "交通运输"
+    ],
+    "series": [
+      {
+        "name": "涨跌幅",
+        "changePct": [
+          1.7,
+          1.34,
+          1.12,
+          0.97,
+          0.6,
+          0.51,
+          0.5,
+          0.44,
+          0.44,
+          0.33
+        ]
+      }
+    ],
+    "title": "涨幅前10板块当日截面",
+    "rankMetric": "今日涨跌幅",
+    "topNames": [
+      "航运",
+      "农林牧渔",
+      "汽车",
+      "传媒",
+      "医药生物",
+      "商贸零售",
+      "机器人",
+      "房地产",
+      "社会服务",
+      "交通运输"
+    ],
+    "codes": [
+      "BK1482",
+      "BK0433",
+      "BK1211",
+      "BK0486",
+      "BK1216",
+      "BK1213",
+      "BK1408",
+      "BK1202",
+      "BK1214",
+      "BK1210"
+    ],
+    "heatRefs": [
+      {
+        "name": "航运",
+        "code": "BK1482",
+        "changePct": 1.7
+      },
+      {
+        "name": "农林牧渔",
+        "code": "BK0433",
+        "changePct": 1.34
+      },
+      {
+        "name": "汽车",
+        "code": "BK1211",
+        "changePct": 1.12
+      },
+      {
+        "name": "传媒",
+        "code": "BK0486",
+        "changePct": 0.97
+      },
+      {
+        "name": "医药生物",
+        "code": "BK1216",
+        "changePct": 0.6
+      },
+      {
+        "name": "商贸零售",
+        "code": "BK1213",
+        "changePct": 0.51
+      },
+      {
+        "name": "机器人",
+        "code": "BK1408",
+        "changePct": 0.5
+      },
+      {
+        "name": "房地产",
+        "code": "BK1202",
+        "changePct": 0.44
+      },
+      {
+        "name": "社会服务",
+        "code": "BK1214",
+        "changePct": 0.44
+      },
+      {
+        "name": "交通运输",
+        "code": "BK1210",
+        "changePct": 0.33
+      },
+      {
+        "name": "白酒",
+        "code": "BK1277",
+        "changePct": -0.79
+      },
+      {
+        "name": "光伏设备",
+        "code": "BK1031",
+        "changePct": -0.8
+      },
+      {
+        "name": "非银金融",
+        "code": "BK1203",
+        "changePct": -0.89
+      },
+      {
+        "name": "国防军工",
+        "code": "BK1204",
+        "changePct": -0.91
+      },
+      {
+        "name": "证券",
+        "code": "BK0473",
+        "changePct": -0.96
+      },
+      {
+        "name": "电池",
+        "code": "BK1033",
+        "changePct": -1.04
+      },
+      {
+        "name": "石油石化",
+        "code": "BK0464",
+        "changePct": -1.2
+      },
+      {
+        "name": "公用事业",
+        "code": "BK0427",
+        "changePct": -1.68
+      },
+      {
+        "name": "有色金属",
+        "code": "BK0478",
+        "changePct": -1.88
+      },
+      {
+        "name": "稀土",
+        "code": "BK1626",
+        "changePct": -2.63
+      }
+    ]
+  },
+  "week": {
+    "chartType": "line",
+    "dates": [
+      "2026-09-17 10:13"
+    ],
+    "categories": [],
+    "series": [
+      {
+        "name": "算力概念",
+        "changePct": [
+          -0.04
+        ]
+      },
+      {
+        "name": "消费电子",
+        "changePct": [
+          -0.09
+        ]
+      },
+      {
+        "name": "半导体",
+        "changePct": [
+          -0.11
+        ]
+      },
+      {
+        "name": "固态电池",
+        "changePct": [
+          -0.24
+        ]
+      },
+      {
+        "name": "保险",
+        "changePct": [
+          -0.59
+        ]
+      },
+      {
+        "name": "软件开发",
+        "changePct": [
+          -0.79
+        ]
+      },
+      {
+        "name": "游戏",
+        "changePct": [
+          -0.8
+        ]
+      },
+      {
+        "name": "光伏设备",
+        "changePct": [
+          -0.81
+        ]
+      },
+      {
+        "name": "证券",
+        "changePct": [
+          -0.82
+        ]
+      },
+      {
+        "name": "电池",
+        "changePct": [
+          -1.1
+        ]
+      }
+    ],
+    "title": "固态电池(指数)等当前的最新涨跌幅",
+    "rankMetric": "近一周累计涨跌幅",
+    "topNames": [
+      "算力概念",
+      "消费电子",
+      "半导体",
+      "固态电池",
+      "保险",
+      "软件开发",
+      "游戏",
+      "光伏设备",
+      "证券",
+      "电池"
+    ],
+    "codes": [
+      null,
+      "BK1037",
+      "BK1036",
+      null,
+      "BK0474",
+      "BK0737",
+      "BK1046",
+      "BK1031",
+      "BK0473",
+      "BK1033"
+    ]
+  }
+}

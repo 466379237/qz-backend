@@ -1325,6 +1325,37 @@ export const investmentEventStocks = mysqlTable('investment_event_stocks', {
 });
 
 /**
+ * 备忘录表 memos
+ * 个人复盘「添加计划」中的「备忘」类型：无固定日期的留存记录，与 weekly_plans（计划）分离。
+ * 备忘靠「已完成/未完成」状态管理，不参与计划日历。
+ */
+export const memos = mysqlTable('memos', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 关联证券代码（可选，可为空） */
+  stockCode: varchar('stock_code', { length: 10 }).notNull().default(''),
+  /** 关联证券名称（可选） */
+  stockName: varchar('stock_name', { length: 32 }).notNull().default(''),
+  /** 备忘标题（可选） */
+  title: varchar('title', { length: 128 }).notNull().default(''),
+  /** 备忘内容 */
+  content: text('content'),
+  /** 优先级：1高 2中 3低 */
+  priority: int('priority').default(2).notNull(),
+  /** 是否已完成 */
+  isDone: boolean('is_done').notNull().default(false),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+}, (table) => ({
+  idxUser: index('idx_memos_user').on(table.userId),
+  idxUserDone: index('idx_memos_user_done').on(table.userId, table.isDone),
+}));
+
+/**
  * 本月投资板块选择表 monthly_sector_selections
  * 用户按月从概念板块库（concept_boards）中多选 1~5 个作为本月投资方向
  * 一个用户一个月可选中多个概念，每条记录对应一个概念（concept_id）

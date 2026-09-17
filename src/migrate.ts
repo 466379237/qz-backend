@@ -1064,6 +1064,17 @@ async function runMigrations() {
       logger.warn('139 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 备忘录表（个人复盘「添加备忘」用的无固定日期记录，幂等）
+    try {
+      const memosStatements = parseSqlFile(join(__dirname, '..', 'migrations', '140AddMemosTable.sql'));
+      for (const stmt of memosStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('140AddMemosTable.sql 迁移完成（memos 备忘录表）');
+    } catch (error: any) {
+      logger.warn('140 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

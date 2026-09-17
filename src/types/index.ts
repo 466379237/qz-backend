@@ -1673,3 +1673,41 @@ export interface BatchCreateInvestmentEventsResult {
   errors: Array<{ index: number; title?: string; message: string }>;
   items: InvestmentEventItem[];
 }
+
+// ---------- 备忘录 ----------
+export interface Memo {
+  id: number;
+  uuid: string;
+  stockCode?: string;
+  stockName?: string;
+  title?: string;
+  content?: string | null;
+  priority?: number;
+  isDone: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateMemoDto {
+  title?: string;
+  content?: string;
+  priority?: number;
+  stockCode?: string;
+  stockName?: string;
+}
+
+export interface UpdateMemoDto {
+  title?: string;
+  content?: string;
+  priority?: number;
+  stockCode?: string;
+  stockName?: string;
+}
+
+export interface MemoListQuery {
+  page?: number;
+  pageSize?: number;
+  /** 0=未完成 1=已完成；缺省返回全部 */
+  isDone?: 0 | 1;
+  keyword?: string;
+}
