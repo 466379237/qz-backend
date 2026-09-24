@@ -3,7 +3,7 @@ import { logger } from '../utils/logger.js';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { chipSnapshots } from '../db/schema.js';
-import { stockKlineService } from '../modules/data-fetch/providers/stockKline.provider.js';
+import { dataFetch } from '../modules/data-fetch/index.js';
 import { stockHolderService } from '../modules/data-fetch/providers/stockHolder.provider.js';
 import {
   calcChipDistribution,
@@ -207,13 +207,12 @@ export class ChipDistributionService {
     const days = Math.min(Math.max(Number(options.days) || 250, 120), 320);
 
     // 并行拉日K与流通股本，任一缺失即降级返回 null
-    const [klines, floatShares] = await Promise.all([
-      stockKlineService.getDailyKline(code, 320).catch((e: any) => {
-        logger.warn(`筹码概览日K拉取失败 ${code}: ${e?.message || e}`);
-        return [] as Awaited<ReturnType<typeof stockKlineService.getDailyKline>>;
-      }),
+    // 日K统一走 dataFetch.kline 门面（失败/空K线解包为 []，门面不抛异常，无需 catch）
+    const [klineRes, floatShares] = await Promise.all([
+      dataFetch.kline.getDaily({ code, limit: 320 }),
       this.getFloatShares(code),
     ]);
+    const klines = klineRes.success ? klineRes.data : [];
 
     if (!klines.length || !floatShares) {
       logger.warn(`筹码概览数据不足 ${code}: 日K ${klines.length} 根 / 流通股本 ${floatShares}`);

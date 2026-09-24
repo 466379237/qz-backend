@@ -707,6 +707,8 @@ export interface UpdateWatchlistDto {
   aiSummary?: string;
   aiRaw?: string;
   evaluatedAt?: string;
+  /** 累计积分（手动调整关注等级时直接改写，后端会同步派生 watch_level） */
+  watchScore?: number;
 }
 
 /** 关注转持有请求 */
@@ -1470,14 +1472,12 @@ export interface ReplaceConceptBoardStocksDto {
   stocks: SaveConceptBoardStockDto[];
 }
 
-// --- 本月投资板块 ---
+// --- 投资板块 ---
 
-/** 本月投资板块选择项（联查概念名称/板块码） */
+/** 投资板块选择项（联查概念名称/板块码） */
 export interface MonthlySectorSelectionItem {
   id: number;
   uuid: string;
-  year: number;
-  month: number;
   conceptId: number;
   conceptName: string;
   boardCode?: string | null;
@@ -1485,10 +1485,8 @@ export interface MonthlySectorSelectionItem {
   updatedAt: string;
 }
 
-/** 保存本月投资板块（替换式：conceptIds 为该月完整选择，1~5 个） */
+/** 保存投资板块（替换式：conceptIds 为完整选择，1~5 个） */
 export interface SaveMonthlySectorSelectionDto {
-  year: number;
-  month: number;
   conceptIds: number[];
 }
 

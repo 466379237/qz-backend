@@ -9,6 +9,7 @@ import { getDb } from '../config/database.js';
 import { stockPrices, stockPool } from '../db/schema.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
+import { roundPriceByType } from '../utils/securityType.js';
 import type { HoldingView, UpdateHoldingStatusDto } from '../types/index.js';
 
 /**
@@ -202,6 +203,8 @@ export const holdingController = {
       for (const h of holdings) {
         const newPrice = realtimePrices[h.stockCode];
         const synced = !!newPrice;
+        // 实时价按证券类型舍入（股票 2 位 / ETF·转债 3 位），与 stock_prices 展示口径一致
+        const roundedPrice = synced ? Number(roundPriceByType(newPrice, h.stockCode)) : 0;
 
         if (synced) {
           const existing = await db
@@ -212,12 +215,12 @@ export const holdingController = {
 
           if (existing.length > 0) {
             const oldHighest = Number(existing[0].highestPrice) || 0;
-            const newHighest = Math.max(oldHighest, newPrice);
+            const newHighest = Math.max(oldHighest, roundedPrice);
 
             await db
               .update(stockPrices)
               .set({
-                currentPrice: newPrice.toString(),
+                currentPrice: roundedPrice.toString(),
                 stockName: h.stockName,
                 highestPrice: newHighest.toString(),
                 updatedAt: new Date(),
@@ -227,8 +230,8 @@ export const holdingController = {
             await db.insert(stockPrices).values({
               stockCode: h.stockCode,
               stockName: h.stockName,
-              currentPrice: newPrice.toString(),
-              highestPrice: newPrice.toString(),
+              currentPrice: roundedPrice.toString(),
+              highestPrice: roundedPrice.toString(),
               updatedAt: new Date(),
             });
           }

@@ -1,12 +1,12 @@
 /**
  * 数据分析模块 — 趋势分析适配器
  *
- * 委托 stockKlineService 拉日K + utils/techIndicators.calcMa3Ma8 计算 MA3/MA8，
+ * 经 dataFetch.kline 门面拉日K + utils/techIndicators.calcMa3Ma8 计算 MA3/MA8，
  * 输出标准化趋势结果。口径与 boardMa38Score.calcMa3Ma8 一致（MA3/MA8 简单移动平均，
  * 金叉即 MA3 上穿 MA8）。
  */
 
-import { stockKlineService } from '../../data-fetch/providers/stockKline.provider.js';
+import { dataFetch } from '../../data-fetch/index.js';
 import { calcMa3Ma8 } from '../../../utils/techIndicators.js';
 import type { AnalysisResult, TrendAnalysisQuery, TrendResult } from '../types.js';
 
@@ -35,7 +35,9 @@ export const trendProvider = {
       if (!/^\d{6}$/.test(code)) return fail(analyzer, `无效证券代码: ${code}`);
       const limit = Number(query?.limit) || 120;
 
-      const rows = await stockKlineService.getDailyKline(code, limit);
+      // 统一走 dataFetch.kline 门面（失败/空K线解包为 []，交由下方守卫判定）
+      const res = await dataFetch.kline.getDaily({ code, limit });
+      const rows = res.success ? res.data : [];
       if (!Array.isArray(rows) || rows.length < 8) return fail(analyzer, `K线数据不足: ${code}`);
 
       const { ma3, ma8 } = calcMa3Ma8(rows);

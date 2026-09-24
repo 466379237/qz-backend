@@ -5,7 +5,7 @@
  * 数据源：腾讯 web.ifzq.gtimg.cn（主源）→ proxy.finance.qq.com → 新浪 quotes.sina.cn。
  */
 
-import { stockKlineService } from './stockKline.provider.js';
+import { stockKlineService, SOURCE_ID_BY_NAME } from './stockKline.provider.js';
 import { resolveSource } from '../sources.js';
 import type { CloseQuote, DataSourceLevel, FetchResult, KlineBar, KlineQuery } from '../types.js';
 
@@ -25,9 +25,9 @@ export const klineProvider = {
       if (!/^\d{6}$/.test(code)) return fail(`无效证券代码: ${code}`);
       const limit = Number(query?.limit) || 120;
 
-      const rows = await stockKlineService.getDailyKline(code, limit);
-      if (!Array.isArray(rows) || !rows.length) return fail(`K线数据为空: ${code}`);
-      const bars: KlineBar[] = rows.map((r) => ({
+      const res = await stockKlineService.getDailyKline(code, limit);
+      if (!Array.isArray(res.rows) || !res.rows.length) return fail(`K线数据为空: ${code}`);
+      const bars: KlineBar[] = res.rows.map((r) => ({
         date: r.date,
         open: Number(r.open),
         close: Number(r.close),
@@ -36,8 +36,10 @@ export const klineProvider = {
         volume: Number(r.volume),
         amount: Number(r.amount) || 0,
       }));
-      const meta = resolveSource('tencent-ifzq');
-      return ok(bars, meta?.id ?? 'tencent-ifzq', (meta?.level as DataSourceLevel) ?? 'L2');
+      // 按实际命中源标注 source/sourceLevel（多源轮换可能命中备用源或新浪）
+      const sourceId = SOURCE_ID_BY_NAME[res.sourceName as keyof typeof SOURCE_ID_BY_NAME] ?? 'tencent-ifzq';
+      const meta = resolveSource(sourceId);
+      return ok(bars, meta?.id ?? sourceId, (meta?.level as DataSourceLevel) ?? 'L2');
     } catch (e: any) {
       return fail(e?.message || 'K线获取失败');
     }
@@ -49,10 +51,13 @@ export const klineProvider = {
       const c = String(code ?? '').trim();
       const t = String(tradeDate ?? '').trim();
       if (!/^\d{6}$/.test(c) || !/^\d{4}-\d{2}-\d{2}$/.test(t)) return fail('无效代码或日期');
-      const close = await stockKlineService.getClosePrice(c, t);
-      if (!close) return fail(`目标日无有效行情: ${c} @ ${t}`);
-      const meta = resolveSource('tencent-ifzq');
-      return ok(close, meta?.id ?? 'tencent-ifzq', (meta?.level as DataSourceLevel) ?? 'L2');
+      const hit = await stockKlineService.getClosePrice(c, t);
+      if (!hit) return fail(`目标日无有效行情: ${c} @ ${t}`);
+      // 剥离命中源名，CloseQuote 契约不含该字段
+      const { sourceName, ...close } = hit;
+      const sourceId = SOURCE_ID_BY_NAME[sourceName as keyof typeof SOURCE_ID_BY_NAME] ?? 'tencent-ifzq';
+      const meta = resolveSource(sourceId);
+      return ok(close, meta?.id ?? sourceId, (meta?.level as DataSourceLevel) ?? 'L2');
     } catch (e: any) {
       return fail(e?.message || '收盘价获取失败');
     }

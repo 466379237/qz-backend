@@ -15,6 +15,19 @@ const SUGGEST_URL = 'https://suggest3.sinajs.cn/suggest/type=11&key=';
 /** 妙想 mx-data 查询地址（与 hotspotFetch.service.ts 保持一致） */
 const MX_QUERY_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/query';
 
+/**
+ * 判断股票名称是否可用（脏名防线）：
+ * 排除 空值 / 等于代码 / 纯数字（把代码当名称） / 交易所前缀+代码（如 sh601100）/ 乱码占位（?、）
+ */
+export function isValidStockName(name: string, stockCode: string): boolean {
+  const s = String(name || '').trim();
+  if (!s) return false;
+  if (s === stockCode) return false;
+  if (/^\d+$/.test(s)) return false;
+  if (/^(sh|sz|bj)\d{6}$/i.test(s)) return false;
+  return !s.includes('?') && !s.includes('\uFFFD');
+}
+
 /** 解析新浪 suggest 返回文本（GBK 编码），仅保留沪深 A 股 */
 function parseSuggestResult(text: string): StockLookupItem[] {
   const match = text.match(/"([^"]*)"/);
@@ -23,12 +36,15 @@ function parseSuggestResult(text: string): StockLookupItem[] {
   for (const line of match[1].split('\n')) {
     const parts = line.split(',');
     if (parts.length < 5) continue;
-    // 返回格式：[0]名称 [1]类型 [2]代码 ...
+    // 返回格式：[0]命中项（按代码搜索时是带前缀 symbol，如 sh601100；按名称搜索时是中文名）
+    //           [1]类型 [2]6 位代码 [4]中文名称
     // 仅保留 A 股（type=11），排除基金/债券/指数等
     if (String(parts[1] || '').trim() !== '11') continue;
     const code = String(parts[2] || '').trim();
-    const name = String(parts[0] || '').trim();
-    if (!/^\d{6}$/.test(code) || !name) continue;
+    // 名称必须取 [4]（中文名）；[0] 仅在 [4]/[6] 缺失时兜底，且需通过有效性校验
+    const name = String(parts[4] || parts[6] || parts[0] || '').trim();
+    if (!/^\d{6}$/.test(code)) continue;
+    if (!isValidStockName(name, code)) continue;
     items.push({ code, name });
   }
   return items;
@@ -82,6 +98,22 @@ export class StockLookupService {
       logger.warn(`妙想查询异常 keyword=${kw}: ${error?.message}`);
     }
     return this.search(kw, limit);
+  }
+
+  /**
+   * 按代码解析权威名称（脏名修复用）：本地库有效名称优先，其次新浪 suggest
+   * 两处均拿不到有效名称时返回 null，由调用方保留原值
+   */
+  async resolveNameByCode(stockCode: string): Promise<string | null> {
+    const code = String(stockCode || '').trim();
+    if (!/^\d{6}$/.test(code)) return null;
+
+    const fromDb = await this.findByCodeInDb(code);
+    if (fromDb && isValidStockName(fromDb.name, code)) return fromDb.name;
+
+    const viaSina = await this.searchViaSina(code);
+    const hit = viaSina.find((it) => it.code === code && isValidStockName(it.name, code));
+    return hit?.name || null;
   }
 
   /** 妙想 mx-data 自然语言查询（apikey 走环境变量 MX_APIKEY），60s 超时 */

@@ -13,6 +13,25 @@ export function classifySecurityType(code: string | number): 'STOCK' | 'ETF' | '
   return 'STOCK';
 }
 
+/**
+ * 价格小数位：股票 2 位；ETF/可转债 3 位
+ * 为什么按证券类型区分：ETF/转债单价金额小（如 1.234），统一 2 位会丢失有效精度
+ * 注：数据库价格列仍为 DECIMAL(10,3)（单列无法按行变精度），落库时按此位数舍入
+ */
+export function priceDigitsOf(code: string | number | null | undefined): number {
+  return classifySecurityType(String(code ?? '')) === 'STOCK' ? 2 : 3;
+}
+
+/** 按证券类型舍入价格（decimal 列需传字符串，非法值原样返回） */
+export function roundPriceByType(
+  value: number | string | null | undefined,
+  code: string | number | null | undefined,
+): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value ?? '');
+  return n.toFixed(priceDigitsOf(code));
+}
+
 /** 类型中文名（AI 复盘 prompt 标注用） */
 export const SECURITY_TYPE_LABEL: Record<'STOCK' | 'ETF' | 'CB', string> = {
   STOCK: '股票',

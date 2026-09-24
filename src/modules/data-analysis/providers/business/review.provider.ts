@@ -1,7 +1,8 @@
 import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, or, sql, lt, asc } from 'drizzle-orm';
 import { generateUuid } from '../../../../utils/uuid.js';
 import { getDb } from '../../../../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPrices, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score } from '../../../../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score } from '../../../../db/schema.js';
+import { stockLookupService } from '../../../data-fetch/providers/stockLookup.provider.js';
 import { logger } from '../../../../utils/logger.js';
 import { aiModeService } from '../aiMode.provider.js';
 import { aiModelService } from '../aiModel.provider.js';
@@ -18,7 +19,7 @@ import {
   SECURITY_TYPE_FOCUS,
 } from '../../../../utils/securityType.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../../../../types/index.js';
-import { stockKlineService } from '../../../data-fetch/providers/stockKline.provider.js';
+import { dataFetch } from '../../../data-fetch/index.js';
 import { stockHolderService } from '../../../data-fetch/providers/stockHolder.provider.js';
 import { stockMarginService } from '../../../data-fetch/providers/stockMargin.provider.js';
 import {
@@ -626,7 +627,8 @@ export class ReviewService {
     for (const snap of validSnapshots) {
       const qty = Number(snap.quantity) || 0;
       const costPrice = Number(snap.costPrice) || 0;
-      const closeQuote = await stockKlineService.getClosePrice(snap.stockCode, tradeDateHint);
+      const closeRes = await dataFetch.kline.getClose(snap.stockCode, tradeDateHint);
+      const closeQuote = closeRes.success ? closeRes.data : null;
       if (!closeQuote) {
         throw new Error(
           `无法获取 ${snap.stockCode} 在 ${tradeDateHint || '复盘日'} 的官方收盘价，已中止创建复盘`
@@ -1305,7 +1307,8 @@ export class ReviewService {
       const code = String(stock?.code || '').trim();
       if (!code) continue;
       const holding = holdings.find(h => String(h.stockCode) === code);
-      const quote = await stockKlineService.getClosePrice(code, tradeDateHint);
+      const quoteRes = await dataFetch.kline.getClose(code, tradeDateHint);
+      const quote = quoteRes.success ? quoteRes.data : null;
 
       if (!quote) {
         // 不知则空置，清除可能的编造值
@@ -1423,7 +1426,8 @@ export class ReviewService {
     strategyMetas: EnabledStrategyMeta[] = [],
   ): Promise<{ text: string; signals: StrategySignals | null }> {
     try {
-      const klines = await stockKlineService.getDailyKline(stockCode, 120);
+      const res = await dataFetch.kline.getDaily({ code: stockCode, limit: 120 });
+      const klines = res.success ? res.data : [];
       if (!Array.isArray(klines) || klines.length < 20) return { text: '', signals: null };
       const { boll, macd, kdj, skdj } = calcStockIndicators(klines);
       const rsi = calcRsi(klines);
@@ -2665,6 +2669,31 @@ export class ReviewService {
       }));
   }
 
+  /**
+   * 用 watchlist 表当前值刷新检查项的 watchScore/watchLevel。
+   * 为什么需要：检查结果以 JSON 持久化在 review_records 中，等级/积分随时会被
+   * 手动调整或 AI 计分改写，直接用旧快照会导致刷新页面后等级回退。
+   * 已退出关注列表（不存在/已软删）的条目保留原值，不做改动。
+   */
+  private async hydrateWatchScoreLevel(items: WatchlistPurchaseCheckItem[]) {
+    const ids = items
+      .map((it) => Number(it.watchlistId))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (!ids.length) return;
+    const db = getDb();
+    const rows = await db
+      .select({ id: watchlist.id, watchScore: watchlist.watchScore, watchLevel: watchlist.watchLevel })
+      .from(watchlist)
+      .where(inArray(watchlist.id, ids));
+    const map = new Map(rows.map((r) => [Number(r.id), r]));
+    for (const it of items) {
+      const row = map.get(Number(it.watchlistId));
+      if (!row) continue;
+      it.watchScore = row.watchScore;
+      it.watchLevel = row.watchLevel;
+    }
+  }
+
   /** 持久化购入检查 JSON */
   private async saveWatchlistPurchaseCheck(
     reviewId: number,
@@ -2724,6 +2753,9 @@ export class ReviewService {
 
     const existing = this.asPurchaseCheck(review.watchlistPurchaseCheck);
     if (existing) {
+      // 已存结果中的关注等级/积分随时会被手动调整或 AI 计分改写，
+      // 返回前用 watchlist 表当前值刷新，避免刷新页面后等级回退成旧快照
+      await this.hydrateWatchScoreLevel(existing.items);
       // 已确认或 AI 已完成：直接返回；PENDING 且空列表时仍可刷新候选
       if (existing.status === 'CONFIRMED' || existing.status === 'AI_DONE') {
         return { ...existing, todayClearedReminders };
@@ -3047,12 +3079,14 @@ export class ReviewService {
     return s;
   }
 
-  /** 渠道商股票名称是否需要兜底解析：空值/等于代码/纯数字/乱码 */
+  /** 渠道商股票名称是否需要兜底解析：空值/等于代码/纯数字/交易所前缀+代码（如 sh601100）/乱码 */
   private static needsChannelStockNameResolve(name: string, stockCode: string): boolean {
     const s = String(name || '').trim();
     if (!s) return true;
     if (s === stockCode) return true;
     if (/^\d+$/.test(s)) return true;
+    // 兼容 sh601100/sz000001/bj430047 这类把交易所 secid 当名称存入的脏数据
+    if (/^(sh|sz|bj)\d{6}$/i.test(s)) return true;
     return s.includes('?') || s.includes('�');
   }
 
@@ -3080,25 +3114,21 @@ export class ReviewService {
       ))
       .orderBy(channels.id, channelStocks.id);
 
-    // 脏数据修复：stock_name 为空/等于代码/纯数字/乱码时，从 stock_prices 反查真实名称
+    // 脏数据修复：stock_name 为空/等于代码/纯数字/交易所前缀代码/乱码时，按代码逐级兜底解析真实名称
     // 收集需修复的 id→name 映射，生成结果后异步批量 UPDATE 回库，不阻塞返回
     const repairMap = new Map<number, string>();
 
     const items: ChannelHoldingCheckItem[] = await Promise.all(rows.map(async (row) => {
       let resolvedName = row.stockName;
       if (ReviewService.needsChannelStockNameResolve(row.stockName, row.stockCode)) {
-        const [price] = await db
-          .select({ stockName: stockPrices.stockName })
-          .from(stockPrices)
-          .where(eq(stockPrices.stockCode, row.stockCode))
-          .limit(1);
-        const nameFromPrice = String(price?.stockName || '').trim();
-        if (nameFromPrice && !ReviewService.needsChannelStockNameResolve(nameFromPrice, row.stockCode)) {
-          resolvedName = nameFromPrice;
-          repairMap.set(Number(row.stockId), nameFromPrice);
+        // 脏名修复：本地行情表 → 代码/名称互查（新浪 suggest 等）逐级兜底解析真实名称
+        const resolved = await stockLookupService.resolveNameByCode(row.stockCode);
+        if (resolved) {
+          resolvedName = resolved;
+          repairMap.set(Number(row.stockId), resolved);
           logger.info(
             `渠道商持仓检查修复股票名称: stockId=${row.stockId}, code=${row.stockCode}, ` +
-            `old="${row.stockName}" -> new="${nameFromPrice}"`,
+            `old="${row.stockName}" -> new="${resolved}"`,
           );
         }
       }

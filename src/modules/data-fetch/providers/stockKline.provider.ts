@@ -10,7 +10,7 @@ import { getMarketPrefix } from '../utils.js';
  *   1. 腾讯主源 web.ifzq.gtimg.cn（前复权 qfqday，volume 单位「手」）
  *   2. 腾讯备用 proxy.finance.qq.com（同结构同单位，实测可用）
  *   3. 新浪兜底 quotes.sina.cn（不复权，volume 单位「股」→ ÷100 归一为「手」）
- * 三个源任一成功即返回；全部失败保持原行为（getDailyKline 返回 [] / getClosePrice 返回 null）
+ * 三个源任一成功即返回；全部失败保持原行为（getDailyKline 抛异常 / getClosePrice 返回 null）
  */
 
 /** K线单根结构（volume 统一为「手」口径，与腾讯源一致，下游 formatVolumeText/×100 换算零改动） */
@@ -23,6 +23,19 @@ export interface KlineRow {
   volume: number;
   amount: number;
 }
+
+/** 日K拉取结果：rows + 实际命中源名（供门面把真实来源标注到 FetchResult.source） */
+export interface KlineDailyResult {
+  rows: KlineRow[];
+  sourceName: string;
+}
+
+/** 源名 → 数据源注册表 id 映射（id 以 sources.ts 为唯一事实来源） */
+export const SOURCE_ID_BY_NAME = {
+  '腾讯主源': 'tencent-ifzq',
+  '腾讯备用': 'tencent-qq-proxy',
+  '新浪兜底': 'sina-kline',
+} as const;
 
 /** 腾讯 K 线接口返回结构（qfqday/day 均可），每根 [日期,开盘,收盘,最高,最低,成交量(手)] */
 type TencentKlineJson = {
@@ -38,9 +51,9 @@ export class StockKlineService {
    * @param stockCode 股票代码（如 600000 / 000063 / 512630 / 159995 / 920002）
    * @param limit 拉取根数（上限 500，调用方已归一）
    * @param qfq 腾讯接口复权参数（qfq 前复权 / 空=不复权）
-   * @returns KlineRow[] 按日期升序；全部源失败时抛出异常
+   * @returns { rows, sourceName } 按日期升序 + 实际命中源名；全部源失败时抛出异常
    */
-  private async fetchKlineRows(stockCode: string, limit: number, qfq: string): Promise<KlineRow[]> {
+  private async fetchKlineRows(stockCode: string, limit: number, qfq: string): Promise<KlineDailyResult> {
     const prefix = getMarketPrefix(stockCode);
     const sources: Array<{ name: string; url: string; kind: 'tencent' | 'sina' }> = [
       {
@@ -65,10 +78,7 @@ export class StockKlineService {
       try {
         const rows = await this.fetchFromSource(source.url, source.kind, prefix, stockCode);
         if (rows.length) {
-          if (source.kind !== 'tencent') {
-            logger.info(`获取 ${stockCode} K线成功（${source.name}）: ${rows.length} 根`);
-          }
-          return rows;
+          return { rows, sourceName: source.name };
         }
         logger.warn(`获取 ${stockCode} K线数据为空（${source.name}）`);
       } catch (e: any) {
@@ -125,13 +135,13 @@ export class StockKlineService {
    * 获取单只股票的日K历史数据（前复权优先）
    * @param stockCode 股票代码（如 600000 / 000063 / 512630 / 159995 / 920002）
    * @param limit 返回K线根数（默认 120，上限 500）
-   * @returns [{ date, open, close, high, low, volume, amount }] 按日期升序
+   * @returns { rows, sourceName } 按日期升序 + 实际命中源名
    */
-  async getDailyKline(stockCode: string, limit = 120): Promise<KlineRow[]> {
+  async getDailyKline(stockCode: string, limit = 120): Promise<KlineDailyResult> {
     try {
       const maxLimit = Math.min(Number(limit) || 120, 500);
       const result = await this.fetchKlineRows(stockCode, maxLimit, 'qfq');
-      logger.info(`获取 ${stockCode} K线成功: ${result.length} 根`);
+      logger.info(`获取 ${stockCode} K线成功（${result.sourceName}）: ${result.rows.length} 根`);
       return result;
     } catch (error: any) {
       logger.error(`获取 ${stockCode} K线失败:`, error.message);
@@ -144,17 +154,18 @@ export class StockKlineService {
    * 供快照上传 / AI 复盘等依赖「权威收盘价」的场景使用；与 scripts/backfill-review-close-price.mjs 口径一致
    * @param stockCode 股票代码（如 600000 / 000063 / 512630）
    * @param tradeDate 目标交易日（YYYY-MM-DD）
-   * @returns { tradeDate, close, changePct, volume }；目标日缺失或偏离最近交易日超 14 天返回 null
+   * @returns { tradeDate, close, changePct, volume, sourceName }；目标日缺失或偏离最近交易日超 14 天返回 null
    */
   async getClosePrice(stockCode: string, tradeDate: string): Promise<{
     tradeDate: string;
     close: number;
     changePct: number | null;
     volume: number;
+    sourceName: string;
   } | null> {
     try {
       // 拉取 320 根前复权日K，覆盖 14 天容差窗口及涨跌幅、成交量的计算
-      const rows = await this.fetchKlineRows(stockCode, 320, 'qfq');
+      const { rows, sourceName } = await this.fetchKlineRows(stockCode, 320, 'qfq');
       const target = String(tradeDate ?? '').slice(0, 10);
       if (!target || !rows.length) return null;
 
@@ -183,8 +194,8 @@ export class StockKlineService {
         : null;
       const volume = bar.volume;
 
-      logger.info(`获取 ${stockCode} ${bar.date} 收盘价成功: ${close}`);
-      return { tradeDate: bar.date, close, changePct, volume };
+      logger.info(`获取 ${stockCode} ${bar.date} 收盘价成功（${sourceName}）: ${close}`);
+      return { tradeDate: bar.date, close, changePct, volume, sourceName };
     } catch (error: any) {
       logger.error(`获取 ${stockCode} 收盘价失败:`, error.message);
       return null;

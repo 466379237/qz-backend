@@ -70,6 +70,6 @@ export type {
   StockRecentNewsResult,
   StockRecentNewsItem,
 } from './providers/news.provider.js';
-export type { BoardKlineBar, MxBoardSeries } from './providers/boardKline.provider.js';
+export type { BoardKlineBar, MxBoardClose } from './providers/boardKline.provider.js';
 
 export { classifySecurity, getMarketPrefix, isLikelyGarbledName } from './utils.js';

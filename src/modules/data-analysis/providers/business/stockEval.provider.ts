@@ -7,12 +7,13 @@ import { aiModelService } from '../aiModel.provider.js';
 import { stockPriceService, isLikelyGarbledName, type StockRealtimeQuote } from '../../../data-fetch/providers/stockPrice.provider.js';
 import { stockHolderService, type StockHolderInfo, type StockHolderTrend } from '../../../data-fetch/providers/stockHolder.provider.js';
 import { stockMarginService, type StockMarginInfo } from '../../../data-fetch/providers/stockMargin.provider.js';
-import { stockKlineService } from '../../../data-fetch/providers/stockKline.provider.js';
+import { dataFetch } from '../../../data-fetch/index.js';
 import { hotspotSnapshotService } from '../../../data-fetch/providers/hotspotSnapshot.provider.js';
 import { strategyIndicatorService } from '../strategyIndicator.provider.js';
 import { dataAnalysis } from '../../index.js';
 import { calcVolumeStats, calcMa3Ma8 } from '../../../../utils/techIndicators.js';
 import { type StrategySignalResult } from '../../../../constants/strategyContract.js';
+import { roundPriceByType } from '../../../../utils/securityType.js';
 import { logger } from '../../../../utils/logger.js';
 import {
   STOCK_AI_MODE_CONFIG_KEY,
@@ -929,11 +930,15 @@ export class StockEvalService {
     }
 
     // 一、量能指标：日K 计算量比 / 5-10日均量 / 量价关系 + 融资融券
-    let volumeBlock = '【量能指标】日K 数据获取失败：量比/均量维度标注「暂无法获取」。';
-    try {
-      const klines = await stockKlineService.getDailyKline(identity.code, 60);
+    // 量能与38战法两块共用同一份日K：只经门面拉取一次（失败/空K线解包为 []），避免重复请求行情源
+    const klineRes = await dataFetch.kline.getDaily({ code: identity.code, limit: 60 });
+    const klines = klineRes.success ? klineRes.data : [];
+    let volumeBlock: string;
+    if (!klines.length) {
+      volumeBlock = '【量能指标】日K 获取失败：量比/均量维度标注「暂无法获取」，禁止编造。';
+    } else {
       const vol = calcVolumeStats(klines);
-      const lastDate = klines.length ? String((klines[klines.length - 1] as any).date || '') : '';
+      const lastDate = String((klines[klines.length - 1] as any).date || '');
       if (vol && Number.isFinite(vol.volume)) {
         const ratio5 = vol.ratio5 != null ? vol.ratio5.toFixed(2) : 'null';
         const ratio10 = vol.ratio10 != null ? vol.ratio10.toFixed(2) : 'null';
@@ -948,16 +953,12 @@ export class StockEvalService {
       } else {
         volumeBlock = '【量能指标】日K 有效成交量不足：量比/均量维度标注「暂无法获取」，禁止编造。';
       }
-    } catch (error: any) {
-      logger.warn(`渠道商持仓检查量能数据获取失败: code=${identity.code}, error=${error?.message || error}`);
-      volumeBlock = '【量能指标】日K 获取失败：量比/均量维度标注「暂无法获取」，禁止编造。';
     }
     lines.push(volumeBlock);
     lines.push(this.buildFundFlowContext());
 
-    // 二、启动战法匹配度：均线38战法（MA3/MA8）从日K确定性计算
+    // 二、启动战法匹配度：均线38战法（MA3/MA8）从日K确定性计算（复用上方同一份日K，不再重复拉取）
     try {
-      const klines = await stockKlineService.getDailyKline(identity.code, 60);
       const ma = calcMa3Ma8(klines);
       const ma3 = ma.ma3;
       const ma8 = ma.ma8;
@@ -972,8 +973,8 @@ export class StockEvalService {
         lines.push(
           [
             '【启动战法匹配度｜均线38战法｜权威日K】',
-            `MA3=${last3.toFixed(3)}、MA8=${last8.toFixed(3)}（较昨日：MA3 ${prev3 != null ? (rising ? '上行' : '下行') : 'null'} / MA8 ${prev8 != null ? (last8 >= prev8 ? '上行' : '下行') : 'null'}）`,
-            `关系：${cross}${last3 === last8 ? '' : `，间距 ${(Math.abs(last3 - last8)).toFixed(3)}（约${((Math.abs(last3 - last8) / last8) * 100).toFixed(2)}%）`}`,
+            `MA3=${roundPriceByType(last3, identity.code)}、MA8=${roundPriceByType(last8, identity.code)}（较昨日：MA3 ${prev3 != null ? (rising ? '上行' : '下行') : 'null'} / MA8 ${prev8 != null ? (last8 >= prev8 ? '上行' : '下行') : 'null'}）`,
+            `关系：${cross}${last3 === last8 ? '' : `，间距 ${roundPriceByType(Math.abs(last3 - last8), identity.code)}（约${((Math.abs(last3 - last8) / last8) * 100).toFixed(2)}%）`}`,
             '解读：MA3上行并维持于MA8上方=38战法多头雏形、具启动潜力；MA3下穿走弱=不满足、回避。',
             '数值由服务端权威回写，AI 只做匹配度描述，禁止改写数值。',
           ].join('\n'),

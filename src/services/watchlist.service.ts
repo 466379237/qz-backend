@@ -220,6 +220,15 @@ export class WatchlistService {
     if (data.evaluatedAt !== undefined) {
       updateData.evaluatedAt = data.evaluatedAt ? new Date(data.evaluatedAt) : null;
     }
+    // 手动调整关注等级：直接改写累计积分，并同步派生 watch_level，保证二者一致
+    if (data.watchScore !== undefined) {
+      const score = Number(data.watchScore);
+      if (!Number.isFinite(score) || !Number.isInteger(score)) {
+        throw new Error('watchScore 须为整数');
+      }
+      updateData.watchScore = score;
+      updateData.watchLevel = deriveWatchLevel(score);
+    }
 
     await db.update(watchlist)
       .set(updateData)

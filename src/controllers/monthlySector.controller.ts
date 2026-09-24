@@ -1,32 +1,29 @@
 import { Context } from 'hono';
 import { getCurrentUserId } from '../utils/auth.js';
 import { monthlySectorService } from '../services/monthlySector.service.js';
+import { sysConfigService } from '../services/sysConfig.service.js';
 import { sectorHeatService } from '../modules/data-fetch/providers/sectorHeat.provider.js';
-import { boardMa38ScoreService } from '../modules/data-analysis/providers/business/boardMa38Score.provider.js';
+import { boardMa38ScoreService, isMa38AutoRunTime } from '../modules/data-analysis/providers/business/boardMa38Score.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 
 /**
- * 本月投资板块控制器
+ * 投资板块控制器（用户级单一选择，不按月隔离）
  */
 export const monthlySectorController = {
-  /** 查询某年月的已选投资板块 */
-  async getByMonth(c: Context) {
+  /** 查询用户已选投资板块 */
+  async getSelections(c: Context) {
     try {
       const userId = getCurrentUserId(c);
-      const year = parseInt(c.req.query('year') || '');
-      const month = parseInt(c.req.query('month') || '');
-      if (!year || !month) return c.json(fail(1001, 'year / month 参数无效'));
-
-      const result = await monthlySectorService.getByMonth(userId, year, month);
+      const result = await monthlySectorService.getSelections(userId);
       return c.json(success(result));
     } catch (error: any) {
-      logger.error('查询本月投资板块失败:', error.message);
+      logger.error('查询投资板块失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
 
-  /** 保存某年月的投资板块（替换式） */
+  /** 保存投资板块（替换式） */
   async save(c: Context) {
     try {
       const userId = getCurrentUserId(c);
@@ -34,9 +31,31 @@ export const monthlySectorController = {
       const result = await monthlySectorService.save(userId, body);
       return c.json(success(result, '保存成功'));
     } catch (error: any) {
-      logger.error('保存本月投资板块失败:', error.message);
+      logger.error('保存投资板块失败:', error.message);
       const msg = error?.message || '服务器内部错误';
       if (/至少|最多|不合法|不存在/.test(msg)) return c.json(fail(4001, msg));
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 登录后板块38评分预热：开关（sys_configs.ma38_auto_query）开启时后台异步触发，不阻塞响应
+   *  时间门禁：仅每日 15:00 后（收盘后）启动自动分析，15:00 前返回 started=false（由前端定时器到点再触发）
+   *  读库优先（force=false）：已落库齐全则直接返回，不再重算；单飞由 provider 保证不重复计算 */
+  async ma38Warmup(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const cfg = await sysConfigService.getByKey('ma38_auto_query');
+      const enabled = !!cfg && cfg.enabled !== false && String(cfg.configValue) !== '0';
+      if (!enabled) return c.json(success({ started: false, reason: 'disabled' }));
+      // 收盘前不启动自动分析：分析日期键=最近交易日，当日已成功板块不会被重复分析
+      if (!isMa38AutoRunTime()) return c.json(success({ started: false, reason: 'before_1500' }));
+      // fire-and-forget：慢速预热（妙想批量/限频限制），失败仅告警不影响登录
+      void boardMa38ScoreService
+        .getAllIndicators(userId, undefined, false)
+        .catch((e: any) => logger.warn('板块38评分预热失败:', e?.message || e));
+      return c.json(success({ started: true }));
+    } catch (error: any) {
+      logger.error('板块38评分预热触发失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
@@ -77,6 +96,12 @@ export const monthlySectorController = {
       if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return c.json(fail(4001, 'date 无效'));
       const targetDate = rawDate || undefined;
       const result = await boardMa38ScoreService.getAllIndicators(userId, stockCodes, force, targetDate, readOnly);
+      // 来源命中分布日志（勿抛）：妙想权威 / 东财兜底 / 无评分
+      try {
+        const mx = result.filter((r) => r.dataSource === 'mx').length;
+        const ez = result.filter((r) => r.dataSource === 'eastmoney').length;
+        logger.info(`[ma38] userId=${userId} 返回板块 ${result.length} 条（妙想 ${mx} / 东财 ${ez} / 无 ${result.length - mx - ez}）force=${force} readOnly=${readOnly}`);
+      } catch { /* 日志仅辅助 */ }
       return c.json(success(result));
     } catch (error: any) {
       logger.error('查询板块38指标失败:', error.stack || error.message);
@@ -136,6 +161,37 @@ export const monthlySectorController = {
       return c.json(success({ written, tradeDate }));
     } catch (error: any) {
       logger.error('保存板块38评分失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 某板块的评分落库记录（按交易日倒序，含每日热度分值），供「加分项明细」弹窗列表 */
+  async ma38ScoreHistory(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const conceptId = parseInt(c.req.query('conceptId') || '');
+      if (!Number.isInteger(conceptId)) return c.json(fail(4001, 'conceptId 无效'));
+      const result = await boardMa38ScoreService.getScoreHistory(userId, conceptId);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询板块评分记录失败:', error.stack || error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 删除某板块某交易日的38评分记录 + 该日热度分值记录（热度为全市场公共数据） */
+  async ma38ScoreDelete(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body: any = await c.req.json();
+      const conceptId = Number(body?.conceptId);
+      const tradeDate = String(body?.tradeDate || '').trim();
+      if (!Number.isInteger(conceptId) || conceptId <= 0) return c.json(fail(4001, 'conceptId 无效'));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return c.json(fail(4001, 'tradeDate 无效'));
+      const result = await boardMa38ScoreService.deleteScoreRecord(userId, conceptId, tradeDate);
+      return c.json(success(result, '删除成功'));
+    } catch (error: any) {
+      logger.error('删除板块评分记录失败:', error.stack || error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

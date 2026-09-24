@@ -3,11 +3,12 @@ import { generateUuid } from '../../../utils/uuid.js';
 import { getDb } from '../../../config/database.js';
 import { strategies, stockMaDiffHistory, stockStrategyDirection } from '../../../db/schema.js';
 import { logger } from '../../../utils/logger.js';
-import { stockKlineService } from '../../data-fetch/providers/stockKline.provider.js';
+import { dataFetch } from '../../data-fetch/index.js';
 import { stockPoolService } from '../../../services/stockPool.service.js';
 import { calcStockIndicators, calcMa3Ma8, calcMacd } from '../../../utils/techIndicators.js';
 import { BUILTIN_STRATEGY_KEYS } from '../../../constants/assessmentStrategies.js';
 import { BUILTIN_STRATEGY_REGISTRY, type StrategySignalResult } from '../../../constants/strategyContract.js';
+import { roundPriceByType } from '../../../utils/securityType.js';
 
 /**
  * 战法维度权威信号（后端计算，禁止 AI 编造数值）
@@ -202,10 +203,13 @@ class StrategyIndicatorService {
     prefetchedKlines?: any[],
   ): Promise<{ text: string; signals: StrategySignals | null }> {
     try {
-      // 复用调用方已拉取的日K（如首页自动回补），避免重复请求行情源；未传则自行拉取
+      // 复用调用方已拉取的日K（如首页自动回补），避免重复请求行情源；未传则走门面拉取（失败/空解包为 []）
       const klines = prefetchedKlines && Array.isArray(prefetchedKlines) && prefetchedKlines.length
         ? prefetchedKlines
-        : await stockKlineService.getDailyKline(stockCode, 120);
+        : await (async () => {
+            const res = await dataFetch.kline.getDaily({ code: stockCode, limit: 120 });
+            return res.success ? res.data : [];
+          })();
       if (!Array.isArray(klines) || klines.length < 20) return { text: '', signals: null };
       // MACD 战法（标准 12/26/9）：取 calcStockIndicators 的 macd 组
       const { macd } = calcStockIndicators(klines);
@@ -507,7 +511,8 @@ class StrategyIndicatorService {
         if (!h) break;
         const code = h.stockCode;
         try {
-          const klines = await stockKlineService.getDailyKline(code, 120);
+          const res = await dataFetch.kline.getDaily({ code, limit: 120 });
+          const klines = res.success ? res.data : [];
           // 最新闭盘日即上一个交易日（非交易日/盘中取到的是最近已收盘K线）
           const tradeDate = klines && klines.length ? String(klines[klines.length - 1]?.date || '') || null : null;
           const block = await this.buildStrategyAuthorityBlock(code, userId, {}, metas, klines);
@@ -571,14 +576,14 @@ class StrategyIndicatorService {
           stockCode,
           stockName,
           tradeDate,
-          ma3: signals.ma3.toFixed(3),
-          ma8: signals.ma8.toFixed(3),
+          ma3: roundPriceByType(signals.ma3, stockCode),
+          ma8: roundPriceByType(signals.ma8, stockCode),
           diffPct: signals.diffPct.toFixed(4),
         } as any)
         .onDuplicateKeyUpdate({
           set: {
-            ma3: signals.ma3.toFixed(3),
-            ma8: signals.ma8.toFixed(3),
+            ma3: roundPriceByType(signals.ma3, stockCode),
+            ma8: roundPriceByType(signals.ma8, stockCode),
             diffPct: signals.diffPct.toFixed(4),
             updatedAt: new Date(),
           } as any,

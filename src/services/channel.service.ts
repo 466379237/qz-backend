@@ -6,11 +6,11 @@ import {
   channelStocks,
   watchlist,
   stockPool,
-  stockPrices,
   tradingRounds,
   clearedHoldingsHistory,
 } from '../db/schema.js';
 import { watchlistService } from './watchlist.service.js';
+import { stockLookupService } from '../modules/data-fetch/providers/stockLookup.provider.js';
 import { logger } from '../utils/logger.js';
 import type {
   CreateChannelDto,
@@ -21,13 +21,15 @@ import type {
 
 /**
  * 判断渠道商股票名称是否需要解析兜底：
- * 空值 / 与代码相同 / 纯数字（疑似把代码当名称填） / 乱码占位（?、�）
+ * 空值 / 与代码相同 / 纯数字（疑似把代码当名称填） / 交易所前缀+代码（如 sh601100， secid 格式粘贴到名称） / 乱码占位（?、�）
  */
 function needsStockNameResolve(name: string, stockCode: string): boolean {
   const s = String(name || '').trim();
   if (!s) return true;
   if (s === stockCode) return true;
   if (/^\d+$/.test(s)) return true;
+  // 兼容 sh601100/sz000001/bj430047 这类把交易所 secid 当名称存入的脏数据
+  if (/^(sh|sz|bj)\d{6}$/i.test(s)) return true;
   return s.includes('?') || s.includes('�');
 }
 
@@ -426,22 +428,15 @@ export class ChannelService {
   }
 
   /**
-   * 解析股票名称兜底：用户填写的名称疑似代码/乱码/为空时，用代码从股价表反查真实名称，
-   * 避免出现「名称列存的是代码」这类脏数据
+   * 解析股票名称兜底：用户填写的名称疑似代码/乱码/为空时，用代码反查真实名称
+   * （本地行情表 → 代码/名称互查），避免出现「名称列存的是代码」这类脏数据
    */
   private async resolveStockName(stockCode: string, submittedName: string): Promise<string> {
     const name = String(submittedName || '').trim();
     if (!needsStockNameResolve(name, stockCode)) return name;
-    const db = getDb();
-    const [price] = await db
-      .select({ stockName: stockPrices.stockName })
-      .from(stockPrices)
-      .where(eq(stockPrices.stockCode, stockCode))
-      .limit(1);
-    if (price?.stockName && !needsStockNameResolve(price.stockName, stockCode)) {
-      return price.stockName.trim();
-    }
-    // 股价表也无有效名称时，退回用户提交值（空串交由外层校验拦截）
+    const resolved = await stockLookupService.resolveNameByCode(stockCode);
+    if (resolved) return resolved;
+    // 兜底链也无有效名称时，退回用户提交值（空串交由外层校验拦截）
     return name;
   }
 

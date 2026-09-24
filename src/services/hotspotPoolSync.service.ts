@@ -3,6 +3,7 @@ import { stockPoolService } from './stockPool.service.js';
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { logger } from '../utils/logger.js';
 import type { HotspotPeriod } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
+import { SYSTEM_USER_ID } from '../modules/data-analysis/providers/business/boardMa38Score.provider.js';
 
 export interface HotspotPoolSyncResult {
   conceptsCreated: number;
@@ -114,11 +115,14 @@ export class HotspotPoolSyncService {
 
   /**
    * 热度榜板块补充：把今日涨幅前10 + 跌幅前10 板块（chart.json heatRefs）
-   * upsert 进用户概念板块库，解决 month-sectors 板块不全问题。
+   * upsert 进概念板块库，解决 month-sectors 板块不全问题。
+   * 【全局基础数据】板块库为所有用户共享：统一写 SYSTEM_USER_ID=0 全局库（传入 userId 仅用于日志）。
    * 去重：upsertFromHotspot 按 BK 码优先、名称兜底，命中已有概念则更新不新建；
    * 仅建概念（不带成分股），避免为跌幅板块额外调用选股 API。
    */
   async syncHeatRanking(userId: number): Promise<{ conceptsCreated: number; conceptsUpdated: number; errors: string[] }> {
+    // 板块库全局共享：写入固定 SYSTEM_USER_ID 全局库，任何用户触发的当日热点刷新都补充同一份
+    userId = SYSTEM_USER_ID;
     const out = { conceptsCreated: 0, conceptsUpdated: 0, errors: [] as string[] };
     const heatRefs = hotspotFetchService.readChartBundle()?.today?.heatRefs || [];
     if (!heatRefs.length) {

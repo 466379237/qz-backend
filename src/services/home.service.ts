@@ -93,16 +93,16 @@ export class HomeService {
   }
 
   /**
-   * 待办计划（status=PENDING，未来7天，最多 10 条）
+   * 待办计划（status=PENDING，未来5天，最多 10 条）
    */
   private async getPendingPlans(userId: number): Promise<any[]> {
     const now = new Date();
 
-    // 时间窗口：今天(含) ~ 今天+7天(含)；日期为 YYYY-MM-DD，字符串字典序即日期顺序
+    // 时间窗口：今天(含) ~ 今天+5天(含)；日期为 YYYY-MM-DD，字符串字典序即日期顺序
     const pad = (n: number) => String(n).padStart(2, '0');
     const fmt = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
     const end = new Date(now);
-    end.setDate(end.getDate() + 7);
+    end.setDate(end.getDate() + 5);
     const todayStr = fmt(now);
     const endStr = fmt(end);
 

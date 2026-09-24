@@ -1,4 +1,4 @@
-import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, smallint, tinyint, index, unique } from 'drizzle-orm/mysql-core';
+import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, index, unique } from 'drizzle-orm/mysql-core';
 
 // ============================================================
 // Drizzle ORM Schema 定义 — 8张表
@@ -1356,24 +1356,23 @@ export const memos = mysqlTable('memos', {
 }));
 
 /**
- * 本月投资板块选择表 monthly_sector_selections
- * 用户按月从概念板块库（concept_boards）中多选 1~5 个作为本月投资方向
- * 一个用户一个月可选中多个概念，每条记录对应一个概念（concept_id）
+ * 投资板块选择表 monthly_sector_selections
+ * 用户从概念板块库（concept_boards）中多选 1~5 个作为投资方向（用户级单一选择，不按月隔离）
+ * 一个用户可选中多个概念，每条记录对应一个概念（concept_id）
  */
 export const monthlySectorSelections = mysqlTable('monthly_sector_selections', {
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   /** 所属用户ID */
   userId: bigint('user_id', { mode: 'number' }).notNull(),
-  /** 年份 */
-  year: smallint('year').notNull(),
-  /** 月份 1-12 */
-  month: tinyint('month').notNull(),
   /** 概念板块ID（concept_boards.id） */
   conceptId: bigint('concept_id', { mode: 'number' }).notNull(),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
-});
+}, (table) => ({
+  ukUserConcept: unique('uk_mss_user_concept').on(table.userId, table.conceptId),
+  idxUser: index('idx_mss_user').on(table.userId),
+}));
 
 /**
  * 38战法 MA3/MA8 相差值历史表 stock_ma_diff_history
@@ -1547,6 +1546,8 @@ export const sectorMa38Score = mysqlTable('sector_ma38_score', {
   highLow: decimal('high_low', { precision: 8, scale: 4 }),
   /** 数据状态：'ok'=评分计算成功；'no_data'=该复盘日三源均取不到K线（占位，总分0，保证读库覆盖全板块避免每次全量重算） */
   dataStatus: varchar('data_status', { length: 8 }).notNull().default('ok'),
+  /** 板块K线数据来源：'mx'=妙想每日收盘价；'eastmoney'=东财板块指数日K；'no_data'=未命中任何来源 */
+  dataSource: varchar('data_source', { length: 16 }).notNull().default('no_data'),
   /** 最新收盘价（原始指标，便于追溯） */
   closePrice: decimal('close_price', { precision: 14, scale: 4 }),
   /** 当日 MA3 */

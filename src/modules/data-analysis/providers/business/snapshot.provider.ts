@@ -7,9 +7,10 @@ import { logger } from '../../../../utils/logger.js';
 import type { HoldingSnapshot, UploadSnapshotResult, SnapshotBatchItem, SnapshotDateCheckResult } from '../../../../types/index.js';
 import { dataDictService } from '../../../../services/dataDict.service.js';
 import { sysConfigService } from '../../../../services/sysConfig.service.js';
-import { stockKlineService } from '../../../data-fetch/providers/stockKline.provider.js';
+import { dataFetch } from '../../../data-fetch/index.js';
+import type { CloseQuote } from '../../../data-fetch/types.js';
 import { watchlistService } from '../../../../services/watchlist.service.js';
-import { classifySecurityType } from '../../../../utils/securityType.js';
+import { classifySecurityType, roundPriceByType } from '../../../../utils/securityType.js';
 // 连涨/连跌/横盘趋势判定纯内核（第四批：已抽入 data-analysis）
 import { detectPriceTrend } from '../priceTrend.provider.js';
 
@@ -80,10 +81,12 @@ export class SnapshotService {
     // 快照业务日（YYYY-MM-DD），用于取官方收盘价
     const tradeDateStr = formatLocalDate(snapshotDate);
 
-    // ★ 0. 预取全部官方收盘价（腾讯日K），任一只缺失即整体中止，避免半写状态
-    const closeQuoteMap = new Map<string, NonNullable<Awaited<ReturnType<typeof stockKlineService.getClosePrice>>>>();
+    // ★ 0. 预取全部官方收盘价（门面 dataFetch.kline.getClose，失败/无行情解包为 null），
+    //      任一只缺失即整体中止，避免半写状态
+    const closeQuoteMap = new Map<string, CloseQuote>();
     for (const row of rows) {
-      const closeQuote = await stockKlineService.getClosePrice(row.stockCode, tradeDateStr);
+      const res = await dataFetch.kline.getClose(row.stockCode, tradeDateStr);
+      const closeQuote = res.success ? res.data : null;
       if (!closeQuote) {
         throw new Error(
           `无法获取 ${row.stockCode}（${row.stockName}）在 ${tradeDateStr} 的官方收盘价，已中止上传。请稍后重试，勿使用文本现价凑数。`
@@ -186,7 +189,8 @@ export class SnapshotService {
           `忽略上传文本现价: ${row.stockCode} 文本=${row.latestPrice}, 接口收盘=${closeQuote.close}(${closeQuote.tradeDate})`
         );
       }
-      const latestPrice = closeQuote.close;
+      // 权威收盘价按证券类型舍入（股票 2 位 / ETF·转债 3 位）
+      const latestPrice = Number(roundPriceByType(closeQuote.close, row.stockCode));
 
       // 2. 计算衍生指标（券商成本仅用上传文件成本价，防利滚利；市值/盈亏按接口收盘价）
       const marketValue = Math.round(row.quantity * latestPrice * 100) / 100;
@@ -198,7 +202,7 @@ export class SnapshotService {
       // 并入股票成本
       const stockTotalCost = Math.round((brokerTotalCost + roundHoldingCost) * 100) / 100;
       const effectiveCostPrice = row.quantity > 0
-        ? Math.round(stockTotalCost / row.quantity * 1000) / 1000
+        ? Number(roundPriceByType(stockTotalCost / row.quantity, row.stockCode))
         : 0;
       const unrealizedPnl = Math.round((marketValue - stockTotalCost) * 100) / 100;
       const pnlRatio = stockTotalCost > 0
@@ -1573,8 +1577,10 @@ export class SnapshotService {
     const dbHighestPrice = Number(priceRecord[0]?.highestPrice) || 0;
     const previousHighestPrice = existing.length > 0 ? Number(existing[0].highestPrice) || 0 : 0;
 
-    // 3. 计算最高价（三者取最大）
-    const highestPrice = Math.max(dbHighestPrice, previousHighestPrice, latestPrice);
+    // 3. 计算最高价（三者取最大），并按证券类型舍入（股票 2 位 / ETF·转债 3 位）
+    const highestPrice = Number(
+      roundPriceByType(Math.max(dbHighestPrice, previousHighestPrice, latestPrice), stockCode)
+    );
 
     // 4.5 轮次判定：以最近一条 quantity=0 快照为界，清仓后重新买入视为新一轮
     //     与 calcRoundHoldingCost 的轮次划分保持一致，避免继承上一轮的最高盈利/最大亏损
@@ -1697,8 +1703,9 @@ export class SnapshotService {
 
     let warningPrice: number, withdrawalPrice: number;
     if (quantity > 0) {
-      warningPrice = Math.round((costPrice + warningPnl / quantity) * 1000) / 1000;
-      withdrawalPrice = Math.round((costPrice + withdrawalPnl / quantity) * 1000) / 1000;
+      // 按证券类型舍入（股票 2 位 / ETF·转债 3 位）
+      warningPrice = Number(roundPriceByType(costPrice + warningPnl / quantity, stockCode));
+      withdrawalPrice = Number(roundPriceByType(costPrice + withdrawalPnl / quantity, stockCode));
     } else {
       // 无持仓时无法计算每股价格
       warningPrice = 0;
@@ -1900,17 +1907,17 @@ export class SnapshotService {
     const poolData: Record<string, any> = {
       uuid: generateUuid(),
       stockCode, stockName,
-      quantity, costPrice: costPrice.toString(),
-      latestPrice: latestPrice.toString(), marketValue: marketValue.toString(),
+      quantity, costPrice: roundPriceByType(costPrice, stockCode),
+      latestPrice: roundPriceByType(latestPrice, stockCode), marketValue: marketValue.toString(),
       unrealizedPnl: unrealizedPnl.toString(), pnlRatio: pnlRatio.toString(),
       highestProfit: metrics.highestProfit.toString(),
       lowestProfit: metrics.lowestProfit.toString(),
       currentDrawdown: metrics.currentDrawdown.toString(),
-      highestPrice: metrics.highestPrice.toString(),
+      highestPrice: roundPriceByType(metrics.highestPrice, stockCode),
       warningLine: metrics.warningLine ? metrics.warningLine.toString() : pullbackDefaults.warningLine,
       withdrawalLine: metrics.withdrawalLine ? metrics.withdrawalLine.toString() : pullbackDefaults.withdrawalLine,
-      warningPrice: metrics.warningPrice?.toString() ?? null,
-      withdrawalPrice: metrics.withdrawalPrice?.toString() ?? null,
+      warningPrice: metrics.warningPrice != null ? roundPriceByType(metrics.warningPrice, stockCode) : null,
+      withdrawalPrice: metrics.withdrawalPrice != null ? roundPriceByType(metrics.withdrawalPrice, stockCode) : null,
       stockStatus: metrics.stockStatus,
       dangerLevel: metrics.dangerLevel,
       // DK状态

@@ -14,6 +14,7 @@ import {
   assertConsecutiveTradingDays,
   nextTradingDay,
 } from '../utils/tradingDays.js';
+import { priceDigitsOf, roundPriceByType } from '../utils/securityType.js';
 import type { UploadSnapshotResult } from '../types/index.js';
 
 /** 混合持仓来源 */
@@ -126,7 +127,7 @@ function fingerprint(row: {
     String(row.stockCode).trim(),
     String(row.direction).trim(),
     String(row.quantity),
-    normalizeDecimal(row.avgPrice),
+    normalizeDecimal(row.avgPrice, row.stockCode),
   ].join('|');
 }
 
@@ -144,11 +145,14 @@ function normalizeTime(value: string): string {
   return raw;
 }
 
-/** 规范化小数比较用字符串 */
-function normalizeDecimal(value: string | number): string {
+/**
+ * 规范化小数比较用字符串
+ * 精度必须与落库口径一致（股票 2 位 / ETF·转债 3 位），否则去重指纹会因精度不一致而失效
+ */
+function normalizeDecimal(value: string | number, code?: string | number | null): string {
   const n = Number(value);
   if (!Number.isFinite(n)) return String(value);
-  return n.toFixed(3);
+  return n.toFixed(priceDigitsOf(code));
 }
 
 /** 生成导入批次号 yyyyMMddHHmmss */
@@ -263,7 +267,7 @@ function parseExcelBuffer(buffer: Buffer): { rows: ParsedRow[]; invalid: number 
       stockName: String(mapped.stockName ?? '').trim() || stockCode,
       direction,
       quantity: Math.trunc(quantity),
-      avgPrice: avgPriceNum.toFixed(3),
+      avgPrice: roundPriceByType(avgPriceNum, stockCode),
       amount: amountNum.toFixed(2),
       commission: toDecimalString(mapped.commission, 2),
       otherFee: toDecimalString(mapped.otherFee, 2),
@@ -715,7 +719,7 @@ export class OperationRecordService {
         }
       }
 
-      const brokerCostPrice = Math.round((brokerTotalCost / qty) * 1000) / 1000;
+      const brokerCostPrice = Number(roundPriceByType(brokerTotalCost / qty, code));
       result.push({
         stockCode: code,
         stockName,
@@ -729,7 +733,7 @@ export class OperationRecordService {
     for (const [code, base] of baseline) {
       if (processed.has(code)) continue;
       if (base.qty <= 0) continue;
-      const brokerCostPrice = Math.round((base.brokerTotalCost / base.qty) * 1000) / 1000;
+      const brokerCostPrice = Number(roundPriceByType(base.brokerTotalCost / base.qty, code));
       result.push({
         stockCode: code,
         stockName: base.stockName,
@@ -780,7 +784,7 @@ export class OperationRecordService {
       stockName: t.stockName,
       direction: t.direction,
       quantity: t.quantity,
-      avgPrice: t.avgPrice.toFixed(3),
+      avgPrice: roundPriceByType(t.avgPrice, t.stockCode),
       shareBalance: t.shareBalance,
     }));
 
@@ -861,7 +865,7 @@ export class OperationRecordService {
 
     const lines = ['代码,名称,数量,最新价,成本价'];
     for (const item of preview.holdings) {
-      const priceStr = item.brokerCostPrice.toFixed(3);
+      const priceStr = roundPriceByType(item.brokerCostPrice, item.stockCode);
       lines.push(
         `${item.stockCode},${item.stockName},${item.quantity},${priceStr},${priceStr}`,
       );

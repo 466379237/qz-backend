@@ -1075,6 +1075,61 @@ async function runMigrations() {
       logger.warn('140 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 取消「月」概念：monthly_sector_selections 改为用户级单一选择（删 year/month 列与旧索引）
+    try {
+      const sectorNoMonthStatements = parseSqlFile(join(__dirname, '..', 'migrations', '141RemoveMonthFromMonthlySectorSelections.sql'));
+      for (const stmt of sectorNoMonthStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('141RemoveMonthFromMonthlySectorSelections.sql 迁移完成（投资板块取消按月）');
+    } catch (error: any) {
+      logger.warn('141 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 登录后自动查询板块38评分开关（sys_configs.ma38_auto_query，分组 sector）
+    try {
+      const ma38AutoQueryStatements = parseSqlFile(join(__dirname, '..', 'migrations', '142AddMa38AutoQueryConfig.sql'));
+      for (const stmt of ma38AutoQueryStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('142AddMa38AutoQueryConfig.sql 迁移完成（登录后自动查询板块评分开关）');
+    } catch (error: any) {
+      logger.warn('142 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 板块38评分表新增 K线数据来源列（data_source：mx/eastmoney/no_data，幂等）
+    try {
+      const ma38SourceStatements = parseSqlFile(join(__dirname, '..', 'migrations', '143AddSectorMa38DataSource.sql'));
+      for (const stmt of ma38SourceStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('143AddSectorMa38DataSource.sql 迁移完成（sector_ma38_score.data_source 列）');
+    } catch (error: any) {
+      logger.warn('143 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 股票类价格统一 2 位小数（ETF/可转债保留 3 位，列定义保持不变）
+    try {
+      const priceScaleStatements = parseSqlFile(join(__dirname, '..', 'migrations', '144NormalizeStockPriceTo2Digits.sql'));
+      for (const stmt of priceScaleStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('144NormalizeStockPriceTo2Digits.sql 迁移完成（股票价格归一 2 位）');
+    } catch (error: any) {
+      logger.warn('144 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 板块热度有效期 16 → 9 天（sys_configs.sector_heat_valid_days，幂等）
+    try {
+      const heatValidDaysStatements = parseSqlFile(join(__dirname, '..', 'migrations', '145SetSectorHeatValidDays9.sql'));
+      for (const stmt of heatValidDaysStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('145SetSectorHeatValidDays9.sql 迁移完成（板块热度有效期 9 天）');
+    } catch (error: any) {
+      logger.warn('145 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

@@ -7,6 +7,7 @@ import type { StockPoolItem, SaveStockPoolDto, StockRoundRecord, SaveStockRoundR
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
+import { roundPriceByType } from '../utils/securityType.js';
 
 /**
  * 股池服务 — CRUD + 批量查询
@@ -743,8 +744,9 @@ export class StockPoolService {
     }
     let warningPrice: number, withdrawalPrice: number;
     if (quantity > 0) {
-      warningPrice = Math.round((costPrice + warningPnl / quantity) * 1000) / 1000;
-      withdrawalPrice = Math.round((costPrice + withdrawalPnl / quantity) * 1000) / 1000;
+      // 按证券类型舍入（股票 2 位 / ETF·转债 3 位），与 profile 中价格列口径一致
+      warningPrice = Number(roundPriceByType(costPrice + warningPnl / quantity, stockCode));
+      withdrawalPrice = Number(roundPriceByType(costPrice + withdrawalPnl / quantity, stockCode));
     } else {
       warningPrice = 0;
       withdrawalPrice = 0;
@@ -758,8 +760,8 @@ export class StockPoolService {
         currentDrawdown: currentDrawdown.toFixed(2),
         warningLine: warningLine.toFixed(2),
         withdrawalLine: withdrawalLine.toFixed(2),
-        warningPrice: warningPrice.toFixed(3),
-        withdrawalPrice: withdrawalPrice.toFixed(3),
+        warningPrice: roundPriceByType(warningPrice, stockCode),
+        withdrawalPrice: roundPriceByType(withdrawalPrice, stockCode),
         isProfit,
         stockStatus,
         dangerLevel,
