@@ -166,6 +166,10 @@ export class HomeService {
         dangerLevel: stockPool.dangerLevel,
         trendType: stockPool.trendType,
         trendDays: stockPool.trendDays,
+        // 网格交易字段：供首页统计「冻结股票」只数（持仓量与冻结底仓比较），展示与刷新口径一致
+        gridTrading: stockPool.gridTrading,
+        gridBasePrice: stockPool.gridBasePrice,
+        gridFrozenQty: stockPool.gridFrozenQty,
       })
       .from(stockPool)
       .where(and(
@@ -179,6 +183,8 @@ export class HomeService {
     let totalMarketValue = 0;
     let totalPnl = 0;
     let totalCost = 0;
+    // 冻结股票只数：持仓量 >0 且 冻结数量 >0 且 持仓量 <= 冻结数量（已全部冻结、无多余仓位可做 T）
+    let frozenCount = 0;
 
     const list = records
       .map(r => {
@@ -209,6 +215,9 @@ export class HomeService {
       totalMarketValue += Number(r.marketValue) || 0;
       totalPnl += Number(r.unrealizedPnl) || 0;
       totalCost += (Number(r.quantity) || 0) * (Number(r.costPrice) || 0);
+      const qty = Number(r.quantity) || 0;
+      const frozenQty = Number(r.gridFrozenQty) || 0;
+      if (qty > 0 && frozenQty > 0 && qty <= frozenQty) frozenCount += 1;
     }
 
     const holdings = {
@@ -217,6 +226,7 @@ export class HomeService {
       totalPnl: Math.round(totalPnl * 100) / 100,
       totalPnlRatio: totalCost > 0 ? Math.round((totalPnl / totalCost) * 10000) / 100 : 0,
       list,
+      frozenCount,
     };
 
     // ---- 战法方向：按股票拆分多空战法（首页「看涨/看跌」两个模块数据源） ----

@@ -49,6 +49,32 @@ function nextWorkday(date: Date): Date {
   return result;
 }
 
+/**
+ * 按月计划提前预生成下月计划的窗口天数：
+ * 月底前 N 天起，把下月固定计划提前落库（如 9/27 起生成 10 月计划）。
+ * 为什么提前：避免服务恰好在 1 号凌晨未运行导致下月计划延迟出现。
+ */
+export const MONTHLY_PRE_GENERATE_DAYS = 4;
+
+/**
+ * 计算当前需要保证已生成计划的月份（month 为 0-based，与 JS Date 一致）
+ * - 当月始终在内（兜底补全当月剩余任务日/提醒日）
+ * - 当「今天 +N 天」已跨入下月（即月底倒数第 N 天窗口内），把下月也纳入；跨年自动进位
+ * 幂等由 ensureMonthlyGenerated 按目标月是否已有记录保证，重复调用安全
+ */
+export function resolveGenerateMonths(
+  today: Date = new Date(),
+): Array<{ year: number; month: number }> {
+  const months: Array<{ year: number; month: number }> = [
+    { year: today.getFullYear(), month: today.getMonth() },
+  ];
+  const ahead = new Date(today.getFullYear(), today.getMonth(), today.getDate() + MONTHLY_PRE_GENERATE_DAYS);
+  if (ahead.getFullYear() !== today.getFullYear() || ahead.getMonth() !== today.getMonth()) {
+    months.push({ year: ahead.getFullYear(), month: ahead.getMonth() });
+  }
+  return months;
+}
+
 export interface ScheduledPlanExecuteResult {
   taskType: ScheduledTaskType;
   skipped?: boolean;
@@ -92,7 +118,8 @@ export class ScheduledPlanExecutorService {
   /**
    * 月度翻页预生成：确保规则在目标月份已生成固定计划
    * - 幂等：目标月（plan_year/plan_month，含软删）已存在该规则计划 → 直接跳过，避免每月重复生成
-   * - 未生成则补全当月剩余任务日（TASK）与提前提醒（REMIND），与 previewGenerate 逻辑一致
+   * - 未生成则补全目标月内尚未过期的任务日（TASK）与提前提醒（REMIND），与 previewGenerate 逻辑一致
+   * - 目标月可为当月或下月（月底前 MONTHLY_PRE_GENERATE_DAYS 天窗口内提前预生成下月）
    * - 逐日生成由 execute 的 scheduledPlanId+planDate 判重兜底（含软删），天然防重复/防复活
    * @param year 目标年份
    * @param month 目标月份（0-based，与 JS Date 一致）

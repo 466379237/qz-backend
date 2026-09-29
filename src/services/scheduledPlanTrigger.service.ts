@@ -2,7 +2,7 @@ import { eq, and, isNull } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { scheduledPlans } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
-import { scheduledPlanExecutor } from './scheduledPlanExecutor.service.js';
+import { scheduledPlanExecutor, resolveGenerateMonths } from './scheduledPlanExecutor.service.js';
 import type { ScheduledRecurType, ScheduledRunStatus } from '../types/index.js';
 
 /**
@@ -218,21 +218,25 @@ export class ScheduledPlanTriggerService {
       try {
         const rule = await this.ensureTodayStatus(rawRule, today);
 
-        // 月度翻页预生成：本月尚未生成固定计划的 MONTHLY 规则，先补全当月日历
-        // （幂等：ensureMonthlyGenerated 内部按「该规则当月是否已有计划」判定，只会生成一次）
+        // 月度计划预生成：当月始终兜底补全；进入月底前 4 天窗口后连下月一并预生成
+        // （幂等：ensureMonthlyGenerated 按「该规则目标月是否已有计划」判定，每月只会生成一次）
         if (
           ((rule as { taskType?: string }).taskType || 'PLAN') === 'PLAN'
           && rule.recurType === 'MONTHLY'
         ) {
-          try {
-            await scheduledPlanExecutor.ensureMonthlyGenerated(
-              rule.userId,
-              rule,
-              today.getFullYear(),
-              today.getMonth(),
-            );
-          } catch (err: any) {
-            logger.error(`月度计划预生成失败 id=${rule.id}: ${err.message}`);
+          for (const targetMonth of resolveGenerateMonths(today)) {
+            try {
+              await scheduledPlanExecutor.ensureMonthlyGenerated(
+                rule.userId,
+                rule,
+                targetMonth.year,
+                targetMonth.month,
+              );
+            } catch (err: any) {
+              logger.error(
+                `月度计划预生成失败 id=${rule.id}, month=${targetMonth.year}-${targetMonth.month + 1}: ${err.message}`,
+              );
+            }
           }
         }
 

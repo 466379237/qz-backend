@@ -32,6 +32,11 @@ const SHARED_STOCK_AI_MODE_NAME = '股票AI测评（多角色）';
 const LEGACY_STOCK_EVAL_MODE_NAME = '股票测评查询';
 /** 渠道商持仓检查「多维智库」新模式名（匹配时才注入增强三维度数据） */
 const ENHANCED_CHANNEL_HOLDING_AI_MODE_NAME = '渠道商持仓检查（多维智库）';
+/** 关注股购入检查「多维智库」新模式名（匹配时才注入增强三维度数据，与渠道商同构） */
+const ENHANCED_WATCHLIST_PURCHASE_AI_MODE_NAME = '关注股购入检查（多维智库）';
+
+/** 三维度增强数据的业务场景：文案口径随「续持判断」与「购入判断」微调，取数逻辑完全共用 */
+type EnhancedThreeDimScene = 'channel-holding' | 'watchlist-purchase';
 
 /** 固定建议枚举 */
 export const STOCK_EVAL_SUGGEST_VALUES = ['关注', '观望', '不建议'] as const;
@@ -846,12 +851,18 @@ export class StockEvalService {
     }
     const mode = await this.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
     const model = await this.resolveWatchlistPurchaseAiModel();
+    const extraLines: string[] = [
+      '【任务】评估该关注股当前是否有购入必要。',
+      'suggest 只能是：建议购入 / 观望 / 不购入（不要输出「关注/不建议」）。',
+      '最终是否购入由用户确认，你只给 suggest 与 reason。',
+    ];
+    // 仅当所选模式为关注股「多维智库」时注入增强三维度数据（量能/战法/板块热度），与渠道商持仓检查同构；原模式行为保持不变
+    if (mode?.modeName === ENHANCED_WATCHLIST_PURCHASE_AI_MODE_NAME) {
+      const enhanced = await this.buildEnhancedThreeDimContext(kw, 'watchlist-purchase');
+      extraLines.push(...enhanced);
+    }
     const result = await this.runEval(kw, mode, model, {
-      extraLines: [
-        '【任务】评估该关注股当前是否有购入必要。',
-        'suggest 只能是：建议购入 / 观望 / 不购入（不要输出「关注/不建议」）。',
-        '最终是否购入由用户确认，你只给 suggest 与 reason。',
-      ],
+      extraLines,
     }, userId);
     if (result.parsed) {
       const mapped = this.normalizePurchaseSuggest(
@@ -883,7 +894,7 @@ export class StockEvalService {
     ];
     // 仅当所选模式为「多维智库」时注入增强三维度数据（量能/战法/板块热度），原模式行为保持不变
     if (mode?.modeName === ENHANCED_CHANNEL_HOLDING_AI_MODE_NAME) {
-      const enhanced = await this.buildEnhancedChannelHoldingContext(kw);
+      const enhanced = await this.buildEnhancedThreeDimContext(kw, 'channel-holding');
       extraLines.push(...enhanced);
     }
     const result = await this.runEval(kw, mode, model, {
@@ -899,13 +910,21 @@ export class StockEvalService {
   }
 
   /**
-   * 构建「渠道商持仓检查（多维智库）」增强数据块
+   * 构建「多维智库」三维度增强数据块（渠道商续持检查 / 关注股购入检查共用）
    * 将量能（成交量趋势/量价/融资融券）、启动战法匹配度（均线38战法）、板块热度（热点快照 + 个股行业）注入 AI 上下文。
    * 所有数值只取权威数据源（日K/热点快照/融资融券），取不到的维度明确标注「暂无法获取」，禁止编造。
+   * @param scene channel-holding=续持口径（利于续持/出货减仓）；watchlist-purchase=购入口径（启动潜力/建仓时机）
    */
-  private async buildEnhancedChannelHoldingContext(keyword: string): Promise<string[]> {
+  private async buildEnhancedThreeDimContext(
+    keyword: string,
+    scene: EnhancedThreeDimScene,
+  ): Promise<string[]> {
     const identity = await this.resolveStockIdentity(keyword);
-    const lines: string[] = ['【增强三维度数据】仅供判断继续持有/减仓/卖出时使用；数值只能取自下列权威快照，禁止编造或改写；缺少的维度在输出中标注「暂无法获取」。'];
+    const purposeLine =
+      scene === 'watchlist-purchase'
+        ? '【增强三维度数据】仅供判断建议购入/观望/不购入时使用；数值只能取自下列权威快照，禁止编造或改写；缺少的维度在输出中标注「暂无法获取」。'
+        : '【增强三维度数据】仅供判断继续持有/减仓/卖出时使用；数值只能取自下列权威快照，禁止编造或改写；缺少的维度在输出中标注「暂无法获取」。';
+    const lines: string[] = [purposeLine];
 
     // 个股行业/概念：来自股池 stock_pool.industry（多选逗号分隔），取不到为 null
     let industry: string | null = null;
@@ -923,7 +942,7 @@ export class StockEvalService {
       lines.push(
         '【标的解析】未能从输入解析出股票代码：量能、战法、板块热度三维度均须标注「暂无法获取」；仅可基于用户输入的行情快照做定性判断，禁止编造任何数值。',
       );
-      lines.push(this.buildSectorHeatContext(industry));
+      lines.push(this.buildSectorHeatContext(industry, scene));
       lines.push(this.buildFundFlowContext());
       lines.push('【增强三维度数据结束】');
       return lines;
@@ -970,36 +989,49 @@ export class StockEvalService {
       if (last3 != null && last8 != null) {
         const cross = last3 >= last8 ? 'MA3在MA8上方' : 'MA3在MA8下方';
         const rising = prev3 != null && last3 >= prev3;
+        // 解读口径随业务场景区分：续持判断 vs 购入（建仓时机）判断
+        const interpretation =
+          scene === 'watchlist-purchase'
+            ? '解读：MA3上行并维持于MA8上方=38战法多头雏形、具启动潜力，可考虑建仓；MA3下穿走弱=不满足、不购入/回避。'
+            : '解读：MA3上行并维持于MA8上方=38战法多头雏形、具启动潜力；MA3下穿走弱=不满足、回避。';
         lines.push(
           [
             '【启动战法匹配度｜均线38战法｜权威日K】',
             `MA3=${roundPriceByType(last3, identity.code)}、MA8=${roundPriceByType(last8, identity.code)}（较昨日：MA3 ${prev3 != null ? (rising ? '上行' : '下行') : 'null'} / MA8 ${prev8 != null ? (last8 >= prev8 ? '上行' : '下行') : 'null'}）`,
             `关系：${cross}${last3 === last8 ? '' : `，间距 ${roundPriceByType(Math.abs(last3 - last8), identity.code)}（约${((Math.abs(last3 - last8) / last8) * 100).toFixed(2)}%）`}`,
-            '解读：MA3上行并维持于MA8上方=38战法多头雏形、具启动潜力；MA3下穿走弱=不满足、回避。',
+            interpretation,
             '数值由服务端权威回写，AI 只做匹配度描述，禁止改写数值。',
           ].join('\n'),
         );
       } else {
-        lines.push('【启动战法匹配度】日K 窗口不足（<8根）：均线38战法维度标注「数据不足/暂无法获取」；回跌线套餐需警戒/撤离价，本接口未提供→标注「数据不足/不适用」。');
+        const insufficientLine =
+          scene === 'watchlist-purchase'
+            ? '【启动战法匹配度】日K 窗口不足（<8根）：均线38战法维度标注「数据不足/暂无法获取」。'
+            : '【启动战法匹配度】日K 窗口不足（<8根）：均线38战法维度标注「数据不足/暂无法获取」；回跌线套餐需警戒/撤离价，本接口未提供→标注「数据不足/不适用」。';
+        lines.push(insufficientLine);
       }
     } catch (error: any) {
-      logger.warn(`渠道商持仓检查战法数据获取失败: code=${identity.code}, error=${error?.message || error}`);
+      logger.warn(`三维度增强战法数据获取失败: scene=${scene}, code=${identity.code}, error=${error?.message || error}`);
       lines.push('【启动战法匹配度】日K 获取失败：均线38战法维度标注「暂无法获取」，禁止编造。');
     }
 
     // 三、板块热度：热点快照 + 个股行业
-    lines.push(this.buildSectorHeatContext(industry));
+    lines.push(this.buildSectorHeatContext(industry, scene));
 
     lines.push('【增强三维度数据结束】');
     return lines;
   }
 
-  /** 板块热度上下文块（含无快照禁止编造回退） */
-  private buildSectorHeatContext(industry: string | null): string {
+  /** 板块热度上下文块（含无快照禁止编造回退）；解读口径随续持/购入场景区分 */
+  private buildSectorHeatContext(industry: string | null, scene: EnhancedThreeDimScene = 'channel-holding'): string {
     const industryLine = industry
       ? `【个股板块归属】板块=${industry}（来自股池，联动判断板块热度；若下方热点榜未出现该板块，须标注该板块当前未入榜、热度待观察）`
       : '【个股板块归属】未获取到该股板块（stock_pool.industry 为空），板块联动维度须标注「暂无法获取」。';
-    return `${hotspotSnapshotService.buildSectorHeatBlock('today')}\n${industryLine}\n解读：若个股所属板块进入涨幅榜或在推荐板块内→板块热度高、利于续持；否则标注该板块未入榜。`;
+    const interpretation =
+      scene === 'watchlist-purchase'
+        ? '解读：若个股所属板块进入涨幅榜或在推荐板块内→板块热度高、利于建仓；否则标注该板块未入榜、热度待观察。'
+        : '解读：若个股所属板块进入涨幅榜或在推荐板块内→板块热度高、利于续持；否则标注该板块未入榜。';
+    return `${hotspotSnapshotService.buildSectorHeatBlock('today')}\n${industryLine}\n${interpretation}`;
   }
 
   /** 资金流向上下文块：主力净流入暂无权威源，明确标注不编造 */

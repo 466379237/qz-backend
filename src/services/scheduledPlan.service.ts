@@ -4,7 +4,10 @@ import { getDb } from '../config/database.js';
 import { scheduledPlans, weeklyPlans, scheduledAiRuns } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { scheduledPlanTrigger } from './scheduledPlanTrigger.service.js';
-import { scheduledPlanExecutor } from './scheduledPlanExecutor.service.js';
+import {
+  scheduledPlanExecutor,
+  resolveGenerateMonths,
+} from './scheduledPlanExecutor.service.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { deliveryRuleName, type DeliveryType } from '../constants/deliveryCalendars.js';
 import type {
@@ -507,10 +510,11 @@ export class ScheduledPlanService {
   }
 
   /**
-   * 预生成当月剩余任务日计划（保存规则后立即可见于日历）
+   * 预生成计划日历（保存规则后立即可见）
    * 仅 PLAN + MONTHLY 生效；HOTSPOT 及其余周期返回 []
    * 对每个未过期的任务日生成 TASK 计划；开启提醒时同时生成到期日前一个工作日的 REMIND 计划
-   * 核心生成逻辑委托 scheduledPlanExecutor.ensureMonthlyGenerated，与调度器跨月预生成共用
+   * 月份范围由 resolveGenerateMonths 决定：当月始终预生成，月底前 4 天窗口内连下月一并预生成
+   * 核心生成逻辑委托 scheduledPlanExecutor.ensureMonthlyGenerated，与调度器月度预生成共用
    */
   async previewGenerate(userId: number, ruleId: number) {
     const rule = await this.getById(userId, ruleId);
@@ -519,12 +523,14 @@ export class ScheduledPlanService {
     if (taskType === 'HOTSPOT_REFRESH' || rule.recurType !== 'MONTHLY') return [];
 
     const now = new Date();
-    await scheduledPlanExecutor.ensureMonthlyGenerated(
-      userId,
-      rule as ScheduledPlanRow,
-      now.getFullYear(),
-      now.getMonth(),
-    );
+    for (const target of resolveGenerateMonths(now)) {
+      await scheduledPlanExecutor.ensureMonthlyGenerated(
+        userId,
+        rule as ScheduledPlanRow,
+        target.year,
+        target.month,
+      );
+    }
     return [];
   }
 

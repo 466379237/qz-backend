@@ -1,4 +1,4 @@
-import { eq, sql, and, desc, asc, isNull, inArray, gt } from 'drizzle-orm';
+import { eq, sql, and, desc, asc, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { trades, stockPrices, holdingSnapshots, tradingRounds, stockPool, clearedHoldingsHistory, reviewHoldings, reviewRecords } from '../db/schema.js';
 import { tradingRoundService } from './tradingRound.service.js';
@@ -237,24 +237,45 @@ export class HoldingService {
   }
 
   /**
-   * 推导当前轮开仓时间：按上传顺序（id）取「最近一条 quantity=0 快照」之后
-   * 第一条 quantity > 0 快照的业务日期；从未清仓时取最早一条正持仓快照日期。
+   * 推导当前轮开仓时间（有效边界口径，与 snapshot.provider.calculateProfitMetrics、
+   * 前端盈亏趋势图同源）：
+   * 1) 参照日 = 最新一条 quantity>0 快照的业务日；
+   * 2) 有效边界 = quantity=0 且业务日严格早于参照日的最近一条
+   *    （与参照日同日的 qty=0 是漏传清零后同日回补的临时行，会被同日覆盖/批次删除清理，
+   *     不认作分界，否则本轮真实峰值会被腰斩）；
+   * 3) 取该边界（按 id）之后第一条 quantity>0 快照的业务日期；无边界时取最早正持仓快照日期。
    * @returns 快照的 snapshot_date；无正持仓快照时返回 null
    * 公开方法：快照接口等外部流程复用同一轮次口径，保证图表/表格与详情页一致
    */
   async getCurrentRoundStartDate(userId: number, stockCode: string): Promise<Date | null> {
     const db = getDb();
 
-    // 最近一次清仓快照（按上传顺序取最后一条 quantity=0 记录）
+    // 参照日：当前轮最新一条正持仓快照业务日
+    const latestHeld = await db
+      .select({ snapshotDate: holdingSnapshots.snapshotDate })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        eq(holdingSnapshots.stockCode, stockCode),
+        gt(holdingSnapshots.quantity, 0)
+      ))
+      .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
+      .limit(1);
+
+    if (latestHeld.length === 0) return null;
+    const referenceDate = latestHeld[0].snapshotDate;
+
+    // 有效清仓边界：严格早于参照日的最近一条 quantity=0 快照
     const cleared = await db
       .select({ id: holdingSnapshots.id })
       .from(holdingSnapshots)
       .where(and(
         eq(holdingSnapshots.userId, userId),
         eq(holdingSnapshots.stockCode, stockCode),
-        eq(holdingSnapshots.quantity, 0)
+        eq(holdingSnapshots.quantity, 0),
+        lt(holdingSnapshots.snapshotDate, referenceDate)
       ))
-      .orderBy(desc(holdingSnapshots.id))
+      .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
       .limit(1);
 
     const conditions: any[] = [

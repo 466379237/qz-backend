@@ -1,4 +1,4 @@
-import { eq, and, desc, sql, gte, lte, gt, inArray, isNull, ne, asc } from 'drizzle-orm';
+import { eq, and, desc, sql, gte, lte, gt, lt, inArray, isNull, ne, asc } from 'drizzle-orm';
 import { generateUuid } from '../../../../utils/uuid.js';
 import { getDb, mysql } from '../../../../config/database.js';
 import { holdingSnapshots, trades, stockPool, stockPrices, reviewRecords, dataDicts, sysConfigs, clearedHoldingsHistory, channels, channelStocks } from '../../../../db/schema.js';
@@ -210,10 +210,12 @@ export class SnapshotService {
         : 0;
 
       // ★ 3. 先计算完整指标（最高盈利、回撤、持股状态）— 使用摊入后成本价
+      //    传入本次业务日：轮次边界严格早于该日，同日漏传清零的临时 qty=0 不斩断本轮峰值
       const profitMetrics = await this.calculateProfitMetrics(
         userId, row.stockCode, row.stockName,
         row.quantity, effectiveCostPrice, latestPrice,
-        marketValue, unrealizedPnl, pnlRatio
+        marketValue, unrealizedPnl, pnlRatio,
+        snapshotDate
       );
 
       // ★ 4. 试探状态逻辑：新股票/重新买入设为试探，连续3次上传后解除
@@ -1523,7 +1525,12 @@ export class SnapshotService {
     userId: number,
     stockCode: string, stockName: string,
     quantity: number, costPrice: number, latestPrice: number,
-    marketValue: number, unrealizedPnl: number, pnlRatio: number
+    marketValue: number, unrealizedPnl: number, pnlRatio: number,
+    /**
+     * 本次快照业务日（上传路径传入，用于界定「有效轮次边界」）；
+     * 实时重算路径（recalculateHoldingMetrics）不传，内部回退为该股最新正持仓快照日
+     */
+    snapshotDate: Date | null = null
   ): Promise<{
     highestProfit: number;
     /** 历史最大亏损（最负盈亏，用于亏损模式创新低提醒） */
@@ -1582,25 +1589,66 @@ export class SnapshotService {
       roundPriceByType(Math.max(dbHighestPrice, previousHighestPrice, latestPrice), stockCode)
     );
 
-    // 4.5 轮次判定：以最近一条 quantity=0 快照为界，清仓后重新买入视为新一轮
-    //     与 calcRoundHoldingCost 的轮次划分保持一致，避免继承上一轮的最高盈利/最大亏损
+    // 4.5 轮次判定（有效边界口径，与 holding.service.getCurrentRoundStartDate、前端盈亏趋势图同源）：
+    //     参照日 referenceDate = 本次快照业务日（上传路径传入）；实时重算路径未传时，
+    //     回退为该股最新一条 quantity>0 快照的业务日。
+    //     有效边界 = quantity=0 且 snapshot_date 严格早于参照日的最近一条。
+    //     ★ 与参照日「同日」的 qty=0 是漏传自动清零后同日回补的临时行（会被同日覆盖上传/批次删除清理，
+    //       图表侧也不认其为分界），计入边界会把本轮真实峰值（如 714.72）排除、highest 被写低，
+    //       导致回撤途中「盈利创新高」误弹——故同日 qty=0 一律不构成边界。
+    let referenceDate: Date | string | null = snapshotDate instanceof Date ? snapshotDate : null;
+    if (!referenceDate) {
+      const latestHeld = await db
+        .select({ snapshotDate: holdingSnapshots.snapshotDate })
+        .from(holdingSnapshots)
+        .where(and(
+          eq(holdingSnapshots.userId, userId),
+          eq(holdingSnapshots.stockCode, stockCode),
+          gt(holdingSnapshots.quantity, 0),
+        ))
+        .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
+        .limit(1);
+      referenceDate = latestHeld[0]?.snapshotDate ?? null;
+    }
+    const clearedCond: any[] = [
+      eq(holdingSnapshots.userId, userId),
+      eq(holdingSnapshots.stockCode, stockCode),
+      eq(holdingSnapshots.quantity, 0),
+    ];
+    if (referenceDate) {
+      clearedCond.push(lt(holdingSnapshots.snapshotDate, referenceDate));
+    }
     const latestCleared = await db
       .select({ snapshotDate: holdingSnapshots.snapshotDate })
       .from(holdingSnapshots)
-      .where(and(
-        eq(holdingSnapshots.userId, userId),
-        eq(holdingSnapshots.stockCode, stockCode),
-        eq(holdingSnapshots.quantity, 0),
-      ))
+      .where(and(...clearedCond))
       .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
       .limit(1);
-    // 本次有持仓且最近一次快照为清仓 → 重新买入（新轮次），不继承历史最高盈利/最大亏损
+    // 本次有持仓且有效边界之后无继承峰值 → 由下方 roundPeak 从快照重取本轮峰值；
+    // 跨日真实清仓后回补仍为新轮次，同日清零回补则与图表一样视为连续本轮
     const isNewRound = quantity > 0 && latestCleared.length > 0;
 
     // 5. 用本次快照的实际盈亏（市值-成本总额）与历史最高比较取最大值
     //    重新买入时从当前浮盈重新起算（等效于首次买入），不继承上一轮残留值
     const existingHighestProfit = (!isNewRound && existing.length > 0) ? Number(existing[0].highestProfit) || 0 : 0;
-    const highestProfit = Math.max(existingHighestProfit, unrealizedPnl);
+    // ★ 本轮快照峰值兜底：无论近期是否被误判清仓/重置后再上传，stock_pool.highest_profit 都不低于
+    //    holding_snapshots 中「本轮」quantity>0 的真实盈利峰值（以最近一次 quantity=0 清仓边界为界，
+    //    只统计本轮，避免把上一轮峰值并入；如某日漏传被自动清零、之后重新上传，仍保留本轮历史峰值，
+    //    避免「盈利创新高」提醒因最高盈利被写低而在回撤途中误弹）
+    const roundPeakCond = [
+      eq(holdingSnapshots.userId, userId),
+      eq(holdingSnapshots.stockCode, stockCode),
+      gt(holdingSnapshots.quantity, 0),
+    ];
+    if (latestCleared.length > 0) {
+      roundPeakCond.push(gt(holdingSnapshots.snapshotDate, latestCleared[0].snapshotDate));
+    }
+    const [roundPeakRow] = await db
+      .select({ roundPeak: sql<number>`MAX(${holdingSnapshots.unrealizedPnl})` })
+      .from(holdingSnapshots)
+      .where(and(...roundPeakCond));
+    const roundPeak = Number(roundPeakRow?.[0]?.roundPeak) || 0;
+    const highestProfit = Math.max(existingHighestProfit, roundPeak, unrealizedPnl);
     // 历史最大亏损（与 highestProfit 对称，单调向负累积）：
     // 取历史最低值与本次盈亏的较小者；未亏损前保持 0
     const existingLowestProfit = (!isNewRound && existing.length > 0) ? Number(existing[0].lowestProfit) || 0 : 0;

@@ -2859,7 +2859,10 @@ export class ReviewService {
             changePct: parsed?.changePct ?? null,
             dataDate: parsed?.dataDate || null,
             aiSuggest: aiSuggest || '',
-            aiReason: parsed?.reason || parsed?.advice || '',
+            // 二次兜底（与渠道商分支对齐）：模型复刻提示词示例占位文案时不得透出到展示层
+            aiReason: stockEvalService.cleanPlaceholderText(
+              parsed?.reason || parsed?.advice || '',
+            ),
             aiAssessment: parsed ? { ...parsed } : null,
             // 保留已有人工决策
             manualDecision: item.manualDecision || '',
