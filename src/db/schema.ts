@@ -116,6 +116,18 @@ export const stockPool = mysqlTable('stock_pool', {
   gridTier: varchar('grid_tier', { length: 32 }),
   /** 网格交易-冻结点列表（JSON 字符串数组，每项含 price/sellQty/buyQty/tier/createdAt） */
   gridFreezePoints: text('grid_freeze_points'),
+  /** 网格监控-即将买入价（base × (1 − 买档%/100)，每分钟 Job 计算落库） */
+  gridNextBuyPrice: decimal('grid_next_buy_price', { precision: 10, scale: 3 }),
+  /** 网格监控-即将卖出价（base × (1 + 卖档%/100)，每分钟 Job 计算落库） */
+  gridNextSellPrice: decimal('grid_next_sell_price', { precision: 10, scale: 3 }),
+  /** 网格监控-最新价（Job 批量取实时行情写入，非静态快照） */
+  gridMonitorPrice: decimal('grid_monitor_price', { precision: 10, scale: 3 }),
+  /** 网格监控-买入触发标记（|最新价−即将买入价|/即将买入价 ≤ 0.5%） */
+  gridMonitorBuyTrigger: boolean('grid_monitor_buy_trigger').default(false),
+  /** 网格监控-卖出触发标记（|最新价−即将卖出价|/即将卖出价 ≤ 0.5%） */
+  gridMonitorSellTrigger: boolean('grid_monitor_sell_trigger').default(false),
+  /** 网格监控-最后检查时间 */
+  gridMonitorAt: datetime('grid_monitor_at'),
   /** 股票标签（逗号分隔，数据字典：stock_tags，如 "长期,龙头"） */
   stockTags: varchar('stock_tags', { length: 64 }),
   /** 交易策略值（数据字典：trading_strategy） */

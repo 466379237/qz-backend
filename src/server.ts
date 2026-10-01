@@ -4,6 +4,7 @@ import app from './app.js';
 import { initDatabase } from './config/database.js';
 import { logger } from './utils/logger.js';
 import { startScheduledPlanRunner } from './jobs/scheduledPlanRunner.js';
+import { startGridTradingMonitorRunner } from './jobs/gridTradingMonitorRunner.js';
 import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -35,11 +36,16 @@ async function main() {
     (info) => {
       logger.info(`服务已启动: http://localhost:${info.port}`);
       logger.info(`健康检查: http://localhost:${info.port}/api/health`);
-      // 数据库就绪后注册定时计划扫描
+      // 数据库就绪后注册定时计划扫描 + 网格交易监控
       try {
         startScheduledPlanRunner();
       } catch (err: any) {
         logger.warn(`定时计划调度器启动失败: ${err.message}`);
+      }
+      try {
+        startGridTradingMonitorRunner();
+      } catch (err: any) {
+        logger.warn(`网格交易监控调度器启动失败: ${err.message}`);
       }
     }
   );

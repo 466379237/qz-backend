@@ -1130,6 +1130,17 @@ async function runMigrations() {
       logger.warn('145 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 首页网格交易监控字段：stock_pool 新增即将买入/卖出价、监控最新价、触发标记、最后检查时间（幂等）
+    try {
+      const gridMonitorStatements = parseSqlFile(join(__dirname, '..', 'migrations', '146AddGridTradingMonitor.sql'));
+      for (const stmt of gridMonitorStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('146AddGridTradingMonitor.sql 迁移完成（首页网格交易监控字段）');
+    } catch (error: any) {
+      logger.warn('146 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

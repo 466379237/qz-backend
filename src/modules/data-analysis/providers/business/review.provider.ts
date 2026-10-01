@@ -1,7 +1,7 @@
 import { eq, and, desc, count, isNull, gt, ne, isNotNull, inArray, or, sql, lt, asc } from 'drizzle-orm';
 import { generateUuid } from '../../../../utils/uuid.js';
 import { getDb } from '../../../../config/database.js';
-import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score } from '../../../../db/schema.js';
+import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score, tradingRounds } from '../../../../db/schema.js';
 import { stockLookupService } from '../../../data-fetch/providers/stockLookup.provider.js';
 import { logger } from '../../../../utils/logger.js';
 import { aiModeService } from '../aiMode.provider.js';
@@ -483,11 +483,56 @@ export class ReviewService {
       return row;
     });
 
+    // 补充每股持有天数（基于当前 ACTIVE 轮次 open_date），供前端「需更新止损价」推荐卡片按持股时间优先
+    await this.attachHoldingDays(userId, holdings);
+
     const [withMode] = await this.attachUsedAiMode([{ ...review, holdings }]);
 
     // 自愈：历史 summary 财务/风险统计为 0 时，从 review_holdings + stock_pool 权威重算并回写
     const healed = await this.healAiReviewSummaryIfNeeded(userId, id, withMode, holdings);
     return healed;
+  }
+
+  /**
+   * 为复盘持仓行补充持有天数（holdingDays）
+   * 数据源：trading_rounds 当前 ACTIVE 轮次的 open_date，按「持有最久」口径取最早开仓日期
+   * 无 ACTIVE 轮（历史老数据）的股票 holdingDays = null，前端按 0 处理，不参与「持股时间长」加分
+   */
+  private async attachHoldingDays(userId: number, holdings: Array<Record<string, any>>) {
+    if (!holdings || holdings.length === 0) return;
+    const stockCodes = Array.from(
+      new Set(holdings.map((h) => h?.stockCode).filter((c): c is string => !!c)),
+    );
+    if (stockCodes.length === 0) return;
+
+    const db = getDb();
+    const rows = await db
+      .select({ stockCode: tradingRounds.stockCode, openDate: tradingRounds.openDate })
+      .from(tradingRounds)
+      .where(
+        and(
+          eq(tradingRounds.userId, userId),
+          eq(tradingRounds.status, 'ACTIVE'),
+          inArray(tradingRounds.stockCode, stockCodes),
+          isNull(tradingRounds.deletedAt),
+        ),
+      );
+
+    // 同一股票多条 ACTIVE 记录时取最早 open_date（= 持有最久口径）
+    const openDateMap = new Map<string, Date>();
+    for (const r of rows) {
+      const t = r.openDate instanceof Date ? r.openDate : new Date(r.openDate);
+      if (!openDateMap.has(r.stockCode) || t.getTime() < openDateMap.get(r.stockCode)!.getTime()) {
+        openDateMap.set(r.stockCode, t);
+      }
+    }
+
+    const now = Date.now();
+    const DAY_MS = 86400000;
+    for (const h of holdings) {
+      const open = h?.stockCode ? openDateMap.get(h.stockCode) : undefined;
+      h.holdingDays = open ? Math.floor((now - open.getTime()) / DAY_MS) : null;
+    }
   }
 
   /**

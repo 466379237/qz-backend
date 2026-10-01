@@ -1,226 +1,39 @@
 {
-  "fetchedAt": "2026-09-29 14:37:43",
+  "fetchedAt": "2026-09-30 15:52:28",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "电池",
-      "sectorCode": "BK1033",
+      "sectorName": "白酒",
+      "sectorCode": "BK1277",
       "stocks": [
         {
-          "code": "920779",
-          "name": "武汉蓝电",
-          "changePct": 29.98,
+          "code": "603919",
+          "name": "金徽酒",
+          "changePct": 9.99,
           "analysis": null
         },
         {
-          "code": "301513",
-          "name": "尚水智能",
-          "changePct": 20,
+          "code": "000596",
+          "name": "古井贡酒",
+          "changePct": 5.08,
           "analysis": null
         },
         {
-          "code": "688499",
-          "name": "利元亨",
-          "changePct": 12.73,
+          "code": "000568",
+          "name": "泸州老窖",
+          "changePct": 4.18,
           "analysis": null
         },
         {
-          "code": "688573",
-          "name": "信宇人",
-          "changePct": 11.3,
+          "code": "600809",
+          "name": "山西汾酒",
+          "changePct": 3.68,
           "analysis": null
         },
         {
-          "code": "920522",
-          "name": "纳科诺尔",
-          "changePct": 10.32,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "房地产",
-      "sectorCode": "BK1202",
-      "stocks": [
-        {
-          "code": "600657",
-          "name": "信达地产",
-          "changePct": 10.1,
-          "analysis": null
-        },
-        {
-          "code": "600325",
-          "name": "华发股份",
-          "changePct": 10.07,
-          "analysis": null
-        },
-        {
-          "code": "002244",
-          "name": "滨江集团",
-          "changePct": 10,
-          "analysis": null
-        },
-        {
-          "code": "000011",
-          "name": "深物业A",
-          "changePct": 9.98,
-          "analysis": null
-        },
-        {
-          "code": "000002",
-          "name": "万  科Ａ",
-          "changePct": 9.97,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "传媒",
-      "sectorCode": "BK0486",
-      "stocks": [
-        {
-          "code": "300785",
-          "name": "值得买",
-          "changePct": 10.98,
-          "analysis": null
-        },
-        {
-          "code": "000607",
-          "name": "华媒控股",
-          "changePct": 10.13,
-          "analysis": null
-        },
-        {
-          "code": "601949",
-          "name": "中国出版",
-          "changePct": 10.07,
-          "analysis": null
-        },
-        {
-          "code": "600825",
-          "name": "新华传媒",
-          "changePct": 10.06,
-          "analysis": null
-        },
-        {
-          "code": "603602",
-          "name": "纵横通信",
-          "changePct": 10.04,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "电力设备",
-      "sectorCode": "BK1200",
-      "stocks": [
-        {
-          "code": "920779",
-          "name": "武汉蓝电",
-          "changePct": 29.98,
-          "analysis": null
-        },
-        {
-          "code": "301513",
-          "name": "尚水智能",
-          "changePct": 20,
-          "analysis": null
-        },
-        {
-          "code": "688499",
-          "name": "利元亨",
-          "changePct": 12.7,
-          "analysis": null
-        },
-        {
-          "code": "688573",
-          "name": "信宇人",
-          "changePct": 11.24,
-          "analysis": null
-        },
-        {
-          "code": "920522",
-          "name": "纳科诺尔",
-          "changePct": 10.32,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    }
-  ],
-  "week": [
-    {
-      "sectorName": "石油石化",
-      "sectorCode": "BK0464",
-      "stocks": [
-        {
-          "code": "300055",
-          "name": "万邦达",
-          "changePct": 2.31,
-          "analysis": null
-        },
-        {
-          "code": "000819",
-          "name": "岳阳兴长",
-          "changePct": 1.86,
-          "analysis": null
-        },
-        {
-          "code": "600583",
-          "name": "海油工程",
-          "changePct": 1.54,
-          "analysis": null
-        },
-        {
-          "code": "000698",
-          "name": "ST沈化",
-          "changePct": 1.39,
-          "analysis": null
-        },
-        {
-          "code": "600968",
-          "name": "海油发展",
-          "changePct": 0.78,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "煤炭",
-      "sectorCode": "BK0437",
-      "stocks": [
-        {
-          "code": "600758",
-          "name": "辽宁能源",
-          "changePct": 5.06,
-          "analysis": null
-        },
-        {
-          "code": "600408",
-          "name": "安泰集团",
-          "changePct": 1.99,
-          "analysis": null
-        },
-        {
-          "code": "601015",
-          "name": "陕西黑猫",
-          "changePct": 1.71,
-          "analysis": null
-        },
-        {
-          "code": "000723",
-          "name": "美锦能源",
-          "changePct": 1.45,
-          "analysis": null
-        },
-        {
-          "code": "000552",
-          "name": "甘肃能化",
-          "changePct": 1.23,
+          "code": "603369",
+          "name": "今世缘",
+          "changePct": 3.54,
           "analysis": null
         }
       ],
@@ -231,70 +44,263 @@
       "sectorCode": "BK1216",
       "stocks": [
         {
-          "code": "688137",
-          "name": "近岸蛋白",
-          "changePct": 14.01,
+          "code": "688185",
+          "name": "康希诺",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "300147",
-          "name": "*ST香雪",
-          "changePct": 13.08,
+          "code": "688806",
+          "name": "泰诺麦博-U",
+          "changePct": 19.99,
           "analysis": null
         },
         {
-          "code": "002172",
-          "name": "澳洋健康",
-          "changePct": 10.06,
+          "code": "688265",
+          "name": "南模生物",
+          "changePct": 19.87,
           "analysis": null
         },
         {
-          "code": "600488",
-          "name": "津药药业",
-          "changePct": 10.05,
+          "code": "920344",
+          "name": "三元基因",
+          "changePct": 15.79,
           "analysis": null
         },
         {
-          "code": "600721",
-          "name": "百花医药",
-          "changePct": 10.02,
+          "code": "301080",
+          "name": "百普赛斯",
+          "changePct": 14.69,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "房地产",
-      "sectorCode": "BK1202",
+      "sectorName": "食品饮料",
+      "sectorCode": "BK0438",
       "stocks": [
         {
-          "code": "600657",
-          "name": "信达地产",
-          "changePct": 10.1,
+          "code": "001318",
+          "name": "阳光乳业",
+          "changePct": 10.04,
           "analysis": null
         },
         {
-          "code": "000011",
-          "name": "深物业A",
+          "code": "600059",
+          "name": "古越龙山",
+          "changePct": 10.04,
+          "analysis": null
+        },
+        {
+          "code": "603919",
+          "name": "金徽酒",
+          "changePct": 9.99,
+          "analysis": null
+        },
+        {
+          "code": "605388",
+          "name": "均瑶健康",
+          "changePct": 9.97,
+          "analysis": null
+        },
+        {
+          "code": "920786",
+          "name": "骑士乳业",
+          "changePct": 5.44,
+          "analysis": null
+        }
+      ],
+      "etfs": [
+        {
+          "code": "515170",
+          "name": "华夏中证细分食品饮料产业主题交易型开放式指数证券投资基金",
+          "changePct": 0.4504
+        }
+      ]
+    },
+    {
+      "sectorName": "美容护理",
+      "sectorCode": "BK1035",
+      "stocks": [
+        {
+          "code": "920982",
+          "name": "锦波生物",
+          "changePct": 10.28,
+          "analysis": null
+        },
+        {
+          "code": "001206",
+          "name": "依依股份",
           "changePct": 9.98,
           "analysis": null
         },
         {
-          "code": "000036",
-          "name": "华联控股",
-          "changePct": 9.92,
+          "code": "003006",
+          "name": "百亚股份",
+          "changePct": 6.49,
           "analysis": null
         },
         {
-          "code": "002244",
-          "name": "滨江集团",
-          "changePct": 9.3,
+          "code": "300955",
+          "name": "嘉亨家化",
+          "changePct": 4.83,
           "analysis": null
         },
         {
-          "code": "000002",
-          "name": "万  科Ａ",
-          "changePct": 8.89,
+          "code": "600315",
+          "name": "上海家化",
+          "changePct": 3.84,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    }
+  ],
+  "week": [
+    {
+      "sectorName": "房地产",
+      "sectorCode": "BK1202",
+      "stocks": [
+        {
+          "code": "000838",
+          "name": "*ST发展",
+          "changePct": 5.38,
+          "analysis": null
+        },
+        {
+          "code": "600663",
+          "name": "陆家嘴",
+          "changePct": 2.5,
+          "analysis": null
+        },
+        {
+          "code": "600064",
+          "name": "南京高科",
+          "changePct": 1.42,
+          "analysis": null
+        },
+        {
+          "code": "000909",
+          "name": "*ST数源",
+          "changePct": 0.96,
+          "analysis": null
+        },
+        {
+          "code": "000029",
+          "name": "深深房Ａ",
+          "changePct": 0.32,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "石油石化",
+      "sectorCode": "BK0464",
+      "stocks": [
+        {
+          "code": "603798",
+          "name": "康普顿",
+          "changePct": 5.41,
+          "analysis": null
+        },
+        {
+          "code": "002408",
+          "name": "齐翔腾达",
+          "changePct": 2.55,
+          "analysis": null
+        },
+        {
+          "code": "000059",
+          "name": "华锦股份",
+          "changePct": 1.65,
+          "analysis": null
+        },
+        {
+          "code": "600346",
+          "name": "恒力石化",
+          "changePct": 1.38,
+          "analysis": null
+        },
+        {
+          "code": "600759",
+          "name": "ST洲际",
+          "changePct": 1.36,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "银行",
+      "sectorCode": "BK1283",
+      "stocks": [
+        {
+          "code": "601838",
+          "name": "成都银行",
+          "changePct": 2.81,
+          "analysis": null
+        },
+        {
+          "code": "601528",
+          "name": "瑞丰银行",
+          "changePct": 2.78,
+          "analysis": null
+        },
+        {
+          "code": "600000",
+          "name": "浦发银行",
+          "changePct": 2.4,
+          "analysis": null
+        },
+        {
+          "code": "601665",
+          "name": "齐鲁银行",
+          "changePct": 2.31,
+          "analysis": null
+        },
+        {
+          "code": "601077",
+          "name": "渝农商行",
+          "changePct": 2.13,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "家用电器",
+      "sectorCode": "BK0456",
+      "stocks": [
+        {
+          "code": "002242",
+          "name": "九阳股份",
+          "changePct": 10.04,
+          "analysis": null
+        },
+        {
+          "code": "688696",
+          "name": "极米科技",
+          "changePct": 5.56,
+          "analysis": null
+        },
+        {
+          "code": "603657",
+          "name": "春光科技",
+          "changePct": 3.75,
+          "analysis": null
+        },
+        {
+          "code": "920926",
+          "name": "鸿智科技",
+          "changePct": 3.64,
+          "analysis": null
+        },
+        {
+          "code": "002011",
+          "name": "盾安环境",
+          "changePct": 2.8,
           "analysis": null
         }
       ],

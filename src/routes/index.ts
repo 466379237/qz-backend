@@ -76,6 +76,9 @@ import { registerStockNewsRoutes } from './stockNews.routes.js';
 // 导入首页聚合数据路由注册函数
 import { registerHomeRoutes } from './home.routes.js';
 
+// 导入首页网格交易监控路由注册函数
+import { registerGridTradingMonitorRoutes } from './gridTradingMonitor.routes.js';
+
 // 导入股池跨账户同步路由注册函数
 import { registerStockPoolSyncRoutes } from './stockPoolSync.routes.js';
 
@@ -171,6 +174,9 @@ export function registerRoutes(app: Hono) {
 
   // 首页聚合数据
   registerHomeRoutes(app);
+
+  // 首页网格交易监控
+  registerGridTradingMonitorRoutes(app);
 
   // 股池跨账户同步（仅 SUPER_ADMIN）
   registerStockPoolSyncRoutes(app);
