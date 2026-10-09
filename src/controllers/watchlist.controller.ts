@@ -1,6 +1,6 @@
 import { Context } from 'hono';
 import { getCurrentUserId } from '../utils/auth.js';
-import { watchlistService } from '../services/watchlist.service.js';
+import { watchlistService, toWatchlistStatus } from '../services/watchlist.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 
@@ -11,7 +11,8 @@ export const watchlistController = {
   async getList(c: Context) {
     try {
       const userId = getCurrentUserId(c);
-      const status = c.req.query('status');
+      // 白名单收窄：非法 status 直接丢弃（按不过滤处理），避免脏参数进 SQL
+      const status = toWatchlistStatus(c.req.query('status'));
       const stockCode = c.req.query('stockCode');
       const result = await watchlistService.getList(userId, status, stockCode);
       return c.json(success(result));

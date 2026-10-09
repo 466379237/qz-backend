@@ -1,164 +1,164 @@
 {
-  "fetchedAt": "2026-10-01 15:38:15",
+  "fetchedAt": "2026-10-09 09:49:53",
   "source": "mx-data",
   "today": {
     "chartType": "bar",
     "dates": [],
     "categories": [
-      "医药生物",
-      "白酒",
-      "美容护理",
-      "食品饮料",
-      "钢铁",
-      "农林牧渔",
       "银行",
-      "房地产",
+      "证券",
+      "传媒",
+      "农林牧渔",
+      "煤炭",
+      "美容护理",
       "电池",
-      "航运"
+      "食品饮料",
+      "游戏",
+      "保险"
     ],
     "series": [
       {
         "name": "涨跌幅",
         "changePct": [
-          2.738,
-          2.194,
-          2.058,
-          1.796,
-          1.49,
-          1.349,
-          1.278,
-          1.122,
-          1.114,
-          1.031
+          0.8538,
+          0.75,
+          0.64,
+          0.63,
+          0.41,
+          0.41,
+          0.34,
+          0.06878,
+          -0.01,
+          -0.01
         ]
       }
     ],
     "title": "涨幅前10板块当日截面",
     "rankMetric": "今日涨跌幅",
     "topNames": [
-      "医药生物",
-      "白酒",
-      "美容护理",
-      "食品饮料",
-      "钢铁",
-      "农林牧渔",
       "银行",
-      "房地产",
+      "证券",
+      "传媒",
+      "农林牧渔",
+      "煤炭",
+      "美容护理",
       "电池",
-      "航运"
+      "食品饮料",
+      "游戏",
+      "保险"
     ],
     "codes": [
-      "BK1216",
-      "BK1277",
-      "BK1035",
-      "BK0438",
-      "BK0479",
-      "BK0433",
       "BK1283",
-      "BK1202",
+      "BK0473",
+      "BK0486",
+      "BK0433",
+      "BK0437",
+      "BK1035",
       "BK1033",
-      "BK1482"
+      "BK0438",
+      "BK1046",
+      "BK0474"
     ],
     "heatRefs": [
       {
-        "name": "医药生物",
-        "code": "BK1216",
-        "changePct": 2.738
+        "name": "银行",
+        "code": "BK1283",
+        "changePct": 0.8538
       },
       {
-        "name": "白酒",
-        "code": "BK1277",
-        "changePct": 2.194
+        "name": "证券",
+        "code": "BK0473",
+        "changePct": 0.75
       },
       {
-        "name": "美容护理",
-        "code": "BK1035",
-        "changePct": 2.058
-      },
-      {
-        "name": "食品饮料",
-        "code": "BK0438",
-        "changePct": 1.796
-      },
-      {
-        "name": "钢铁",
-        "code": "BK0479",
-        "changePct": 1.49
+        "name": "传媒",
+        "code": "BK0486",
+        "changePct": 0.64
       },
       {
         "name": "农林牧渔",
         "code": "BK0433",
-        "changePct": 1.349
+        "changePct": 0.63
       },
       {
-        "name": "银行",
-        "code": "BK1283",
-        "changePct": 1.278
+        "name": "煤炭",
+        "code": "BK0437",
+        "changePct": 0.41
       },
       {
-        "name": "房地产",
-        "code": "BK1202",
-        "changePct": 1.122
+        "name": "美容护理",
+        "code": "BK1035",
+        "changePct": 0.41
       },
       {
         "name": "电池",
         "code": "BK1033",
-        "changePct": 1.114
+        "changePct": 0.34
       },
       {
-        "name": "航运",
-        "code": "BK1482",
-        "changePct": 1.031
+        "name": "食品饮料",
+        "code": "BK0438",
+        "changePct": 0.06878
       },
       {
-        "name": "通信",
-        "code": "BK1215",
-        "changePct": -0.422
+        "name": "游戏",
+        "code": "BK1046",
+        "changePct": -0.01
       },
       {
-        "name": "稀土",
-        "code": "BK1626",
-        "changePct": -0.513
+        "name": "保险",
+        "code": "BK0474",
+        "changePct": -0.01
       },
       {
         "name": "消费电子",
         "code": "BK1037",
-        "changePct": -0.6495
+        "changePct": -0.97
+      },
+      {
+        "name": "汽车",
+        "code": "BK1211",
+        "changePct": -1.08
       },
       {
         "name": "机械设备",
         "code": "BK1205",
-        "changePct": -0.7685
+        "changePct": -1.15
+      },
+      {
+        "name": "国防军工",
+        "code": "BK1204",
+        "changePct": -1.3
+      },
+      {
+        "name": "非银金融",
+        "code": "BK1203",
+        "changePct": -1.433
       },
       {
         "name": "人工智能",
         "code": "BK0800",
-        "changePct": -0.78
+        "changePct": -2.184
       },
       {
-        "name": "计算机",
-        "code": "BK1207",
-        "changePct": -0.8162
+        "name": "医药生物",
+        "code": "BK1216",
+        "changePct": -2.286
       },
       {
         "name": "算力概念",
         "code": "BK1134",
-        "changePct": -1.098
+        "changePct": -2.706
       },
       {
-        "name": "软件开发",
-        "code": "BK0737",
-        "changePct": -1.154
-      },
-      {
-        "name": "电子",
-        "code": "BK1201",
-        "changePct": -2.174
+        "name": "机器人",
+        "code": "BK1408",
+        "changePct": -4.572
       },
       {
         "name": "半导体",
         "code": "BK1036",
-        "changePct": -2.978
+        "changePct": -4.912
       }
     ]
   },

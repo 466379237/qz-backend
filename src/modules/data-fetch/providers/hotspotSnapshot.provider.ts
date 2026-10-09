@@ -42,6 +42,14 @@ interface MarketIndexQuote {
   amount: number | null;
 }
 
+/**
+ * 广度字段（涨跌家数 / 涨跌停）
+ * 落盘 JSON 可能整块缺失、也可能只写了部分字段，故统一按可选读；缺失一律按 null 处理（不编造）
+ */
+type MarketBreadthFields = Partial<
+  Record<'up' | 'down' | 'flat' | 'limitUp' | 'limitDown', number | null>
+>;
+
 /** 大盘广度快照（东财盘中实时：指数 + 涨跌家数 + 涨停跌停），与 hotspotFetch 落盘结构一致 */
 interface MarketBreadthSnapshot {
   fetchedAt?: string;
@@ -49,13 +57,7 @@ interface MarketBreadthSnapshot {
   dataDate?: string;
   dataTime?: string;
   indices: MarketIndexQuote[];
-  breadth: {
-    up: number | null;
-    down: number | null;
-    flat: number | null;
-    limitUp: number | null;
-    limitDown: number | null;
-  };
+  breadth?: MarketBreadthFields;
 }
 
 interface SectorRecommend {
@@ -230,7 +232,7 @@ export class HotspotSnapshotService {
     const market = this.readMarketBreadth();
     if (!market) return null;
 
-    const b = market.breadth || {};
+    const b: MarketBreadthFields = market.breadth || {};
     const hasBreadth = b.up != null || b.down != null || b.flat != null;
     const hasLimit = b.limitUp != null || b.limitDown != null;
     const hasIndex = Array.isArray(market.indices) && market.indices.length > 0;
@@ -244,11 +246,11 @@ export class HotspotSnapshotService {
     ];
 
     if (hasBreadth) {
-      const fmt = (v: number | null) => (v == null ? 'null' : String(v));
+      const fmt = (v: number | null | undefined) => (v == null ? 'null' : String(v));
       lines.push(`涨跌家数：上涨 ${fmt(b.up)} / 下跌 ${fmt(b.down)} / 平盘 ${fmt(b.flat)}`);
     }
     if (hasLimit) {
-      const fmt = (v: number | null) => (v == null ? 'null' : String(v));
+      const fmt = (v: number | null | undefined) => (v == null ? 'null' : String(v));
       lines.push(`涨停/跌停：涨停 ${fmt(b.limitUp)} / 跌停 ${fmt(b.limitDown)}`);
     }
     if (hasIndex) {
@@ -314,6 +316,39 @@ export class HotspotSnapshotService {
       '当前服务端无热点快照文件（data/hotspots/chart.json / recommend.json）。',
       '板块热度与轮动维度一律标注「暂无法获取」，禁止编造板块涨跌幅与推荐标的。',
       '【权威行情数据结束】',
+    ].join('\n');
+  }
+
+  /**
+   * 今日板块涨幅榜精简文本（仅 排名+板块名+涨跌幅，供复盘总览/逐股注入，控制 token 开销）
+   * 与 formatAuthorityBlock 同一 chart.json 数据源，口径一致；无快照或无榜单返回 null（调用方不注入）。
+   */
+  buildTodaySectorRankCompact(): string | null {
+    const chart = this.readJson<ChartBundle>('chart.json');
+    const p = chart?.today;
+    if (!p) return null;
+
+    const lines: string[] = [];
+    if (p.chartType === 'bar' && p.categories?.length && p.series?.[0]?.changePct) {
+      p.categories.forEach((name, i) => {
+        const pct = p.series![0].changePct[i];
+        lines.push(`  ${i + 1}. ${name} ${pct == null ? 'null' : `${pct}%`}`);
+      });
+    } else if (p.topNames?.length) {
+      p.topNames.forEach((name, i) => {
+        const series = (p.series || []).find((s) => s.name === name);
+        const last = series?.changePct?.length
+          ? series.changePct[series.changePct.length - 1]
+          : null;
+        lines.push(`  ${i + 1}. ${name} ${last == null ? 'null' : `${last}%`}`);
+      });
+    }
+    if (!lines.length) return null;
+
+    return [
+      '【今日板块涨幅榜｜权威快照，禁止编造】',
+      ...(chart?.fetchedAt ? [`快照时间：${chart.fetchedAt}`] : []),
+      ...lines,
     ].join('\n');
   }
 }

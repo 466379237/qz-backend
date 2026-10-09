@@ -295,6 +295,42 @@ export function calcRsi(klines: KlineBar[], period = 14): Array<number | null> {
 }
 
 /**
+ * 计算 OBV（能量潮指标）
+ * 收盘价涨当日累加成交量、跌当日累减、平盘不变；反映量能资金流向
+ * OBV 高于其均线 = 量能配合（资金流入），低于 = 量能不济（资金流出）
+ * @param klines 升序日K（volume 单位：手）
+ * @param maPeriod OBV 均线周期（默认 30）
+ * @returns { obv, obvMa } 各序列与输入等长，OBV 首根为 0，均线窗口不足处为 null
+ */
+export function calcObv(klines: KlineBar[], maPeriod = 30): {
+  obv: Array<number | null>;
+  obvMa: Array<number | null>;
+} {
+  const list = Array.isArray(klines) ? klines : [];
+  const len = list.length;
+  const obv: Array<number | null> = new Array(len).fill(null);
+  let acc = 0;
+  for (let i = 0; i < len; i++) {
+    if (i === 0) {
+      obv[0] = 0;
+      continue;
+    }
+    const close = Number(list[i].close);
+    const prevClose = Number(list[i - 1].close);
+    const volume = Number(list[i].volume);
+    if (!Number.isFinite(close) || !Number.isFinite(prevClose) || !Number.isFinite(volume)) {
+      // 无效数据不推进累计值，保留 null 占位
+      obv[i] = null;
+      continue;
+    }
+    if (close > prevClose) acc += volume;
+    else if (close < prevClose) acc -= volume;
+    obv[i] = acc;
+  }
+  return { obv, obvMa: calcSma(obv, maPeriod) };
+}
+
+/**
  * 计算 ATR（平均真实波幅，Wilder 平滑，14 周期）
  * 反映真实波动幅度，用于波动率与止损位参考
  * @param klines 升序日K

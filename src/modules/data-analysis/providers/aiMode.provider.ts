@@ -195,7 +195,14 @@ export class AiModeService {
    * 不传则维持全量数组返回（兼容详情页 find-by-id 与设置页下拉）
    * 返回时聚合绑定技能详情（id/skillName/skillKey）
    */
-  async getList(params: { keyword?: string; page?: number; pageSize?: number } = {}) {
+  // 重载：传 page + pageSize 走分页（返回 { list, total }）；不传则维持全量数组（兼容详情页 find 与下拉）
+  getList(params: {
+    keyword?: string;
+    page: number;
+    pageSize: number;
+  }): Promise<{ list: any[]; total: number }>;
+  getList(params?: { keyword?: string; page?: number; pageSize?: number }): Promise<any[]>;
+  async getList(params: { keyword?: string; page?: number; pageSize?: number } = {}): Promise<any> {
     const db = getDb();
     const conditions = [isNull(aiModes.deletedAt)];
     if (params.keyword) {

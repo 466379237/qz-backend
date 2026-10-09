@@ -1141,6 +1141,39 @@ async function runMigrations() {
       logger.warn('146 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 数据源黑白名单管理字典（news_source_blacklist / news_source_whitelist，资讯来源过滤，幂等）
+    try {
+      const newsSourceDictStatements = parseSqlFile(join(__dirname, '..', 'migrations', '147AddNewsSourceDicts.sql'));
+      for (const stmt of newsSourceDictStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('147AddNewsSourceDicts.sql 迁移完成（数据源黑白名单管理字典）');
+    } catch (error: any) {
+      logger.warn('147 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 内置 OBV能量潮战法：strategies 播种 + 契约播种 + 评估条件字典（幂等）
+    try {
+      const obvStrategyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '148AddObvStrategy.sql'));
+      for (const stmt of obvStrategyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('148AddObvStrategy.sql 迁移完成（内置 OBV能量潮战法播种 + 契约 + 评估条件字典 strategy_obv）');
+    } catch (error: any) {
+      logger.warn('148 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 内置 RSI相对强弱战法：strategies 播种 + 契约播种 + 评估条件字典（幂等）
+    try {
+      const rsiStrategyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '149AddRsiStrategy.sql'));
+      for (const stmt of rsiStrategyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('149AddRsiStrategy.sql 迁移完成（内置 RSI相对强弱战法播种 + 契约 + 评估条件字典 strategy_rsi）');
+    } catch (error: any) {
+      logger.warn('149 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

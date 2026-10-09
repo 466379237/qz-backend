@@ -41,4 +41,21 @@ export const newsProvider = {
       return fail<StockRecentNewsResult>(e?.message || `公告查询失败`);
     }
   },
+
+  /**
+   * 一键拉黑数据源：把 sourceUrl 的域名写入 news_source_blacklist 字典并失效名单缓存
+   * @param sourceUrl 资讯原文链接（由后端统一提取域名，保证与过滤规则一致）
+   * @param sourceName 来源名称（可选，缺省用域名）
+   */
+  async blacklistSource(
+    sourceUrl: string,
+    sourceName?: string | null,
+  ): Promise<FetchResult<{ domain: string; label: string; duplicated?: boolean; reEnabled?: boolean }>> {
+    try {
+      const result = await stockNewsService.blacklistSourceDomain(sourceUrl, sourceName ?? null);
+      return ok(result, 'mx-data', 'L1');
+    } catch (e: any) {
+      return fail(e?.message || '拉黑数据源失败');
+    }
+  },
 };

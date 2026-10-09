@@ -5,7 +5,7 @@ import { strategies, stockMaDiffHistory, stockStrategyDirection } from '../../..
 import { logger } from '../../../utils/logger.js';
 import { dataFetch } from '../../data-fetch/index.js';
 import { stockPoolService } from '../../../services/stockPool.service.js';
-import { calcStockIndicators, calcMa3Ma8, calcMacd } from '../../../utils/techIndicators.js';
+import { calcStockIndicators, calcMa3Ma8, calcMacd, calcObv, calcRsi } from '../../../utils/techIndicators.js';
 import { BUILTIN_STRATEGY_KEYS } from '../../../constants/assessmentStrategies.js';
 import { BUILTIN_STRATEGY_REGISTRY, type StrategySignalResult } from '../../../constants/strategyContract.js';
 import { roundPriceByType } from '../../../utils/securityType.js';
@@ -56,6 +56,20 @@ export type StrategySignals = {
   macdFastCrossZone: string | null;
   /** MACD快速战法（6/13/5）：柱变化（红柱放大/缩短、绿柱缩短/放大、走平） */
   macdFastBarChange: string | null;
+  /** OBV能量潮战法：最新 OBV 值（手，量能累计） */
+  obv: number | null;
+  /** OBV能量潮战法：OBV 30日均线值（手） */
+  obvMa30: number | null;
+  /** OBV能量潮战法：量能状态（均线上方=量能配合/下方=量能不济/粘合） */
+  obvState: string | null;
+  /** OBV能量潮战法：OBV 与其均线最近交叉（金叉/死叉/无） */
+  obvCross: string | null;
+  /** RSI强弱战法：最新 RSI(14) 值 */
+  rsi: number | null;
+  /** RSI强弱战法：区间（超买/超卖/强势区/弱势区/中性） */
+  rsiZone: string | null;
+  /** RSI强弱战法：较昨日（上升/下降/持平） */
+  rsiChange: string | null;
 };
 
 /** 启用战法元数据（strategies 表，AI 战法维度唯一事实来源） */
@@ -71,7 +85,18 @@ const BUILTIN_STRATEGY_DIM_DESC: Record<string, string> = {
   ma3ma8: '38战法（MA3/MA8 上下关系与金叉/死叉信号）',
   macd: 'MACD战法（零轴定方向、柱子看动能、金叉死叉定买卖）',
   macdFast: 'MACD快速战法（6/13/5 快周期，更快反应行情变化）',
+  obv: 'OBV能量潮战法（量能资金流向，OBV 对比 30 日均线判断量价配合）',
+  rsi: 'RSI强弱战法（14周期相对强弱，50分界定多空，>70超买/<30超卖）',
 };
+
+/** 紧凑格式化量能数值（手）：<1万 原值、≥1万 x.xx万手、≥1亿 x.xx亿手（仅快照文本展示用） */
+function formatHand(v: number | null): string {
+  if (v == null || !Number.isFinite(v)) return '?';
+  const abs = Math.abs(v);
+  if (abs >= 1e8) return `${(v / 1e8).toFixed(2)}亿手`;
+  if (abs >= 1e4) return `${(v / 1e4).toFixed(2)}万手`;
+  return `${v.toFixed(0)}手`;
+}
 
 /**
  * 战法指标共享服务
@@ -165,7 +190,17 @@ class StrategyIndicatorService {
       logger.warn(`查询启用战法失败，回退内置战法: ${error?.message || error}`);
       return BUILTIN_STRATEGY_KEYS.map((k) => ({
         strategyKey: k,
-        strategyName: k === 'ma3ma8' ? '均线38战法' : k === 'macd' ? 'MACD战法' : k === 'macdFast' ? 'MACD快速战法' : '回跌线套餐',
+        strategyName: k === 'ma3ma8'
+          ? '均线38战法'
+          : k === 'macd'
+            ? 'MACD战法'
+            : k === 'macdFast'
+              ? 'MACD快速战法'
+              : k === 'obv'
+                ? 'OBV能量潮战法'
+                : k === 'rsi'
+                  ? 'RSI相对强弱战法'
+                  : '回跌线套餐',
         description: null,
       }));
     }
@@ -326,6 +361,63 @@ class StrategyIndicatorService {
         );
       }
 
+      // OBV能量潮战法：OBV 与其 30 日均线对比（量能配合/不济）+ 上下穿交叉
+      const { obv: obvSeries, obvMa: obvMaSeries } = calcObv(klines, 30);
+      const obvV = this.lastValid(obvSeries);
+      const obvMaV = this.lastValid(obvMaSeries);
+      let obvState: string | null = null;
+      let obvCross: string | null = null;
+      if (enabledStrategyKeys.has('obv') && obvV && obvMaV) {
+        obvState = obvV.value > obvMaV.value
+          ? 'OBV位于30日均线上方（量能配合，资金流入占优）'
+          : obvV.value < obvMaV.value
+            ? 'OBV位于30日均线下方（量能不济，资金流出占优）'
+            : 'OBV与30日均线粘合';
+        // 交叉判定复用两序列通用逻辑（detectMacdCross 对任意双序列成立）
+        const rawCross = this.detectMacdCross(obvSeries, obvMaSeries);
+        if (rawCross) {
+          obvCross = rawCross.includes('金叉')
+            ? `${rawCross}（OBV上穿均线，量能转强）`
+            : `${rawCross}（OBV下穿均线，量能转弱）`;
+        }
+        strategyLines.push(
+          `OBV能量潮战法: OBV=${formatHand(obvV.value)}，30日均线=${formatHand(obvMaV.value)}，${obvState}${obvCross ? `；${obvCross}` : ''}`,
+        );
+      }
+
+      // RSI强弱战法：RSI(14) + 区间（50分界/超买超卖）+ 较昨日变化
+      const rsiSeries = calcRsi(klines, 14);
+      const rsiV = this.lastValid(rsiSeries);
+      let rsiZone: string | null = null;
+      let rsiChange: string | null = null;
+      if (enabledStrategyKeys.has('rsi') && rsiV) {
+        const v = rsiV.value;
+        rsiZone = v > 70
+          ? '超买（>70，警惕回调）'
+          : v < 30
+            ? '超卖（<30，关注反弹）'
+            : v > 50
+              ? '强势区（50~70，多头占优）'
+              : v < 50
+                ? '弱势区（30~50，空头占优）'
+                : '中性（50附近）';
+        // 较昨日：最新有效值 vs 上一有效值
+        let prevVal: number | null = null;
+        for (let i = rsiV.index - 1; i >= 0; i--) {
+          const p = rsiSeries[i];
+          if (p != null && Number.isFinite(p)) {
+            prevVal = p;
+            break;
+          }
+        }
+        if (prevVal != null) {
+          rsiChange = v > prevVal ? '较昨日上升' : v < prevVal ? '较昨日下降' : '持平';
+        }
+        strategyLines.push(
+          `RSI强弱战法: RSI(14)=${v.toFixed(2)}${rsiChange ? `，${rsiChange}` : ''}${rsiZone ? `，${rsiZone}` : ''}`,
+        );
+      }
+
       const lines: string[] = [];
       if (strategyLines.length) {
         lines.push('【战法维度权威快照｜必须基于以下信号判断，禁止编造】');
@@ -355,6 +447,13 @@ class StrategyIndicatorService {
         macdFastCross,
         macdFastCrossZone,
         macdFastBarChange,
+        obv: obvV ? obvV.value : null,
+        obvMa30: obvMaV ? obvMaV.value : null,
+        obvState,
+        obvCross,
+        rsi: rsiV ? rsiV.value : null,
+        rsiZone,
+        rsiChange,
       };
 
       return { text: lines.length ? lines.join('\n') : '', signals };

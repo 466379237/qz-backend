@@ -84,6 +84,20 @@ export interface BuiltinSignalInput {
   macdFastCrossZone?: string | null;
   /** MACD快速战法（6/13/5）：柱变化（红柱放大/缩短、绿柱缩短/放大、走平） */
   macdFastBarChange?: string | null;
+  /** OBV能量潮战法：最新 OBV 值（手，量能累计） */
+  obv?: number | null;
+  /** OBV能量潮战法：OBV 30日均线值（手） */
+  obvMa30?: number | null;
+  /** OBV能量潮战法：量能状态（OBV位于30日均线上方（量能配合）/下方（量能不济）/粘合） */
+  obvState?: string | null;
+  /** OBV能量潮战法：OBV 与其均线最近交叉（金叉/死叉/无） */
+  obvCross?: string | null;
+  /** RSI强弱战法：最新 RSI(14) 值 */
+  rsi?: number | null;
+  /** RSI强弱战法：区间（超买/超卖/强势区/弱势区/中性） */
+  rsiZone?: string | null;
+  /** RSI强弱战法：较昨日（上升/下降/持平） */
+  rsiChange?: string | null;
 }
 
 /** 内置战法契约项：声明输入/输出字段 + 从权威信号产出统一契约 */
@@ -271,4 +285,70 @@ export const BUILTIN_STRATEGY_REGISTRY: Record<string, BuiltinStrategyContract> 
       barChange: sig.macdFastBarChange ?? null,
     }),
   }),
+
+  // OBV能量潮战法：OBV 对比其 30 日均线判断量价配合（上方=资金流入看涨，下方=资金流出看跌）
+  obv: {
+    inputFields: [
+      f('close', '现价', 'number', '最新收盘价'),
+      f('obv', 'OBV', 'number', '能量潮累计值（手），收盘涨加量/跌减量'),
+      f('obvMa30', 'OBV30日均线', 'number', 'OBV 的 30 日简单移动平均'),
+    ],
+    outputFields: [
+      f('signal', '信号', 'string', '量能状态+交叉拼接'),
+      f('obv', 'OBV', 'number'),
+      f('obvMa30', 'OBV30日均线', 'number'),
+      f('state', '量能状态', 'string', 'OBV位于30日均线上方（量能配合）/下方（量能不济）/粘合'),
+      f('cross', '交叉', 'string', '金叉（OBV上穿均线，量能转强）/死叉（OBV下穿均线，量能转弱）/无'),
+    ],
+    build(sig) {
+      const obv = sig.obv ?? null;
+      const obvMa30 = sig.obvMa30 ?? null;
+      const signal = [sig.obvState, sig.obvCross].filter(Boolean).join('；') || null;
+      const values = {
+        close: sig.close,
+        obv,
+        obvMa30,
+        state: sig.obvState ?? null,
+        cross: sig.obvCross ?? null,
+      };
+      // 方向看 OBV 与 30 日均线的上下关系：上方=量能配合看涨，下方=量能不济看跌，粘合/缺失 → 中性
+      let direction: StrategyDirection | null = '中性';
+      if (obv != null && obvMa30 != null) {
+        if (obv > obvMa30) direction = '看涨';
+        else if (obv < obvMa30) direction = '看跌';
+      }
+      return { signal, values, direction };
+    },
+  },
+
+  // RSI强弱战法：RSI(14) 以 50 分界定多空（>50 看涨、<50 看跌），>70 超买 / <30 超卖写信号
+  rsi: {
+    inputFields: [
+      f('close', '现价', 'number', '最新收盘价'),
+      f('rsi', 'RSI(14)', 'number', '14 周期相对强弱指标（Wilder 平滑）'),
+    ],
+    outputFields: [
+      f('signal', '信号', 'string', '区间+较昨日变化拼接'),
+      f('rsi', 'RSI(14)', 'number'),
+      f('zone', '区间', 'string', '超买（>70）/超卖（<30）/强势区（50~70）/弱势区（30~50）/中性（50附近）'),
+      f('change', '较昨日', 'string', '上升/下降/持平'),
+    ],
+    build(sig) {
+      const rsi = sig.rsi ?? null;
+      const signal = [sig.rsiZone, sig.rsiChange].filter(Boolean).join('；') || null;
+      const values = {
+        close: sig.close,
+        rsi,
+        zone: sig.rsiZone ?? null,
+        change: sig.rsiChange ?? null,
+      };
+      // 方向以 50 为界：>50 看涨、<50 看跌、=50 或缺失 → 中性
+      let direction: StrategyDirection | null = '中性';
+      if (rsi != null) {
+        if (rsi > 50) direction = '看涨';
+        else if (rsi < 50) direction = '看跌';
+      }
+      return { signal, values, direction };
+    },
+  },
 };

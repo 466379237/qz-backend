@@ -217,6 +217,8 @@ export class StockPoolService {
     if (data.warningLine !== undefined) updateData.warningLine = data.warningLine.toString();
     if (data.withdrawalLine !== undefined) updateData.withdrawalLine = data.withdrawalLine.toString();
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;
+    // 市场状态（上升/下跌/震荡/超买/超卖）：个人复盘弹窗确认后更新，空串清空
+    if (data.marketStatus !== undefined) updateData.marketStatus = data.marketStatus || null;
     if (data.stockType !== undefined) updateData.stockType = data.stockType;
     if (data.dkStatus !== undefined) updateData.dkStatus = data.dkStatus || null;
     if (data.bollStatus !== undefined) updateData.bollStatus = data.bollStatus || null;

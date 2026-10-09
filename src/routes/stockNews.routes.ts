@@ -12,6 +12,12 @@ import { stockNewsController } from '../controllers/stockNews.controller.js';
  * 实际 Hono 采用 "优先注册优先匹配" + "静态段优先于参数段"，因此只要 /lookup 路由注册在先即可。
  */
 export function registerStockNewsRoutes(app: Hono) {
+  // 静态子路由（数据源黑白名单管理）：须先于 /:stockCode 参数路由注册，
+  // Hono 静态段优先于参数段，避免 /:stockCode 吞掉 /news-source
+  const ns = new Hono();
+  ns.post('/blacklist', (c) => stockNewsController.blacklistSource(c));
+  app.route('/api/v1/stocks/news-source', ns);
+
   const sn = new Hono();
   sn.get('/recent-news', (c) => stockNewsController.getRecentNews(c));
   app.route('/api/v1/stocks/:stockCode', sn);

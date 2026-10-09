@@ -32,4 +32,30 @@ export const stockNewsController = {
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
+
+  /**
+   * 一键拉黑资讯数据源
+   * POST /api/v1/stocks/news-source/blacklist
+   * body: { sourceUrl: string, sourceName?: string }
+   * 把 sourceUrl 的域名写入 news_source_blacklist 数据字典并失效名单缓存
+   */
+  async blacklistSource(c: Context) {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const sourceUrl = String(body?.sourceUrl ?? '').trim();
+      const sourceName = String(body?.sourceName ?? '').trim() || null;
+      if (!sourceUrl) {
+        return c.json(fail(1001, 'sourceUrl 不能为空'));
+      }
+
+      const result = await dataFetch.news.blacklistSource(sourceUrl, sourceName);
+      if (!result.success || !result.data) {
+        return c.json(fail(2001, result.message || '拉黑数据源失败'));
+      }
+      return c.json(success(result.data));
+    } catch (error: any) {
+      logger.error(`拉黑资讯数据源失败: ${error?.message || error}`);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
 };

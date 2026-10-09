@@ -5,6 +5,14 @@ import { watchlist, stockPrices, stockAssessmentConditions, dataDicts } from '..
 import { logger } from '../utils/logger.js';
 import type { CreateWatchlistDto, UpdateWatchlistDto, PromoteDto } from '../types/index.js';
 
+/** 关注列表状态枚举（与 schema 的 mysqlEnum('status', [...]) 保持一致） */
+export type WatchlistStatus = 'WATCHING' | 'HOLDING' | 'PAST_HOLDING';
+
+/** 运行时收窄：仅接受合法枚举值，非法/为空一律返回 undefined（脏参数不进 SQL） */
+export function toWatchlistStatus(v: unknown): WatchlistStatus | undefined {
+  return v === 'WATCHING' || v === 'HOLDING' || v === 'PAST_HOLDING' ? v : undefined;
+}
+
 /** 名称是否疑似乱码/问号占位 */
 function isBrokenStockName(name: string): boolean {
   const s = String(name || '').trim();
@@ -36,7 +44,7 @@ export class WatchlistService {
   /**
    * 查询关注列表
    */
-  async getList(userId: number, status?: string, stockCode?: string) {
+  async getList(userId: number, status?: WatchlistStatus, stockCode?: string) {
     const db = getDb();
     const conditions: any[] = [eq(watchlist.userId, userId), isNull(watchlist.deletedAt)];
 

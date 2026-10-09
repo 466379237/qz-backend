@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 import { getDb } from '../../../config/database.js';
 import { stockPrices, stockPool } from '../../../db/schema.js';
 import { logger } from '../../../utils/logger.js';
+import { dataDictService } from '../../../services/dataDict.service.js';
 
 /**
  * 妙想资讯搜索专用接口（与 mx-search skill 对齐）
@@ -143,6 +144,89 @@ function isRelatedToStock(item: MxNewsItem, code: string, nameVariants: string[]
   return nameVariants.some((t) => blob.includes(t));
 }
 
+// ===== 数据源黑白名单（data_dicts 字典驱动）=====
+
+/** 新闻源黑名单字典 key */
+const NEWS_SOURCE_BLACKLIST_KEY = 'news_source_blacklist';
+/** 新闻源白名单字典 key */
+const NEWS_SOURCE_WHITELIST_KEY = 'news_source_whitelist';
+/** 名单缓存有效期：一键拉黑接口写入后会主动失效，其余场景最迟 60s 生效 */
+const NEWS_SOURCE_CACHE_TTL_MS = 60_000;
+
+/** 数据源规则（黑/白名单域名集合） */
+interface NewsSourceRules {
+  blacklist: Set<string>;
+  whitelist: Set<string>;
+}
+
+let newsSourceRulesCache: { rules: NewsSourceRules; loadedAt: number } | null = null;
+
+/**
+ * 从 URL 提取裸域名：hostname 小写、去 www. 前缀
+ * 解析失败返回 null（该条目不做来源过滤）
+ */
+export function extractDomain(url: unknown): string | null {
+  const s = String(url ?? '').trim();
+  if (!s) return null;
+  try {
+    const host = new URL(s).hostname.toLowerCase();
+    const bare = host.replace(/^www\./, '');
+    return bare || null;
+  } catch {
+    return null;
+  }
+}
+
+/** 域名匹配：相等或来源域名以 `.规则域名` 结尾（子域名命中） */
+export function matchesDomain(host: string, ruleDomain: string): boolean {
+  if (!host || !ruleDomain) return false;
+  return host === ruleDomain || host.endsWith(`.${ruleDomain}`);
+}
+
+/** 来源域名是否命中规则集合中任一域名（含子域名） */
+function hitRules(rules: Set<string>, host: string): boolean {
+  for (const r of rules) {
+    if (matchesDomain(host, r)) return true;
+  }
+  return false;
+}
+
+/**
+ * 加载数据源黑白名单（读两个字典 key 的启用项，60s TTL 缓存）
+ * 读库异常回退空名单（不过滤），不阻断资讯查询
+ */
+async function loadNewsSourceRules(): Promise<NewsSourceRules> {
+  if (newsSourceRulesCache && Date.now() - newsSourceRulesCache.loadedAt < NEWS_SOURCE_CACHE_TTL_MS) {
+    return newsSourceRulesCache.rules;
+  }
+  const rules: NewsSourceRules = { blacklist: new Set(), whitelist: new Set() };
+  try {
+    const [blackItems, whiteItems] = (await Promise.all([
+      dataDictService.getList({ dictKey: NEWS_SOURCE_BLACKLIST_KEY }),
+      dataDictService.getList({ dictKey: NEWS_SOURCE_WHITELIST_KEY }),
+    ])) as any[][];
+    for (const it of blackItems) {
+      const d = String(it.dictValue ?? '').trim().toLowerCase();
+      if (d && it.enabled) rules.blacklist.add(d);
+    }
+    for (const it of whiteItems) {
+      const d = String(it.dictValue ?? '').trim().toLowerCase();
+      if (d && it.enabled) rules.whitelist.add(d);
+    }
+  } catch (e: any) {
+    // 名单读失败按空名单处理（不过滤），下次调用自动重试
+    logger.warn(`stockNews 加载数据源黑白名单失败（按空名单处理）: ${e?.message || e}`);
+    return rules;
+  }
+  newsSourceRulesCache = { rules, loadedAt: Date.now() };
+  return rules;
+}
+
+/** 失效名单缓存（一键拉黑写入后调用，保证下次查询立即生效，不等 TTL） */
+export function invalidateNewsSourceRulesCache(): void {
+  newsSourceRulesCache = null;
+}
+
 export class StockNewsService {
   private getApiKey(): string {
     return String(process.env.MX_APIKEY || '').trim();
@@ -264,16 +348,40 @@ export class StockNewsService {
       }
       items = deduped;
 
+      // 数据源黑白名单过滤：黑名单命中剔除，白名单命中标记（参与排序加权）
+      const sourceRules = await loadNewsSourceRules();
+      let droppedBlacklist = 0;
+      const whitelisted = new Set<StockRecentNewsItem>();
+      if (sourceRules.blacklist.size > 0 || sourceRules.whitelist.size > 0) {
+        const kept: StockRecentNewsItem[] = [];
+        for (const it of items) {
+          const domain = extractDomain(it.sourceUrl);
+          if (domain) {
+            if (hitRules(sourceRules.blacklist, domain)) {
+              droppedBlacklist++;
+              continue;
+            }
+            if (hitRules(sourceRules.whitelist, domain)) whitelisted.add(it);
+          }
+          kept.push(it);
+        }
+        items = kept;
+      }
+
       logger.debug(
-        `stockNews code=${code} raw=${rawItems.length} droppedIrrelevant=${droppedIrrelevant} droppedDup=${droppedDup} kept=${items.length}`,
+        `stockNews code=${code} raw=${rawItems.length} droppedIrrelevant=${droppedIrrelevant} droppedDup=${droppedDup} droppedBlacklist=${droppedBlacklist} kept=${items.length}`,
       );
 
-      // 按日期降序，同日按 NOTICE 优先，再 RESEARCH
+      // 按日期降序，同日按 NOTICE 优先，再 RESEARCH；同类型内白名单权威来源优先
       items.sort((a, b) => {
         if (a.date !== b.date) return a.date < b.date ? 1 : -1;
         const rank = (t: string) =>
           t === 'NOTICE' ? 0 : t === 'RESEARCH' ? 1 : t === 'INV_NEWS' ? 2 : t === 'NEWS' ? 3 : 4;
-        return rank(a.type) - rank(b.type);
+        const typeDiff = rank(a.type) - rank(b.type);
+        if (typeDiff !== 0) return typeDiff;
+        const wa = whitelisted.has(a) ? 0 : 1;
+        const wb = whitelisted.has(b) ? 0 : 1;
+        return wa - wb;
       });
     } catch (error: any) {
       logger.warn(
@@ -291,6 +399,49 @@ export class StockNewsService {
       total: items.length,
       items,
     };
+  }
+
+  /**
+   * 一键拉黑数据源：把 sourceUrl 的域名写入 news_source_blacklist 字典
+   * 已存在启用项 → duplicated；已存在停用项 → 重新启用；写入后主动失效名单缓存立即生效
+   */
+  async blacklistSourceDomain(
+    sourceUrl: string,
+    sourceName?: string | null,
+  ): Promise<{ domain: string; label: string; duplicated?: boolean; reEnabled?: boolean }> {
+    const domain = extractDomain(sourceUrl);
+    if (!domain) {
+      throw new Error('sourceUrl 无效，无法提取域名');
+    }
+    const label = String(sourceName ?? '').trim() || domain;
+
+    // 查重：同 key 同域名（未软删，含停用项）
+    const existing = (await dataDictService.getList({
+      dictKey: NEWS_SOURCE_BLACKLIST_KEY,
+    })) as any[];
+    const hit = existing.find(
+      (it) => String(it.dictValue ?? '').trim().toLowerCase() === domain,
+    );
+    if (hit) {
+      if (hit.enabled) {
+        return { domain, label: hit.dictLabel || label, duplicated: true };
+      }
+      // 已在黑名单但被停用 → 重新启用
+      await dataDictService.update(hit.id, { enabled: true });
+      invalidateNewsSourceRulesCache();
+      logger.info(`stockNews 一键拉黑数据源（重新启用）domain=${domain}`);
+      return { domain, label: hit.dictLabel || label, reEnabled: true };
+    }
+
+    await dataDictService.create({
+      dictKey: NEWS_SOURCE_BLACKLIST_KEY,
+      dictLabel: label,
+      dictValue: domain,
+      description: '资讯页一键拉黑',
+    });
+    invalidateNewsSourceRulesCache();
+    logger.info(`stockNews 一键拉黑数据源 domain=${domain} label=${label}`);
+    return { domain, label };
   }
 }
 

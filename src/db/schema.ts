@@ -72,6 +72,8 @@ export const stockPool = mysqlTable('stock_pool', {
   withdrawalPrice: decimal('withdrawal_price', { precision: 10, scale: 3 }),
   /** 持股状态：持有/试探/稳定/紧急/撤离 */
   stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
+  /** 市场状态：上升/下跌/震荡/超买/超卖（个人复盘弹窗确认，AI 推断辅助，空=未设置） */
+  marketStatus: varchar('market_status', { length: 16 }),
   /** 股票类型（数据字典：stock_type，NORMAL普通股票/MAIN主力股票） */
   stockType: varchar('stock_type', { length: 16 }).default('NORMAL'),
   /** DK状态（D/K，用户在策略配置中手动设置，数据字典：dk_status） */
