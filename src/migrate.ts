@@ -1174,6 +1174,29 @@ async function runMigrations() {
       logger.warn('149 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 网格交易策略模式重构：trading_strategy 字典旧值清除（532/352）+ 平衡木/跷跷板两种模式
+    // + grid_status_factors 更新为平衡木等比缩放系数 + 新增 grid_seesaw_factors 跷跷板不对称系数
+    try {
+      const gridStrategyModesStatements = parseSqlFile(join(__dirname, '..', 'migrations', '150AddGridStrategyModes.sql'));
+      for (const stmt of gridStrategyModesStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('150AddGridStrategyModes.sql 迁移完成（网格交易策略模式重构：平衡木 + 跷跷板）');
+    } catch (error: any) {
+      logger.warn('150 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 周复盘表：weekly_reviews（每用户每周一条主记录）+ weekly_review_stocks（个股决策）
+    try {
+      const weeklyReviewStatements = parseSqlFile(join(__dirname, '..', 'migrations', '151AddWeeklyReviews.sql'));
+      for (const stmt of weeklyReviewStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('151AddWeeklyReviews.sql 迁移完成（周复盘：weekly_reviews / weekly_review_stocks 表）');
+    } catch (error: any) {
+      logger.warn('151 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

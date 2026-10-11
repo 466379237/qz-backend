@@ -19,7 +19,9 @@ import { sectorHeatService } from '../../../data-fetch/providers/sectorHeat.prov
  * 同步接口只读库快速返回，不阻塞前端正常请求（force 亦仅触发后台重算并返回当前快照）。
  *
  * 【自动分析时机】自动路径（登录预热 / 板块页自动查询）**仅每日 15:00 后（收盘后）启动**，
- * 日期键取「最近交易日」：当日每板块成功一次后不再自动重算，重新分析只能走手动（手动查询 / 重试失败板块）；
+ * 日期键取「最近交易日」；同一（日历日 + 数据日期）的非 force 自动重算最多跑一轮——一轮完成后
+ * 即使仍有 no_data 板块也不再自动重跑（消除轮询/反复进页/重启引发的重复分析风暴），
+ * 重新分析只能走手动（手动查询 force / 重试失败板块 / 带日期复盘）；
  * 15:00 前自动路径只读已落库快照，不触发任何分析。收盘后首轮自动分析会清空板块K线进程缓存以取当日最新收盘。
  *
  * 【全局基础数据】板块列表（concept_boards）与38评分（sector_ma38_score）为所有用户共享的公共数据，
@@ -45,9 +47,14 @@ export function isMa38AutoRunTime(now: Date = new Date()): boolean {
   return now.getHours() >= MA38_AUTO_START_HOUR;
 }
 
+/** 本地日期串（YYYY-MM-DD），供自动重算日期键与「当日一轮完成」标记使用 */
+function localDateStr(now: Date = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
 /** 自动分析的目标日期键：交易日=当天；非交易日=最近一个交易日（周末/节假日不产生新的分析轮次） */
 export function resolveMa38AutoTargetDate(now: Date = new Date()): string {
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const today = localDateStr(now);
   return isTradingDay(today) ? today : prevTradingDay(today);
 }
 
@@ -187,6 +194,15 @@ let bgRunning = false;
 
 /** 当日是否已为「收盘后自动分析」清空过板块K线缓存（每天最多一次，避免重复触发反复全量拉取） */
 let klineCacheRefreshedDay = '';
+
+/** 自动重算「当日一轮已完成」标记：键 = `日历日|数据日期`。
+ *  作用：同一数据日期每个日历日最多自动重跑一轮，一轮完成后（含 no_data 占位）即停，
+ *  消除轮询/反复进页/进程重启引发的重复分析风暴；剩余失败板块只能手动补齐。
+ *  进程级、跨日自动失效（重启丢失可接受：最多多跑一轮）。 */
+const autoPassDoneKeys = new Set<string>();
+function autoPassKey(dataDate?: string): string {
+  return `${localDateStr()}|${String(dataDate ?? '')}`;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -460,7 +476,8 @@ export class BoardMa38ScoreService {
    *  targetDate：复盘日期（YYYY-MM-DD）。提供时按该日期精确读库/计算/落库：
    *    K线截断到 ≤ 该日期，落库 trade_date = 该日期，保证非交易日复盘也能按日期精确命中
    *  自动路径（targetDate 与 force 均为空，含登录预热与板块页自动查询）：**仅每日 15:00 后（收盘后）才参与分析**，
-   *    且日期键固定取「最近交易日」——当日每板块成功一次后不再自动重算，重新分析只能走手动（force / retry）。
+   *    且日期键固定取「最近交易日」——同一（日历日 + 数据日期）最多自动跑一轮：一轮完成后
+   *    即使仍有 no_data 板块也不再自动重跑，重新分析只能走手动（force / retry / 带日期复盘）。
    *    15:00 前仅返回已落库快照，不触发任何分析。
    * 读库优先：非 force 且该（复盘/自动）日期已落库评分覆盖全部板块（stored >= concepts 数）即直接返回，不再重算；
    * 未齐全则触发后台增量拉K线计算并落库，返回全量（含无评分，前端排后展示）。 */
@@ -518,12 +535,18 @@ export class BoardMa38ScoreService {
 
     // 未齐全或强制重算：触发后台增量重算（fire-and-forget，不阻塞本请求），
     // 并返回当前快照（合并已落库评分 + 未评分板块骨架），保证前端读库快速返回、不影响正常页面请求。
-    // 自动路径以 keyDate（最近交易日）为落库/续跑键：当日已成功板块不再重复分析；
+    // 护栏：同一（日历日 + 数据日期）的非 force 自动重算最多跑一轮——一轮完成后不再因剩余
+    // no_data 板块被反复重触发（手动 force / retry 不受限），消除重复分析风暴；
     // refreshKline：收盘后首轮自动分析前清空板块K线缓存，确保逐板取到当日最新收盘序列。
     if (!readOnly) {
-      void this
-        .scheduleFullRecompute(userId, { targetDate: keyDate, force, refreshKline: !!autoRunDate })
-        .catch((e: any) => logger.warn(`[ma38] 后台增量重算触发失败: ${e?.message || e}`));
+      const passKey = autoPassKey(keyDate);
+      if (!force && autoPassDoneKeys.has(passKey)) {
+        logger.info(`[ma38] 数据日期 ${keyDate} 今日已完成一轮后台分析，跳过重复触发（剩余未评分板块请手动重试）`);
+      } else {
+        void this
+          .scheduleFullRecompute(userId, { targetDate: keyDate, force, refreshKline: !!autoRunDate })
+          .catch((e: any) => logger.warn(`[ma38] 后台增量重算触发失败: ${e?.message || e}`));
+      }
     }
     return this.mergeStoredWithConcepts(concepts, realCount, userId, targetDate);
   }
@@ -609,6 +632,7 @@ export class BoardMa38ScoreService {
   /** 触发后台增量重算（全局单飞）。逐板块解析 → 立即落库（含 data_source），2板块/批、批间 10s；
    *  断点续跑：非 force 时仅处理该 (userId, targetDate) 下尚未「ok」的板块（增量补完即可，
    *  即「分析成功后不再分析第二次」的落点，重新分析只能走手动 force / retry）；
+   *  一轮正常完成后登记「当日一轮已完成」标记（盘中启动、面向当日数据的一轮不登记，避免阻断收盘后首轮刷新）；
    *  force=true 则重算全部（供「手动查询」强制刷新）；进程重启丢失在途任务可接受（DB 已有进度）。
    *  @param conceptIds 可选：仅重算指定板块（供「重试失败板块」用）；传入时视为强制重算这些板块
    *  @param refreshKline 可选：收盘后首轮自动分析时清空板块K线进程缓存（每天最多一次），保证取到当日最新收盘序列 */
@@ -623,6 +647,8 @@ export class BoardMa38ScoreService {
       return;
     }
     bgRunning = true;
+    /** 本轮起始时刻：用于判定「盘中（15:00 前）启动、面向当日数据」的回报轮（不登记当日完成标记） */
+    const startedAt = new Date();
     try {
       const db = getDb();
       const conceptIds = (opts.conceptIds || [])
@@ -712,6 +738,13 @@ export class BoardMa38ScoreService {
         }
         // 批间隔（最后一组不需要等待）
         if (i + RECALC_BATCH_SIZE < pending.length) await sleep(RECALC_BATCH_INTERVAL_MS);
+      }
+      // 登记「当日一轮已完成」：非 force、非指定板块的一轮跑完即登记（无论剩余多少 no_data），
+      // 当日不再自动重跑该数据日期；手动 force / retry 不受限。
+      // 例外：盘中（15:00 前）启动、面向当日数据的一轮不登记，避免阻断收盘后首轮自动刷新（清缓存取当日收盘）。
+      const dataDate = String(opts.targetDate ?? resolveMa38AutoTargetDate(startedAt)).slice(0, 10);
+      if (!conceptIds.length && !opts.force && (dataDate !== localDateStr(startedAt) || isMa38AutoRunTime(startedAt))) {
+        autoPassDoneKeys.add(autoPassKey(dataDate));
       }
       logger.info('[ma38] 后台增量重算完成');
     } catch (error: any) {

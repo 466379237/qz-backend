@@ -274,6 +274,8 @@ export const reviewController = {
         dkStatus, bollStatus, skdjStatus, macdStatus, volumeStatus,
         // 股票来源 + 渠道商参考 3 字段（保存个人复盘时以本次值固化到 review_holdings）
         stockSource, channelBuyRange, channelStopLossRange, channelPosition,
+        // 暂存模式：落库但不将复盘状态标记为 DRAFT（个人复盘「暂存」按钮使用）
+        staged,
       } = body;
 
       const metrics = {
@@ -291,7 +293,7 @@ export const reviewController = {
         channelPosition,
       };
 
-      const result = await reviewService.saveHoldingReview(userId, holdingId, personalNote || '', metrics);
+      const result = await reviewService.saveHoldingReview(userId, holdingId, personalNote || '', metrics, staged === true);
       return c.json(success(result, '已保存'));
     } catch (error: any) {
       logger.error('保存个人复盘笔记失败:', error.message);

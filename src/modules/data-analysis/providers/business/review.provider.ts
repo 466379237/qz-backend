@@ -2488,11 +2488,12 @@ export class ReviewService {
   }
 
   /**
-   * 保存单只持股的个人复盘笔记，并标记状态为 DRAFT
+   * 保存单只持股的个人复盘笔记（默认标记状态为 DRAFT；staged=true 时只落库不改状态）
    * 仅在笔记非空时标记为 DRAFT，避免空笔记被误判为已复盘
    * @param holdingId 复盘持股明细 ID
    * @param personalNote 个人复盘笔记
    * @param metrics 风控指标快照（gridTier / warningPrice / withdrawalPrice / 指标状态 / 股票来源 + 渠道商 3 字段），从 stock_pool 实时数据固化
+   * @param staged 暂存模式：只落库不改复盘状态（个人复盘「暂存」按钮使用，进度仍保持未复盘）
    */
   async saveHoldingReview(
     userId: number,
@@ -2511,17 +2512,19 @@ export class ReviewService {
       channelBuyRange?: string;
       channelStopLossRange?: string;
       channelPosition?: string;
-    }
+    },
+    staged = false
   ) {
     const db = getDb();
     const note = personalNote?.trim() || '';
 
-    // 仅在笔记非空时标记为 DRAFT，避免空笔记被误判为已复盘
+    // 仅在笔记非空时标记为 DRAFT，避免空笔记被误判为已复盘；
+    // staged=true（暂存）时只落库不改状态，「下一只」跳过逻辑与进度条不受影响
     const updateData: Record<string, any> = {
       personalNote: note,
       updatedAt: new Date(),
     };
-    if (note) {
+    if (note && !staged) {
       updateData.personalReviewStatus = 'DRAFT';
     }
 
@@ -2567,7 +2570,7 @@ export class ReviewService {
       throw new Error('持股记录不存在');
     }
 
-    logger.info(`持股复盘已保存: holdingId=${holdingId}, status=${note ? 'DRAFT' : 'NULL'}, hasMetrics=${!!metrics}`);
+    logger.info(`持股复盘已保存: holdingId=${holdingId}, status=${staged ? 'KEEP(暂存)' : note ? 'DRAFT' : 'NULL'}, hasMetrics=${!!metrics}`);
     return result[0];
   }
 

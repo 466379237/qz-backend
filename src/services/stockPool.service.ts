@@ -219,6 +219,8 @@ export class StockPoolService {
     if (data.stockStatus) updateData.stockStatus = data.stockStatus;
     // 市场状态（上升/下跌/震荡/超买/超卖）：个人复盘弹窗确认后更新，空串清空
     if (data.marketStatus !== undefined) updateData.marketStatus = data.marketStatus || null;
+    // 已处理的 AI 市场状态建议（确认/跳过均记录，同一建议不重复提醒）：空串清空
+    if (data.marketStatusAck !== undefined) updateData.marketStatusAck = data.marketStatusAck || null;
     if (data.stockType !== undefined) updateData.stockType = data.stockType;
     if (data.dkStatus !== undefined) updateData.dkStatus = data.dkStatus || null;
     if (data.bollStatus !== undefined) updateData.bollStatus = data.bollStatus || null;

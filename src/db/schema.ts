@@ -74,6 +74,8 @@ export const stockPool = mysqlTable('stock_pool', {
   stockStatus: varchar('stock_status', { length: 16 }).default('持有'),
   /** 市场状态：上升/下跌/震荡/超买/超卖（个人复盘弹窗确认，AI 推断辅助，空=未设置） */
   marketStatus: varchar('market_status', { length: 16 }),
+  /** 已处理的 AI 市场状态建议（个人复盘弹窗确认/跳过时记录，同一建议不重复提醒；空=未处理过） */
+  marketStatusAck: varchar('market_status_ack', { length: 16 }),
   /** 股票类型（数据字典：stock_type，NORMAL普通股票/MAIN主力股票） */
   stockType: varchar('stock_type', { length: 16 }).default('NORMAL'),
   /** DK状态（D/K，用户在策略配置中手动设置，数据字典：dk_status） */
@@ -847,6 +849,54 @@ export const weeklyAnalysisRuns = mysqlTable('weekly_analysis_runs', {
   /** DONE / ERROR */
   status: varchar('status', { length: 16 }).default('PENDING').notNull(),
   errorMessage: text('error_message'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+});
+
+/**
+ * 周复盘记录表 weekly_reviews
+ * 「复盘管理」拆分为日复盘/周复盘后，周复盘每用户每周一条，记录下周投资方向与备注
+ */
+export const weeklyReviews = mysqlTable('weekly_reviews', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 周起始日（周一）YYYY-MM-DD */
+  weekStartDate: date('week_start_date').notNull(),
+  /** 周结束日（周日）YYYY-MM-DD */
+  weekEndDate: date('week_end_date').notNull(),
+  /** 下周投资方向 */
+  investmentDirection: text('investment_direction'),
+  /** 总体备注 */
+  notes: text('notes'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: varchar('deleted_by', { length: 50 }),
+});
+
+/**
+ * 周复盘个股决策表 weekly_review_stocks
+ * 每只股票的持有决策（继续持有/减仓/卖出）+ 理由，附带周内行情快照（周初价/周末价/周涨跌幅/周末浮盈）
+ */
+export const weeklyReviewStocks = mysqlTable('weekly_review_stocks', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 关联 weekly_reviews.id */
+  weeklyReviewId: bigint('weekly_review_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** HOLD继续持有 / REDUCE减仓 / SELL卖出 */
+  decision: varchar('decision', { length: 16 }).notNull(),
+  reason: text('reason'),
+  /** 周初价（周内首条快照 latest_price） */
+  weekStartPrice: decimal('week_start_price', { precision: 10, scale: 3 }),
+  /** 周末价（周内末条快照 latest_price） */
+  weekEndPrice: decimal('week_end_price', { precision: 10, scale: 3 }),
+  /** 周涨跌幅% */
+  weekChangePct: decimal('week_change_pct', { precision: 8, scale: 2 }),
+  /** 周末浮盈（末日快照 unrealized_pnl） */
+  weekPnl: decimal('week_pnl', { precision: 14, scale: 2 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
