@@ -1100,7 +1100,7 @@ export const aiModels = mysqlTable('ai_models', {
 });
 
 /**
- * AI 模式表 ai_modes
+ * 智能体表 ai_modes
  * 大模型 + Skills 调试台的调试配置（名称/说明/系统提示词/绑定技能/启停）
  * 技能绑定关系在中间表 ai_mode_skills（117 起）；本表 skill_ids 旧列保留不删，代码不再写入
  */
@@ -1132,7 +1132,7 @@ export const aiModes = mysqlTable('ai_modes', {
 });
 
 /**
- * AI 模式-技能绑定中间表 ai_mode_skills
+ * 智能体-技能绑定中间表 ai_mode_skills
  * 替代 ai_modes.skill_ids 逗号分隔字符串；sort 保持拼接顺序
  */
 export const aiModeSkills = mysqlTable('ai_mode_skills', {
@@ -1146,7 +1146,7 @@ export const aiModeSkills = mysqlTable('ai_mode_skills', {
 });
 
 /**
- * AI 模式调试运行记录表 ai_mode_runs
+ * 智能体调试运行记录表 ai_mode_runs
  * 每次调试运行完整落库（请求日志/返回日志/解析结果），支持回看历史
  */
 export const aiModeRuns = mysqlTable('ai_mode_runs', {
@@ -1627,4 +1627,73 @@ export const sectorMa38Score = mysqlTable('sector_ma38_score', {
 }, (table) => ({
   ukUserConceptDate: unique().on(table.userId, table.conceptId, table.tradeDate),
   idxUserDate: index('idx_user_date').on(table.userId, table.tradeDate),
+}));
+
+/**
+ * AI 聊天会话表 chat_conversations
+ * 每个用户的多轮问答会话，可绑定一只股票作为默认上下文
+ */
+export const chatConversations = mysqlTable('chat_conversations', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID（会话隔离） */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 会话标题（首条提问前 20 字自动生成） */
+  title: varchar('title', { length: 128 }).notNull().default('新对话'),
+  /** 绑定标的代码（可空=不绑定） */
+  stockCode: varchar('stock_code', { length: 16 }),
+  /** 绑定标的名称 */
+  stockName: varchar('stock_name', { length: 64 }),
+  /** 消息条数（含用户与助手） */
+  messageCount: int('message_count').notNull().default(0),
+  /** 最后一条消息时间（列表排序用） */
+  lastMessageAt: datetime('last_message_at'),
+  /** 软删除时间 */
+  deletedAt: datetime('deleted_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  idxChatConvUser: index('idx_chat_conv_user').on(table.userId, table.lastMessageAt),
+}));
+
+/**
+ * AI 聊天消息表 chat_messages
+ * 每条提问/回答一条记录；context_json 保存本次注入给模型的数据摘要，供事后核查
+ */
+export const chatMessages = mysqlTable('chat_messages', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 关联 chat_conversations.id */
+  conversationId: bigint('conversation_id', { mode: 'number' }).notNull(),
+  /** 所属用户ID（冗余，便于直接查） */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 角色：user/assistant/system */
+  role: varchar('role', { length: 16 }).notNull(),
+  /** 消息正文（Markdown） */
+  content: mediumtext('content').notNull(),
+  /** 状态：streaming/success/error/aborted */
+  status: varchar('status', { length: 16 }).notNull().default('success'),
+  /** 本次注入给模型的上下文摘要 JSON */
+  contextJson: mediumtext('context_json'),
+  /** 本次使用的智能体ID（ai_modes.id） */
+  modeId: bigint('mode_id', { mode: 'number' }),
+  /** 智能体名称（冗余） */
+  modeName: varchar('mode_name', { length: 64 }),
+  /** 本次使用的大模型ID */
+  modelId: bigint('model_id', { mode: 'number' }),
+  /** 大模型名称（冗余） */
+  modelName: varchar('model_name', { length: 64 }),
+  promptTokens: int('prompt_tokens'),
+  completionTokens: int('completion_tokens'),
+  /** 估算成本（元） */
+  costYuan: decimal('cost_yuan', { precision: 10, scale: 6 }),
+  /** 耗时（毫秒） */
+  durationMs: int('duration_ms'),
+  /** 失败原因 */
+  errorMessage: varchar('error_message', { length: 500 }),
+  /** 反馈：1赞/-1踩/0未评价 */
+  feedback: int('feedback').notNull().default(0),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  idxChatMsgConv: index('idx_chat_msg_conv').on(table.conversationId, table.id),
 }));

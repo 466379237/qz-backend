@@ -1,39 +1,76 @@
 {
-  "fetchedAt": "2026-10-12 14:36:50",
+  "fetchedAt": "2026-10-19 09:38:36",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "传媒",
-      "sectorCode": "BK0486",
+      "sectorName": "光伏设备",
+      "sectorCode": "BK1031",
       "stocks": [
         {
-          "code": "301052",
-          "name": "果麦文化",
-          "changePct": 20.01,
+          "code": "600732",
+          "name": "爱旭股份",
+          "changePct": 6.7,
           "analysis": null
         },
         {
-          "code": "300781",
-          "name": "因赛集团",
-          "changePct": 13,
+          "code": "688223",
+          "name": "晶科能源",
+          "changePct": 5.19,
           "analysis": null
         },
         {
-          "code": "600831",
-          "name": "广电网络",
-          "changePct": 10.14,
+          "code": "301658",
+          "name": "首航新能",
+          "changePct": 4.9,
           "analysis": null
         },
         {
-          "code": "000892",
-          "name": "欢瑞世纪",
-          "changePct": 10.1,
+          "code": "002623",
+          "name": "亚玛顿",
+          "changePct": 4.03,
           "analysis": null
         },
         {
-          "code": "001330",
-          "name": "博纳影业",
-          "changePct": 10.04,
+          "code": "300842",
+          "name": "帝科股份",
+          "changePct": 3.68,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "白酒",
+      "sectorCode": "BK1277",
+      "stocks": [
+        {
+          "code": "000596",
+          "name": "古井贡酒",
+          "changePct": 4.03,
+          "analysis": null
+        },
+        {
+          "code": "000568",
+          "name": "泸州老窖",
+          "changePct": 2.31,
+          "analysis": null
+        },
+        {
+          "code": "600809",
+          "name": "山西汾酒",
+          "changePct": 2.19,
+          "analysis": null
+        },
+        {
+          "code": "000860",
+          "name": "顺鑫农业",
+          "changePct": 1.56,
+          "analysis": null
+        },
+        {
+          "code": "600559",
+          "name": "老白干酒",
+          "changePct": 1.45,
           "analysis": null
         }
       ],
@@ -44,107 +81,70 @@
       "sectorCode": "BK1283",
       "stocks": [
         {
-          "code": "601077",
-          "name": "渝农商行",
-          "changePct": 4.95,
-          "analysis": null
-        },
-        {
-          "code": "601963",
-          "name": "重庆银行",
-          "changePct": 4.67,
-          "analysis": null
-        },
-        {
-          "code": "600036",
-          "name": "招商银行",
-          "changePct": 3.02,
-          "analysis": null
-        },
-        {
-          "code": "601939",
-          "name": "建设银行",
-          "changePct": 3.01,
-          "analysis": null
-        },
-        {
-          "code": "601988",
-          "name": "中国银行",
-          "changePct": 2.95,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "非银金融",
-      "sectorCode": "BK1203",
-      "stocks": [
-        {
-          "code": "000415",
-          "name": "渤海租赁",
-          "changePct": 3.49,
-          "analysis": null
-        },
-        {
-          "code": "600621",
-          "name": "华鑫股份",
-          "changePct": 2.97,
-          "analysis": null
-        },
-        {
-          "code": "601211",
-          "name": "国泰海通",
-          "changePct": 2.14,
-          "analysis": null
-        },
-        {
-          "code": "002647",
-          "name": "仁东控股",
+          "code": "600908",
+          "name": "无锡银行",
           "changePct": 2.05,
           "analysis": null
         },
         {
-          "code": "600901",
-          "name": "江苏金租",
-          "changePct": 1.86,
+          "code": "601528",
+          "name": "瑞丰银行",
+          "changePct": 1.37,
+          "analysis": null
+        },
+        {
+          "code": "002839",
+          "name": "张家港行",
+          "changePct": 0.93,
+          "analysis": null
+        },
+        {
+          "code": "601665",
+          "name": "齐鲁银行",
+          "changePct": 0.91,
+          "analysis": null
+        },
+        {
+          "code": "002142",
+          "name": "宁波银行",
+          "changePct": 0.89,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "电力设备",
-      "sectorCode": "BK1200",
+      "sectorName": "软件开发",
+      "sectorCode": "BK0737",
       "stocks": [
         {
-          "code": "301658",
-          "name": "首航新能",
-          "changePct": 20,
+          "code": "003029",
+          "name": "吉大正元",
+          "changePct": 10,
           "analysis": null
         },
         {
-          "code": "688517",
-          "name": "金冠电气",
-          "changePct": 20,
+          "code": "300579",
+          "name": "数字认证",
+          "changePct": 5.7,
           "analysis": null
         },
         {
-          "code": "920200",
-          "name": "振宏股份",
-          "changePct": 15,
+          "code": "688296",
+          "name": "和达科技",
+          "changePct": 5.22,
           "analysis": null
         },
         {
-          "code": "301002",
-          "name": "崧盛股份",
-          "changePct": 12.03,
+          "code": "000503",
+          "name": "国新健康",
+          "changePct": 5.16,
           "analysis": null
         },
         {
-          "code": "300093",
-          "name": "金刚光伏",
-          "changePct": 10.71,
+          "code": "301162",
+          "name": "国能日新",
+          "changePct": 4.24,
           "analysis": null
         }
       ],
@@ -157,27 +157,33 @@
       "sectorCode": "BK0464",
       "stocks": [
         {
-          "code": "601857",
-          "name": "中国石油",
-          "changePct": 1.98,
+          "code": "603727",
+          "name": "博迈科",
+          "changePct": 10.02,
           "analysis": null
         },
         {
-          "code": "600028",
-          "name": "中国石化",
-          "changePct": 1.11,
+          "code": "920088",
+          "name": "科力股份",
+          "changePct": 6.32,
           "analysis": null
         },
         {
-          "code": "000985",
-          "name": "大庆华科",
-          "changePct": 0.56,
+          "code": "600777",
+          "name": "新潮能源",
+          "changePct": 5.98,
+          "analysis": null
+        },
+        {
+          "code": "601808",
+          "name": "中海油服",
+          "changePct": 5.02,
           "analysis": null
         },
         {
           "code": "600938",
           "name": "中国海油",
-          "changePct": 0.38,
+          "changePct": 4.08,
           "analysis": null
         }
       ],
@@ -188,95 +194,107 @@
       "sectorCode": "BK1482",
       "stocks": [
         {
-          "code": "002366",
-          "name": "融发核电",
-          "changePct": 5.2,
+          "code": "600097",
+          "name": "开创国际",
+          "changePct": 10.03,
           "analysis": null
         },
         {
-          "code": "002487",
-          "name": "大金重工",
-          "changePct": 4.89,
+          "code": "001872",
+          "name": "招商港口",
+          "changePct": 3.69,
           "analysis": null
         },
         {
-          "code": "000582",
-          "name": "北部湾港",
-          "changePct": 4.79,
+          "code": "600968",
+          "name": "海油发展",
+          "changePct": 3.31,
+          "analysis": null
+        },
+        {
+          "code": "000973",
+          "name": "佛塑科技",
+          "changePct": 3.3,
           "analysis": null
         },
         {
           "code": "000993",
           "name": "闽东电力",
-          "changePct": 2.57,
-          "analysis": null
-        },
-        {
-          "code": "002483",
-          "name": "润邦股份",
-          "changePct": 2.21,
+          "changePct": 2.74,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "房地产",
-      "sectorCode": "BK1202",
+      "sectorName": "煤炭",
+      "sectorCode": "BK0437",
       "stocks": [
         {
-          "code": "000909",
-          "name": "*ST数源",
-          "changePct": 2.85,
+          "code": "600121",
+          "name": "郑州煤电",
+          "changePct": 9.94,
           "analysis": null
         },
         {
-          "code": "600094",
-          "name": "大名城",
-          "changePct": 0.9,
+          "code": "600792",
+          "name": "云煤能源",
+          "changePct": 5.41,
           "analysis": null
         },
         {
-          "code": "600007",
-          "name": "中国国贸",
-          "changePct": 0.34,
+          "code": "601015",
+          "name": "陕西黑猫",
+          "changePct": 3.28,
+          "analysis": null
+        },
+        {
+          "code": "600408",
+          "name": "安泰集团",
+          "changePct": 3.25,
+          "analysis": null
+        },
+        {
+          "code": "600758",
+          "name": "辽宁能源",
+          "changePct": 2.93,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "公用事业",
-      "sectorCode": "BK0427",
+      "sectorName": "银行",
+      "sectorCode": "BK1283",
       "stocks": [
         {
-          "code": "000601",
-          "name": "韶能股份",
-          "changePct": 10.03,
+          "code": "601077",
+          "name": "渝农商行",
+          "changePct": 2.75,
           "analysis": null
         },
         {
-          "code": "002617",
-          "name": "露笑科技",
-          "changePct": 4.4,
+          "code": "601577",
+          "name": "长沙银行",
+          "changePct": 1.55,
           "analysis": null
         },
         {
-          "code": "603105",
-          "name": "芯能科技",
-          "changePct": 4.06,
+          "code": "601939",
+          "name": "建设银行",
+          "changePct": 1.41,
           "analysis": null
         },
         {
-          "code": "603693",
-          "name": "江苏新能",
-          "changePct": 3.5,
+          "code": "601838",
+          "name": "成都银行",
+          "changePct": 1.4,
           "analysis": null
         },
         {
-          "code": "002480",
-          "name": "新筑股份",
-          "changePct": 3.17,
+          "code": "600908",
+          "name": "无锡银行",
+          "changePct": 1.19,
           "analysis": null
         }
       ],

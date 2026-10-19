@@ -36,7 +36,7 @@ const ENHANCED_CHANNEL_HOLDING_AI_MODE_NAME = '渠道商持仓检查（多维智
 const ENHANCED_WATCHLIST_PURCHASE_AI_MODE_NAME = '关注股购入检查（多维智库）';
 
 /** 三维度增强数据的业务场景：文案口径随「续持判断」与「购入判断」微调，取数逻辑完全共用 */
-type EnhancedThreeDimScene = 'channel-holding' | 'watchlist-purchase';
+type EnhancedThreeDimScene = 'channel-holding' | 'watchlist-purchase' | 'chat';
 
 /** 固定建议枚举 */
 export const STOCK_EVAL_SUGGEST_VALUES = ['关注', '观望', '不建议'] as const;
@@ -152,7 +152,7 @@ export class StockEvalService {
       .limit(1);
     if (!mode) return null;
     if (requireEnabled && !mode.enabled) {
-      throw new Error(`股票AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+      throw new Error(`股票智能体「${mode.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
     }
     return mode;
   }
@@ -167,13 +167,13 @@ export class StockEvalService {
       .limit(1);
     if (!mode) return null;
     if (requireEnabled && !mode.enabled) {
-      throw new Error(`股票AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+      throw new Error(`股票智能体「${mode.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
     }
     return mode;
   }
 
   /**
-   * 解析测评 AI 模式：stock_ai_mode_id → stock_eval_ai_mode_id → 共用模式名 → 旧测评名
+   * 解析测评 智能体：stock_ai_mode_id → stock_eval_ai_mode_id → 共用模式名 → 旧测评名
    */
   async resolveStockEvalAiMode(options?: { requireEnabled?: boolean }) {
     const shared = await this.resolveModeByConfigKey(STOCK_AI_MODE_CONFIG_KEY, options);
@@ -184,7 +184,7 @@ export class StockEvalService {
     if (sharedName) return sharedName;
     const legacyName = await this.resolveModeByName(LEGACY_STOCK_EVAL_MODE_NAME, options);
     if (legacyName) return legacyName;
-    throw new Error('未配置股票AI模式，请在常用设置中选择「股票AI模式（复盘/测评共用）」');
+    throw new Error('未配置股票智能体，请在常用设置中选择「股票智能体（复盘/测评共用）」');
   }
 
   async resolveStockEvalAiModel() {
@@ -215,7 +215,7 @@ export class StockEvalService {
   }
 
   /**
-   * 解析关注股购入检查 AI 模式：
+   * 解析关注股购入检查 智能体：
    * watchlist_purchase_ai_mode_id → stock_ai_mode_id →「关注股购入检查」→「股票AI测评（多角色）」
    */
   async resolveWatchlistPurchaseAiMode(options?: { requireEnabled?: boolean }) {
@@ -227,7 +227,7 @@ export class StockEvalService {
     if (purchaseName) return purchaseName;
     const sharedName = await this.resolveModeByName(SHARED_STOCK_AI_MODE_NAME, options);
     if (sharedName) return sharedName;
-    throw new Error('未配置关注股购入检查AI模式，请在常用设置中配置或先运行种子脚本');
+    throw new Error('未配置关注股购入检查智能体，请在常用设置中配置或先运行种子脚本');
   }
 
   /** 解析关注股购入检查模型：专用键 → 测评模型键 → 全局默认 */
@@ -255,7 +255,7 @@ export class StockEvalService {
   }
 
   /**
-   * 解析渠道商持仓检查 AI 模式：
+   * 解析渠道商持仓检查 智能体：
    * channel_holding_ai_mode_id → stock_ai_mode_id →「股票AI测评（多角色）」→ 旧测评名
    */
   async resolveChannelHoldingAiMode(options?: { requireEnabled?: boolean }) {
@@ -321,7 +321,8 @@ export class StockEvalService {
   }
 
   /** 解析代码/名称：关键词代码 → stock_prices 名称匹配 */
-  private async resolveStockIdentity(keyword: string): Promise<{ code: string; name: string } | null> {
+  /** 解析股票身份（代码/名称 → 代码+名称）；聊天等外部调用方复用 */
+  async resolveStockIdentity(keyword: string): Promise<{ code: string; name: string } | null> {
     const kw = String(keyword || '').trim();
     if (!kw) return null;
     const db = getDb();
@@ -384,8 +385,8 @@ export class StockEvalService {
     return null;
   }
 
-  /** 拉取权威行情；失败时仍返回身份信息供 AI 使用 */
-  private async resolveMarketSnapshot(keyword: string): Promise<{
+  /** 拉取权威行情；失败时仍返回身份信息供 AI 使用（聊天复用） */
+  async resolveMarketSnapshot(keyword: string): Promise<{
     identity: { code: string; name: string } | null;
     quote: StockRealtimeQuote | null;
   }> {
@@ -915,13 +916,14 @@ export class StockEvalService {
    * 所有数值只取权威数据源（日K/热点快照/融资融券），取不到的维度明确标注「暂无法获取」，禁止编造。
    * @param scene channel-holding=续持口径（利于续持/出货减仓）；watchlist-purchase=购入口径（启动潜力/建仓时机）
    */
-  private async buildEnhancedThreeDimContext(
+  /** 三维度增强上下文（渠道商续持 / 关注股购入 / 聊天问答共用） */
+  async buildEnhancedThreeDimContext(
     keyword: string,
     scene: EnhancedThreeDimScene,
   ): Promise<string[]> {
     const identity = await this.resolveStockIdentity(keyword);
     const purposeLine =
-      scene === 'watchlist-purchase'
+      scene !== 'channel-holding'
         ? '【增强三维度数据】仅供判断建议购入/观望/不购入时使用；数值只能取自下列权威快照，禁止编造或改写；缺少的维度在输出中标注「暂无法获取」。'
         : '【增强三维度数据】仅供判断继续持有/减仓/卖出时使用；数值只能取自下列权威快照，禁止编造或改写；缺少的维度在输出中标注「暂无法获取」。';
     const lines: string[] = [purposeLine];
@@ -991,7 +993,7 @@ export class StockEvalService {
         const rising = prev3 != null && last3 >= prev3;
         // 解读口径随业务场景区分：续持判断 vs 购入（建仓时机）判断
         const interpretation =
-          scene === 'watchlist-purchase'
+          scene !== 'channel-holding'
             ? '解读：MA3上行并维持于MA8上方=38战法多头雏形、具启动潜力，可考虑建仓；MA3下穿走弱=不满足、不购入/回避。'
             : '解读：MA3上行并维持于MA8上方=38战法多头雏形、具启动潜力；MA3下穿走弱=不满足、回避。';
         lines.push(
@@ -1005,7 +1007,7 @@ export class StockEvalService {
         );
       } else {
         const insufficientLine =
-          scene === 'watchlist-purchase'
+          scene !== 'channel-holding'
             ? '【启动战法匹配度】日K 窗口不足（<8根）：均线38战法维度标注「数据不足/暂无法获取」。'
             : '【启动战法匹配度】日K 窗口不足（<8根）：均线38战法维度标注「数据不足/暂无法获取」；回跌线套餐需警戒/撤离价，本接口未提供→标注「数据不足/不适用」。';
         lines.push(insufficientLine);
@@ -1028,7 +1030,7 @@ export class StockEvalService {
       ? `【个股板块归属】板块=${industry}（来自股池，联动判断板块热度；若下方热点榜未出现该板块，须标注该板块当前未入榜、热度待观察）`
       : '【个股板块归属】未获取到该股板块（stock_pool.industry 为空），板块联动维度须标注「暂无法获取」。';
     const interpretation =
-      scene === 'watchlist-purchase'
+      scene !== 'channel-holding'
         ? '解读：若个股所属板块进入涨幅榜或在推荐板块内→板块热度高、利于建仓；否则标注该板块未入榜、热度待观察。'
         : '解读：若个股所属板块进入涨幅榜或在推荐板块内→板块热度高、利于续持；否则标注该板块未入榜。';
     return `${hotspotSnapshotService.buildSectorHeatBlock('today')}\n${industryLine}\n${interpretation}`;

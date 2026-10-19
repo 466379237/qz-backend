@@ -182,7 +182,7 @@ interface AgentTrace {
 }
 
 /**
- * AI 模式服务 — 大模型 + Skills 调试台
+ * 智能体服务 — 大模型 + Skills 调试台
  * 模式（ai_modes）：可复用的调试配置（名称/说明/系统提示词/绑定技能/启停）
  * 运行（ai_mode_runs）：每次调试调用 LLM 的完整记录（请求/返回/解析结果落库）
  * 技能绑定：ai_modes.skill_ids 存逗号分隔的技能 ID，列表返回时聚合技能名称
@@ -273,7 +273,7 @@ export class AiModeService {
       .$returningId();
     const modeId = result[0]?.id;
     await this.replaceModeSkills(modeId, data.skillIds);
-    logger.info(`AI 模式已创建: id=${modeId}, modeName=${data.modeName}`);
+    logger.info(`智能体已创建: id=${modeId}, modeName=${data.modeName}`);
     return this.getById(modeId);
   }
 
@@ -303,7 +303,7 @@ export class AiModeService {
   async update(id: number, data: SaveAiModeDto) {
     const db = getDb();
     const mode = await this.getById(id);
-    if (!mode) throw new Error('AI 模式不存在');
+    if (!mode) throw new Error('智能体不存在');
     this.validateAgentConfigForSave(data);
 
     const updateData: Record<string, any> = { updatedAt: new Date() };
@@ -319,7 +319,7 @@ export class AiModeService {
     await db.update(aiModes).set(updateData).where(eq(aiModes.id, id));
     // 技能绑定走中间表：显式传入（含空数组）即重建绑定
     if (data.skillIds !== undefined) await this.replaceModeSkills(id, data.skillIds);
-    logger.info(`AI 模式已更新: id=${id}`);
+    logger.info(`智能体已更新: id=${id}`);
     return this.getById(id);
   }
 
@@ -351,7 +351,7 @@ export class AiModeService {
       .update(aiModes)
       .set({ deletedAt: new Date(), updatedAt: new Date() })
       .where(eq(aiModes.id, id));
-    logger.info(`AI 模式已删除（软删除）: id=${id}`);
+    logger.info(`智能体已删除（软删除）: id=${id}`);
   }
 
   /** 运行中的调试任务取消器（runId → AbortController），仅异步入口使用 */
@@ -360,8 +360,8 @@ export class AiModeService {
   /** 校验模式/模型可用性（同步与异步入口共用） */
   private async validateRunTarget(id: number, dto: RunAiModeDto) {
     const mode = await this.getById(id);
-    if (!mode) throw new Error('AI 模式不存在');
-    if (!mode.enabled) throw new Error('该 AI 模式已停用，请先启用');
+    if (!mode) throw new Error('智能体不存在');
+    if (!mode.enabled) throw new Error('该 智能体已停用，请先启用');
 
     const model = await aiModelService.getById(dto.modelId);
     if (!model) throw new Error('AI 模型不存在');
@@ -507,7 +507,7 @@ export class AiModeService {
         status = 'error';
         errorMessage = this.classifyLlmError(error);
       }
-      logger.warn(`AI 模式调试运行失败: modeId=${mode.id}, model=${model.modelName}, error=${errorMessage}`);
+      logger.warn(`智能体调试运行失败: modeId=${mode.id}, model=${model.modelName}, error=${errorMessage}`);
     }
 
     // 占位废话防线：检测 → 纠偏重做（最多 1 轮）→ 净化兜底（重做后仍占位则置空，前端块自动隐藏）
@@ -1468,7 +1468,7 @@ export class AiModeService {
   }
 
   /**
-   * 用指定大模型直连调用 LLM 并强制解析 JSON（供定时计划等无 AI 模式依赖场景复用）
+   * 用指定大模型直连调用 LLM 并强制解析 JSON（供定时计划等无 智能体依赖场景复用）
    * @param model ai_models 行（需含 apiUrl / apiKey / model / timeout）
    * @returns content 原始返回文本；parsed 解析后的 JSON 对象，解析失败为 null
    */

@@ -1,0 +1,852 @@
+import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
+import axios from 'axios';
+import { getDb } from '../../../config/database.js';
+import {
+  chatConversations,
+  chatMessages,
+  aiModes,
+  aiSkills,
+  aiModeSkills,
+  aiModels,
+  stockPool,
+  sysConfigs,
+} from '../../../db/schema.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import { logger } from '../../../utils/logger.js';
+import { stockEvalService } from './business/stockEval.provider.js';
+
+/** 聊天智能体配置键（常用设置可改；空则回退股票智能体） */
+const CHAT_AI_MODE_CONFIG_KEY = 'chat_ai_mode_id';
+/** 聊天大模型配置键（空则跟随全局默认） */
+const CHAT_AI_MODEL_CONFIG_KEY = 'chat_ai_model_id';
+/** 回退用的股票智能体配置键 */
+const FALLBACK_AI_MODE_CONFIG_KEY = 'stock_ai_mode_id';
+
+/** 历史对话带入的最大轮数（一问一答算 1 轮） */
+const MAX_HISTORY_ROUNDS = 10;
+/** 单条提问 + 上下文的最大字符数（防 token 爆炸） */
+const MAX_QUESTION_CHARS = 2000;
+/** 聊天 LLM 调用超时（毫秒），聊天比一次性评估需要更长 */
+const CHAT_LLM_TIMEOUT = 120000;
+
+/** 聊天专用系统约束（叠加在智能体自身提示词之后） */
+const CHAT_SYSTEM_RULES = `【聊天回答规则（最高优先级）】
+1. 用大白话回答，先说结论、再给理由；出现专业术语要顺手用一句人话解释，不要堆术语。
+2. 只能引用【本次数据】里给出的数值。数据里没有的（价格、成本、涨跌幅、资金流向、财务指标等），必须明确写「没有取到这项数据」，严禁编造或用记忆里的旧数据顶替。
+3. 用户问「能不能买 / 要不要卖 / 该不该加仓」时，要给明确倾向（可以关注 / 再等等看 / 不建议 之类），但必须说明依据和风险；不要模棱两可地说车轱辘话。
+4. 不要承诺收益，不要预测具体点位和涨跌幅，不要给出「必涨/必跌」这类判断。
+5. 回答默认控制在 400 字以内；用户要求展开时再详细说。
+6. 不要输出 JSON，直接输出正常的对话文字（可少量使用 Markdown 列表和加粗）。`;
+
+/** 聊天结果 */
+export interface ChatAskResult {
+  conversationUuid: string;
+  messageUuid: string;
+  content: string;
+  status: 'success' | 'error' | 'aborted';
+  durationMs: number;
+  agentId?: number;
+  agentName?: string;
+  modelName?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  contextSummary?: Record<string, any>;
+  errorMessage?: string;
+}
+
+/** 流式回调 */
+export interface ChatStreamHandlers {
+  /** 会话与消息标识（第一时间发给前端，便于落位） */
+  onMeta?: (meta: { conversationUuid: string; messageUuid: string; agentName?: string; modelName?: string }) => void;
+  /** 本次注入的数据摘要（前端可折叠展示「这次用了什么数据」） */
+  onContext?: (summary: Record<string, any>) => void;
+  /** 逐字增量 */
+  onDelta?: (text: string) => void;
+  /** 取消信号 */
+  signal?: AbortSignal;
+}
+
+/**
+ * AI 聊天服务
+ * 会话/消息持久化 + 股票上下文装配 + 智能体解析 + LLM 流式问答
+ */
+export class ChatService {
+  // ============================================================
+  // 会话
+  // ============================================================
+
+  /** 新建会话 */
+  async createConversation(
+    userId: number,
+    dto: { title?: string; stockCode?: string; stockName?: string } = {},
+  ) {
+    const db = getDb();
+    const uuid = generateUuid();
+    await db.insert(chatConversations).values({
+      uuid,
+      userId,
+      title: (dto.title || '新对话').slice(0, 128),
+      stockCode: dto.stockCode ? String(dto.stockCode).slice(0, 16) : null,
+      stockName: dto.stockName ? String(dto.stockName).slice(0, 64) : null,
+      messageCount: 0,
+    });
+    return this.getConversationMeta(userId, uuid);
+  }
+
+  /** 会话列表（按最后消息时间倒序） */
+  async listConversations(userId: number, page = 1, pageSize = 20) {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(chatConversations)
+      .where(and(eq(chatConversations.userId, userId), isNull(chatConversations.deletedAt)))
+      .orderBy(desc(chatConversations.lastMessageAt), desc(chatConversations.id))
+      .limit(pageSize)
+      .offset((page - 1) * pageSize);
+    return rows.map((r) => this.toConversationDto(r));
+  }
+
+  /** 会话详情（含消息） */
+  async getConversation(userId: number, uuid: string, limit = 50) {
+    const conv = await this.getConversationMeta(userId, uuid);
+    if (!conv) throw new Error('会话不存在或已删除');
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(chatMessages)
+      .where(eq(chatMessages.conversationId, conv.id))
+      .orderBy(desc(chatMessages.id))
+      .limit(limit);
+    const messages = rows
+      .reverse()
+      // 流式中途失败的半截消息不返回，避免前端出现空白气泡
+      .filter((r) => !(r.status === 'streaming' && !r.content))
+      .map((r) => this.toMessageDto(r));
+    return { conversation: conv, messages };
+  }
+
+  /** 修改会话（标题 / 绑定标的） */
+  async updateConversation(
+    userId: number,
+    uuid: string,
+    dto: { title?: string; stockCode?: string | null; stockName?: string | null },
+  ) {
+    const conv = await this.getConversationMeta(userId, uuid);
+    if (!conv) throw new Error('会话不存在或已删除');
+    const db = getDb();
+    const patch: Record<string, any> = {};
+    if (dto.title !== undefined) patch.title = String(dto.title).slice(0, 128);
+    if (dto.stockCode !== undefined) patch.stockCode = dto.stockCode ? String(dto.stockCode).slice(0, 16) : null;
+    if (dto.stockName !== undefined) patch.stockName = dto.stockName ? String(dto.stockName).slice(0, 64) : null;
+    if (Object.keys(patch).length) {
+      await db.update(chatConversations).set(patch).where(eq(chatConversations.id, conv.id));
+    }
+    return this.getConversationMeta(userId, uuid);
+  }
+
+  /** 删除会话（软删除，消息保留） */
+  async deleteConversation(userId: number, uuid: string) {
+    const conv = await this.getConversationMeta(userId, uuid);
+    if (!conv) throw new Error('会话不存在或已删除');
+    const db = getDb();
+    await db
+      .update(chatConversations)
+      .set({ deletedAt: new Date() })
+      .where(eq(chatConversations.id, conv.id));
+    return { uuid };
+  }
+
+  /** 按 uuid 取会话（带归属校验） */
+  private async getConversationMeta(userId: number, uuid: string) {
+    const db = getDb();
+    const [row] = await db
+      .select()
+      .from(chatConversations)
+      .where(
+        and(
+          eq(chatConversations.uuid, uuid),
+          eq(chatConversations.userId, userId),
+          isNull(chatConversations.deletedAt),
+        ),
+      )
+      .limit(1);
+    return row ? this.toConversationDto(row) : null;
+  }
+
+  private toConversationDto(row: any) {
+    return {
+      id: Number(row.id),
+      uuid: row.uuid,
+      title: row.title,
+      stockCode: row.stockCode,
+      stockName: row.stockName,
+      messageCount: row.messageCount,
+      lastMessageAt: row.lastMessageAt,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private toMessageDto(row: any) {
+    return {
+      id: Number(row.id),
+      uuid: row.uuid,
+      role: row.role,
+      content: row.content,
+      status: row.status,
+      contextSummary: this.safeParseJson(row.contextJson),
+      agentName: row.modeName,
+      modelName: row.modelName,
+      durationMs: row.durationMs,
+      feedback: row.feedback,
+      createdAt: row.createdAt,
+    };
+  }
+
+  private safeParseJson(raw: string | null): any {
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  // ============================================================
+  // 标的预览（绑定股票时用）
+  // ============================================================
+
+  /** 股票预览：名称/代码/现价/涨跌/是否持仓 */
+  async previewStock(keyword: string, userId: number) {
+    const kw = String(keyword || '').trim();
+    if (!kw) throw new Error('请输入股票名称或代码');
+    const market = await stockEvalService.resolveMarketSnapshot(kw);
+    if (!market.identity) {
+      return { found: false, keyword: kw };
+    }
+    const { code, name } = market.identity;
+    const db = getDb();
+    const [pos] = await db
+      .select({
+        quantity: stockPool.quantity,
+        costPrice: stockPool.costPrice,
+        pnlRatio: stockPool.pnlRatio,
+      })
+      .from(stockPool)
+      .where(
+        and(
+          eq(stockPool.userId, userId),
+          eq(stockPool.stockCode, code),
+          isNull(stockPool.deletedAt),
+        ),
+      )
+      .limit(1);
+    const holding = pos && (pos.quantity ?? 0) > 0;
+    return {
+      found: true,
+      code,
+      name,
+      price: market.quote?.price ?? null,
+      changePct: market.quote?.changePct ?? null,
+      dataDate: market.quote?.dataDate ?? null,
+      dataTime: market.quote?.dataTime ?? null,
+      holding: !!holding,
+      quantity: holding ? pos!.quantity : 0,
+      costPrice: holding ? Number(pos!.costPrice) : null,
+      pnlRatio: holding ? Number(pos!.pnlRatio) : null,
+    };
+  }
+
+  // ============================================================
+  // 智能体 / 模型解析
+  // ============================================================
+
+  private async getConfigValue(configKey: string): Promise<string | null> {
+    const db = getDb();
+    const [cfg] = await db
+      .select()
+      .from(sysConfigs)
+      .where(eq(sysConfigs.configKey, configKey))
+      .limit(1);
+    if (!cfg || cfg.deletedAt || cfg.enabled === false) return null;
+    const v = String(cfg.configValue ?? '').trim();
+    return v || null;
+  }
+
+  /** 按配置键解析智能体；id 无效返回 null，已停用抛错（要给用户明确提示） */
+  private async resolveAgentByConfigKey(configKey: string) {
+    const raw = await this.getConfigValue(configKey);
+    if (!raw) return null;
+    const modeId = parseInt(raw, 10);
+    if (!Number.isFinite(modeId) || modeId <= 0) return null;
+    const db = getDb();
+    const [mode] = await db
+      .select()
+      .from(aiModes)
+      .where(and(eq(aiModes.id, modeId), isNull(aiModes.deletedAt)))
+      .limit(1);
+    if (!mode) return null;
+    if (!mode.enabled) {
+      throw new Error(`聊天智能体「${mode.modeName}」已停用，请到常用设置中切换为启用中的智能体`);
+    }
+    return mode;
+  }
+
+  /**
+   * 解析聊天使用的智能体
+   * 优先级：chat_ai_mode_id（常用设置） → stock_ai_mode_id（股票智能体） → 报错
+   */
+  private async resolveAgent() {
+    const chatAgent = await this.resolveAgentByConfigKey(CHAT_AI_MODE_CONFIG_KEY);
+    if (chatAgent) return chatAgent;
+    const fallback = await this.resolveAgentByConfigKey(FALLBACK_AI_MODE_CONFIG_KEY);
+    if (fallback) return fallback;
+    throw new Error('未配置聊天智能体，请到「常用设置」中选择一个智能体');
+  }
+
+  /** 解析聊天使用的模型：chat_ai_model_id → 全局默认 */
+  private async resolveModel() {
+    const db = getDb();
+    const raw = await this.getConfigValue(CHAT_AI_MODEL_CONFIG_KEY);
+    if (raw) {
+      const modelId = parseInt(raw, 10);
+      if (Number.isFinite(modelId) && modelId > 0) {
+        const [model] = await db
+          .select()
+          .from(aiModels)
+          .where(
+            and(
+              eq(aiModels.id, modelId),
+              isNull(aiModels.deletedAt),
+              eq(aiModels.enabled, true),
+            ),
+          )
+          .limit(1);
+        if (model) return model;
+      }
+    }
+    const list = await db
+      .select()
+      .from(aiModels)
+      .where(and(isNull(aiModels.deletedAt), eq(aiModels.enabled, true)))
+      .orderBy(aiModels.createdAt);
+    const model = list.find((m) => m.isDefault) || list[0] || null;
+    if (!model) throw new Error('未配置可用的大模型，请先在「AI 大模型」中添加并启用');
+    return model;
+  }
+
+  /** 读取智能体绑定的技能内容（拼进 system） */
+  private async loadAgentSkills(modeId: number) {
+    const db = getDb();
+    const links = await db
+      .select({ skillId: aiModeSkills.skillId })
+      .from(aiModeSkills)
+      .where(eq(aiModeSkills.modeId, modeId))
+      .orderBy(aiModeSkills.sort);
+    if (!links.length) return [];
+    const ids = links.map((l) => Number(l.skillId));
+    const rows = await db.select().from(aiSkills).where(inArray(aiSkills.id, ids));
+    // 按绑定顺序输出，保证提示词稳定
+    return ids
+      .map((id) => rows.find((r) => Number(r.id) === id))
+      .filter(Boolean)
+      .map((s: any) => ({ skillName: s.skillName, skillKey: s.skillKey, content: s.content || '' }));
+  }
+
+  // ============================================================
+  // 上下文装配
+  // ============================================================
+
+  /**
+   * 装配「本次数据」块
+   * 只放权威数据；取不到就明确写取不到，避免模型编造
+   */
+  private async buildChatContext(stockKeyword: string | null, userId: number) {
+    const lines: string[] = [];
+    const summary: Record<string, any> = {};
+
+    if (!stockKeyword) {
+      lines.push(
+        '【本次未绑定标的】用户这次没有指定股票。如果问题涉及具体个股，请提醒用户在输入框旁绑定股票（代码或名称），这样才能拿到行情、持仓和板块数据。',
+      );
+      return { lines, summary };
+    }
+
+    const market = await stockEvalService.resolveMarketSnapshot(stockKeyword);
+    if (!market.identity?.code) {
+      lines.push(`【标的识别】未能识别「${stockKeyword}」，请提醒用户确认股票代码或名称是否正确。`);
+      summary.stock = { keyword: stockKeyword, resolved: false };
+      return { lines, summary };
+    }
+
+    const { code, name } = market.identity;
+    summary.stock = { code, name };
+    lines.push(`【标的】${name}（${code}）`);
+
+    if (market.quote) {
+      const q = market.quote;
+      lines.push(
+        `【实时行情】现价 ${q.price} 元，涨跌幅 ${q.changePct}%，成交量 ${q.volumeText || q.volume}，数据时间 ${q.dataDate} ${q.dataTime}`,
+      );
+      summary.quote = {
+        price: q.price,
+        changePct: q.changePct,
+        volume: q.volumeText || String(q.volume),
+        dataDate: q.dataDate,
+        dataTime: q.dataTime,
+      };
+    } else {
+      lines.push(
+        '【实时行情】本次没有取到行情数据（行情接口异常或无此标的）。凡是涉及价格、涨跌幅的地方，都必须明确告诉用户「没有取到行情」，禁止编造数字。',
+      );
+      summary.quote = null;
+    }
+
+    // 持仓：来自股池，quantity>0 才算持有
+    try {
+      const db = getDb();
+      const [pos] = await db
+        .select()
+        .from(stockPool)
+        .where(
+          and(
+            eq(stockPool.userId, userId),
+            eq(stockPool.stockCode, code),
+            isNull(stockPool.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (pos && (pos.quantity ?? 0) > 0) {
+        lines.push(
+          `【我的持仓】持有 ${pos.quantity} 股，成本价 ${pos.costPrice} 元，浮动盈亏 ${pos.unrealizedPnl ?? '未知'} 元（${pos.pnlRatio ?? '未知'}%），库内最新价 ${pos.latestPrice ?? '未知'} 元。`,
+        );
+        summary.holding = {
+          quantity: pos.quantity,
+          costPrice: Number(pos.costPrice),
+          unrealizedPnl: pos.unrealizedPnl != null ? Number(pos.unrealizedPnl) : null,
+          pnlRatio: pos.pnlRatio != null ? Number(pos.pnlRatio) : null,
+        };
+      } else {
+        lines.push('【我的持仓】当前未持有该标的。');
+        summary.holding = null;
+      }
+    } catch (e: any) {
+      logger.warn(`聊天装配持仓失败: ${e?.message || e}`);
+      lines.push('【我的持仓】读取持仓失败，本次无法判断是否已持有。');
+    }
+
+    // 三维增强：量能 / 均线38战法 / 板块热度（复用关注股购入检查的口径）
+    try {
+      const enhanced = await stockEvalService.buildEnhancedThreeDimContext(stockKeyword, 'chat');
+      lines.push(...enhanced);
+      summary.dimensions = '量能/战法/板块热度已注入';
+    } catch (e: any) {
+      logger.warn(`聊天装配三维数据失败: ${e?.message || e}`);
+      lines.push('【增强维度】本次没有取到量能/战法/板块热度数据，相关判断须标注「暂无法获取」。');
+      summary.dimensions = '取数失败';
+    }
+
+    return { lines, summary };
+  }
+
+  /** 取最近若干轮对话（用于多轮上下文） */
+  private async loadHistory(conversationId: number) {
+    const db = getDb();
+    const rows = await db
+      .select({
+        role: chatMessages.role,
+        content: chatMessages.content,
+        status: chatMessages.status,
+      })
+      .from(chatMessages)
+      .where(eq(chatMessages.conversationId, conversationId))
+      .orderBy(desc(chatMessages.id))
+      .limit(MAX_HISTORY_ROUNDS * 2);
+    return rows
+      .reverse()
+      .filter((r) => r.content && r.status !== 'streaming')
+      .map((r) => ({ role: r.role, content: r.content }));
+  }
+
+  /** 组装 system 提示词 */
+  private buildSystemContent(agent: any, skills: { skillName: string; skillKey: string; content: string }[]) {
+    const parts: string[] = [];
+    if (agent.systemPrompt) parts.push(agent.systemPrompt);
+    if (skills.length) {
+      parts.push(
+        skills
+          .map((s) => `=== ${s.skillName}（${s.skillKey}）===\n${s.content}`)
+          .join('\n\n'),
+      );
+    }
+    parts.push(CHAT_SYSTEM_RULES);
+    return parts.join('\n\n');
+  }
+
+  /** 组装 messages */
+  private buildMessages(
+    systemContent: string,
+    history: { role: string; content: string }[],
+    contextLines: string[],
+    question: string,
+  ) {
+    const messages: { role: string; content: string }[] = [{ role: 'system', content: systemContent }];
+    for (const h of history) {
+      if (h.role === 'user' || h.role === 'assistant') messages.push({ role: h.role, content: h.content });
+    }
+    const contextBlock = contextLines.length
+      ? `【本次数据（由系统实时注入，只能引用这里面的数值）】\n${contextLines.join('\n')}`
+      : '【本次数据】无（未绑定标的）。';
+    messages.push({ role: 'user', content: `${contextBlock}\n\n【用户问题】${question}` });
+    return messages;
+  }
+
+  // ============================================================
+  // 问答
+  // ============================================================
+
+  /** 准备阶段：校验会话、解析智能体/模型、落用户消息、装配上下文 */
+  private async prepare(userId: number, conversationUuid: string, question: string) {
+    const q = String(question || '').trim();
+    if (!q) throw new Error('请输入问题');
+    if (q.length > MAX_QUESTION_CHARS) {
+      throw new Error(`问题太长了，请控制在 ${MAX_QUESTION_CHARS} 字以内`);
+    }
+    const conv = await this.getConversationMeta(userId, conversationUuid);
+    if (!conv) throw new Error('会话不存在或已删除');
+
+    const agent = await this.resolveAgent();
+    const model = await this.resolveModel();
+    const skills = await this.loadAgentSkills(Number(agent.id));
+
+    // 先取历史（不含本次提问）
+    const history = await this.loadHistory(conv.id);
+
+    // 落用户消息
+    const db = getDb();
+    const userMsgUuid = generateUuid();
+    await db.insert(chatMessages).values({
+      uuid: userMsgUuid,
+      conversationId: conv.id,
+      userId,
+      role: 'user',
+      content: q,
+      status: 'success',
+    });
+
+    // 装配上下文（可能拉行情，耗时 1-3 秒）
+    const stockKeyword = conv.stockCode || conv.stockName || null;
+    const { lines, summary } = await this.buildChatContext(stockKeyword, userId);
+
+    const systemContent = this.buildSystemContent(agent, skills);
+    const messages = this.buildMessages(systemContent, history, lines, q);
+
+    // 会话标题：首条提问自动命名
+    const patch: Record<string, any> = {
+      messageCount: conv.messageCount + 1,
+      lastMessageAt: new Date(),
+    };
+    if (!conv.messageCount && (!conv.title || conv.title === '新对话')) {
+      patch.title = q.replace(/\s+/g, ' ').slice(0, 20);
+    }
+    await db.update(chatConversations).set(patch).where(eq(chatConversations.id, conv.id));
+
+    return { conv, agent, model, messages, contextSummary: summary, userMsgUuid };
+  }
+
+  /** 插入一条 assistant 占位消息，返回 uuid 与 id */
+  private async createAssistantMessage(userId: number, conversationId: number, agent: any, model: any) {
+    const db = getDb();
+    const uuid = generateUuid();
+    const res = await db.insert(chatMessages).values({
+      uuid,
+      conversationId,
+      userId,
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      modeId: Number(agent.id),
+      modeName: agent.modeName,
+      modelId: Number(model.id),
+      modelName: model.modelName,
+    });
+    const insertId = Number((res as any)?.[0]?.insertId ?? 0);
+    return { uuid, id: insertId };
+  }
+
+  /** 完成落库（更新 assistant 消息 + 会话计数） */
+  private async finalize(
+    messageUuid: string,
+    conversationId: number,
+    data: {
+      content: string;
+      status: 'success' | 'error' | 'aborted';
+      durationMs: number;
+      usage?: { promptTokens?: number; completionTokens?: number };
+      contextSummary?: Record<string, any>;
+      model?: any;
+      errorMessage?: string;
+    },
+  ) {
+    const db = getDb();
+    const cost = this.estimateCost(data.model, data.usage);
+    await db
+      .update(chatMessages)
+      .set({
+        content: data.content,
+        status: data.status,
+        durationMs: data.durationMs,
+        promptTokens: data.usage?.promptTokens ?? null,
+        completionTokens: data.usage?.completionTokens ?? null,
+        costYuan: cost != null ? String(cost) : null,
+        contextJson: data.contextSummary ? JSON.stringify(data.contextSummary) : null,
+        errorMessage: data.errorMessage?.slice(0, 500) ?? null,
+      })
+      .where(eq(chatMessages.uuid, messageUuid));
+
+    // assistant 消息也计入会话条数
+    const [conv] = await db
+      .select({ messageCount: chatConversations.messageCount })
+      .from(chatConversations)
+      .where(eq(chatConversations.id, conversationId))
+      .limit(1);
+    await db
+      .update(chatConversations)
+      .set({ messageCount: Number(conv?.messageCount || 0) + 1, lastMessageAt: new Date() })
+      .where(eq(chatConversations.id, conversationId));
+  }
+
+  /** 估算成本（元）；模型未配单价返回 null */
+  private estimateCost(model: any, usage?: { promptTokens?: number; completionTokens?: number }) {
+    if (!model || !usage) return null;
+    const priceIn = model.priceInput != null ? Number(model.priceInput) : null;
+    const priceOut = model.priceOutput != null ? Number(model.priceOutput) : null;
+    if (priceIn == null && priceOut == null) return null;
+    const inCost = ((usage.promptTokens || 0) / 1_000_000) * (priceIn || 0);
+    const outCost = ((usage.completionTokens || 0) / 1_000_000) * (priceOut || 0);
+    return Number((inCost + outCost).toFixed(6));
+  }
+
+  /** 非流式问答（兜底 / 调试用） */
+  async ask(userId: number, conversationUuid: string, question: string): Promise<ChatAskResult> {
+    const started = Date.now();
+    const { conv, agent, model, messages, contextSummary } = await this.prepare(
+      userId,
+      conversationUuid,
+      question,
+    );
+    const assistant = await this.createAssistantMessage(userId, conv.id, agent, model);
+
+    try {
+      const body: Record<string, any> = {
+        model: model.model,
+        messages,
+        temperature: agent.temperature != null ? Number(agent.temperature) : 0.3,
+        max_tokens: agent.maxTokens && Number(agent.maxTokens) > 0 ? Number(agent.maxTokens) : 2000,
+      };
+      const response = await axios.post(model.apiUrl, body, {
+        headers: {
+          Authorization: `Bearer ${model.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        timeout: Number(model.timeout) > 0 ? Math.max(Number(model.timeout), CHAT_LLM_TIMEOUT) : CHAT_LLM_TIMEOUT,
+      });
+      const content = String(response.data?.choices?.[0]?.message?.content || '').trim();
+      if (!content) throw new Error('模型没有返回有效内容，请重试');
+      const usage = response.data?.usage
+        ? {
+            promptTokens: response.data.usage.prompt_tokens,
+            completionTokens: response.data.usage.completion_tokens,
+          }
+        : undefined;
+      const durationMs = Date.now() - started;
+      await this.finalize(assistant.uuid, conv.id, {
+        content,
+        status: 'success',
+        durationMs,
+        usage,
+        contextSummary,
+        model,
+      });
+      return {
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        content,
+        status: 'success',
+        durationMs,
+        agentId: Number(agent.id),
+        agentName: agent.modeName,
+        modelName: model.modelName,
+        promptTokens: usage?.promptTokens,
+        completionTokens: usage?.completionTokens,
+        contextSummary,
+      };
+    } catch (error: any) {
+      const durationMs = Date.now() - started;
+      const msg = error?.message || '调用大模型失败';
+      await this.finalize(assistant.uuid, conv.id, {
+        content: '',
+        status: 'error',
+        durationMs,
+        contextSummary,
+        model,
+        errorMessage: msg,
+      });
+      throw new Error(msg);
+    }
+  }
+
+  /** 流式问答（SSE 主路径） */
+  async askStream(
+    userId: number,
+    conversationUuid: string,
+    question: string,
+    handlers: ChatStreamHandlers = {},
+  ): Promise<ChatAskResult> {
+    const started = Date.now();
+    const { conv, agent, model, messages, contextSummary } = await this.prepare(
+      userId,
+      conversationUuid,
+      question,
+    );
+    const assistant = await this.createAssistantMessage(userId, conv.id, agent, model);
+
+    // 先把标识和数据摘要发给前端，用户能立刻看到「正在思考」以及这次用了什么数据
+    handlers.onMeta?.({
+      conversationUuid: conv.uuid,
+      messageUuid: assistant.uuid,
+      agentName: agent.modeName,
+      modelName: model.modelName,
+    });
+    handlers.onContext?.(contextSummary);
+
+    let content = '';
+    let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+
+    try {
+      const body: Record<string, any> = {
+        model: model.model,
+        messages,
+        temperature: agent.temperature != null ? Number(agent.temperature) : 0.3,
+        max_tokens: agent.maxTokens && Number(agent.maxTokens) > 0 ? Number(agent.maxTokens) : 2000,
+        stream: true,
+        // 部分网关支持在流末尾返回 usage，不支持时会忽略该字段
+        stream_options: { include_usage: true },
+      };
+      const response = await axios.post(model.apiUrl, body, {
+        headers: {
+          Authorization: `Bearer ${model.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        responseType: 'stream',
+        timeout: CHAT_LLM_TIMEOUT,
+        signal: handlers.signal,
+      });
+
+      const stream = response.data as NodeJS.ReadableStream;
+      let buffer = '';
+
+      await new Promise<void>((resolve, reject) => {
+        const handleLine = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith('data:')) return;
+          const payload = trimmed.slice(5).trim();
+          if (!payload || payload === '[DONE]') return;
+          try {
+            const json = JSON.parse(payload);
+            const delta = json?.choices?.[0]?.delta?.content;
+            if (typeof delta === 'string' && delta) {
+              content += delta;
+              handlers.onDelta?.(delta);
+            }
+            if (json?.usage) {
+              usage = {
+                promptTokens: json.usage.prompt_tokens,
+                completionTokens: json.usage.completion_tokens,
+              };
+            }
+          } catch {
+            // 单个分片解析失败不影响整体输出
+          }
+        };
+
+        stream.on('data', (chunk: Buffer | string) => {
+          buffer += chunk.toString();
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) handleLine(line);
+        });
+        stream.on('end', () => {
+          if (buffer) handleLine(buffer);
+          resolve();
+        });
+        stream.on('error', (err: any) => reject(err));
+      });
+
+      const durationMs = Date.now() - started;
+      if (!content.trim()) throw new Error('模型没有返回有效内容，请重试');
+      await this.finalize(assistant.uuid, conv.id, {
+        content,
+        status: 'success',
+        durationMs,
+        usage,
+        contextSummary,
+        model,
+      });
+      return {
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        content,
+        status: 'success',
+        durationMs,
+        agentId: Number(agent.id),
+        agentName: agent.modeName,
+        modelName: model.modelName,
+        promptTokens: usage?.promptTokens,
+        completionTokens: usage?.completionTokens,
+        contextSummary,
+      };
+    } catch (error: any) {
+      const durationMs = Date.now() - started;
+      const aborted = error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED' || handlers.signal?.aborted;
+      const msg = aborted ? '已停止生成' : error?.message || '调用大模型失败';
+      // 已生成的部分要保留下来，用户能看到「半截答案」而不是空白
+      await this.finalize(assistant.uuid, conv.id, {
+        content,
+        status: aborted ? 'aborted' : 'error',
+        durationMs,
+        contextSummary,
+        model,
+        errorMessage: msg,
+      });
+      if (aborted) {
+        return {
+          conversationUuid: conv.uuid,
+          messageUuid: assistant.uuid,
+          content,
+          status: 'aborted',
+          durationMs,
+          agentName: agent.modeName,
+          modelName: model.modelName,
+        };
+      }
+      throw new Error(msg);
+    }
+  }
+
+  /** 反馈（赞/踩），P2 预留 */
+  async feedback(userId: number, messageUuid: string, value: number) {
+    const db = getDb();
+    const [row] = await db
+      .select({ id: chatMessages.id })
+      .from(chatMessages)
+      .where(and(eq(chatMessages.uuid, messageUuid), eq(chatMessages.userId, userId)))
+      .limit(1);
+    if (!row) throw new Error('消息不存在');
+    const v = value > 0 ? 1 : value < 0 ? -1 : 0;
+    await db.update(chatMessages).set({ feedback: v }).where(eq(chatMessages.id, row.id));
+    return { uuid: messageUuid, feedback: v };
+  }
+}
+
+export const chatService = new ChatService();

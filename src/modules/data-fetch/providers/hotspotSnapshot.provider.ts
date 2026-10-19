@@ -76,7 +76,7 @@ const PERIOD_LABEL: Record<HotspotPeriod, string> = {
 
 /**
  * 热点风向权威快照（由 mx-data / mx-xuangu 拉取后落盘）
- * AI 模式管线不执行技能脚本，须把此快照注入 user 消息，禁止模型编造行情。
+ * 智能体管线不执行技能脚本，须把此快照注入 user 消息，禁止模型编造行情。
  */
 export class HotspotSnapshotService {
   private resolveDataDir(): string {
@@ -297,7 +297,7 @@ export class HotspotSnapshotService {
     return `${block}\n\n${input}`;
   }
 
-  /** 是否为热点风向 AI 模式（按名称识别） */
+  /** 是否为热点风向 智能体（按名称识别） */
   isHotspotMode(modeName: string | null | undefined): boolean {
     return String(modeName || '').trim() === '热点风向查询';
   }

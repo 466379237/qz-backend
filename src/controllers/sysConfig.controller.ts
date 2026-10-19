@@ -30,7 +30,7 @@ export const sysConfigController = {
       return c.json(success(null, '创建成功'));
     } catch (error: any) {
       logger.error('创建系统配置失败:', error.message);
-      // 业务校验错误（如复盘AI模式未启用）直接返回给前端
+      // 业务校验错误（如复盘智能体未启用）直接返回给前端
       if (error.message && !error.message.includes('服务器')) {
         return c.json(fail(1001, error.message));
       }

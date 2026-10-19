@@ -1,0 +1,180 @@
+import { Context } from 'hono';
+import { streamSSE } from 'hono/streaming';
+import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
+import { success, fail } from '../utils/response.js';
+import { logger } from '../utils/logger.js';
+import { getCurrentUserId } from '../utils/auth.js';
+
+/** 业务错误码归类：配置/状态类 → 4001，参数类 → 1001，其余 → 5000 */
+function bizCode(msg: string): number {
+  if (/未配置|已停用|不存在|请在常用|请先|已删除/.test(msg)) return 4001;
+  if (/请输入|不能为空|太长/.test(msg)) return 1001;
+  return 5000;
+}
+
+/**
+ * AI 聊天控制器
+ */
+export const chatController = {
+  /** POST /api/v1/chat/conversations 新建会话 */
+  async create(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json().catch(() => ({}));
+      const data = await chatService.createConversation(userId, {
+        title: body?.title,
+        stockCode: body?.stockCode,
+        stockName: body?.stockName,
+      });
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('创建会话失败:', error.message);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '创建会话失败'));
+    }
+  },
+
+  /** GET /api/v1/chat/conversations 会话列表 */
+  async list(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const page = Math.max(1, parseInt(String(c.req.query('page') || '1'), 10) || 1);
+      const pageSize = Math.min(100, Math.max(1, parseInt(String(c.req.query('pageSize') || '20'), 10) || 20));
+      const list = await chatService.listConversations(userId, page, pageSize);
+      return c.json(success({ list, page, pageSize }));
+    } catch (error: any) {
+      logger.error('查询会话列表失败:', error.message);
+      return c.json(fail(5000, error?.message || '查询会话列表失败'));
+    }
+  },
+
+  /** GET /api/v1/chat/conversations/:uuid 会话详情 + 消息 */
+  async detail(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuid = c.req.param('uuid');
+      const limit = Math.min(200, Math.max(1, parseInt(String(c.req.query('limit') || '50'), 10) || 50));
+      const data = await chatService.getConversation(userId, uuid, limit);
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('查询会话详情失败:', error.message);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '查询会话详情失败'));
+    }
+  },
+
+  /** PATCH /api/v1/chat/conversations/:uuid 改标题 / 换绑定标的 */
+  async update(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuid = c.req.param('uuid');
+      const body = await c.req.json().catch(() => ({}));
+      const data = await chatService.updateConversation(userId, uuid, {
+        title: body?.title,
+        stockCode: body?.stockCode,
+        stockName: body?.stockName,
+      });
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('更新会话失败:', error.message);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '更新会话失败'));
+    }
+  },
+
+  /** DELETE /api/v1/chat/conversations/:uuid 软删除会话 */
+  async remove(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuid = c.req.param('uuid');
+      const data = await chatService.deleteConversation(userId, uuid);
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('删除会话失败:', error.message);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '删除会话失败'));
+    }
+  },
+
+  /** GET /api/v1/chat/stocks/:keyword/preview 绑定标的预览 */
+  async previewStock(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const keyword = decodeURIComponent(c.req.param('keyword') || '');
+      const data = await chatService.previewStock(keyword, userId);
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('查询标的预览失败:', error.message);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '查询标的预览失败'));
+    }
+  },
+
+  /** POST /api/v1/chat/conversations/:uuid/messages/sync 非流式提问（兜底/调试） */
+  async askSync(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuid = c.req.param('uuid');
+      const body = await c.req.json().catch(() => ({}));
+      const question = String(body?.question || '');
+      const data = await chatService.ask(userId, uuid, question);
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('聊天提问失败:', error.message);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '聊天提问失败'));
+    }
+  },
+
+  /**
+   * POST /api/v1/chat/conversations/:uuid/messages 流式提问（SSE）
+   * 事件：meta / context / delta / done / error
+   */
+  async askStream(c: Context) {
+    const userId = getCurrentUserId(c);
+    const uuid = c.req.param('uuid');
+    const body = await c.req.json().catch(() => ({}));
+    const question = String(body?.question || '').trim();
+
+    // 前置校验走普通 JSON，避免客户端拿到一个只会报错的流
+    if (!question) return c.json(fail(1001, '问题不能为空'));
+    try {
+      await chatService.getConversation(userId, uuid, 1);
+    } catch (error: any) {
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '会话不存在'));
+    }
+
+    return streamSSE(c, async (stream) => {
+      // 串行写队列：保证事件顺序与生成顺序一致
+      let chain: Promise<void> = Promise.resolve();
+      const send = (event: string, data: any) => {
+        chain = chain.then(() => stream.writeSSE({ event, data: JSON.stringify(data) }));
+      };
+
+      const ac = new AbortController();
+      stream.onAbort(() => ac.abort());
+
+      try {
+        const result = await chatService.askStream(userId, uuid, question, {
+          onMeta: (m) => send('meta', m),
+          onContext: (ctx) => send('context', ctx),
+          onDelta: (text) => send('delta', { text }),
+          signal: ac.signal,
+        });
+        send('done', result);
+      } catch (error: any) {
+        logger.error('聊天流式提问失败:', error?.message || error);
+        send('error', { message: error?.message || '生成失败，请重试' });
+      }
+      await chain;
+    });
+  },
+
+  /** POST /api/v1/chat/messages/:uuid/feedback 赞/踩 */
+  async feedback(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuid = c.req.param('uuid');
+      const body = await c.req.json().catch(() => ({}));
+      const data = await chatService.feedback(userId, uuid, Number(body?.value || 0));
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('消息反馈失败:', error.message);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '消息反馈失败'));
+    }
+  },
+};

@@ -97,7 +97,7 @@ export interface HotspotAiQueryDto {
  * 读取常用配置中的模式 / 模型，查询前实时拉最新行情，再调用 aiModeService.run
  */
 export class HotspotService {
-  /** 解析热点风向 AI 模式 */
+  /** 解析热点风向 智能体 */
   async resolveHotspotAiMode(options?: { requireEnabled?: boolean }) {
     const requireEnabled = options?.requireEnabled !== false;
     const db = getDb();
@@ -113,7 +113,7 @@ export class HotspotService {
           .limit(1);
         if (mode) {
           if (requireEnabled && !mode.enabled) {
-            throw new Error(`热点风向AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+            throw new Error(`热点风向智能体「${mode.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
           }
           return mode;
         }
@@ -126,10 +126,10 @@ export class HotspotService {
       .where(and(eq(aiModes.modeName, LEGACY_HOTSPOT_MODE_NAME), isNull(aiModes.deletedAt)))
       .limit(1);
     if (!legacy) {
-      throw new Error('未配置热点风向AI模式，请在常用设置中选择，或先创建「热点风向查询」模式');
+      throw new Error('未配置热点风向智能体，请在常用设置中选择，或先创建「热点风向查询」智能体');
     }
     if (requireEnabled && !legacy.enabled) {
-      throw new Error(`热点风向AI模式「${legacy.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+      throw new Error(`热点风向智能体「${legacy.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
     }
     return legacy;
   }
@@ -163,7 +163,7 @@ export class HotspotService {
     return fallback;
   }
 
-  /** 解析周分析 AI 模式：配置优先，否则按名称回退 */
+  /** 解析周分析 智能体：配置优先，否则按名称回退 */
   async resolveWeeklyAnalysisAiMode(options?: { requireEnabled?: boolean }) {
     const requireEnabled = options?.requireEnabled !== false;
     const db = getDb();
@@ -179,7 +179,7 @@ export class HotspotService {
           .limit(1);
         if (mode) {
           if (requireEnabled && !mode.enabled) {
-            throw new Error(`周分析AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+            throw new Error(`周分析智能体「${mode.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
           }
           return mode;
         }
@@ -192,10 +192,10 @@ export class HotspotService {
       .where(and(eq(aiModes.modeName, LEGACY_WEEKLY_ANALYSIS_MODE_NAME), isNull(aiModes.deletedAt)))
       .limit(1);
     if (!legacy) {
-      throw new Error('未配置周分析AI模式，请在常用设置中选择，或先创建「周分析」模式');
+      throw new Error('未配置周分析智能体，请在常用设置中选择，或先创建「周分析」智能体');
     }
     if (requireEnabled && !legacy.enabled) {
-      throw new Error(`周分析AI模式「${legacy.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+      throw new Error(`周分析智能体「${legacy.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
     }
     return legacy;
   }

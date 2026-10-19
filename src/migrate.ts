@@ -349,13 +349,13 @@ async function runMigrations() {
       logger.warn('061 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 执行 AI 模式调试台迁移（ai_modes + ai_mode_runs 表）
+    // 执行 智能体调试台迁移（ai_modes + ai_mode_runs 表）
     try {
       const aiModeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '062CreateAiModes.sql'));
       for (const stmt of aiModeStatements) {
         await connection.execute(stmt);
       }
-      logger.info('062CreateAiModes.sql 迁移完成（AI 模式调试台：ai_modes / ai_mode_runs 表）');
+      logger.info('062CreateAiModes.sql 迁移完成（智能体调试台：ai_modes / ai_mode_runs 表）');
     } catch (error: any) {
       logger.warn('062 迁移文件不存在或执行失败，跳过:', error.message);
     }
@@ -415,13 +415,13 @@ async function runMigrations() {
       logger.warn('070 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 复盘管理默认 AI 模式（sys_configs.review_ai_mode_id）
+    // 复盘管理默认 智能体（sys_configs.review_ai_mode_id）
     try {
       const reviewAiModeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '071AddReviewAiModeConfig.sql'));
       for (const stmt of reviewAiModeStatements) {
         await connection.execute(stmt);
       }
-      logger.info('071AddReviewAiModeConfig.sql 迁移完成（复盘AI模式配置 review_ai_mode_id）');
+      logger.info('071AddReviewAiModeConfig.sql 迁移完成（复盘智能体配置 review_ai_mode_id）');
     } catch (error: any) {
       logger.warn('071 迁移文件不存在或执行失败，跳过:', error.message);
     }
@@ -448,7 +448,7 @@ async function runMigrations() {
       logger.warn('073 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 热点风向 AI 模式 / 大模型常用配置
+    // 热点风向 智能体 / 大模型常用配置
     try {
       const hotspotAiStatements = parseSqlFile(join(__dirname, '..', 'migrations', '074AddHotspotAiConfig.sql'));
       for (const stmt of hotspotAiStatements) {
@@ -470,7 +470,7 @@ async function runMigrations() {
       logger.warn('075 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 股票测评 AI 模式 / 大模型常用配置
+    // 股票测评 智能体 / 大模型常用配置
     try {
       const stockEvalAiStatements = parseSqlFile(join(__dirname, '..', 'migrations', '076AddStockEvalAiConfig.sql'));
       for (const stmt of stockEvalAiStatements) {
@@ -481,7 +481,7 @@ async function runMigrations() {
       logger.warn('076 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 股票 AI 模式（复盘 / 测评共用）
+    // 股票 智能体（复盘 / 测评共用）
     try {
       const stockAiStatements = parseSqlFile(join(__dirname, '..', 'migrations', '077AddStockAiModeConfig.sql'));
       for (const stmt of stockAiStatements) {
@@ -602,13 +602,13 @@ async function runMigrations() {
       logger.warn('088 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // ETF / 可转债复盘 AI 模式配置（etf_ai_mode_id / cb_ai_mode_id，空值由脚本回填）
+    // ETF / 可转债复盘 智能体配置（etf_ai_mode_id / cb_ai_mode_id，空值由脚本回填）
     try {
       const typeAiModeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '089AddTypeAiModeConfig.sql'));
       for (const stmt of typeAiModeStatements) {
         await connection.execute(stmt);
       }
-      logger.info('089AddTypeAiModeConfig.sql 迁移完成（ETF/可转债复盘AI模式配置）');
+      logger.info('089AddTypeAiModeConfig.sql 迁移完成（ETF/可转债复盘智能体配置）');
     } catch (error: any) {
       logger.warn('089 迁移文件不存在或执行失败，跳过:', error.message);
     }
@@ -811,7 +811,7 @@ async function runMigrations() {
       logger.warn('114 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // AI 模式新增 temperature / max_tokens 可配置字段
+    // 智能体新增 temperature / max_tokens 可配置字段
     try {
       const aiModeTempStatements = parseSqlFile(join(__dirname, '..', 'migrations', '115AddAiModeTemperatureMaxTokens.sql'));
       for (const stmt of aiModeTempStatements) {
@@ -833,7 +833,7 @@ async function runMigrations() {
       logger.warn('116 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // AI 模式-技能绑定中间表（ai_mode_skills + 回填）
+    // 智能体-技能绑定中间表（ai_mode_skills + 回填）
     try {
       const aiModeSkillStatements = parseSqlFile(join(__dirname, '..', 'migrations', '117CreateAiModeSkills.sql'));
       for (const stmt of aiModeSkillStatements) {
@@ -866,7 +866,7 @@ async function runMigrations() {
       logger.warn('119 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 渠道商持仓检查 AI 模式 / 大模型常用配置（幂等）
+    // 渠道商持仓检查 智能体 / 大模型常用配置（幂等）
     try {
       const chAiConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '120AddChannelHoldingAiModeConfig.sql'));
       for (const stmt of chAiConfigStatements) {
@@ -1195,6 +1195,17 @@ async function runMigrations() {
       logger.info('151AddWeeklyReviews.sql 迁移完成（周复盘：weekly_reviews / weekly_review_stocks 表）');
     } catch (error: any) {
       logger.warn('151 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 聊天窗口：chat_conversations（会话）+ chat_messages（消息）+ 常用设置两条配置
+    try {
+      const chatStatements = parseSqlFile(join(__dirname, '..', 'migrations', '153AddChatTables.sql'));
+      for (const stmt of chatStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('153AddChatTables.sql 迁移完成（聊天：chat_conversations / chat_messages + chat_ai_mode_id 配置）');
+    } catch (error: any) {
+      logger.warn('153 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
     await connection.end();

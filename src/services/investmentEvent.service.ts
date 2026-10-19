@@ -45,7 +45,7 @@ export interface InvestmentEventAiParsed {
  * 投资关注事件服务 — CRUD + AI 影响评估
  */
 export class InvestmentEventService {
-  /** 解析关注事件 AI 模式 */
+  /** 解析关注事件 智能体 */
   async resolveEventAiMode(options?: { requireEnabled?: boolean }) {
     const requireEnabled = options?.requireEnabled !== false;
     const db = getDb();
@@ -61,7 +61,7 @@ export class InvestmentEventService {
           .limit(1);
         if (mode) {
           if (requireEnabled && !mode.enabled) {
-            throw new Error(`关注事件AI模式「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+            throw new Error(`关注事件智能体「${mode.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
           }
           return mode;
         }
@@ -74,10 +74,10 @@ export class InvestmentEventService {
       .where(and(eq(aiModes.modeName, LEGACY_EVENT_MODE_NAME), isNull(aiModes.deletedAt)))
       .limit(1);
     if (!legacy) {
-      throw new Error('未配置关注事件AI模式，请在常用设置中选择，或先运行 create-event-ai-mode.mjs 种子脚本');
+      throw new Error('未配置关注事件智能体，请在常用设置中选择，或先运行 create-event-ai-mode.mjs 种子脚本');
     }
     if (requireEnabled && !legacy.enabled) {
-      throw new Error(`关注事件AI模式「${legacy.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+      throw new Error(`关注事件智能体「${legacy.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
     }
     return legacy;
   }

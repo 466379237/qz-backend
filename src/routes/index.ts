@@ -43,7 +43,7 @@ import { registerAiSkillsRoutes } from './aiSkills.routes.js';
 // 导入 AI 大模型配置路由注册函数
 import { registerAiModelsRoutes } from './aiModel.routes.js';
 
-// 导入 AI 模式路由注册函数
+// 导入 智能体路由注册函数
 import { registerAiModesRoutes } from './aiMode.routes.js';
 
 // 导入操作记录路由注册函数
@@ -93,6 +93,8 @@ import { registerMemosRoutes } from './memos.routes.js';
 
 // 导入周复盘路由注册函数
 import { registerWeeklyReviewRoutes } from './weeklyReview.routes.js';
+// 导入 AI 聊天路由注册函数
+import { registerChatRoutes } from './chat.routes.js';
 
 /**
  * 路由汇总注册
@@ -145,7 +147,7 @@ export function registerRoutes(app: Hono) {
   // AI 大模型配置管理（多模型）
   registerAiModelsRoutes(app);
 
-  // AI 模式（大模型 + Skills 调试台）
+  // 智能体（大模型 + Skills 调试台）
   registerAiModesRoutes(app);
 
   // 操作记录（券商成交明细导入存档）
@@ -195,4 +197,7 @@ export function registerRoutes(app: Hono) {
 
   // 周复盘（复盘管理 - 周复盘子模块）
   registerWeeklyReviewRoutes(app);
+
+  // AI 聊天窗口
+  registerChatRoutes(app);
 }

@@ -237,7 +237,7 @@ export class ReviewService {
   }
 
   /**
-   * 解析复盘 AI 模式（按证券类型）：
+   * 解析复盘 智能体（按证券类型）：
    * - STOCK：stock_ai_mode_id（共用）→ review_ai_mode_id →「股票AI测评（多角色）」→ 旧「持仓智能分析」
    * - ETF：etf_ai_mode_id → 回退股票链
    * - CB：cb_ai_mode_id → 回退股票链
@@ -261,25 +261,25 @@ export class ReviewService {
         .limit(1);
       if (!mode) return null;
       if (requireEnabled && !mode.enabled) {
-        throw new Error(`${errorHint}「${mode.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+        throw new Error(`${errorHint}「${mode.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
       }
       return mode;
     };
 
     // 类型专属配置（ETF/可转债），未配置时回退股票链
     if (type === 'ETF') {
-      const etfMode = await tryConfigKey(ETF_AI_MODE_CONFIG_KEY, 'ETF复盘AI模式');
+      const etfMode = await tryConfigKey(ETF_AI_MODE_CONFIG_KEY, 'ETF复盘智能体');
       if (etfMode) return etfMode;
     }
     if (type === 'CB') {
-      const cbMode = await tryConfigKey(CB_AI_MODE_CONFIG_KEY, '可转债复盘AI模式');
+      const cbMode = await tryConfigKey(CB_AI_MODE_CONFIG_KEY, '可转债复盘智能体');
       if (cbMode) return cbMode;
     }
 
     // 股票链：stock_ai_mode_id → review_ai_mode_id → 名称回退
-    const shared = await tryConfigKey(STOCK_AI_MODE_CONFIG_KEY, '复盘AI模式');
+    const shared = await tryConfigKey(STOCK_AI_MODE_CONFIG_KEY, '复盘智能体');
     if (shared) return shared;
-    const reviewCfg = await tryConfigKey(REVIEW_AI_MODE_CONFIG_KEY, '复盘AI模式');
+    const reviewCfg = await tryConfigKey(REVIEW_AI_MODE_CONFIG_KEY, '复盘智能体');
     if (reviewCfg) return reviewCfg;
 
     for (const modeName of [SHARED_STOCK_AI_MODE_NAME, LEGACY_AI_REVIEW_MODE_NAME]) {
@@ -290,7 +290,7 @@ export class ReviewService {
         .limit(1);
       if (!legacy) continue;
       if (requireEnabled && !legacy.enabled) {
-        throw new Error(`复盘AI模式「${legacy.modeName}」已停用，请在常用设置中切换为启用中的模式`);
+        throw new Error(`复盘智能体「${legacy.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
       }
       return legacy;
     }
@@ -1159,7 +1159,7 @@ export class ReviewService {
     return { id, deletedAt: new Date().toISOString() };
   }
 
-  /** 盈亏率兜底映射 dangerLevel（与 snapshot.service / AI 模式 prompt 一致） */
+  /** 盈亏率兜底映射 dangerLevel（与 snapshot.service / 智能体 prompt 一致） */
   private resolveDangerLevelFromPnlRatio(pnlRatio: number): DangerLevel {
     if (pnlRatio <= -10) return 'danger';
     if (pnlRatio <= -5) return 'warning';
@@ -1900,7 +1900,7 @@ export class ReviewService {
       throw new Error('复盘记录不存在');
     }
 
-    // 按证券类型预解析 AI 模式：总览用股票模式；逐股按类型选择，未配置类型模式时回退股票模式
+    // 按证券类型预解析 智能体：总览用股票模式；逐股按类型选择，未配置类型模式时回退股票模式
     const modesByType = {
       STOCK: await this.resolveAiReviewModeByType('STOCK', { requireEnabled: true }),
       ETF: await this.resolveAiReviewModeByType('ETF', { requireEnabled: true }),
@@ -1908,7 +1908,7 @@ export class ReviewService {
     };
     const mode = modesByType.STOCK;
     if (!mode) {
-      throw new Error('未配置复盘AI模式，请先在常用设置中选择启用中的AI模式');
+      throw new Error('未配置复盘智能体，请先在常用设置中选择启用中的智能体');
     }
 
     const model = await aiModelService.getDefaultEnabled();
@@ -1933,7 +1933,7 @@ export class ReviewService {
       ? existing.eventReview
       : [];
     const stocks: any[] = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
-    /** 各证券类型实际使用的 AI 模式快照（按 type 一条，供前端展示三模式分流） */
+    /** 各证券类型实际使用的 智能体快照（按 type 一条，供前端展示三模式分流） */
     let usedAiModes: Array<{ type: 'STOCK' | 'ETF' | 'CB'; id: number; modeName: string }> =
       Array.isArray(existing.usedAiModes) ? [...existing.usedAiModes] : [];
     if (!usedAiModes.some((u) => u.type === 'STOCK')) {
@@ -2066,7 +2066,7 @@ export class ReviewService {
         const code = String(h.stockCode || '');
         if (!code || !h.id) continue;
 
-        // 按证券类型选择 AI 模式（未配置类型模式时回退股票模式），并记录实际使用模式快照
+        // 按证券类型选择 智能体（未配置类型模式时回退股票模式），并记录实际使用模式快照
         const type = classifySecurityType(code);
         const typeMode = modesByType[type] || modesByType.STOCK || mode;
         const usedIdx = usedAiModes.findIndex((u) => u.type === type);
@@ -2227,7 +2227,7 @@ export class ReviewService {
    * 仅负责：生成单股的 AiStockAssessment 结构（含权威指标/行情/指标/两融兜底与战法权威回写），
    * 并写回 review_holdings 的 aiAnalysis/aiSuggestion。
    * @param reviewId 复盘记录 ID（构建上次复盘对照上下文用）
-   * @param typeMode 已按证券类型解析的 AI 模式
+   * @param typeMode 已按证券类型解析的 智能体
    * @param model 默认 AI 模型
    * @param enabledStrategyMetas 启用战法清单（战法维度唯一事实来源）
    * @param opts.onAttempt 每次 AI 尝试前回调（批量逐股跑时上报进度；手动单股不传）
@@ -2394,7 +2394,7 @@ export class ReviewService {
       throw new Error('复盘记录不存在');
     }
 
-    // 按证券类型预解析 AI 模式：单股按类型选择，未配置时回退股票模式
+    // 按证券类型预解析 智能体：单股按类型选择，未配置时回退股票模式
     const modesByType = {
       STOCK: await this.resolveAiReviewModeByType('STOCK', { requireEnabled: true }),
       ETF: await this.resolveAiReviewModeByType('ETF', { requireEnabled: true }),
@@ -2402,7 +2402,7 @@ export class ReviewService {
     };
     const mode = modesByType.STOCK;
     if (!mode) {
-      throw new Error('未配置复盘AI模式，请先在常用设置中选择启用中的AI模式');
+      throw new Error('未配置复盘智能体，请先在常用设置中选择启用中的智能体');
     }
     const model = await aiModelService.getDefaultEnabled();
     if (!model) {

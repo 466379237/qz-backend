@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { aiModeController } from '../controllers/aiMode.controller.js';
 
 /**
- * AI 模式路由（大模型 + Skills 调试台）
+ * 智能体路由（大模型 + Skills 调试台）
  */
 export function registerAiModesRoutes(app: Hono) {
   const router = new Hono();

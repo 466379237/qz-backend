@@ -4,7 +4,7 @@ import { success, fail, paginated } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 
 /**
- * AI 模式控制器（大模型 + Skills 调试台）
+ * 智能体控制器（大模型 + Skills 调试台）
  */
 export const aiModeController = {
   /** GET /api/v1/ai-modes */
@@ -22,7 +22,7 @@ export const aiModeController = {
       const list = await aiModeService.getList({ keyword });
       return c.json(success(list));
     } catch (error: any) {
-      logger.error('查询 AI 模式列表失败:', error.message);
+      logger.error('查询 智能体列表失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
@@ -35,7 +35,7 @@ export const aiModeController = {
       const result = await aiModeService.create(body);
       return c.json(success(result, '创建成功'));
     } catch (error: any) {
-      logger.error('创建 AI 模式失败:', error.message);
+      logger.error('创建 智能体失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },
@@ -48,7 +48,7 @@ export const aiModeController = {
       const result = await aiModeService.update(id, body);
       return c.json(success(result, '更新成功'));
     } catch (error: any) {
-      logger.error('更新 AI 模式失败:', error.message);
+      logger.error('更新 智能体失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },
@@ -73,7 +73,7 @@ export const aiModeController = {
       await aiModeService.delete(id);
       return c.json(success(null, '删除成功'));
     } catch (error: any) {
-      logger.error('删除 AI 模式失败:', error.message);
+      logger.error('删除 智能体失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
@@ -96,7 +96,7 @@ export const aiModeController = {
       });
       return c.json(success(result, '调试运行已启动'));
     } catch (error: any) {
-      logger.error('AI 模式调试运行启动失败:', error.message);
+      logger.error('智能体调试运行启动失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },

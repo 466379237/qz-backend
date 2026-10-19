@@ -4,53 +4,59 @@ import { getDb } from '../config/database.js';
 import { sysConfigs, aiModes, aiModels } from '../db/schema.js';
 import type { SaveSysConfigDto } from '../types/index.js';
 
-/** 复盘管理选用的 AI 模式配置键（值为 ai_modes.id） */
+/** 复盘管理选用的 智能体配置键（值为 ai_modes.id） */
 export const REVIEW_AI_MODE_CONFIG_KEY = 'review_ai_mode_id';
 
-/** 热点风向选用的 AI 模式配置键（值为 ai_modes.id） */
+/** 热点风向选用的 智能体配置键（值为 ai_modes.id） */
 export const HOTSPOT_AI_MODE_CONFIG_KEY = 'hotspot_ai_mode_id';
 
 /** 热点风向选用的大模型配置键（值为 ai_models.id；空=全局默认） */
 export const HOTSPOT_AI_MODEL_CONFIG_KEY = 'hotspot_ai_model_id';
 
-/** 周分析选用的 AI 模式配置键（值为 ai_modes.id） */
+/** 周分析选用的 智能体配置键（值为 ai_modes.id） */
 export const WEEKLY_ANALYSIS_AI_MODE_CONFIG_KEY = 'weekly_analysis_ai_mode_id';
 
 /** 周分析选用的大模型配置键（值为 ai_models.id；空=全局默认） */
 export const WEEKLY_ANALYSIS_AI_MODEL_CONFIG_KEY = 'weekly_analysis_ai_model_id';
 
-/** 股票测评选用的 AI 模式配置键（值为 ai_modes.id） */
+/** 股票测评选用的 智能体配置键（值为 ai_modes.id） */
 export const STOCK_EVAL_AI_MODE_CONFIG_KEY = 'stock_eval_ai_mode_id';
 
 /** 股票测评选用的大模型配置键（值为 ai_models.id；空=全局默认） */
 export const STOCK_EVAL_AI_MODEL_CONFIG_KEY = 'stock_eval_ai_model_id';
 
-/** 股票 AI 模式（复盘 / 测评共用，值为 ai_modes.id） */
+/** 股票 智能体（复盘 / 测评共用，值为 ai_modes.id） */
 export const STOCK_AI_MODE_CONFIG_KEY = 'stock_ai_mode_id';
 
-/** ETF 复盘 AI 模式（值为 ai_modes.id；空则回退股票AI模式） */
+/** ETF 复盘 智能体（值为 ai_modes.id；空则回退股票智能体） */
 export const ETF_AI_MODE_CONFIG_KEY = 'etf_ai_mode_id';
 
-/** 可转债复盘 AI 模式（值为 ai_modes.id；空则回退股票AI模式） */
+/** 可转债复盘 智能体（值为 ai_modes.id；空则回退股票智能体） */
 export const CB_AI_MODE_CONFIG_KEY = 'cb_ai_mode_id';
 
-/** 关注股购入检查 AI 模式（值为 ai_modes.id） */
+/** 关注股购入检查 智能体（值为 ai_modes.id） */
 export const WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY = 'watchlist_purchase_ai_mode_id';
 
 /** 关注股购入检查 AI 模型（值为 ai_models.id；空=全局默认） */
 export const WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY = 'watchlist_purchase_ai_model_id';
 
-/** 渠道商持仓检查 AI 模式（值为 ai_modes.id；空则回退股票AI模式） */
+/** 渠道商持仓检查 智能体（值为 ai_modes.id；空则回退股票智能体） */
 export const CHANNEL_HOLDING_AI_MODE_CONFIG_KEY = 'channel_holding_ai_mode_id';
 
 /** 渠道商持仓检查 AI 模型（值为 ai_models.id；空=全局默认） */
 export const CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY = 'channel_holding_ai_model_id';
 
-/** 关注事件 AI 模式（值为 ai_modes.id） */
+/** 关注事件 智能体（值为 ai_modes.id） */
 export const EVENT_AI_MODE_CONFIG_KEY = 'event_ai_mode_id';
 
 /** 关注事件 AI 模型（值为 ai_models.id；空=全局默认） */
 export const EVENT_AI_MODEL_CONFIG_KEY = 'event_ai_model_id';
+
+/** 聊天窗口 智能体（值为 ai_modes.id；空则回退股票智能体） */
+export const CHAT_AI_MODE_CONFIG_KEY = 'chat_ai_mode_id';
+
+/** 聊天窗口 AI 模型（值为 ai_models.id；空则跟随智能体或全局默认） */
+export const CHAT_AI_MODEL_CONFIG_KEY = 'chat_ai_model_id';
 
 /**
  * 系统配置服务
@@ -75,7 +81,7 @@ export class SysConfigService {
   }
 
   /**
-   * 校验复盘 / 热点 / 股票测评 / 共用股票 AI 模式：必须是启用中且未删除的 ai_modes.id
+   * 校验复盘 / 热点 / 股票测评 / 共用股票 智能体：必须是启用中且未删除的 ai_modes.id
    */
   private async assertAiModeConfigValue(configKey: string | undefined, configValue: string | undefined) {
     if (
@@ -87,8 +93,11 @@ export class SysConfigService {
       && configKey !== WATCHLIST_PURCHASE_AI_MODE_CONFIG_KEY
       && configKey !== CHANNEL_HOLDING_AI_MODE_CONFIG_KEY
       && configKey !== EVENT_AI_MODE_CONFIG_KEY
+      && configKey !== CHAT_AI_MODE_CONFIG_KEY
     ) return;
     if (configValue === undefined) return;
+    // 聊天智能体允许留空（留空表示回退到股票智能体），因此空值不参与校验
+    if (configKey === CHAT_AI_MODE_CONFIG_KEY && !String(configValue ?? '').trim()) return;
     const modeId = parseInt(String(configValue), 10);
     if (!Number.isFinite(modeId) || modeId <= 0) {
       const label = configKey === HOTSPOT_AI_MODE_CONFIG_KEY
@@ -105,8 +114,10 @@ export class SysConfigService {
                   ? '渠道商持仓检查'
                   : configKey === EVENT_AI_MODE_CONFIG_KEY
                     ? '关注事件'
-                    : '复盘';
-      throw new Error(`请选择有效的${label}AI模式`);
+                    : configKey === CHAT_AI_MODE_CONFIG_KEY
+                      ? '聊天'
+                      : '复盘';
+      throw new Error(`请选择有效的${label}智能体`);
     }
     const db = getDb();
     const [mode] = await db
@@ -115,10 +126,10 @@ export class SysConfigService {
       .where(and(eq(aiModes.id, modeId), isNull(aiModes.deletedAt)))
       .limit(1);
     if (!mode) {
-      throw new Error('所选AI模式不存在或已删除');
+      throw new Error('所选智能体不存在或已删除');
     }
     if (!mode.enabled) {
-      throw new Error('只能选择启用状态的AI模式');
+      throw new Error('只能选择启用状态的智能体');
     }
   }
 
@@ -133,6 +144,7 @@ export class SysConfigService {
       && configKey !== WATCHLIST_PURCHASE_AI_MODEL_CONFIG_KEY
       && configKey !== CHANNEL_HOLDING_AI_MODEL_CONFIG_KEY
       && configKey !== EVENT_AI_MODEL_CONFIG_KEY
+      && configKey !== CHAT_AI_MODEL_CONFIG_KEY
     ) return;
     if (configValue === undefined) return;
     const raw = String(configValue).trim();

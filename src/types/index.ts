@@ -861,9 +861,9 @@ export interface SaveAiModelDto {
   enabled?: boolean;
 }
 
-// --- AI 模式模块（大模型 + Skills 调试台） ---
+// --- 智能体模块（大模型 + Skills 调试台） ---
 
-/** 创建/更新 AI 模式请求 */
+/** 创建/更新 智能体请求 */
 export interface SaveAiModeDto {
   modeName?: string;
   description?: string;
@@ -882,7 +882,7 @@ export interface SaveAiModeDto {
   maxTokens?: number | null;
 }
 
-/** AI 模式调试运行请求 */
+/** 智能体调试运行请求 */
 export interface RunAiModeDto {
   /** 实际调用的大模型 id，必填 */
   modelId: number;
@@ -896,7 +896,7 @@ export interface RunAiModeDto {
   skipSnapshotEnrich?: boolean;
 }
 
-/** AI 模式调试运行结果 */
+/** 智能体调试运行结果 */
 export interface AiModeRunResult {
   /** 落库后的运行记录 */
   run: Record<string, any>;
