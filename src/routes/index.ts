@@ -95,6 +95,8 @@ import { registerMemosRoutes } from './memos.routes.js';
 import { registerWeeklyReviewRoutes } from './weeklyReview.routes.js';
 // 导入 AI 聊天路由注册函数
 import { registerChatRoutes } from './chat.routes.js';
+import { registerAnalyticsRoutes } from './analytics.routes.js';
+import { registerTrackRoutes } from './track.routes.js';
 
 /**
  * 路由汇总注册
@@ -200,4 +202,10 @@ export function registerRoutes(app: Hono) {
 
   // AI 聊天窗口
   registerChatRoutes(app);
+
+  // 使用分析（仅白名单账号，见 .env 的 ANALYTICS_ALLOWED_USERS）
+  registerAnalyticsRoutes(app);
+
+  // 前端埋点上报（匿名，需在 authMiddleware 白名单中放行 /api/v1/track/batch）
+  registerTrackRoutes(app);
 }

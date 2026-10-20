@@ -18,8 +18,10 @@ export async function authMiddleware(c: Context, next: Next) {
   const path = c.req.path;
 
   // 白名单：不需要认证的接口（同时匹配 /api/ 和 /api/v1/ 前缀）
+  // /api/v1/track/* 是前端埋点：登录页也要打点、也要判断总开关，必须匿名放行
   const whitelist = ['/api/auth/login', '/api/auth/refresh', '/api/sms/report', '/api/health',
-    '/api/v1/auth/login', '/api/v1/auth/refresh', '/api/v1/sms/report'];
+    '/api/v1/auth/login', '/api/v1/auth/refresh', '/api/v1/sms/report',
+    '/api/v1/track/batch', '/api/v1/track/config'];
   if (whitelist.some(p => path.startsWith(p))) {
     return next();
   }

@@ -5,6 +5,7 @@ import { initDatabase } from './config/database.js';
 import { logger } from './utils/logger.js';
 import { startScheduledPlanRunner } from './jobs/scheduledPlanRunner.js';
 import { startGridTradingMonitorRunner } from './jobs/gridTradingMonitorRunner.js';
+import { startAnalyticsCleanupRunner } from './jobs/analyticsCleanupRunner.js';
 import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -46,6 +47,11 @@ async function main() {
         startGridTradingMonitorRunner();
       } catch (err: any) {
         logger.warn(`网格交易监控调度器启动失败: ${err.message}`);
+      }
+      try {
+        startAnalyticsCleanupRunner();
+      } catch (err: any) {
+        logger.warn(`埋点清理调度器启动失败: ${err.message}`);
       }
     }
   );

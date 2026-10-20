@@ -1208,6 +1208,28 @@ async function runMigrations() {
       logger.warn('153 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 前端埋点：analytics_events（行为事件表）
+    try {
+      const analyticsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '154AddAnalyticsEvents.sql'));
+      for (const stmt of analyticsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('154AddAnalyticsEvents.sql 迁移完成（埋点：analytics_events 表）');
+    } catch (error: any) {
+      logger.warn('154 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 埋点总开关配置：analytics_enabled（常用设置里可视化控制）
+    try {
+      const analyticsCfgStatements = parseSqlFile(join(__dirname, '..', 'migrations', '155AddAnalyticsEnabledConfig.sql'));
+      for (const stmt of analyticsCfgStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('155AddAnalyticsEnabledConfig.sql 迁移完成（埋点开关 analytics_enabled）');
+    } catch (error: any) {
+      logger.warn('155 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

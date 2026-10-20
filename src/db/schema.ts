@@ -1697,3 +1697,46 @@ export const chatMessages = mysqlTable('chat_messages', {
 }, (table) => ({
   idxChatMsgConv: index('idx_chat_msg_conv').on(table.conversationId, table.id),
 }));
+
+/**
+ * 前端埋点事件表 analytics_events
+ *
+ * 设计取舍：
+ *   - event_id 唯一键做幂等：fetch keepalive + 失败重发 + pagehide 补发会让同一事件发多次
+ *   - user_id 从 JWT 解出，不用前端传值；匿名上报（登录页）为 NULL
+ *   - props 用 JSON，只放 id / 枚举，不放金额与正文
+ *   - 单用户约 300-500 条/天，保留 90 天
+ */
+export const analyticsEvents = mysqlTable('analytics_events', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 前端生成的唯一事件 ID，幂等去重用 */
+  eventId: varchar('event_id', { length: 36 }).notNull().unique(),
+  /** 所属用户ID（JWT 解出，匿名上报为 NULL） */
+  userId: bigint('user_id', { mode: 'number' }),
+  /** 会话ID，30 分钟无操作算新会话 */
+  sessionId: varchar('session_id', { length: 36 }).notNull(),
+  /** 事件名：模块_动作，如 page_view / review_step_submit */
+  event: varchar('event', { length: 48 }).notNull(),
+  /** 页面路径 */
+  page: varchar('page', { length: 128 }),
+  pageTitle: varchar('page_title', { length: 64 }),
+  /** 曝光 / 点击的目标标识 */
+  target: varchar('target', { length: 64 }),
+  /** 停留时长或接口耗时（毫秒） */
+  durationMs: int('duration_ms'),
+  /** 自定义属性（JSON） */
+  props: json('props'),
+  ua: varchar('ua', { length: 255 }),
+  screen: varchar('screen', { length: 24 }),
+  /** prod / dev */
+  env: varchar('env', { length: 12 }).notNull().default('prod'),
+  /** 前端事件时间 */
+  clientTs: datetime('client_ts', { mode: 'date', fsp: 3 }).notNull(),
+  /** 服务端接收时间 */
+  serverTs: datetime('server_ts', { mode: 'date', fsp: 3 }).notNull().default(new Date()),
+}, (table) => ({
+  idxUserTs: index('idx_user_ts').on(table.userId, table.clientTs),
+  idxEventTs: index('idx_event_ts').on(table.event, table.clientTs),
+  idxPageTs: index('idx_page_ts').on(table.page, table.clientTs),
+}));
+
