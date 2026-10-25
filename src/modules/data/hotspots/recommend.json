@@ -1,119 +1,150 @@
 {
-  "fetchedAt": "2026-10-20 22:57:38",
+  "fetchedAt": "2026-10-21 21:26:22",
   "source": "mx-xuangu+mx-data",
   "today": [
-    {
-      "sectorName": "半导体",
-      "sectorCode": "BK1036",
-      "stocks": [
-        {
-          "code": "688608",
-          "name": "恒玄科技",
-          "changePct": 20,
-          "analysis": null
-        },
-        {
-          "code": "688018",
-          "name": "乐鑫科技",
-          "changePct": 16.86,
-          "analysis": null
-        },
-        {
-          "code": "688689",
-          "name": "银河微电",
-          "changePct": 16.22,
-          "analysis": null
-        },
-        {
-          "code": "688591",
-          "name": "泰凌微",
-          "changePct": 13.98,
-          "analysis": null
-        },
-        {
-          "code": "300458",
-          "name": "全志科技",
-          "changePct": 11.27,
-          "analysis": null
-        }
-      ],
-      "etfs": [
-        {
-          "code": "512480",
-          "name": "国联安中证全指半导体产品与设备交易型开放式指数证券投资基金",
-          "changePct": 0.829
-        }
-      ]
-    },
     {
       "sectorName": "算力概念",
       "sectorCode": "BK1134",
       "stocks": [
         {
-          "code": "920641",
-          "name": "格利尔",
-          "changePct": 29.97,
+          "code": "688500",
+          "name": "慧辰股份",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "300839",
+          "name": "博汇股份",
+          "changePct": 15.6,
           "analysis": null
         },
         {
           "code": "688787",
           "name": "海天瑞声",
-          "changePct": 17.55,
+          "changePct": 11.7,
           "analysis": null
         },
         {
-          "code": "300056",
-          "name": "中创环保",
-          "changePct": 11.61,
+          "code": "002591",
+          "name": "恒大高新",
+          "changePct": 10.08,
           "analysis": null
         },
         {
-          "code": "300458",
-          "name": "全志科技",
-          "changePct": 11.27,
-          "analysis": null
-        },
-        {
-          "code": "688795",
-          "name": "摩尔线程-U",
-          "changePct": 11.16,
+          "code": "603636",
+          "name": "南威软件",
+          "changePct": 10.01,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "固态电池",
-      "sectorCode": "BK0968",
+      "sectorName": "农林牧渔",
+      "sectorCode": "BK0433",
       "stocks": [
         {
-          "code": "300354",
-          "name": "东华测试",
-          "changePct": 15.17,
+          "code": "002086",
+          "name": "东方海洋",
+          "changePct": 10.14,
           "analysis": null
         },
         {
-          "code": "300007",
-          "name": "汉威科技",
-          "changePct": 14.92,
+          "code": "002696",
+          "name": "百洋股份",
+          "changePct": 10.04,
           "analysis": null
         },
         {
-          "code": "688686",
-          "name": "奥普特",
-          "changePct": 13.78,
+          "code": "001201",
+          "name": "东瑞股份",
+          "changePct": 9.99,
           "analysis": null
         },
         {
-          "code": "688306",
-          "name": "均普智能",
-          "changePct": 12.19,
+          "code": "000592",
+          "name": "平潭发展",
+          "changePct": 7.47,
           "analysis": null
         },
         {
-          "code": "001283",
-          "name": "豪鹏科技",
+          "code": "300138",
+          "name": "晨光生物",
+          "changePct": 6.84,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "建筑材料",
+      "sectorCode": "BK1208",
+      "stocks": [
+        {
+          "code": "600802",
+          "name": "福建水泥",
           "changePct": 10,
+          "analysis": null
+        },
+        {
+          "code": "600293",
+          "name": "三峡新材",
+          "changePct": 9.95,
+          "analysis": null
+        },
+        {
+          "code": "002694",
+          "name": "*ST顾地",
+          "changePct": 5.6,
+          "analysis": null
+        },
+        {
+          "code": "002791",
+          "name": "坚朗五金",
+          "changePct": 5.31,
+          "analysis": null
+        },
+        {
+          "code": "002201",
+          "name": "九鼎新材",
+          "changePct": 5.08,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "人工智能",
+      "sectorCode": "BK0800",
+      "stocks": [
+        {
+          "code": "300296",
+          "name": "利亚德",
+          "changePct": 20.04,
+          "analysis": null
+        },
+        {
+          "code": "301159",
+          "name": "三维天地",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "688286",
+          "name": "敏芯股份",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "688500",
+          "name": "慧辰股份",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "301102",
+          "name": "兆讯传媒",
+          "changePct": 19.98,
           "analysis": null
         }
       ],
@@ -122,74 +153,93 @@
   ],
   "week": [
     {
-      "sectorName": "国防军工",
-      "sectorCode": "BK1204",
+      "sectorName": "白酒",
+      "sectorCode": "BK1277",
       "stocks": [
         {
-          "code": "688175",
-          "name": "高凌信息",
-          "changePct": 9.89,
+          "code": "000860",
+          "name": "顺鑫农业",
+          "changePct": 3.04,
           "analysis": null
         },
         {
-          "code": "301571",
-          "name": "国科天成",
-          "changePct": 6.28,
-          "analysis": null
-        },
-        {
-          "code": "688272",
-          "name": "富吉瑞",
-          "changePct": 6.15,
-          "analysis": null
-        },
-        {
-          "code": "688011",
-          "name": "新光光电",
-          "changePct": 5.11,
-          "analysis": null
-        },
-        {
-          "code": "688375",
-          "name": "国博电子",
-          "changePct": 4.86,
+          "code": "603919",
+          "name": "金徽酒",
+          "changePct": 1.38,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "家用电器",
-      "sectorCode": "BK0456",
+      "sectorName": "机器人",
+      "sectorCode": "BK1408",
       "stocks": [
         {
-          "code": "920641",
-          "name": "格利尔",
-          "changePct": 29.97,
+          "code": "300296",
+          "name": "利亚德",
+          "changePct": 20.04,
           "analysis": null
         },
         {
-          "code": "920699",
-          "name": "海达尔",
-          "changePct": 11.73,
+          "code": "301159",
+          "name": "三维天地",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "002242",
-          "name": "九阳股份",
-          "changePct": 10.01,
+          "code": "688286",
+          "name": "敏芯股份",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "603657",
-          "name": "春光科技",
-          "changePct": 10.01,
+          "code": "688500",
+          "name": "慧辰股份",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "002724",
-          "name": "海洋王",
-          "changePct": 9.98,
+          "code": "688007",
+          "name": "光峰科技",
+          "changePct": 12.77,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "公用事业",
+      "sectorCode": "BK0427",
+      "stocks": [
+        {
+          "code": "000993",
+          "name": "闽东电力",
+          "changePct": 3.87,
+          "analysis": null
+        },
+        {
+          "code": "002015",
+          "name": "协鑫能科",
+          "changePct": 2.97,
+          "analysis": null
+        },
+        {
+          "code": "000692",
+          "name": "惠天热电",
+          "changePct": 2.82,
+          "analysis": null
+        },
+        {
+          "code": "001896",
+          "name": "豫能控股",
+          "changePct": 2.59,
+          "analysis": null
+        },
+        {
+          "code": "605028",
+          "name": "世茂能源",
+          "changePct": 2.55,
           "analysis": null
         }
       ],
@@ -200,70 +250,33 @@
       "sectorCode": "BK1207",
       "stocks": [
         {
-          "code": "688004",
-          "name": "博汇科技",
-          "changePct": 20.01,
+          "code": "301159",
+          "name": "三维天地",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "688500",
+          "name": "慧辰股份",
+          "changePct": 20,
           "analysis": null
         },
         {
           "code": "688787",
           "name": "海天瑞声",
-          "changePct": 17.55,
+          "changePct": 11.7,
           "analysis": null
         },
         {
-          "code": "688507",
-          "name": "索辰科技",
-          "changePct": 13.1,
+          "code": "300096",
+          "name": "易联众",
+          "changePct": 10.43,
           "analysis": null
         },
         {
-          "code": "920036",
-          "name": "觅睿科技",
-          "changePct": 13.09,
-          "analysis": null
-        },
-        {
-          "code": "688207",
-          "name": "格灵深瞳",
-          "changePct": 12.09,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "汽车",
-      "sectorCode": "BK1211",
-      "stocks": [
-        {
-          "code": "920247",
-          "name": "华密新材",
-          "changePct": 16.91,
-          "analysis": null
-        },
-        {
-          "code": "301550",
-          "name": "斯菱智驱",
-          "changePct": 12.03,
-          "analysis": null
-        },
-        {
-          "code": "600178",
-          "name": "东安动力",
-          "changePct": 10.02,
-          "analysis": null
-        },
-        {
-          "code": "603119",
-          "name": "浙江荣泰",
-          "changePct": 10.01,
-          "analysis": null
-        },
-        {
-          "code": "600148",
-          "name": "长春一东",
-          "changePct": 9.99,
+          "code": "002835",
+          "name": "同为股份",
+          "changePct": 10.03,
           "analysis": null
         }
       ],

@@ -1,6 +1,8 @@
 /**
  * A 股交易日工具（周末 + 法定节假日）
- * 节假日数据与前端 qz-web/src/utils/holidays.js 对齐（2025–2027）
+ * 节假日数据与前端 qz-web/src/utils/holidays.js 保持一致（2025–2027）：
+ *   2025 年依国办发明电〔2024〕12号、2026 年依国办发明电〔2025〕7号；
+ *   2027 年官方通知尚未发布，为按放假规律推算值，发布后须前后端同步校正
  * 仅包含休假日，不包含调休上班的周末（交易所周末仍休市）
  */
 
@@ -24,7 +26,7 @@ function formatDate(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-/** 节假日定义：名称 + 日期列表 */
+/** 节假日定义：名称 + 日期列表（与前端 holidays.js 逐条一致） */
 const HOLIDAYS: Array<{ name: string; dates: string[] }> = [
   // ==== 2025 年 ====
   { name: '元旦', dates: ['2025-01-01'] },
@@ -32,15 +34,17 @@ const HOLIDAYS: Array<{ name: string; dates: string[] }> = [
   { name: '清明节', dates: generateDateRange('2025-04-04', '2025-04-06') },
   { name: '劳动节', dates: generateDateRange('2025-05-01', '2025-05-05') },
   { name: '端午节', dates: generateDateRange('2025-05-31', '2025-06-02') },
-  { name: '中秋节', dates: generateDateRange('2025-10-01', '2025-10-08') },
+  { name: '国庆节', dates: [...generateDateRange('2025-10-01', '2025-10-05'), ...generateDateRange('2025-10-07', '2025-10-08')] },
+  { name: '中秋节', dates: ['2025-10-06'] },
 
   // ==== 2026 年 ====
   { name: '元旦', dates: generateDateRange('2026-01-01', '2026-01-03') },
-  { name: '春节', dates: generateDateRange('2026-02-17', '2026-02-23') },
-  { name: '清明节', dates: generateDateRange('2026-04-05', '2026-04-07') },
+  { name: '春节', dates: generateDateRange('2026-02-15', '2026-02-23') },
+  { name: '清明节', dates: generateDateRange('2026-04-04', '2026-04-06') },
   { name: '劳动节', dates: generateDateRange('2026-05-01', '2026-05-05') },
   { name: '端午节', dates: generateDateRange('2026-06-19', '2026-06-21') },
-  { name: '中秋节', dates: generateDateRange('2026-10-01', '2026-10-08') },
+  { name: '中秋节', dates: generateDateRange('2026-09-25', '2026-09-27') },
+  { name: '国庆节', dates: generateDateRange('2026-10-01', '2026-10-07') },
 
   // ==== 2027 年 ====
   { name: '元旦', dates: generateDateRange('2027-01-01', '2027-01-03') },
@@ -109,6 +113,18 @@ export function prevTradingDay(dateStr: string): string {
     if (isTradingDay(prev)) return prev;
   }
   throw new Error(`无法在 ${dateStr} 之前 30 天内找到上一交易日`);
+}
+
+/**
+ * 最近交易日：dateStr 当天为交易日则返回自身，否则返回上一个交易日
+ * @param dateStr 基准日 YYYY-MM-DD，缺省为服务器本地今天
+ */
+export function latestTradingDay(dateStr?: string): string {
+  const base = dateStr || formatDate(new Date());
+  if (!DATE_RE.test(base)) {
+    throw new Error(`日期格式无效: ${base}`);
+  }
+  return isTradingDay(base) ? base : prevTradingDay(base);
 }
 
 /**

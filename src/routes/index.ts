@@ -22,6 +22,9 @@ import { registerStopLossRoutes } from './stopLoss.routes.js';
 // 导入日历事件路由注册函数
 import { registerCalendarEventRoutes } from './calendarEvent.routes.js';
 
+// 导入交易日历路由注册函数
+import { registerTradingCalendarRoutes } from './tradingCalendar.routes.js';
+
 // 导入股池路由注册函数
 import { registerStockPoolRoutes } from './stockPool.routes.js';
 
@@ -127,6 +130,9 @@ export function registerRoutes(app: Hono) {
 
   // 日历事件
   registerCalendarEventRoutes(app);
+
+  // 交易日历（最近交易日）
+  registerTradingCalendarRoutes(app);
 
   // 股池管理
   registerStockPoolRoutes(app);

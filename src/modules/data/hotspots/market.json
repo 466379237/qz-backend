@@ -1,33 +1,33 @@
 {
-  "fetchedAt": "2026-10-20 22:56:36",
+  "fetchedAt": "2026-10-25 23:27:35",
   "source": "push2.eastmoney.com+eastmoney",
-  "dataDate": "2026-10-20",
-  "dataTime": "22:56:36",
+  "dataDate": "2026-10-25",
+  "dataTime": "23:27:35",
   "indices": [
     {
       "name": "上证指数",
-      "point": 3735.37,
-      "changePct": 0.12,
-      "amount": 699969753798.9
+      "point": 3690.48,
+      "changePct": 0.89,
+      "amount": 898666874902.3
     },
     {
       "name": "深证成指",
-      "point": 11801.29,
-      "changePct": -0.14,
-      "amount": 756142478652.8533
+      "point": 11673.83,
+      "changePct": 2.79,
+      "amount": 1057616973532.8809
     },
     {
       "name": "创业板指",
-      "point": 2739.2,
-      "changePct": -0.26,
-      "amount": 376451301686.19
+      "point": 2684.1,
+      "changePct": 4.16,
+      "amount": 536851086246.35
     }
   ],
   "breadth": {
-    "up": 3456,
-    "down": 1700,
-    "flat": 138,
-    "limitUp": 54,
+    "up": 4239,
+    "down": 913,
+    "flat": 144,
+    "limitUp": 82,
     "limitDown": 6
   }
 }
