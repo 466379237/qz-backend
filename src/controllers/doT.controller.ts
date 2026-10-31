@@ -5,6 +5,7 @@ import { logger } from '../utils/logger.js';
 import { DoTError } from '../utils/doTCommon.js';
 import { doTRecordService } from '../services/doTRecord.service.js';
 import { doTQueryService } from '../services/doTQuery.service.js';
+import { doTWatchService } from '../services/doTWatch.service.js';
 import { getDoTSettings } from '../services/doTConfig.service.js';
 import type { DoTListQuery } from '../services/doTQuery.service.js';
 
@@ -179,6 +180,52 @@ export const doTController = {
       return c.json(success(data));
     } catch (error) {
       return handleError(c, error, '结束做T 记录');
+    }
+  },
+
+  /* ==================== 做T 监听名单（P1 候选集合，P0 只落数据） ==================== */
+
+  /** GET /api/v1/do-t/watchlist —— 监听名单（含上限，前端展示 n/50） */
+  async listWatchlist(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTWatchService.list(userId);
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 监听名单');
+    }
+  },
+
+  /** POST /api/v1/do-t/watchlist —— 添加（重复代码幂等返回） */
+  async addWatchStock(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTWatchService.add(userId, await readJson(c));
+      return c.json(success(data, data.duplicated ? '该股票已在监听名单中' : '已加入监听名单'));
+    } catch (error) {
+      return handleError(c, error, '添加做T 监听股票');
+    }
+  },
+
+  /** PATCH /api/v1/do-t/watchlist/:id —— 改备注 / 目标买入价 */
+  async updateWatchStock(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTWatchService.update(userId, parseId(c.req.param('id')), await readJson(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '编辑做T 监听股票');
+    }
+  },
+
+  /** DELETE /api/v1/do-t/watchlist/:id —— 软删除 */
+  async removeWatchStock(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTWatchService.remove(userId, parseId(c.req.param('id')));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '移除做T 监听股票');
     }
   },
 };

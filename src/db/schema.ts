@@ -1911,3 +1911,25 @@ export const intradayTConditionLogs = mysqlTable('intraday_t_condition_logs', {
   idxDotConditionUser: index('idx_dot_condition_user').on(table.userId, table.operatedAt),
 }));
 
+/**
+ * 做T 监听名单 do_t_watch_stocks
+ *
+ * 用途：把「准备做T」但当日还没有做T记录的股票提前纳入监听池。
+ * 约束：唯一键 (user_id, stock_code)；软删后重新添加走「恢复原行」，避免唯一键冲突。
+ * 优先级：已有做T记录（P0）> 监听名单（P1）> 自选/板块（P2），P0 阶段只落数据不拉行情。
+ */
+export const doTWatchStocks = mysqlTable('do_t_watch_stocks', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  note: varchar('note', { length: 128 }),
+  targetPrice: decimal('target_price', { precision: 10, scale: 3 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull().$onUpdate(() => new Date()),
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  ukDotWatchUserStock: unique('uk_dot_watch_user_stock').on(table.userId, table.stockCode),
+  idxDotWatchUser: index('idx_dot_watch_user').on(table.userId, table.deletedAt, table.updatedAt),
+}));
+

@@ -1263,6 +1263,17 @@ async function runMigrations() {
       logger.warn('158 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 日内做T：监听名单表（「准备做T」股票，软删后恢复原行）+ 名单上限配置（幂等）
+    try {
+      const dotWatchStatements = parseSqlFile(join(__dirname, '..', 'migrations', '159CreateDoTWatchStocks.sql'));
+      for (const stmt of dotWatchStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('159CreateDoTWatchStocks.sql 迁移完成（do_t_watch_stocks / do_t_watch_max）');
+    } catch (error: any) {
+      logger.warn('159 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

@@ -128,11 +128,31 @@ export const DOT_THRESHOLD_DEFAULTS = {
   maxPositionRatio: 0.4,
   /** 正T 买入后现金预留比例 */
   cashReserveRatio: 0.1,
+  /** 做T 监听名单上限（只存「准备做T」的股票，不含做T记录本身） */
+  watchMax: 50,
 } as const;
 
 /**
- * 10 项配置的 key / 默认值 / 展示名 / 说明。
- * 用途：迁移 158 落库、settings 接口返回默认值、迁移脚本校验。
+ * 做T 监听优先级（P0 只落数据，不实际拉行情）
+ *
+ *   1. 已有做T 记录（OPEN/PARTIAL）—— P0 最高，盘中必须闭环
+ *   2. 做T 监听名单（do_t_watch_stocks）—— P1 调度器轮询的候选集合
+ *   3. 自选 / 板块 —— P2，仅在行情额度空闲时取价
+ *
+ * 数值越小优先级越高；P1 的 quoteScheduler 按此顺序截断到市场监听上限。
+ */
+export const DOT_WATCH_PRIORITY = {
+  RECORD: 1,
+  WATCH: 2,
+  POOL: 3,
+} as const;
+
+/** 监听名单默认上限（与迁移 159 的 sys_configs 默认值必须一致） */
+export const DOT_WATCH_MAX_DEFAULT = 50;
+
+/**
+ * 11 项配置的 key / 默认值 / 展示名 / 说明。
+ * 用途：迁移 158（费率/阈值 10 项）与 159（监听名单上限）落库、settings 接口返回默认值、迁移脚本校验。
  */
 export const DOT_CONFIG_DEFINITIONS = [
   {
@@ -194,6 +214,12 @@ export const DOT_CONFIG_DEFINITIONS = [
     defaultValue: '0.1',
     name: '正T现金预留比例',
     description: '正T 买入后至少保留的现金比例（10%，防打光子弹）',
+  },
+  {
+    key: 'do_t_watch_max',
+    defaultValue: '50',
+    name: '做T监听名单上限',
+    description: '单个用户做T监听名单的最大股票数（超出按业务错误拒绝）',
   },
 ] as const;
 

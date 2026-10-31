@@ -3,6 +3,7 @@ import {
   DOT_CONFIG_DEFINITIONS,
   DOT_CONFIG_GROUP,
   DOT_FEE_DEFAULTS,
+  DOT_WATCH_MAX_DEFAULT,
 } from '../constants/doTParams.js';
 import type { DoTFeeParams } from '../constants/doTParams.js';
 
@@ -17,6 +18,10 @@ export interface DoTConfig {
     targetRateDefault: number;
     cashReserveRatio: number;
     maxPositionRatio: number;
+  };
+  /** 监听名单上限（「准备做T」名单，不含做T 记录本身） */
+  watch: {
+    max: number;
   };
 }
 
@@ -40,6 +45,9 @@ export async function loadDoTConfig(): Promise<DoTConfig> {
       targetRateDefault: readNum('do_t_target_rate_default', 0.005),
       cashReserveRatio: readNum('do_t_cash_reserve_ratio', 0.1),
       maxPositionRatio: readNum('do_t_max_position_ratio', 0.4),
+    },
+    watch: {
+      max: readNum('do_t_watch_max', DOT_WATCH_MAX_DEFAULT),
     },
   };
 }

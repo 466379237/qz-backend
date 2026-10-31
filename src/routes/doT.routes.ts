@@ -13,6 +13,11 @@ export function registerDoTRoutes(app: Hono) {
 
   // 配置回显
   router.get('/settings', (c) => doTController.getSettings(c));
+  // 监听名单（「准备做T」股票，P0 只落数据；与 /records/:id 无路径冲突）
+  router.get('/watchlist', (c) => doTController.listWatchlist(c));
+  router.post('/watchlist', (c) => doTController.addWatchStock(c));
+  router.patch('/watchlist/:id', (c) => doTController.updateWatchStock(c));
+  router.delete('/watchlist/:id', (c) => doTController.removeWatchStock(c));
   // 统计摘要（先于 /records/:id）
   router.get('/stats', (c) => doTController.getStats(c));
   // 列表 / 创建

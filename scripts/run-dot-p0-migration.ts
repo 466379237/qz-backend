@@ -22,6 +22,7 @@ const MIGRATION_FILES = [
   '156CreateIntradayTRecords.sql',
   '157CreateIntradayTConditionLogs.sql',
   '158AddDoTConfigs.sql',
+  '159CreateDoTWatchStocks.sql',
 ];
 
 /** 主表必须存在的列（少一列就会在接口层触发 Failed query，必须显式校验） */
@@ -50,6 +51,12 @@ const FILL_COLUMNS = [
 const CONDITION_LOG_COLUMNS = [
   'uuid', 'id', 'user_id', 'record_id', 'from_status', 'to_status', 'note', 'batch_id',
   'operated_by', 'operated_at', 'created_at',
+];
+
+/** 监听名单必须存在的列 */
+const WATCH_COLUMNS = [
+  'id', 'user_id', 'stock_code', 'stock_name', 'note', 'target_price',
+  'created_at', 'updated_at', 'deleted_at',
 ];
 
 /** 按分号拆分 SQL 文件，移除整行 `--` 注释（与 migrate.ts 的解析口径一致） */
@@ -90,7 +97,7 @@ function assertColumns(table: string, actual: string[], expected: string[]): str
 
 async function main() {
   const connection = await mysql.createConnection(CONFIG.databaseUrl);
-  console.log('已连接数据库，开始执行日内做T P0 迁移（156/157/158）');
+  console.log('已连接数据库，开始执行日内做T P0 迁移（156/157/158/159）');
 
   for (const file of MIGRATION_FILES) {
     const statements = parseSqlFile(join(__dirname, '..', 'migrations', file));
@@ -104,13 +111,13 @@ async function main() {
   const [tables] = await connection.query<any>(
     `SELECT TABLE_NAME FROM information_schema.TABLES
      WHERE TABLE_SCHEMA = DATABASE()
-       AND TABLE_NAME IN ('intraday_t_records','intraday_t_fills','intraday_t_condition_logs')`,
+       AND TABLE_NAME IN ('intraday_t_records','intraday_t_fills','intraday_t_condition_logs','do_t_watch_stocks')`,
   );
   const tableNames = (tables as any[]).map((row) => String(row.TABLE_NAME));
-  if (tableNames.length !== 3) {
+  if (tableNames.length !== 4) {
     throw new Error(`表校验失败，实际存在：${tableNames.join(', ') || '无'}`);
   }
-  console.log(`✔ 三张表存在：${tableNames.join(', ')}`);
+  console.log(`✔ 四张表存在：${tableNames.join(', ')}`);
 
   assertColumns('intraday_t_records', await getColumns(connection, 'intraday_t_records'), RECORD_COLUMNS);
   assertColumns('intraday_t_fills', await getColumns(connection, 'intraday_t_fills'), FILL_COLUMNS);
@@ -119,6 +126,16 @@ async function main() {
     await getColumns(connection, 'intraday_t_condition_logs'),
     CONDITION_LOG_COLUMNS,
   );
+  assertColumns('do_t_watch_stocks', await getColumns(connection, 'do_t_watch_stocks'), WATCH_COLUMNS);
+
+  // 监听名单索引校验（唯一键 + 列表索引）
+  const watchIndexes = await getIndexes(connection, 'do_t_watch_stocks');
+  const missingWatchIndexes = ['uk_dot_watch_user_stock', 'idx_dot_watch_user']
+    .filter((idx) => !watchIndexes.includes(idx));
+  if (missingWatchIndexes.length > 0) {
+    throw new Error(`do_t_watch_stocks 缺索引：${missingWatchIndexes.join(', ')}`);
+  }
+  console.log('✔ do_t_watch_stocks 索引校验通过（2 个）');
 
   // ---- 索引校验（唯一键 + 列表索引） ----
   const recordIndexes = await getIndexes(connection, 'intraday_t_records');
