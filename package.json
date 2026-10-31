@@ -8,6 +8,9 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "db:migrate": "tsx src/migrate.ts",
+    "migrate:dot": "tsx scripts/run-dot-p0-migration.ts",
+    "test:dot": "tsx scripts/do-t-calc-check.ts",
+    "test:dot:api": "tsx scripts/do-t-api-smoke.ts",
     "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
     "lint": "tsc --noEmit",
     "fix:encoding": "node scripts/fix-encoding.mjs"

@@ -1,0 +1,267 @@
+import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { getDb } from '../config/database.js';
+import { intradayTRecords, intradayTConditionLogs } from '../db/schema.js';
+import { generateUuid } from '../utils/uuid.js';
+import {
+  DoTError,
+  assertDateKey,
+  dateKeyToDayEnd,
+  dateKeyToDayStart,
+  formatLocalDateTime,
+  formatDoTRecord,
+  num,
+} from '../utils/doTCommon.js';
+import { roundMoney } from '../modules/data-analysis/providers/business/doT.provider.js';
+import {
+  DOT_CONDITION_ORDER_STATUS,
+  DOT_DIRECTION,
+  DOT_STATUS,
+} from '../constants/doTParams.js';
+import type { DoTConditionOrderStatus, DoTDirection } from '../constants/doTParams.js';
+
+/**
+ * 日内做T 查询服务（列表 / 统计 / 条件单标记）
+ *
+ * 列表一律显式瘦投影 + 服务端分页，避免宽行 filesort 触发 ER_OUT_OF_SORTMEMORY（项目已有先例）。
+ */
+
+/** 列表/统计查询参数（与前端 query 一一对应） */
+export interface DoTListQuery {
+  page?: number;
+  pageSize?: number;
+  direction?: string;
+  status?: string;
+  stockCode?: string;
+  conditionOrderStatus?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sortField?: string;
+  sortOrder?: 'asc' | 'desc';
+}
+
+/** 排序字段白名单（禁止把用户输入直接拼进 order by） */
+const SORT_FIELD_MAP = {
+  openTime: intradayTRecords.openTime,
+  tradeDate: intradayTRecords.tradeDate,
+  createdAt: intradayTRecords.createdAt,
+  realizedProfit: intradayTRecords.realizedProfit,
+  openAmount: intradayTRecords.openAmount,
+} as const;
+
+export class DoTQueryService {
+  /** 列表（服务端分页 + 显式瘦投影；备注截断 60 字，不返回大字段） */
+  async listRecords(userId: number, query: DoTListQuery) {
+    const page = Math.max(1, Math.trunc(num(query.page, 1)));
+    const pageSizeRaw = Math.trunc(num(query.pageSize, 20));
+    if (pageSizeRaw <= 0 || pageSizeRaw > 100) {
+      throw new DoTError(1001, 'pageSize 需在 1-100 之间');
+    }
+    const pageSize = pageSizeRaw;
+    if (query.direction && !Object.values(DOT_DIRECTION).includes(query.direction as DoTDirection)) {
+      throw new DoTError(1001, 'direction 参数无效');
+    }
+    if (query.status && !Object.values(DOT_STATUS).includes(query.status as any)) {
+      throw new DoTError(1001, 'status 参数无效');
+    }
+    if (query.conditionOrderStatus
+      && !Object.values(DOT_CONDITION_ORDER_STATUS).includes(query.conditionOrderStatus as DoTConditionOrderStatus)) {
+      throw new DoTError(1001, 'conditionOrderStatus 参数无效');
+    }
+    assertDateKey(query.dateFrom, 'dateFrom');
+    assertDateKey(query.dateTo, 'dateTo');
+
+    const db = getDb();
+    const conditions = [
+      eq(intradayTRecords.userId, userId),
+      isNull(intradayTRecords.deletedAt),
+      query.direction ? eq(intradayTRecords.direction, query.direction) : undefined,
+      query.status ? eq(intradayTRecords.status, query.status) : undefined,
+      query.stockCode ? eq(intradayTRecords.stockCode, query.stockCode) : undefined,
+      query.conditionOrderStatus ? eq(intradayTRecords.conditionOrderStatus, query.conditionOrderStatus) : undefined,
+      query.dateFrom ? gte(intradayTRecords.tradeDate, dateKeyToDayStart(query.dateFrom)) : undefined,
+      query.dateTo ? lte(intradayTRecords.tradeDate, dateKeyToDayEnd(query.dateTo)) : undefined,
+    ];
+
+    const [{ total }] = await db
+      .select({ total: sql<number>`count(*)` })
+      .from(intradayTRecords)
+      .where(and(...conditions));
+
+    const sortField = Object.prototype.hasOwnProperty.call(SORT_FIELD_MAP, String(query.sortField ?? ''))
+      ? String(query.sortField)
+      : 'openTime';
+    const order = query.sortOrder === 'asc' ? asc : desc;
+
+    const rows = await db
+      .select({
+        id: intradayTRecords.id,
+        uuid: intradayTRecords.uuid,
+        stockCode: intradayTRecords.stockCode,
+        stockName: intradayTRecords.stockName,
+        securityType: intradayTRecords.securityType,
+        tradeDate: intradayTRecords.tradeDate,
+        direction: intradayTRecords.direction,
+        openSide: intradayTRecords.openSide,
+        openPrice: intradayTRecords.openPrice,
+        openQty: intradayTRecords.openQty,
+        openAmount: intradayTRecords.openAmount,
+        openTime: intradayTRecords.openTime,
+        openFeeCommission: intradayTRecords.openFeeCommission,
+        openFeeStamp: intradayTRecords.openFeeStamp,
+        openFeeTransfer: intradayTRecords.openFeeTransfer,
+        openFeeOther: intradayTRecords.openFeeOther,
+        feeOverride: intradayTRecords.feeOverride,
+        targetMode: intradayTRecords.targetMode,
+        targetRate: intradayTRecords.targetRate,
+        targetAmount: intradayTRecords.targetAmount,
+        breakevenClosePrice: intradayTRecords.breakevenClosePrice,
+        targetClosePrice: intradayTRecords.targetClosePrice,
+        closeQty: intradayTRecords.closeQty,
+        closeAvgPrice: intradayTRecords.closeAvgPrice,
+        closeAmount: intradayTRecords.closeAmount,
+        closeFee: intradayTRecords.closeFee,
+        closeTime: intradayTRecords.closeTime,
+        status: intradayTRecords.status,
+        realizedProfit: intradayTRecords.realizedProfit,
+        realizedProfitRate: intradayTRecords.realizedProfitRate,
+        costDilution: intradayTRecords.costDilution,
+        conditionOrderStatus: intradayTRecords.conditionOrderStatus,
+        conditionOrderNote: intradayTRecords.conditionOrderNote,
+        conditionOrderUpdatedAt: intradayTRecords.conditionOrderUpdatedAt,
+        note: intradayTRecords.note,
+        createdAt: intradayTRecords.createdAt,
+        updatedAt: intradayTRecords.updatedAt,
+      })
+      .from(intradayTRecords)
+      .where(and(...conditions))
+      .orderBy(order(SORT_FIELD_MAP[sortField as keyof typeof SORT_FIELD_MAP]))
+      .limit(pageSize)
+      .offset((page - 1) * pageSize);
+
+    const list = rows.map((row) => {
+      const formatted = formatDoTRecord(row);
+      if (formatted.note) formatted.note = formatted.note.slice(0, 60);
+      return formatted;
+    });
+
+    return { list, total: num(total), page, pageSize };
+  }
+
+  /** 统计摘要（与列表筛选项口径一致；按状态固定口径计算） */
+  async getStats(userId: number, query: DoTListQuery) {
+    const db = getDb();
+    assertDateKey(query.dateFrom, 'dateFrom');
+    assertDateKey(query.dateTo, 'dateTo');
+
+    const base = [
+      eq(intradayTRecords.userId, userId),
+      isNull(intradayTRecords.deletedAt),
+      query.direction ? eq(intradayTRecords.direction, query.direction) : undefined,
+      query.stockCode ? eq(intradayTRecords.stockCode, query.stockCode) : undefined,
+      query.conditionOrderStatus ? eq(intradayTRecords.conditionOrderStatus, query.conditionOrderStatus) : undefined,
+      query.dateFrom ? gte(intradayTRecords.tradeDate, dateKeyToDayStart(query.dateFrom)) : undefined,
+      query.dateTo ? lte(intradayTRecords.tradeDate, dateKeyToDayEnd(query.dateTo)) : undefined,
+    ];
+    const activeStatus = inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]);
+
+    const countWhere = async (extra: any[]) => {
+      const [{ total }] = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(intradayTRecords)
+        .where(and(...base, ...extra));
+      return num(total);
+    };
+
+    const pendingBuy = await countWhere([activeStatus, eq(intradayTRecords.direction, DOT_DIRECTION.SELL_FIRST)]);
+    const pendingSell = await countWhere([activeStatus, eq(intradayTRecords.direction, DOT_DIRECTION.BUY_FIRST)]);
+    const closed = await countWhere([eq(intradayTRecords.status, DOT_STATUS.FILLED)]);
+    const noConditionOrder = await countWhere([
+      activeStatus,
+      inArray(intradayTRecords.conditionOrderStatus, [
+        DOT_CONDITION_ORDER_STATUS.NONE,
+        DOT_CONDITION_ORDER_STATUS.CANCELLED,
+      ]),
+    ]);
+
+    const [profitRow] = await db
+      .select({ total: sql<number>`coalesce(sum(${intradayTRecords.realizedProfit}), 0)` })
+      .from(intradayTRecords)
+      .where(and(...base, eq(intradayTRecords.status, DOT_STATUS.FILLED)));
+
+    return {
+      pendingBuy,
+      pendingSell,
+      closed,
+      noConditionOrder,
+      netProfit: roundMoney(num(profitRow?.total)),
+    };
+  }
+
+  /**
+   * 条件单标记（单条/批量 ≤100，整批事务）
+   * 任一条记录不存在/不属于当前用户 → 抛错回滚，并在 details 返回 missingIds
+   */
+  async markConditionOrder(userId: number, body: unknown) {
+    const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const status = String(payload.status ?? '').toUpperCase();
+    if (!Object.values(DOT_CONDITION_ORDER_STATUS).includes(status as DoTConditionOrderStatus)) {
+      throw new DoTError(1001, '条件单状态无效（NONE/PENDING/PLACED/CANCELLED）');
+    }
+    const rawIds = Array.isArray(payload.ids) ? payload.ids : (payload.id !== undefined ? [payload.id] : []);
+    const ids = [...new Set(rawIds.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0))];
+    if (!ids.length) throw new DoTError(1001, '请选择要标记的做T 记录');
+    if (ids.length > 100) throw new DoTError(1001, '单次最多标记 100 条');
+    const note = typeof payload.note === 'string' ? payload.note.slice(0, 128) : null;
+    const batchId = ids.length > 1
+      ? `${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}${Math.random().toString(36).slice(2, 6)}`
+      : null;
+
+    const db = getDb();
+    return db.transaction(async (tx) => {
+      const rows = await tx
+        .select({
+          id: intradayTRecords.id,
+          conditionOrderStatus: intradayTRecords.conditionOrderStatus,
+        })
+        .from(intradayTRecords)
+        .where(and(
+          eq(intradayTRecords.userId, userId),
+          inArray(intradayTRecords.id, ids),
+          isNull(intradayTRecords.deletedAt),
+        ))
+        .for('update');
+
+      const found = new Set<number>(rows.map((row: any) => row.id));
+      const missingIds = ids.filter((id) => !found.has(id));
+      if (missingIds.length > 0) {
+        throw new DoTError(1005, '部分记录不存在或无权限，整批已回滚', { missingIds });
+      }
+
+      const now = new Date();
+      for (const row of rows as any[]) {
+        await tx.update(intradayTRecords).set({
+          conditionOrderStatus: status,
+          conditionOrderNote: note,
+          conditionOrderUpdatedAt: now,
+          conditionOrderUpdatedBy: userId,
+          updatedAt: now,
+        }).where(eq(intradayTRecords.id, row.id));
+
+        await tx.insert(intradayTConditionLogs).values({
+          uuid: generateUuid(),
+          userId,
+          recordId: row.id,
+          fromStatus: row.conditionOrderStatus,
+          toStatus: status,
+          note,
+          batchId,
+          operatedBy: userId,
+          operatedAt: now,
+        });
+      }
+      return { batchId, updatedIds: ids, failed: [] as Array<{ id: number; reason: string }> };
+    });
+  }
+}
+
+export const doTQueryService = new DoTQueryService();

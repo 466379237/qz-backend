@@ -1,0 +1,100 @@
+-- ============================================================
+-- 迁移脚本 156: 日内做T 主记录表 + 成交明细表
+-- 功能：
+--   1. intraday_t_records —— 一次「首腿」= 一条记录（反T/正T 共用，方向中立 open_*/close_*）
+--   2. intraday_t_fills   —— 首腿/第二腿成交明细（leg + side 表达任意方向与分笔）
+-- 设计约束：
+--   - 只读持仓、不回写 stock_pool / holding_snapshots（上传快照是唯一事实源）
+--   - 主表 close_* 累计字段与 fills 明细必须同事务写出，禁止分别更新
+--   - suitability_* 为 P1 预留空列，P0 建列避免二次迁移
+-- 幂等性：CREATE TABLE IF NOT EXISTS，重复执行安全
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS intraday_t_records (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  uuid VARCHAR(36) NOT NULL COMMENT '对外唯一标识',
+  user_id BIGINT NOT NULL COMMENT '所属用户ID（数据隔离）',
+  stock_code VARCHAR(10) NOT NULL COMMENT '证券代码',
+  stock_name VARCHAR(32) NOT NULL COMMENT '证券名称',
+  security_type VARCHAR(16) NOT NULL DEFAULT 'STOCK' COMMENT 'STOCK/ETF/CB，决定印花税与过户费',
+  trade_date DATE NOT NULL COMMENT '交易日 YYYY-MM-DD',
+  direction VARCHAR(16) NOT NULL DEFAULT 'SELL_FIRST' COMMENT 'SELL_FIRST=反T / BUY_FIRST=正T',
+  open_side VARCHAR(8) NOT NULL DEFAULT 'SELL' COMMENT '首腿方向 SELL/BUY（冗余，便于审计聚合）',
+  open_price DECIMAL(10,3) NOT NULL COMMENT '首腿成交价（反T=卖出价 / 正T=买入价）',
+  open_qty INT NOT NULL COMMENT '首腿数量',
+  open_amount DECIMAL(14,2) NOT NULL COMMENT '首腿成交额',
+  open_time DATETIME NOT NULL COMMENT '首腿成交时间',
+  open_source VARCHAR(16) NOT NULL DEFAULT 'MANUAL' COMMENT 'MANUAL/OPERATION_IMPORT/AI_SUGGEST',
+  open_fee_commission DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '首腿佣金',
+  open_fee_stamp DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '首腿印花税（仅反T 卖出、仅 STOCK）',
+  open_fee_transfer DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '首腿过户费',
+  open_fee_other DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '首腿其它费用',
+  fee_override TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否手工覆盖费用',
+  target_mode VARCHAR(16) NOT NULL DEFAULT 'RATE' COMMENT 'RATE=按成交额比例 / AMOUNT=固定金额',
+  target_rate DECIMAL(6,4) NULL COMMENT '目标收益率（如 0.0050）',
+  target_amount DECIMAL(12,2) NULL COMMENT '目标金额（元）',
+  breakeven_close_price DECIMAL(10,3) NOT NULL COMMENT '不亏反向成交价（反T=不亏回买 / 正T=不亏回卖）',
+  target_close_price DECIMAL(10,3) NOT NULL COMMENT '目标收益反向成交价',
+  suggest_close_low DECIMAL(10,3) NULL COMMENT '建议区间下限（P1 填充）',
+  suggest_close_high DECIMAL(10,3) NULL COMMENT '建议区间上限（P1 填充）',
+  holding_qty_at_open INT NULL COMMENT '首腿时持仓数量快照（审计，不写回）',
+  frozen_qty_at_open INT NULL COMMENT '首腿时冻结/锁定数量快照',
+  available_qty_at_open INT NULL COMMENT '反T=可用卖出底仓；正T=可卖底仓（昨仓口径）',
+  available_cash_at_open DECIMAL(14,2) NULL COMMENT '正T：用户填写的可用资金',
+  position_ratio_after_open DECIMAL(8,4) NULL COMMENT '正T：首腿买入后单股仓位占比（估算）',
+  close_qty INT NOT NULL DEFAULT 0 COMMENT '第二腿累计数量',
+  close_avg_price DECIMAL(10,3) NULL COMMENT '第二腿加权均价',
+  close_amount DECIMAL(14,2) NOT NULL DEFAULT 0 COMMENT '第二腿成交额合计',
+  close_fee DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '第二腿费用合计',
+  close_time DATETIME NULL COMMENT '最后一次第二腿成交时间',
+  status VARCHAR(16) NOT NULL DEFAULT 'OPEN' COMMENT 'OPEN/PARTIAL/FILLED/ABANDONED/EXPIRED',
+  realized_profit DECIMAL(14,2) NULL COMMENT '本轮做T 净收益（openCash+closeCash）',
+  realized_profit_rate DECIMAL(8,4) NULL COMMENT '净收益率（占首腿成交额）',
+  cost_dilution DECIMAL(14,4) NULL COMMENT '成本摊薄额（元/股，净收益/首腿前持仓数量）',
+  close_price DECIMAL(10,3) NULL COMMENT '结算时收盘价（EXPIRED/ABANDONED）',
+  suitability_level VARCHAR(16) NULL COMMENT '适合度快照 FIT/CAUTION/UNFIT（P1）',
+  suitability_score INT NULL COMMENT '适合度评分 0-100（P1）',
+  idempotency_key VARCHAR(64) NULL COMMENT '幂等键：sha256(userId|code|direction|price(3)|qty|time 分钟)',
+  forced_by_user TINYINT(1) NOT NULL DEFAULT 0 COMMENT '不适合时用户强制记录',
+  source_channel VARCHAR(16) NOT NULL DEFAULT 'FORM' COMMENT 'FORM/CHAT/API',
+  condition_order_status VARCHAR(16) NOT NULL DEFAULT 'NONE' COMMENT 'NONE/PENDING/PLACED/CANCELLED',
+  condition_order_note VARCHAR(128) NULL COMMENT '条件单备注',
+  condition_order_updated_at DATETIME NULL COMMENT '最近一次条件单标记时间',
+  condition_order_updated_by BIGINT NULL COMMENT '最近一次条件单操作人',
+  note VARCHAR(255) NULL COMMENT '备注',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  deleted_at DATETIME NULL COMMENT '软删除时间',
+  deleted_by BIGINT NULL COMMENT '删除人',
+  UNIQUE KEY uk_dot_uuid (uuid),
+  UNIQUE KEY uk_dot_idempotency (user_id, idempotency_key),
+  KEY idx_dot_user_date (user_id, trade_date, stock_code),
+  KEY idx_dot_user_status (user_id, status, trade_date),
+  KEY idx_dot_user_direction (user_id, direction, trade_date, status),
+  KEY idx_dot_condition (user_id, condition_order_status, trade_date),
+  KEY idx_dot_sort (user_id, trade_date, open_time)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='日内做T 主记录';
+
+CREATE TABLE IF NOT EXISTS intraday_t_fills (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  uuid VARCHAR(36) NOT NULL COMMENT '对外唯一标识',
+  user_id BIGINT NOT NULL COMMENT '所属用户ID',
+  t_record_id BIGINT NOT NULL COMMENT '关联 intraday_t_records.id',
+  stock_code VARCHAR(10) NOT NULL COMMENT '证券代码（冗余，便于按股查询）',
+  leg VARCHAR(8) NOT NULL COMMENT 'OPEN=首腿 / CLOSE=第二腿',
+  side VARCHAR(8) NOT NULL COMMENT 'BUY/SELL（反T OPEN=SELL、CLOSE=BUY；正T OPEN=BUY、CLOSE=SELL）',
+  price DECIMAL(10,3) NOT NULL COMMENT '成交价',
+  qty INT NOT NULL COMMENT '数量',
+  amount DECIMAL(14,2) NOT NULL COMMENT '成交额',
+  fee_commission DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '佣金',
+  fee_stamp DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '印花税（仅 STOCK 且 SELL）',
+  fee_transfer DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '过户费',
+  fee_other DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '其它费用',
+  filled_at DATETIME NOT NULL COMMENT '成交时间',
+  source VARCHAR(16) NOT NULL DEFAULT 'MANUAL' COMMENT 'MANUAL/CHAT/OPERATION_IMPORT/AI_SUGGEST',
+  note VARCHAR(255) NULL COMMENT '备注',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  deleted_at DATETIME NULL COMMENT '软删除时间（删除第二腿后重算主表）',
+  UNIQUE KEY uk_dot_fill_uuid (uuid),
+  KEY idx_dot_fill_record (t_record_id, leg, filled_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='日内做T 成交明细';

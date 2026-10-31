@@ -100,6 +100,8 @@ import { registerWeeklyReviewRoutes } from './weeklyReview.routes.js';
 import { registerChatRoutes } from './chat.routes.js';
 import { registerAnalyticsRoutes } from './analytics.routes.js';
 import { registerTrackRoutes } from './track.routes.js';
+// 导入日内做T 路由注册函数
+import { registerDoTRoutes } from './doT.routes.js';
 
 /**
  * 路由汇总注册
@@ -214,4 +216,7 @@ export function registerRoutes(app: Hono) {
 
   // 前端埋点上报（匿名，需在 authMiddleware 白名单中放行 /api/v1/track/batch）
   registerTrackRoutes(app);
+
+  // 日内做T（P0：记录 + 算价 + 列表闭环）
+  registerDoTRoutes(app);
 }

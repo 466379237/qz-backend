@@ -1,0 +1,184 @@
+import { Context } from 'hono';
+import { getCurrentUserId } from '../utils/auth.js';
+import { success, fail } from '../utils/response.js';
+import { logger } from '../utils/logger.js';
+import { DoTError } from '../utils/doTCommon.js';
+import { doTRecordService } from '../services/doTRecord.service.js';
+import { doTQueryService } from '../services/doTQuery.service.js';
+import { getDoTSettings } from '../services/doTConfig.service.js';
+import type { DoTListQuery } from '../services/doTQuery.service.js';
+
+/**
+ * 日内做T 控制器（P0）
+ *
+ * 统一响应：成功走 success()；业务拒绝走 DoTError 的 code/message（可直接展示给用户）；
+ * 批量失败把 details.missingIds 放在 data 里，便于前端提示哪些行未处理。
+ */
+
+/** 统一异常收敛：业务错误原样返回，未知错误记日志并返回 5000 */
+function handleError(c: Context, error: unknown, action: string) {
+  if (error instanceof DoTError) {
+    return c.json({ code: error.code, data: error.details ?? null, message: error.message });
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  logger.error(`${action} 失败:`, message);
+  return c.json(fail(5000, '服务器内部错误'));
+}
+
+/** 解析路径参数中的记录 ID */
+function parseId(value: string | undefined): number {
+  const id = Number(value);
+  if (!Number.isInteger(id) || id <= 0) throw new DoTError(1001, '记录 ID 无效');
+  return id;
+}
+
+/** 读取 JSON 请求体（解析失败返回 null，由服务层统一报「参数不能为空」） */
+async function readJson(c: Context): Promise<unknown> {
+  try {
+    return await c.req.json();
+  } catch {
+    return null;
+  }
+}
+
+/** 从 query string 组装列表/统计参数 */
+function readListQuery(c: Context): DoTListQuery {
+  return {
+    page: c.req.query('page') ? Number(c.req.query('page')) : undefined,
+    pageSize: c.req.query('pageSize') ? Number(c.req.query('pageSize')) : undefined,
+    direction: c.req.query('direction') || undefined,
+    status: c.req.query('status') || undefined,
+    stockCode: c.req.query('stockCode') || undefined,
+    conditionOrderStatus: c.req.query('conditionOrderStatus') || undefined,
+    dateFrom: c.req.query('dateFrom') || undefined,
+    dateTo: c.req.query('dateTo') || undefined,
+    sortField: c.req.query('sortField') || undefined,
+    sortOrder: c.req.query('sortOrder') === 'asc' ? 'asc' : (c.req.query('sortOrder') === 'desc' ? 'desc' : undefined),
+  };
+}
+
+export const doTController = {
+  /** GET /api/v1/do-t/settings —— 费率/阈值配置（区分 DB 值与默认值） */
+  async getSettings(c: Context) {
+    try {
+      const data = await getDoTSettings();
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 配置');
+    }
+  },
+
+  /** GET /api/v1/do-t/records —— 分页列表（瘦投影） */
+  async listRecords(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTQueryService.listRecords(userId, readListQuery(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 列表');
+    }
+  },
+
+  /** GET /api/v1/do-t/stats —— 统计摘要 */
+  async getStats(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTQueryService.getStats(userId, readListQuery(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 统计');
+    }
+  },
+
+  /** PATCH /api/v1/do-t/records/condition-order —— 单条/批量标记条件单（整批事务） */
+  async markConditionOrder(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTQueryService.markConditionOrder(userId, await readJson(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '标记做T 条件单');
+    }
+  },
+
+  /** POST /api/v1/do-t/records —— 创建首腿记录 */
+  async createRecord(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.createRecord(userId, await readJson(c));
+      return c.json(success(data, data.duplicated ? '重复提交：已返回原记录' : '创建成功'));
+    } catch (error) {
+      return handleError(c, error, '创建做T 记录');
+    }
+  },
+
+  /** GET /api/v1/do-t/records/:id —— 详情（首腿 + 成交明细 + 条件单流水） */
+  async getRecordDetail(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.getRecordDetail(userId, parseId(c.req.param('id')));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 详情');
+    }
+  },
+
+  /** PUT /api/v1/do-t/records/:id —— 编辑首腿 */
+  async updateRecord(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.updateRecord(userId, parseId(c.req.param('id')), await readJson(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '编辑做T 记录');
+    }
+  },
+
+  /** DELETE /api/v1/do-t/records/:id —— 软删除 */
+  async deleteRecord(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.deleteRecord(userId, parseId(c.req.param('id')));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '删除做T 记录');
+    }
+  },
+
+  /** POST /api/v1/do-t/records/:id/fills —— 登记第二腿 */
+  async addFill(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.addFill(userId, parseId(c.req.param('id')), await readJson(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '登记做T 第二腿');
+    }
+  },
+
+  /** DELETE /api/v1/do-t/records/:id/fills/:fillId —— 删除某笔第二腿 */
+  async removeFill(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.removeFill(
+        userId,
+        parseId(c.req.param('id')),
+        parseId(c.req.param('fillId')),
+      );
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '删除做T 成交明细');
+    }
+  },
+
+  /** POST /api/v1/do-t/records/:id/close —— 结束未完成记录 */
+  async closeRecord(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.closeRecord(userId, parseId(c.req.param('id')), await readJson(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '结束做T 记录');
+    }
+  },
+};

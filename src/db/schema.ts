@@ -1740,3 +1740,174 @@ export const analyticsEvents = mysqlTable('analytics_events', {
   idxPageTs: index('idx_page_ts').on(table.page, table.clientTs),
 }));
 
+/**
+ * 日内做T 主记录表 intraday_t_records
+ *
+ * 设计取舍：
+ *   - 一次「首腿」= 一条记录；反T（先卖后买）与正T（先买后卖）共用一张表，
+ *     用 direction + open_side 驱动校验/算价/文案，避免双表后聚合与状态机翻倍；
+ *   - 字段方向中立：open_* 表示首腿、close_* 表示第二腿（不叫 buy_x / sell_x，
+ *     否则正T 下语义会反转）；
+ *   - 只读持仓、不回写：holding_qty_at_open 等只是首腿时刻的审计快照，
+ *     永远不更新 stock_pool / holding_snapshots（上传快照是唯一事实源）；
+ *   - suitability_* 属 P1 预留列，P0 建空列以避免二次迁移。
+ */
+export const intradayTRecords = mysqlTable('intraday_t_records', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID（所有查询按此隔离） */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 证券类型：STOCK / ETF / CB，决定印花税与过户费是否适用 */
+  securityType: varchar('security_type', { length: 16 }).notNull().default('STOCK'),
+  /** 交易日（YYYY-MM-DD） */
+  tradeDate: date('trade_date').notNull(),
+  /** 方向：SELL_FIRST=反T（先卖后买）/ BUY_FIRST=正T（先买后卖） */
+  direction: varchar('direction', { length: 16 }).notNull().default('SELL_FIRST'),
+  /** 首腿方向（冗余，SELL/BUY，便于审计与聚合） */
+  openSide: varchar('open_side', { length: 8 }).notNull().default('SELL'),
+  /** 首腿成交价（反T=卖出价 / 正T=买入价） */
+  openPrice: decimal('open_price', { precision: 10, scale: 3 }).notNull(),
+  openQty: int('open_qty').notNull(),
+  openAmount: decimal('open_amount', { precision: 14, scale: 2 }).notNull(),
+  openTime: datetime('open_time').notNull(),
+  /** 首腿来源：MANUAL / OPERATION_IMPORT / AI_SUGGEST */
+  openSource: varchar('open_source', { length: 16 }).notNull().default('MANUAL'),
+  openFeeCommission: decimal('open_fee_commission', { precision: 12, scale: 2 }).notNull().default('0'),
+  /** 首腿印花税（仅反T 卖出侧、仅 STOCK） */
+  openFeeStamp: decimal('open_fee_stamp', { precision: 12, scale: 2 }).notNull().default('0'),
+  openFeeTransfer: decimal('open_fee_transfer', { precision: 12, scale: 2 }).notNull().default('0'),
+  openFeeOther: decimal('open_fee_other', { precision: 12, scale: 2 }).notNull().default('0'),
+  /** 是否由用户手工覆盖费用（覆盖后不再用费率函数重算首腿费用） */
+  feeOverride: boolean('fee_override').notNull().default(false),
+  /** 目标口径：RATE=按首腿成交额比例 / AMOUNT=固定金额 */
+  targetMode: varchar('target_mode', { length: 16 }).notNull().default('RATE'),
+  targetRate: decimal('target_rate', { precision: 6, scale: 4 }),
+  targetAmount: decimal('target_amount', { precision: 12, scale: 2 }),
+  /** 不亏反向成交价（反T=不亏回买价 / 正T=不亏回卖价） */
+  breakevenClosePrice: decimal('breakeven_close_price', { precision: 10, scale: 3 }).notNull(),
+  /** 目标收益反向成交价 */
+  targetClosePrice: decimal('target_close_price', { precision: 10, scale: 3 }).notNull(),
+  /** 建议反向成交区间（P1 才计算，P0 允许为空） */
+  suggestCloseLow: decimal('suggest_close_low', { precision: 10, scale: 3 }),
+  suggestCloseHigh: decimal('suggest_close_high', { precision: 10, scale: 3 }),
+  /** 首腿时刻的持仓快照（审计，只读不写回） */
+  holdingQtyAtOpen: int('holding_qty_at_open'),
+  frozenQtyAtOpen: int('frozen_qty_at_open'),
+  /** 反T：可用卖出底仓；正T：可卖底仓（昨仓口径） */
+  availableQtyAtOpen: int('available_qty_at_open'),
+  /** 正T 专用：用户填写/记忆的可用资金；反T 可空 */
+  availableCashAtOpen: decimal('available_cash_at_open', { precision: 14, scale: 2 }),
+  /** 正T 专用：首腿买入后单股仓位占比（估算） */
+  positionRatioAfterOpen: decimal('position_ratio_after_open', { precision: 8, scale: 4 }),
+  /** 第二腿累计数量（与 intraday_t_fills 同事务维护） */
+  closeQty: int('close_qty').notNull().default(0),
+  closeAvgPrice: decimal('close_avg_price', { precision: 10, scale: 3 }),
+  closeAmount: decimal('close_amount', { precision: 14, scale: 2 }).notNull().default('0'),
+  closeFee: decimal('close_fee', { precision: 12, scale: 2 }).notNull().default('0'),
+  /** 最后一次第二腿成交时间 */
+  closeTime: datetime('close_time'),
+  /** 状态：OPEN / PARTIAL / FILLED / ABANDONED / EXPIRED（P0 不自动 EXPIRED） */
+  status: varchar('status', { length: 16 }).notNull().default('OPEN'),
+  /** 本轮做T 净收益（openCash + closeCash，两方向同公式） */
+  realizedProfit: decimal('realized_profit', { precision: 14, scale: 2 }),
+  /** 净收益率（占首腿成交额） */
+  realizedProfitRate: decimal('realized_profit_rate', { precision: 8, scale: 4 }),
+  /**
+   * 成本摊薄额（元/股，净收益/首腿前持仓数量）。
+   * 精度取 4 位：方案示例为 0.0283 元/股，scale=2 会把 0.0283 存成 0.03 丢失信息。
+   */
+  costDilution: decimal('cost_dilution', { precision: 14, scale: 4 }),
+  /** 结算时收盘价（EXPIRED/ABANDONED 用） */
+  closePrice: decimal('close_price', { precision: 10, scale: 3 }),
+  /** 适合度快照（P1 字段，P0 空列） */
+  suitabilityLevel: varchar('suitability_level', { length: 16 }),
+  suitabilityScore: int('suitability_score'),
+  /** 幂等键：sha256(userId|code|direction|price(3)|qty|time 分钟)，与 user_id 组成唯一键 */
+  idempotencyKey: varchar('idempotency_key', { length: 64 }),
+  /** 不适合时用户强制记录（P0 固定 false） */
+  forcedByUser: boolean('forced_by_user').notNull().default(false),
+  /** 来源渠道：FORM / CHAT / API（P0 固定 FORM） */
+  sourceChannel: varchar('source_channel', { length: 16 }).notNull().default('FORM'),
+  /** 条件单状态：NONE / PENDING / PLACED / CANCELLED */
+  conditionOrderStatus: varchar('condition_order_status', { length: 16 }).notNull().default('NONE'),
+  conditionOrderNote: varchar('condition_order_note', { length: 128 }),
+  conditionOrderUpdatedAt: datetime('condition_order_updated_at'),
+  conditionOrderUpdatedBy: bigint('condition_order_updated_by', { mode: 'number' }),
+  note: varchar('note', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: bigint('deleted_by', { mode: 'number' }),
+}, (table) => ({
+  ukDotUuid: unique('uk_dot_uuid').on(table.uuid),
+  ukDotIdempotency: unique('uk_dot_idempotency').on(table.userId, table.idempotencyKey),
+  idxDotUserDate: index('idx_dot_user_date').on(table.userId, table.tradeDate, table.stockCode),
+  idxDotUserStatus: index('idx_dot_user_status').on(table.userId, table.status, table.tradeDate),
+  idxDotUserDirection: index('idx_dot_user_direction').on(table.userId, table.direction, table.tradeDate, table.status),
+  idxDotCondition: index('idx_dot_condition').on(table.userId, table.conditionOrderStatus, table.tradeDate),
+  idxDotSort: index('idx_dot_sort').on(table.userId, table.tradeDate, table.openTime),
+}));
+
+/**
+ * 做T 成交明细表 intraday_t_fills
+ *
+ * 为什么需要分笔明细：反T 可分批回买、正T 可分批回卖，主表累计字段无法追溯；
+ * 主表累计字段（close_qty/close_avg_price/close_fee）只做列表性能用，
+ * 两者必须由同一结算函数在同一事务内写出，禁止分别更新。
+ */
+export const intradayTFills = mysqlTable('intraday_t_fills', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 关联 intraday_t_records.id */
+  tRecordId: bigint('t_record_id', { mode: 'number' }).notNull(),
+  /** 冗余代码，便于按股直接查询 */
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 腿：OPEN=首腿 / CLOSE=第二腿 */
+  leg: varchar('leg', { length: 8 }).notNull(),
+  /** 买卖方向：反T OPEN=SELL、CLOSE=BUY；正T OPEN=BUY、CLOSE=SELL */
+  side: varchar('side', { length: 8 }).notNull(),
+  price: decimal('price', { precision: 10, scale: 3 }).notNull(),
+  qty: int('qty').notNull(),
+  amount: decimal('amount', { precision: 14, scale: 2 }).notNull(),
+  feeCommission: decimal('fee_commission', { precision: 12, scale: 2 }).notNull().default('0'),
+  feeStamp: decimal('fee_stamp', { precision: 12, scale: 2 }).notNull().default('0'),
+  feeTransfer: decimal('fee_transfer', { precision: 12, scale: 2 }).notNull().default('0'),
+  feeOther: decimal('fee_other', { precision: 12, scale: 2 }).notNull().default('0'),
+  filledAt: datetime('filled_at').notNull(),
+  /** 来源：MANUAL / CHAT / OPERATION_IMPORT / AI_SUGGEST */
+  source: varchar('source', { length: 16 }).notNull().default('MANUAL'),
+  note: varchar('note', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  /** 成交明细允许软删（删除某笔第二腿后重算主表） */
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  idxDotFillRecord: index('idx_dot_fill_record').on(table.tRecordId, table.leg, table.filledAt),
+}));
+
+/**
+ * 做T 条件单标记操作流水表 intraday_t_condition_logs
+ *
+ * 主表只保留最新状态供列表筛选；每次单条/批量标记都追加一条流水，
+ * 满足「操作时间与操作人可追溯」；批量标记共用同一 batch_id 且整批事务。
+ */
+export const intradayTConditionLogs = mysqlTable('intraday_t_condition_logs', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  recordId: bigint('record_id', { mode: 'number' }).notNull(),
+  fromStatus: varchar('from_status', { length: 16 }).notNull(),
+  toStatus: varchar('to_status', { length: 16 }).notNull(),
+  note: varchar('note', { length: 128 }),
+  /** 批量操作批次（单条为空） */
+  batchId: varchar('batch_id', { length: 32 }),
+  operatedBy: bigint('operated_by', { mode: 'number' }).notNull(),
+  operatedAt: datetime('operated_at').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  idxDotConditionLog: index('idx_dot_condition_log').on(table.recordId, table.operatedAt),
+  idxDotConditionUser: index('idx_dot_condition_user').on(table.userId, table.operatedAt),
+}));
+

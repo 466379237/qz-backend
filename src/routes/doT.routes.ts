@@ -1,0 +1,37 @@
+import { Hono } from 'hono';
+import { doTController } from '../controllers/doT.controller.js';
+
+/**
+ * 日内做T 路由（基础路径 /api/v1/do-t）
+ *
+ * 注册顺序约定：静态路径（/settings、/stats、/records、/records/condition-order）
+ * 必须排在参数路由 /records/:id 之前，否则 Hono 会把静态子路径当成 :id 吞掉
+ * （项目已有此先例，见方案 4.3 的路由顺序说明）。
+ */
+export function registerDoTRoutes(app: Hono) {
+  const router = new Hono();
+
+  // 配置回显
+  router.get('/settings', (c) => doTController.getSettings(c));
+  // 统计摘要（先于 /records/:id）
+  router.get('/stats', (c) => doTController.getStats(c));
+  // 列表 / 创建
+  router.get('/records', (c) => doTController.listRecords(c));
+  router.post('/records', (c) => doTController.createRecord(c));
+  // 静态子路径必须先注册，避免被 /records/:id 吞掉
+  router.patch('/records/condition-order', (c) => doTController.markConditionOrder(c));
+
+  // 详情 / 编辑 / 删除
+  router.get('/records/:id', (c) => doTController.getRecordDetail(c));
+  router.put('/records/:id', (c) => doTController.updateRecord(c));
+  router.delete('/records/:id', (c) => doTController.deleteRecord(c));
+
+  // 第二腿登记与删除
+  router.post('/records/:id/fills', (c) => doTController.addFill(c));
+  router.delete('/records/:id/fills/:fillId', (c) => doTController.removeFill(c));
+
+  // 结束未完成记录
+  router.post('/records/:id/close', (c) => doTController.closeRecord(c));
+
+  app.route('/api/v1/do-t', router);
+}

@@ -1230,6 +1230,39 @@ async function runMigrations() {
       logger.warn('155 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 日内做T：主记录表 + 成交明细表（只读持仓、不回写快照，幂等）
+    try {
+      const dotRecordsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '156CreateIntradayTRecords.sql'));
+      for (const stmt of dotRecordsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('156CreateIntradayTRecords.sql 迁移完成（intraday_t_records / intraday_t_fills）');
+    } catch (error: any) {
+      logger.warn('156 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 日内做T：条件单标记操作流水（幂等）
+    try {
+      const dotConditionStatements = parseSqlFile(join(__dirname, '..', 'migrations', '157CreateIntradayTConditionLogs.sql'));
+      for (const stmt of dotConditionStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('157CreateIntradayTConditionLogs.sql 迁移完成（intraday_t_condition_logs）');
+    } catch (error: any) {
+      logger.warn('157 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 日内做T：费率/阈值配置（group=do_t，幂等）
+    try {
+      const dotConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '158AddDoTConfigs.sql'));
+      for (const stmt of dotConfigStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('158AddDoTConfigs.sql 迁移完成（10 项 do_t 费率/阈值配置）');
+    } catch (error: any) {
+      logger.warn('158 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
