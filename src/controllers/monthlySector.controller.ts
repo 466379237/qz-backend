@@ -3,6 +3,7 @@ import { getCurrentUserId } from '../utils/auth.js';
 import { monthlySectorService } from '../services/monthlySector.service.js';
 import { sysConfigService } from '../services/sysConfig.service.js';
 import { sectorHeatService } from '../modules/data-fetch/providers/sectorHeat.provider.js';
+import { dataFetch } from '../modules/data-fetch/index.js';
 import { boardMa38ScoreService, isMa38AutoRunTime } from '../modules/data-analysis/providers/business/boardMa38Score.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
@@ -144,6 +145,32 @@ export const monthlySectorController = {
       return c.json(success(result));
     } catch (error: any) {
       logger.error('查询板块38K线失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 板块成分股名单（K线弹窗点击「成分 N 只」时按需拉取）
+   *  query: boardCode=BK1150&name=新型工业化；妙想 query 优先、选股兜底，进程缓存 */
+  async ma38Members(c: Context) {
+    try {
+      const boardCode = String(c.req.query('boardCode') || '').trim().toUpperCase();
+      const name = String(c.req.query('name') || '').trim();
+      if (!name && !/^BK\d+$/.test(boardCode)) {
+        return c.json(fail(1001, 'boardCode 或 name 不能为空'));
+      }
+      const result = await dataFetch.boardKline.getMxBoardMembers(name, boardCode);
+      if (!result || !result.members.length) {
+        return c.json(fail(2001, '成分股获取失败，请稍后重试'));
+      }
+      return c.json(success({
+        boardCode: boardCode || null,
+        name,
+        total: result.total,
+        source: result.source,
+        members: result.members,
+      }));
+    } catch (error: any) {
+      logger.error('查询板块成分股失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

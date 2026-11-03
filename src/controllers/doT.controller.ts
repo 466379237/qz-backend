@@ -6,6 +6,7 @@ import { DoTError } from '../utils/doTCommon.js';
 import { doTRecordService } from '../services/doTRecord.service.js';
 import { doTQueryService } from '../services/doTQuery.service.js';
 import { doTWatchService } from '../services/doTWatch.service.js';
+import { doTEntryService } from '../services/doTEntry.service.js';
 import { getDoTSettings } from '../services/doTConfig.service.js';
 import type { DoTListQuery } from '../services/doTQuery.service.js';
 
@@ -51,6 +52,7 @@ function readListQuery(c: Context): DoTListQuery {
     status: c.req.query('status') || undefined,
     stockCode: c.req.query('stockCode') || undefined,
     conditionOrderStatus: c.req.query('conditionOrderStatus') || undefined,
+    keyword: c.req.query('keyword') || undefined,
     dateFrom: c.req.query('dateFrom') || undefined,
     dateTo: c.req.query('dateTo') || undefined,
     sortField: c.req.query('sortField') || undefined,
@@ -185,11 +187,45 @@ export const doTController = {
 
   /* ==================== 做T 监听名单（P1 候选集合，P0 只落数据） ==================== */
 
-  /** GET /api/v1/do-t/watchlist —— 监听名单（含上限，前端展示 n/50） */
+  /** GET /api/v1/do-t/entries —— 统一列表（做T 记录 + 监听股票，服务端分页） */
+  async listEntries(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTEntryService.listEntries(userId, {
+        entryType: c.req.query('entryType'),
+        status: c.req.query('status'),
+        dateFrom: c.req.query('dateFrom'),
+        dateTo: c.req.query('dateTo'),
+        stockCode: c.req.query('stockCode'),
+        keyword: c.req.query('keyword'),
+        conditionOrderStatus: c.req.query('conditionOrderStatus'),
+        sortField: c.req.query('sortField'),
+        sortOrder: c.req.query('sortOrder') === 'asc' ? 'asc' : 'desc',
+        page: c.req.query('page') ? Number(c.req.query('page')) : undefined,
+        pageSize: c.req.query('pageSize') ? Number(c.req.query('pageSize')) : undefined,
+      });
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 统一列表');
+    }
+  },
+
+  /** POST /api/v1/do-t/entries/batch-delete —— 统一列表批量软删（两类混合，整批事务） */
+  async batchRemoveEntries(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTEntryService.batchRemove(userId, await readJson(c));
+      return c.json(success(data, `已删除 ${data.total} 条（做T记录 ${data.deleted.records} / 监听股票 ${data.deleted.watches}）`));
+    } catch (error) {
+      return handleError(c, error, '批量删除做T 列表条目');
+    }
+  },
+
+  /** GET /api/v1/do-t/watchlist —— 监听名单（含上限与过期统计，前端展示 n/50） */
   async listWatchlist(c: Context) {
     try {
       const userId = getCurrentUserId(c);
-      const data = await doTWatchService.list(userId);
+      const data = await doTWatchService.list(userId, c.req.query('status'));
       return c.json(success(data));
     } catch (error) {
       return handleError(c, error, '查询做T 监听名单');
@@ -215,6 +251,17 @@ export const doTController = {
       return c.json(success(data));
     } catch (error) {
       return handleError(c, error, '编辑做T 监听股票');
+    }
+  },
+
+  /** POST /api/v1/do-t/watchlist/:id/renew —— 续期（重置 start/end，状态回 ACTIVE） */
+  async renewWatchStock(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTWatchService.renew(userId, parseId(c.req.param('id')), await readJson(c));
+      return c.json(success(data, '已续期监听'));
+    } catch (error) {
+      return handleError(c, error, '续期做T 监听股票');
     }
   },
 

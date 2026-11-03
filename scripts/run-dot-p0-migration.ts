@@ -1,9 +1,12 @@
 /**
- * 日内做T P0 迁移单跑脚本（只执行 156/157/158，绝不重跑全量 db:migrate）
+ * 日内做T P0 迁移单跑脚本（只执行 156~160，绝不重跑全量 db:migrate）
  *
  * 为什么单独提供：项目历史上出现过全量 `db:migrate` 在早期迁移处受阻、
- * 后续迁移被静默跳过导致接口 `Failed query` 的事故；本次只针对三份迁移单独、幂等地执行，
- * 并在结束时用 information_schema 校验「表 / 列 / 配置」是否真的落地。
+ * 后续迁移被静默跳过导致接口 `Failed query` 的事故；本次只针对做T 相关迁移单独、幂等地执行，
+ * 并在结束时用 information_schema 校验「表 / 列 / 索引 / 配置」是否真的落地。
+ *
+ * 幂等说明：160 的 ADD COLUMN / ADD INDEX 在 MySQL 上不支持 IF NOT EXISTS，
+ * 重复执行会返回 1060（列已存在）/ 1061（索引已存在），这里识别后跳过（其余语句本身幂等）。
  *
  * 运行：npm run migrate:dot
  */
@@ -23,7 +26,11 @@ const MIGRATION_FILES = [
   '157CreateIntradayTConditionLogs.sql',
   '158AddDoTConfigs.sql',
   '159CreateDoTWatchStocks.sql',
+  '160AddDoTWatchMonitorWindow.sql',
 ];
+
+/** 允许「列/索引已存在」错误（1060/1061）的文件：MySQL 不支持 ADD COLUMN IF NOT EXISTS */
+const IDEMPOTENT_TOLERANT_FILES = new Set(['160AddDoTWatchMonitorWindow.sql']);
 
 /** 主表必须存在的列（少一列就会在接口层触发 Failed query，必须显式校验） */
 const RECORD_COLUMNS = [
@@ -53,9 +60,10 @@ const CONDITION_LOG_COLUMNS = [
   'operated_by', 'operated_at', 'created_at',
 ];
 
-/** 监听名单必须存在的列 */
+/** 监听名单必须存在的列（含迁移 160 的监听时段字段） */
 const WATCH_COLUMNS = [
   'id', 'user_id', 'stock_code', 'stock_name', 'note', 'target_price',
+  'monitor_duration', 'monitor_start_at', 'monitor_end_at', 'monitor_status',
   'created_at', 'updated_at', 'deleted_at',
 ];
 
@@ -97,12 +105,18 @@ function assertColumns(table: string, actual: string[], expected: string[]): str
 
 async function main() {
   const connection = await mysql.createConnection(CONFIG.databaseUrl);
-  console.log('已连接数据库，开始执行日内做T P0 迁移（156/157/158/159）');
+  console.log('已连接数据库，开始执行日内做T P0 迁移（156/157/158/159/160）');
 
   for (const file of MIGRATION_FILES) {
     const statements = parseSqlFile(join(__dirname, '..', 'migrations', file));
     for (const stmt of statements) {
-      await connection.execute(stmt);
+      try {
+        await connection.execute(stmt);
+      } catch (error: any) {
+        const benign = error?.errno === 1060 || error?.errno === 1061;
+        if (benign && IDEMPOTENT_TOLERANT_FILES.has(file)) continue;
+        throw error;
+      }
     }
     console.log(`✔ ${file} 迁移完成`);
   }
@@ -128,14 +142,14 @@ async function main() {
   );
   assertColumns('do_t_watch_stocks', await getColumns(connection, 'do_t_watch_stocks'), WATCH_COLUMNS);
 
-  // 监听名单索引校验（唯一键 + 列表索引）
+  // 监听名单索引校验（唯一键 + 列表索引 + 有效名单索引）
   const watchIndexes = await getIndexes(connection, 'do_t_watch_stocks');
-  const missingWatchIndexes = ['uk_dot_watch_user_stock', 'idx_dot_watch_user']
+  const missingWatchIndexes = ['uk_dot_watch_user_stock', 'idx_dot_watch_user', 'idx_dot_watch_active']
     .filter((idx) => !watchIndexes.includes(idx));
   if (missingWatchIndexes.length > 0) {
     throw new Error(`do_t_watch_stocks 缺索引：${missingWatchIndexes.join(', ')}`);
   }
-  console.log('✔ do_t_watch_stocks 索引校验通过（2 个）');
+  console.log('✔ do_t_watch_stocks 索引校验通过（3 个）');
 
   // ---- 索引校验（唯一键 + 列表索引） ----
   const recordIndexes = await getIndexes(connection, 'intraday_t_records');

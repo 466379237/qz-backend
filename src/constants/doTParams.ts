@@ -150,9 +150,69 @@ export const DOT_WATCH_PRIORITY = {
 /** 监听名单默认上限（与迁移 159 的 sys_configs 默认值必须一致） */
 export const DOT_WATCH_MAX_DEFAULT = 50;
 
+/** 监听档位（添加监听时必选；到期时刻统一收敛到收盘） */
+export const DOT_MONITOR_DURATIONS = ['DAY', 'WEEK', 'MONTH'] as const;
+export type DoTMonitorDuration = (typeof DOT_MONITOR_DURATIONS)[number];
+
+/** 到期收敛时刻默认值（HH:mm，与迁移 160 的 do_t_watch_close_time 必须一致） */
+export const DOT_WATCH_CLOSE_TIME_DEFAULT = '15:00';
+
+/** 「1周」按交易日计数的默认天数（与迁移 160 的 do_t_watch_week_trading_days 必须一致） */
+export const DOT_WATCH_WEEK_TRADING_DAYS_DEFAULT = 5;
+
+/** 监听状态（只两态：主动不看=移除软删，不引入 STOPPED） */
+export const DOT_WATCH_STATUS = {
+  ACTIVE: 'ACTIVE',
+  EXPIRED: 'EXPIRED',
+} as const;
+export type DoTWatchStatus = (typeof DOT_WATCH_STATUS)[keyof typeof DOT_WATCH_STATUS];
+
 /**
- * 11 项配置的 key / 默认值 / 展示名 / 说明。
- * 用途：迁移 158（费率/阈值 10 项）与 159（监听名单上限）落库、settings 接口返回默认值、迁移脚本校验。
+ * 统一列表「类型」：做T 记录 / 监听股票
+ * 用途：GET /do-t/entries 的 entryType 过滤与统一投影。
+ */
+export const DOT_ENTRY_TYPE = {
+  ALL: 'ALL',
+  RECORD: 'RECORD',
+  WATCH: 'WATCH',
+} as const;
+export type DoTEntryType = (typeof DOT_ENTRY_TYPE)[keyof typeof DOT_ENTRY_TYPE];
+
+/**
+ * 统一列表「状态」（跨两张表映射，前端只维护这一套文案）
+ *   RECORD：OPEN/PARTIAL + 方向 → PENDING_BUY / PENDING_SELL；FILLED；ABANDONED；EXPIRED
+ *   WATCH ：ACTIVE 且未到期 → MONITORING；到期/已标记 → EXPIRED
+ */
+export const DOT_ENTRY_STATUS = {
+  PENDING_BUY: 'PENDING_BUY',
+  PENDING_SELL: 'PENDING_SELL',
+  FILLED: 'FILLED',
+  ABANDONED: 'ABANDONED',
+  MONITORING: 'MONITORING',
+  EXPIRED: 'EXPIRED',
+} as const;
+export type DoTEntryStatus = (typeof DOT_ENTRY_STATUS)[keyof typeof DOT_ENTRY_STATUS];
+
+/** 统一状态文案（后端 statusLabel 与前端常量保持同一份口径） */
+export const DOT_ENTRY_STATUS_LABEL: Record<DoTEntryStatus, string> = {
+  PENDING_BUY: '待回买',
+  PENDING_SELL: '待回卖',
+  FILLED: '已完成',
+  ABANDONED: '已结束',
+  MONITORING: '监控中',
+  EXPIRED: '已过期',
+};
+
+/** 统一列表状态 → 允许的筛选集合（按类型收敛） */
+export const DOT_ENTRY_STATUS_BY_TYPE: Record<'RECORD' | 'WATCH', DoTEntryStatus[]> = {
+  RECORD: ['PENDING_BUY', 'PENDING_SELL', 'FILLED', 'ABANDONED', 'EXPIRED'],
+  WATCH: ['MONITORING', 'EXPIRED'],
+};
+
+/**
+ * 13 项配置的 key / 默认值 / 展示名 / 说明。
+ * 用途：迁移 158（费率/阈值 10 项）、159（名单上限）、160（监听时段 2 项）落库、
+ *       settings 接口返回默认值、迁移脚本校验。
  */
 export const DOT_CONFIG_DEFINITIONS = [
   {
@@ -219,7 +279,19 @@ export const DOT_CONFIG_DEFINITIONS = [
     key: 'do_t_watch_max',
     defaultValue: '50',
     name: '做T监听名单上限',
-    description: '单个用户做T监听名单的最大股票数（超出按业务错误拒绝）',
+    description: '单个用户做T监听名单的最大股票数（超出按业务错误拒绝；只计未过期）',
+  },
+  {
+    key: 'do_t_watch_close_time',
+    defaultValue: '15:00',
+    name: '做T监听到期时刻',
+    description: '监听名单 1天/1周/1个月 到期的统一收敛时刻（交易日收盘）',
+  },
+  {
+    key: 'do_t_watch_week_trading_days',
+    defaultValue: '5',
+    name: '做T监听1周交易日数',
+    description: '「1周」档按交易日计算的天数（默认 5 个交易日）',
   },
 ] as const;
 

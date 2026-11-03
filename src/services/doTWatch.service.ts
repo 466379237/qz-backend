@@ -1,8 +1,10 @@
-import { and, desc, eq, gte, isNull, lte } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { doTWatchStocks, intradayTRecords } from '../db/schema.js';
+import { doTWatchStocks, intradayTRecords, stockPool } from '../db/schema.js';
 import { isValidStockName, stockLookupService } from '../modules/data-fetch/providers/stockLookup.provider.js';
 import { loadDoTConfig } from './doTConfig.service.js';
+import { DOT_WATCH_STATUS } from '../constants/doTParams.js';
+import type { DoTMonitorDuration, DoTWatchStatus } from '../constants/doTParams.js';
 import {
   DoTError,
   dateKeyToDayEnd,
@@ -11,6 +13,7 @@ import {
   isDuplicateKeyError,
   nullableNum,
 } from '../utils/doTCommon.js';
+import { computeMonitorWindow, formatRemainingText, isMonitorDuration } from '../utils/doTWatchWindow.js';
 import { roundTo } from '../modules/data-analysis/providers/business/doT.provider.js';
 
 /**
@@ -21,24 +24,35 @@ import { roundTo } from '../modules/data-analysis/providers/business/doT.provide
  *   2. 做T 监听名单（本表，P1 调度器的候选集合）
  *   3. 自选 / 板块（P2）
  *
+ * 监听时段（方案 v1.5）：添加/续期时必须选档位（DAY/WEEK/MONTH），到期后不再进入 P1。
+ *
  * 幂等口径（取舍）：
- *   - 重复添加同一代码 → 返回已存在记录并标记 duplicated=true（不报错），前端提示「已在名单中」；
- *   - 软删后重新添加 → 恢复原行（deleted_at=NULL 并刷新名称/备注/目标价），不新增行，
+ *   - 重复添加同一代码（行未软删）→ 返回已存在记录并标记 duplicated=true（不报错），
+ *     且不覆盖备注/目标价/时长（避免误改用户已维护的内容）；
+ *   - 软删后重新添加 → 恢复原行（deleted_at=NULL 并按本次档位重置时段），不新增行，
  *     避免唯一键 (user_id, stock_code) 冲突，同时保留 created_at 历史。
  */
-
-/** 列表/新增返回项（瘦投影，不返回内部字段） */
 export interface DoTWatchItem {
   id: number;
   stockCode: string;
   stockName: string;
   note: string | null;
   targetPrice: number | null;
+  monitorDuration: DoTMonitorDuration;
+  monitorStartAt: string;
+  monitorEndAt: string;
+  /** 剩余时间文案（已过期时为「已过期」） */
+  remainingText: string;
+  status: DoTWatchStatus;
   /** 今日是否已有做T 记录（自然日口径，非交易日恒为 false） */
   hasTodayRecord: boolean;
+  /** 是否在当前持仓（前端用于「非持仓」标签） */
+  inHolding: boolean;
   createdAt: string | null;
   updatedAt: string | null;
 }
+
+export type DoTWatchStatusFilter = 'active' | 'expired' | 'all';
 
 /** 读取可选的文本字段：空串统一成 null，超长截断 */
 function readText(value: unknown, max: number): string | null {
@@ -58,21 +72,56 @@ function readPrice(value: unknown): string | null {
   return roundTo(n, 3).toFixed(3);
 }
 
-function formatItem(row: any, hasTodayRecord: boolean): DoTWatchItem {
+/** 读取并校验监听档位（添加/续期必填） */
+function readDuration(value: unknown, label = '监听时长'): DoTMonitorDuration {
+  if (!isMonitorDuration(value)) {
+    throw new DoTError(1001, `${label}需为 DAY / WEEK / MONTH（1天 / 1周 / 1个月）`);
+  }
+  return value;
+}
+
+/** 统一状态筛选参数（默认只返回有效名单） */
+function readStatusFilter(value: unknown): DoTWatchStatusFilter {
+  const text = String(value ?? '').trim().toLowerCase();
+  if (!text) return 'active';
+  if (text === 'active' || text === 'expired' || text === 'all') return text;
+  throw new DoTError(1001, 'status 仅支持 active / expired / all');
+}
+
+interface FormatContext {
+  now: Date;
+  todayCodes: Set<string>;
+  holdingCodes: Set<string>;
+}
+
+/** DATETIME 列可能是 Date 或字符串（驱动差异），统一转 Date */
+function toDate(value: unknown): Date {
+  return value instanceof Date ? value : new Date(String(value));
+}
+
+function formatItem(row: any, ctx: FormatContext): DoTWatchItem {
+  const endAt = toDate(row.monitorEndAt);
+  const expired = row.monitorStatus === DOT_WATCH_STATUS.EXPIRED || endAt.getTime() <= ctx.now.getTime();
   return {
     id: row.id,
     stockCode: row.stockCode,
     stockName: row.stockName,
     note: row.note ?? null,
     targetPrice: nullableNum(row.targetPrice),
-    hasTodayRecord,
+    monitorDuration: row.monitorDuration,
+    monitorStartAt: formatLocalDateTime(row.monitorStartAt) ?? '',
+    monitorEndAt: formatLocalDateTime(endAt) ?? '',
+    remainingText: formatRemainingText(endAt, ctx.now),
+    status: expired ? DOT_WATCH_STATUS.EXPIRED : DOT_WATCH_STATUS.ACTIVE,
+    hasTodayRecord: ctx.todayCodes.has(row.stockCode),
+    inHolding: ctx.holdingCodes.has(row.stockCode),
     createdAt: formatLocalDateTime(row.createdAt),
     updatedAt: formatLocalDateTime(row.updatedAt),
   };
 }
 
 export class DoTWatchService {
-  /** 当日已有的做T 记录股票集合（自然日口径，与列表单日筛选一致） */
+    /** 当日已有的做T 记录股票集合（自然日口径，与列表单日筛选一致） */
   private async todayRecordCodes(userId: number): Promise<Set<string>> {
     const todayKey = (formatLocalDateTime(new Date()) ?? '').slice(0, 10);
     if (!todayKey) return new Set();
@@ -85,6 +134,20 @@ export class DoTWatchService {
         isNull(intradayTRecords.deletedAt),
         gte(intradayTRecords.tradeDate, dateKeyToDayStart(todayKey)),
         lte(intradayTRecords.tradeDate, dateKeyToDayEnd(todayKey)),
+      ));
+    return new Set(rows.map((row) => row.stockCode));
+  }
+
+  /** 当前持仓股票集合（quantity>0 且未软删），用于前端「非持仓」标签 */
+  private async holdingCodes(userId: number): Promise<Set<string>> {
+    const db = getDb();
+    const rows = await db
+      .select({ stockCode: stockPool.stockCode })
+      .from(stockPool)
+      .where(and(
+        eq(stockPool.userId, userId),
+        isNull(stockPool.deletedAt),
+        sql`${stockPool.quantity} > 0`,
       ));
     return new Set(rows.map((row) => row.stockCode));
   }
@@ -104,26 +167,71 @@ export class DoTWatchService {
     return row ?? null;
   }
 
-  /** 名单列表（含上限，供前端展示 n/50） */
-  async list(userId: number) {
+  /**
+   * 惰性过期：把「已到期但仍标 ACTIVE」的行回写为 EXPIRED。
+   *
+   * 并发安全做法：只 UPDATE `monitor_status='ACTIVE'` 的行（带状态条件），
+   * 两个请求同时读到同一批 id 时，只有一个会真正改到行（另一个影响 0 行），
+   * 且该列只是冗余展示字段——是否过期始终以 `monitor_end_at` 与当前时间比较，
+   * 回写失败/滞后都不会让过期股票重新进入 P1 轮询。
+   */
+  private async expireRows(ids: number[]): Promise<void> {
+    if (ids.length === 0) return;
     const db = getDb();
+    await db.update(doTWatchStocks)
+      .set({ monitorStatus: DOT_WATCH_STATUS.EXPIRED })
+      .where(and(
+        inArray(doTWatchStocks.id, ids),
+        eq(doTWatchStocks.monitorStatus, DOT_WATCH_STATUS.ACTIVE),
+      ));
+  }
+
+  private async buildContext(userId: number, now: Date): Promise<FormatContext> {
+    const [todayCodes, holdingCodes] = await Promise.all([
+      this.todayRecordCodes(userId),
+      this.holdingCodes(userId),
+    ]);
+    return { now, todayCodes, holdingCodes };
+  }
+
+  /** 名单列表（含上限与过期统计，供前端展示 n/50 与「另有 m 已过期」） */
+  async list(userId: number, statusQuery?: unknown) {
+    const filter = readStatusFilter(statusQuery);
     const cfg = await loadDoTConfig();
+    const now = new Date();
+    const db = getDb();
     const rows = await db
       .select()
       .from(doTWatchStocks)
       .where(and(eq(doTWatchStocks.userId, userId), isNull(doTWatchStocks.deletedAt)))
       .orderBy(desc(doTWatchStocks.updatedAt), desc(doTWatchStocks.id));
-    const todayCodes = await this.todayRecordCodes(userId);
+
+    // 惰性过期回写（读到已过期但状态仍是 ACTIVE 的行）
+    const expiredIds = rows
+      .filter((row) => row.monitorStatus === DOT_WATCH_STATUS.ACTIVE
+        && toDate(row.monitorEndAt).getTime() <= now.getTime())
+      .map((row) => row.id);
+    await this.expireRows(expiredIds);
+
+    const ctx = await this.buildContext(userId, now);
+    const items = rows.map((row) => formatItem(row, ctx));
+    const active = items.filter((item) => item.status === DOT_WATCH_STATUS.ACTIVE);
+    const expired = items.filter((item) => item.status === DOT_WATCH_STATUS.EXPIRED);
+    const list = filter === 'active' ? active : filter === 'expired' ? expired : items;
+
     return {
-      list: rows.map((row) => formatItem(row, todayCodes.has(row.stockCode))),
-      total: rows.length,
+      list,
+      /** 有效（ACTIVE）条数：用于 n/50，过期不占额度 */
+      total: active.length,
+      expiredCount: expired.length,
       max: cfg.watch.max,
     };
   }
 
-  /** 添加（重复代码幂等返回；软删后恢复原行；超上限业务拒绝） */
+  /** 添加（必填时长；重复代码幂等返回；软删后恢复原行；超上限业务拒绝） */
   async add(userId: number, body: unknown) {
     const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const duration = readDuration(payload.monitorDuration);
     const code = String(payload.stockCode ?? '').trim();
     if (!/^\d{6}$/.test(code)) {
       throw new DoTError(1001, '股票代码需为 6 位数字');
@@ -142,8 +250,13 @@ export class DoTWatchService {
     const note = readText(payload.note, 128);
     const targetPrice = readPrice(payload.targetPrice);
     const cfg = await loadDoTConfig();
+    const now = new Date();
+    const window = computeMonitorWindow(duration, now, {
+      closeTime: cfg.watch.closeTime,
+      weekTradingDays: cfg.watch.weekTradingDays,
+    });
     const db = getDb();
-    const todayCodes = await this.todayRecordCodes(userId);
+    const ctx = await this.buildContext(userId, now);
 
     const [existing] = await db
       .select()
@@ -152,39 +265,52 @@ export class DoTWatchService {
       .limit(1);
 
     if (existing) {
-      if (!existing.deletedAt) {
-        // 重复添加：幂等返回原记录，不改动备注/目标价（避免误覆盖用户已维护的内容）
-        return { duplicated: true, item: formatItem(existing, todayCodes.has(code)) };
+      const existingEnd = toDate(existing.monitorEndAt);
+      const stillActive = existing.monitorStatus === DOT_WATCH_STATUS.ACTIVE
+        && existingEnd.getTime() > now.getTime();
+      if (!existing.deletedAt && stillActive) {
+        // 重复添加：幂等返回原记录，不改动备注/目标价/时长（避免误覆盖用户已维护的内容）
+        return { duplicated: true, item: formatItem(existing, ctx) };
       }
-      const now = new Date();
+      // 软删 或 已过期：按本次档位重置窗口并恢复（过期行不计入额度，但恢复后是 ACTIVE，仍需校验上限）
+      if ((await countActive(userId, now)) >= cfg.watch.max) {
+        throw new DoTError(2001, `监听名单已达上限 ${cfg.watch.max} 只（已过期不计入），请先移除后再添加`);
+      }
       await db.update(doTWatchStocks).set({
         stockName,
         note,
         targetPrice,
+        monitorDuration: duration,
+        monitorStartAt: window.startAt,
+        monitorEndAt: window.endAt,
+        monitorStatus: DOT_WATCH_STATUS.ACTIVE,
         deletedAt: null,
         updatedAt: now,
       }).where(eq(doTWatchStocks.id, existing.id));
       const restored = await this.findActive(userId, existing.id);
-      return { duplicated: false, item: formatItem(restored, todayCodes.has(code)) };
+      return { duplicated: false, item: formatItem(restored, ctx) };
     }
 
-    if ((await countActive(userId)) >= cfg.watch.max) {
-      throw new DoTError(2001, `监听名单已达上限 ${cfg.watch.max} 只，请先移除后再添加`);
+    if ((await countActive(userId, now)) >= cfg.watch.max) {
+      throw new DoTError(2001, `监听名单已达上限 ${cfg.watch.max} 只（已过期不计入），请先移除后再添加`);
     }
 
     try {
-      const now = new Date();
       const inserted = await db.insert(doTWatchStocks).values({
         userId,
         stockCode: code,
         stockName,
         note,
         targetPrice,
+        monitorDuration: duration,
+        monitorStartAt: window.startAt,
+        monitorEndAt: window.endAt,
+        monitorStatus: DOT_WATCH_STATUS.ACTIVE,
         createdAt: now,
         updatedAt: now,
       }).$returningId();
       const created = await this.findActive(userId, inserted[0]?.id as number);
-      return { duplicated: false, item: formatItem(created, todayCodes.has(code)) };
+      return { duplicated: false, item: formatItem(created, ctx) };
     } catch (error) {
       // 并发添加同一代码可能撞唯一键：按幂等返回已存在记录
       if (isDuplicateKeyError(error)) {
@@ -193,15 +319,18 @@ export class DoTWatchService {
           .from(doTWatchStocks)
           .where(and(eq(doTWatchStocks.userId, userId), eq(doTWatchStocks.stockCode, code)))
           .limit(1);
-        return { duplicated: true, item: formatItem(row, todayCodes.has(code)) };
+        return { duplicated: true, item: formatItem(row, ctx) };
       }
       throw error;
     }
   }
 
-  /** 改备注 / 目标买入价（未传的字段保持不变） */
+  /** 改备注 / 目标买入价（未传的字段保持不变；时长只能通过续期修改） */
   async update(userId: number, id: number, body: unknown) {
     const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    if ('monitorDuration' in payload) {
+      throw new DoTError(1001, '修改监听时长请使用续期接口');
+    }
     const row = await this.findActive(userId, id);
     if (!row) throw new DoTError(1005, '监听记录不存在');
 
@@ -215,8 +344,42 @@ export class DoTWatchService {
     const db = getDb();
     await db.update(doTWatchStocks).set(patch).where(eq(doTWatchStocks.id, id));
     const updated = await this.findActive(userId, id);
-    const todayCodes = await this.todayRecordCodes(userId);
-    return { item: formatItem(updated, todayCodes.has(row.stockCode)) };
+    const ctx = await this.buildContext(userId, new Date());
+    return { item: formatItem(updated, ctx) };
+  }
+
+  /** 续期：重置 start=now、按新档位重算 end，状态回 ACTIVE */
+  async renew(userId: number, id: number, body: unknown) {
+    const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const duration = readDuration(payload.monitorDuration);
+    const row = await this.findActive(userId, id);
+    if (!row) throw new DoTError(1005, '监听记录不存在');
+
+    const cfg = await loadDoTConfig();
+    const now = new Date();
+    const wasActive = row.monitorStatus === DOT_WATCH_STATUS.ACTIVE
+      && toDate(row.monitorEndAt).getTime() > now.getTime();
+    // 过期行续期会重新占用一个名额：仍按「同时被盯住的数量」校验上限
+    if (!wasActive && (await countActive(userId, now)) >= cfg.watch.max) {
+      throw new DoTError(2001, `监听名单已达上限 ${cfg.watch.max} 只（已过期不计入），请先移除后再续期`);
+    }
+
+    const window = computeMonitorWindow(duration, now, {
+      closeTime: cfg.watch.closeTime,
+      weekTradingDays: cfg.watch.weekTradingDays,
+    });
+    const db = getDb();
+    await db.update(doTWatchStocks).set({
+      monitorDuration: duration,
+      monitorStartAt: window.startAt,
+      monitorEndAt: window.endAt,
+      monitorStatus: DOT_WATCH_STATUS.ACTIVE,
+      updatedAt: now,
+    }).where(eq(doTWatchStocks.id, id));
+
+    const renewed = await this.findActive(userId, id);
+    const ctx = await this.buildContext(userId, now);
+    return { item: formatItem(renewed, ctx) };
   }
 
   /** 软删除（重新添加时恢复同一行） */
@@ -231,25 +394,47 @@ export class DoTWatchService {
   }
 }
 
-/** 有效名单条数（不含软删） */
-async function countActive(userId: number): Promise<number> {
+/**
+ * 有效名单条数（未软删 + ACTIVE + 未到期；过期不占 50 上限）
+ *
+ * 时间比较放在 JS 侧：DATETIME 列的读写按驱动时区换算，而 drizzle 对 raw sql 里的
+ * Date 参数按本地时钟字符串化，两者在 SQL 侧比较会产生数小时偏差（曾导致「当天 15:00 到期」
+ * 被误判为已过期）；读出的是 Date 对象，与 now 直接比较才是同一时间轴。
+ */
+async function countActive(userId: number, now: Date): Promise<number> {
   const db = getDb();
   const rows = await db
-    .select({ id: doTWatchStocks.id })
+    .select({ status: doTWatchStocks.monitorStatus, end: doTWatchStocks.monitorEndAt })
     .from(doTWatchStocks)
     .where(and(eq(doTWatchStocks.userId, userId), isNull(doTWatchStocks.deletedAt)));
-  return rows.length;
+  return rows.filter((row) => row.status === DOT_WATCH_STATUS.ACTIVE
+    && toDate(row.end).getTime() > now.getTime()).length;
 }
 
 export const doTWatchService = new DoTWatchService();
 
-/** 供 P1 调度器复用：按用户取监听名单代码（仅代码，瘦查询） */
+/**
+ * 供 P1 调度器复用：按用户取「仍在监听时段内」的名单代码（瘦查询）。
+ * 只返回 deleted_at IS NULL AND monitor_status='ACTIVE' AND start <= now AND end > now，
+ * 与是否已有做T 记录无关；优先级排序由调用方按 DOT_WATCH_PRIORITY 处理。
+ */
 export async function listWatchStockCodes(userId: number): Promise<string[]> {
+  const now = new Date();
   const db = getDb();
   const rows = await db
-    .select({ stockCode: doTWatchStocks.stockCode })
+    .select({
+      stockCode: doTWatchStocks.stockCode,
+      status: doTWatchStocks.monitorStatus,
+      startAt: doTWatchStocks.monitorStartAt,
+      endAt: doTWatchStocks.monitorEndAt,
+    })
     .from(doTWatchStocks)
     .where(and(eq(doTWatchStocks.userId, userId), isNull(doTWatchStocks.deletedAt)))
     .orderBy(desc(doTWatchStocks.updatedAt));
-  return rows.map((row) => row.stockCode).filter((code) => Boolean(code));
+  return rows
+    .filter((row) => row.status === DOT_WATCH_STATUS.ACTIVE
+      && toDate(row.startAt).getTime() <= now.getTime()
+      && toDate(row.endAt).getTime() > now.getTime())
+    .map((row) => row.stockCode)
+    .filter((code) => Boolean(code));
 }

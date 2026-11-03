@@ -29,6 +29,20 @@ export interface MxBoardClose {
 }
 
 const MX_QUERY_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/query';
+const MX_XUANGU_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/stock-screen';
+
+/** 板块成分股（代码 + 名称） */
+export interface BoardMemberStock {
+  stockCode: string;
+  stockName: string;
+}
+
+/** 板块成分名单结果（total 可能大于 members.length：选股接口单次最多返回 200） */
+export interface BoardMemberList {
+  members: BoardMemberStock[];
+  total: number;
+  source: 'mx-index' | 'mx-screen';
+}
 const MX_BOARD_SERIES_DAYS = 60;
 /** 妙想单次查询稳定解析上限（实测 3 个及以上实体经常整批返回空表） */
 const MX_BATCH_SIZE = 2;
@@ -40,11 +54,15 @@ const MX_EMPTY_STREAK_LIMIT = 3;
 const MX_BACKOFF_MS = 30000;
 /** 每轮单名变体重试（{名}指数 / {名}概念）的总请求数上限，防请求量爆炸 */
 const MX_SINGLE_RETRY_LIMIT = 30;
+/** 成分名单多问法重试间隔（用户主动点击触发的短链路，避免过慢） */
+const MX_MEMBER_QUERY_GAP_MS = 300;
 
 /** 东财板块真实成分数缓存（boardCode -> total，全市场公共数据） */
 const memberCountCache = new Map<string, number>();
 /** 东财板块真实成分股代码缓存（boardCode -> string[]，全市场公共数据） */
 const memberStocksCache = new Map<string, string[]>();
+/** 妙想板块成分名单缓存（键=cleanSectorName，公共数据；避免点击重复消耗妙想配额） */
+const mxBoardMembersCache = new Map<string, BoardMemberList>();
 /** 妙想板块每日收盘价缓存（键=cleanSectorName 板块名）：按名称累积，只缓存命中项，
  *  未命中名称下轮重新查询（原「整体快照式」缓存会把部分失败场景永久锁死） */
 const mxBoardCloseCache = new Map<string, MxBoardClose>();
@@ -135,6 +153,63 @@ function parseMxCloseTable(tableDto: any): { name: string; dates: string[]; clos
   }
   if (secuName && closes.length >= 8) return { name: secuName, dates, closes };
   return null;
+}
+
+/** 证券代码归一：去掉 .SH/.SZ/.BJ 后缀，仅保留 6 位数字（无效返回空串） */
+function normalizeMemberCode(raw: unknown): string {
+  const s = String(raw ?? '').trim().toUpperCase();
+  const code = s.includes('.') ? s.split('.')[0] : s;
+  return /^\d{6}$/.test(code) ? code : '';
+}
+
+/**
+ * 解析妙想 query 返回的「成分股名单表」。
+ * 名单表特征：headName 首列为「证券简称/名称」，且 table 中每个序号键对应一只股票。
+ * 行业板块的「成分数量」表 headName 是日期、只有 1 列统计值，会被跳过。
+ */
+function parseMxMemberTables(result: any): BoardMemberStock[] {
+  const tables = result?.data?.data?.searchDataResultDTO?.dataTableDTOList;
+  if (!Array.isArray(tables)) return [];
+  for (const tableDto of tables) {
+    const table = tableDto?.table || {};
+    const heads: string[] = Array.isArray(table.headName)
+      ? table.headName.map((h: any) => String(h ?? ''))
+      : [];
+    if (!heads.length || !/证券简称|名称/.test(heads[0])) continue;
+    const keys = Object.keys(table).filter((k) => k !== 'headName');
+    if (!keys.length) continue;
+
+    const nameMap = tableDto?.nameMap || {};
+    const seen = new Set<string>();
+    const members: BoardMemberStock[] = [];
+    for (const key of keys) {
+      const code = normalizeMemberCode(nameMap[key]);
+      const vals = table[key];
+      const name = Array.isArray(vals) ? String(vals[0] ?? '').trim() : '';
+      if (!code || !name || seen.has(code)) continue;
+      seen.add(code);
+      members.push({ stockCode: code, stockName: name });
+    }
+    if (members.length) return members;
+  }
+  return [];
+}
+
+/** 解析妙想选股（stock-screen）返回的股票列表；total 为接口声明总数（可能大于本次返回行数） */
+function parseMxScreenRows(result: any): { members: BoardMemberStock[]; total: number } {
+  const resultObj = result?.data?.data?.allResults?.result || {};
+  const rows = Array.isArray(resultObj?.dataList) ? resultObj.dataList : [];
+  const seen = new Set<string>();
+  const members: BoardMemberStock[] = [];
+  for (const row of rows) {
+    const code = normalizeMemberCode(row?.SECURITY_CODE);
+    const name = String(row?.SECURITY_SHORT_NAME ?? '').trim();
+    if (!code || !name || seen.has(code)) continue;
+    seen.add(code);
+    members.push({ stockCode: code, stockName: name });
+  }
+  const total = Number(resultObj?.total);
+  return { members, total: Number.isFinite(total) && total > 0 ? total : members.length };
 }
 
 /** 读取妙想 API Key（未配置时该级兜底直接跳过） */
@@ -368,6 +443,91 @@ export const boardKlineProvider = {
     return mxBoardCloseCache.get(clean) ?? null;
   },
 
+  /**
+   * 板块成分股名单（K线弹窗点击「成分 N 只」时按需拉取）。
+   * 取数优先级：
+   *   1) 妙想 query「{板块名}板块成分股列表」→ 概念指数精确成分（nameMap 提供代码）
+   *   2) 妙想 stock-screen「{板块名}行业全部股票」→ 行业板块全量股票
+   * 原因：妙想 query 对行业板块常解析为「成分数量」表而非名单（实测 半导体/机器人），必须选股兜底。
+   * 成功按板块名进程缓存；失败仅告警返回 null。
+   * @param name 板块名称（query 以名称为锚点）
+   * @param boardCode 板块码（可选，query 兜底用）
+   */
+  async getMxBoardMembers(
+    name: unknown,
+    boardCode?: string | null,
+  ): Promise<BoardMemberList | null> {
+    const clean = cleanSectorName(name);
+    const code = String(boardCode || '').trim().toUpperCase();
+    const isBoardCode = /^BK\d+$/.test(code);
+    if (!clean && !isBoardCode) return null;
+    const cacheKey = clean || code;
+    if (mxBoardMembersCache.has(cacheKey)) return mxBoardMembersCache.get(cacheKey)!;
+
+    const apiKey = getApiKey();
+    if (!apiKey) return null;
+
+    // 1) 妙想 query：概念指数精确成分名单
+    const listQueries = [
+      clean ? `${clean}板块成分股列表` : '',
+      clean ? `${clean}板块成分股` : '',
+      isBoardCode ? `${code}成分股` : '',
+    ].filter(Boolean);
+    for (const query of listQueries) {
+      try {
+        const resp = await axios.post(
+          MX_QUERY_URL,
+          { toolQuery: query },
+          { headers: { 'Content-Type': 'application/json', apikey: apiKey }, timeout: 90000 },
+        );
+        const members = parseMxMemberTables(resp.data);
+        if (members.length) {
+          const result: BoardMemberList = { members, total: members.length, source: 'mx-index' };
+          mxBoardMembersCache.set(cacheKey, result);
+          logger.info(`[ma38] 妙想成分名单命中(${query}): ${members.length} 只`);
+          return result;
+        }
+      } catch (error: any) {
+        logger.warn(`[ma38] 妙想查询成分名单失败(${query}): ${error?.message || error}`);
+      }
+      await sleep(MX_MEMBER_QUERY_GAP_MS);
+    }
+
+    // 2) 妙想选股：行业板块全量股票（query 失败/非名单时兜底）
+    const screenQueries = [
+      clean ? `${clean}行业全部股票` : '',
+      clean ? `${clean}板块成分股` : '',
+    ].filter(Boolean);
+    for (const query of screenQueries) {
+      try {
+        const resp = await axios.post(
+          MX_XUANGU_URL,
+          { keyword: query },
+          { headers: { 'Content-Type': 'application/json', apikey: apiKey }, timeout: 90000 },
+        );
+        const parsed = parseMxScreenRows(resp.data);
+        if (parsed.members.length) {
+          const result: BoardMemberList = {
+            members: parsed.members,
+            total: parsed.total,
+            source: 'mx-screen',
+          };
+          mxBoardMembersCache.set(cacheKey, result);
+          logger.info(
+            `[ma38] 妙想选股成分名单命中(${query}): 返回 ${parsed.members.length}/${parsed.total} 只`,
+          );
+          return result;
+        }
+      } catch (error: any) {
+        logger.warn(`[ma38] 妙想选股拉取成分名单失败(${query}): ${error?.message || error}`);
+      }
+      await sleep(MX_MEMBER_QUERY_GAP_MS);
+    }
+
+    logger.warn(`[ma38] 板块成分名单未命中: name=${clean || '-'}, boardCode=${code || '-'}`);
+    return null;
+  },
+
   /** 东财板块指数日K（真实 OHLC；仅作为妙想未命中时的兜底数据源）
    *  多源降级 push2 → push2delay；成功写进程缓存，失败返回 null。 */
   async getEastmoneyBoardKline(boardCode: string): Promise<BoardKlineBar[] | null> {
@@ -435,6 +595,7 @@ export const boardKlineProvider = {
   invalidateCache(): void {
     memberCountCache.clear();
     memberStocksCache.clear();
+    mxBoardMembersCache.clear();
     mxBoardCloseCache.clear();
     eastmoneyBoardKlineCache.clear();
   },

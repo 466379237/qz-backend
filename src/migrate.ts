@@ -1274,6 +1274,22 @@ async function runMigrations() {
       logger.warn('159 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 日内做T：监听名单「监听时段」（时长档位 + 到期窗口 + 索引 + 2 项配置；重复执行时列/索引已存在会报 1060/1061）
+    try {
+      const dotWatchWindowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '160AddDoTWatchMonitorWindow.sql'));
+      for (const stmt of dotWatchWindowStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('160AddDoTWatchMonitorWindow.sql 迁移完成（monitor 时段字段 / idx_dot_watch_active）');
+    } catch (error: any) {
+      logger.warn('160 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

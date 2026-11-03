@@ -1,0 +1,547 @@
+import { and, eq, gte, inArray, isNull, like, lte, or, sql } from 'drizzle-orm';
+import { getDb } from '../config/database.js';
+import { doTWatchStocks, intradayTRecords, stockPool } from '../db/schema.js';
+import {
+  DoTError,
+  assertDateKey,
+  dateKeyToDayEnd,
+  dateKeyToDayStart,
+  formatLocalDateTime,
+  num,
+  nullableNum,
+} from '../utils/doTCommon.js';
+import { formatRemainingText } from '../utils/doTWatchWindow.js';
+import {
+  DOT_CONDITION_ORDER_STATUS,
+  DOT_DIRECTION,
+  DOT_ENTRY_STATUS,
+  DOT_ENTRY_STATUS_BY_TYPE,
+  DOT_ENTRY_STATUS_LABEL,
+  DOT_ENTRY_TYPE,
+  DOT_STATUS,
+  DOT_WATCH_STATUS,
+} from '../constants/doTParams.js';
+import type {
+  DoTConditionOrderStatus,
+  DoTEntryStatus,
+  DoTEntryType,
+} from '../constants/doTParams.js';
+
+/**
+ * 统一列表查询（做T 记录 + 监听股票，GET /do-t/entries）
+ *
+ * 为什么不用 UNION：两张表字段差异大（记录有不亏/目标价与条件单，监听有到期窗口），
+ * UNION 需要把两侧补齐成同一列集合并用 NULL 占位，SQL 可读性差且排序/分页要额外包一层；
+ * 单用户的记录量级小（千级），采用「两侧分别按索引过滤 → 内存归并排序 → slice 分页」，
+ * 只投影列表需要的瘦字段，没有大字段，性能可接受且分页无重复（(entryType,id) 天然唯一）。
+ *
+ * 日期口径：RECORD 用 trade_date；WATCH 用 monitor_start_at（「什么时候加的监听」），
+ * 两者均按自然日 [dayStart, dayEnd] 区间比较。
+ */
+
+export interface DoTEntryQuery {
+  entryType?: string;
+  status?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  stockCode?: string;
+  keyword?: string;
+  conditionOrderStatus?: string;
+  sortField?: string;
+  sortOrder?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}
+
+export interface DoTEntryItem {
+  entryType: 'RECORD' | 'WATCH';
+  id: number;
+  recordUuid: string | null;
+  watchId: number | null;
+  stockCode: string;
+  stockName: string;
+  status: DoTEntryStatus;
+  statusLabel: string;
+  direction: string | null;
+  openPrice: number | null;
+  breakevenClosePrice: number | null;
+  targetClosePrice: number | null;
+  conditionOrderStatus: DoTConditionOrderStatus | null;
+  monitorStartAt: string | null;
+  monitorEndAt: string | null;
+  remainingText: string | null;
+  monitorDuration: string | null;
+  targetPrice: number | null;
+  note: string | null;
+  updatedAt: string | null;
+  inHolding: boolean;
+  hasTodayRecord: boolean;
+}
+
+/** 批量删除的单条标识（类型 + 主键） */
+export interface DoTEntryKey {
+  entryType: 'RECORD' | 'WATCH';
+  id: number;
+}
+
+/** 排序字段白名单（默认最近活动时间倒序） */
+const SORT_FIELDS = ['updatedAt', 'stockCode', 'status', 'openPrice'] as const;
+type EntrySortField = (typeof SORT_FIELDS)[number];
+
+/** 状态排序权重（与列表展示顺序一致） */
+const STATUS_ORDER: Record<DoTEntryStatus, number> = {
+  PENDING_BUY: 0,
+  PENDING_SELL: 1,
+  MONITORING: 2,
+  FILLED: 3,
+  ABANDONED: 4,
+  EXPIRED: 5,
+};
+
+function readEntryType(value: unknown): DoTEntryType {
+  const text = String(value ?? '').trim().toUpperCase();
+  if (!text) return DOT_ENTRY_TYPE.ALL;
+  if (!Object.values(DOT_ENTRY_TYPE).includes(text as DoTEntryType)) {
+    throw new DoTError(1001, 'entryType 仅支持 ALL / RECORD / WATCH');
+  }
+  return text as DoTEntryType;
+}
+
+function readStatus(value: unknown, entryType: DoTEntryType): DoTEntryStatus | null {
+  const text = String(value ?? '').trim().toUpperCase();
+  if (!text) return null;
+  if (!Object.values(DOT_ENTRY_STATUS).includes(text as DoTEntryStatus)) {
+    throw new DoTError(1001, 'status 参数无效');
+  }
+  const status = text as DoTEntryStatus;
+  if (entryType !== DOT_ENTRY_TYPE.ALL
+    && !DOT_ENTRY_STATUS_BY_TYPE[entryType].includes(status)) {
+    throw new DoTError(1001, `${entryType} 不支持状态 ${status}`);
+  }
+  return status;
+}
+
+/** 归一化关键词，去掉 LIKE 通配符，避免用户输入扩大匹配范围 */
+function readKeyword(value: unknown): string {
+  return String(value ?? '').trim().replace(/[%_]/g, '').slice(0, 32);
+}
+
+/** RECORD 的库内状态 → 统一状态 */
+function recordEntryStatus(status: string, direction: string): DoTEntryStatus {
+  if (status === DOT_STATUS.OPEN || status === DOT_STATUS.PARTIAL) {
+    return direction === DOT_DIRECTION.BUY_FIRST
+      ? DOT_ENTRY_STATUS.PENDING_SELL
+      : DOT_ENTRY_STATUS.PENDING_BUY;
+  }
+  if (status === DOT_STATUS.FILLED) return DOT_ENTRY_STATUS.FILLED;
+  if (status === DOT_STATUS.ABANDONED) return DOT_ENTRY_STATUS.ABANDONED;
+  return DOT_ENTRY_STATUS.EXPIRED;
+}
+
+function toTime(value: string | null): number {
+  if (!value) return 0;
+  const date = new Date(String(value).replace(' ', 'T'));
+  return Number.isNaN(date.getTime()) ? 0 : date.getTime();
+}
+
+export class DoTEntryService {
+  /** 统一列表（服务端分页；两类记录归并后按「最近活动时间」倒序） */
+  async listEntries(userId: number, query: DoTEntryQuery) {
+    const entryType = readEntryType(query.entryType);
+    const status = readStatus(query.status, entryType);
+    const keyword = readKeyword(query.keyword);
+    const stockCode = String(query.stockCode ?? '').trim();
+    assertDateKey(query.dateFrom, 'dateFrom');
+    assertDateKey(query.dateTo, 'dateTo');
+
+    const page = Math.max(1, Math.trunc(num(query.page, 1)));
+    const pageSizeRaw = Math.trunc(num(query.pageSize, 20));
+    if (pageSizeRaw <= 0 || pageSizeRaw > 100) {
+      throw new DoTError(1001, 'pageSize 需在 1-100 之间');
+    }
+    const pageSize = pageSizeRaw;
+
+    const conditionOrderStatus = query.conditionOrderStatus
+      ? String(query.conditionOrderStatus).toUpperCase()
+      : '';
+    if (conditionOrderStatus
+      && !Object.values(DOT_CONDITION_ORDER_STATUS).includes(conditionOrderStatus as DoTConditionOrderStatus)) {
+      throw new DoTError(1001, 'conditionOrderStatus 参数无效');
+    }
+
+    const sortField: EntrySortField = SORT_FIELDS.includes(query.sortField as EntrySortField)
+      ? (query.sortField as EntrySortField)
+      : 'updatedAt';
+    const ascOrder = query.sortOrder === 'asc';
+
+    const now = new Date();
+    const db = getDb();
+    const [holdingCodes, todayCodes] = await Promise.all([
+      this.holdingCodes(userId),
+      this.todayRecordCodes(userId),
+    ]);
+
+    const records: DoTEntryItem[] = [];
+    const watches: DoTEntryItem[] = [];
+
+    // 记录侧：状态为 MONITORING 时不可能命中任何做T 记录，直接跳过查询
+    const wantRecords = entryType !== DOT_ENTRY_TYPE.WATCH
+      && status !== DOT_ENTRY_STATUS.MONITORING;
+
+    if (wantRecords) {
+      const conditions: any[] = [
+        eq(intradayTRecords.userId, userId),
+        isNull(intradayTRecords.deletedAt),
+        stockCode ? eq(intradayTRecords.stockCode, stockCode) : undefined,
+        conditionOrderStatus
+          ? eq(intradayTRecords.conditionOrderStatus, conditionOrderStatus)
+          : undefined,
+        query.dateFrom ? gte(intradayTRecords.tradeDate, dateKeyToDayStart(query.dateFrom)) : undefined,
+        query.dateTo ? lte(intradayTRecords.tradeDate, dateKeyToDayEnd(query.dateTo)) : undefined,
+        keyword
+          ? or(
+            like(intradayTRecords.stockCode, `%${keyword}%`),
+            like(intradayTRecords.stockName, `%${keyword}%`),
+          )
+          : undefined,
+      ];
+
+      if (status === DOT_ENTRY_STATUS.PENDING_BUY) {
+        conditions.push(inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]));
+        conditions.push(eq(intradayTRecords.direction, DOT_DIRECTION.SELL_FIRST));
+      } else if (status === DOT_ENTRY_STATUS.PENDING_SELL) {
+        conditions.push(inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]));
+        conditions.push(eq(intradayTRecords.direction, DOT_DIRECTION.BUY_FIRST));
+      } else if (status === DOT_ENTRY_STATUS.FILLED) {
+        conditions.push(eq(intradayTRecords.status, DOT_STATUS.FILLED));
+      } else if (status === DOT_ENTRY_STATUS.ABANDONED) {
+        conditions.push(eq(intradayTRecords.status, DOT_STATUS.ABANDONED));
+      } else if (status === DOT_ENTRY_STATUS.EXPIRED) {
+        conditions.push(eq(intradayTRecords.status, DOT_STATUS.EXPIRED));
+      }
+
+      const rows = await db
+        .select({
+          id: intradayTRecords.id,
+          uuid: intradayTRecords.uuid,
+          stockCode: intradayTRecords.stockCode,
+          stockName: intradayTRecords.stockName,
+          direction: intradayTRecords.direction,
+          status: intradayTRecords.status,
+          openPrice: intradayTRecords.openPrice,
+          breakevenClosePrice: intradayTRecords.breakevenClosePrice,
+          targetClosePrice: intradayTRecords.targetClosePrice,
+          conditionOrderStatus: intradayTRecords.conditionOrderStatus,
+          note: intradayTRecords.note,
+          updatedAt: intradayTRecords.updatedAt,
+        })
+        .from(intradayTRecords)
+        .where(and(...conditions));
+
+      for (const row of rows) {
+        const unified = recordEntryStatus(row.status, row.direction);
+        records.push({
+          entryType: 'RECORD',
+          id: row.id,
+          recordUuid: row.uuid,
+          watchId: null,
+          stockCode: row.stockCode,
+          stockName: row.stockName,
+          status: unified,
+          statusLabel: DOT_ENTRY_STATUS_LABEL[unified],
+          direction: row.direction,
+          openPrice: num(row.openPrice),
+          breakevenClosePrice: num(row.breakevenClosePrice),
+          targetClosePrice: num(row.targetClosePrice),
+          conditionOrderStatus: row.conditionOrderStatus as DoTConditionOrderStatus,
+          monitorStartAt: null,
+          monitorEndAt: null,
+          remainingText: null,
+          monitorDuration: null,
+          targetPrice: null,
+          note: row.note ? String(row.note).slice(0, 60) : null,
+          updatedAt: formatLocalDateTime(row.updatedAt),
+          inHolding: holdingCodes.has(row.stockCode),
+          hasTodayRecord: todayCodes.has(row.stockCode),
+        });
+      }
+    }
+
+    // 监听侧：状态为 RECORD 语义（待回买/待回卖/已完成/已结束）时不可能命中监听行；
+    // 条件单是记录独有字段，带该筛选时监听行一律不参与（避免「筛已挂条件单」却混入监听股票）
+    const wantWatches = entryType !== DOT_ENTRY_TYPE.RECORD
+      && !conditionOrderStatus
+      && status !== DOT_ENTRY_STATUS.PENDING_BUY
+      && status !== DOT_ENTRY_STATUS.PENDING_SELL
+      && status !== DOT_ENTRY_STATUS.FILLED
+      && status !== DOT_ENTRY_STATUS.ABANDONED;
+
+    if (wantWatches) {
+      const conditions: any[] = [
+        eq(doTWatchStocks.userId, userId),
+        isNull(doTWatchStocks.deletedAt),
+        stockCode ? eq(doTWatchStocks.stockCode, stockCode) : undefined,
+        query.dateFrom ? gte(doTWatchStocks.monitorStartAt, dateKeyToDayStart(query.dateFrom)) : undefined,
+        query.dateTo ? lte(doTWatchStocks.monitorStartAt, dateKeyToDayEnd(query.dateTo)) : undefined,
+        keyword
+          ? or(
+            like(doTWatchStocks.stockCode, `%${keyword}%`),
+            like(doTWatchStocks.stockName, `%${keyword}%`),
+          )
+          : undefined,
+      ];
+
+      // 状态（监控中/已过期）在 JS 侧按 end_at 判定：
+      // DATETIME 列的驱动时区换算与 drizzle 对 raw sql Date 参数的本地字符串化不一致，
+      // 在 SQL 侧比较会有数小时偏差（会把当天 15:00 的文件误判为已过期）。
+      const rows = await db
+        .select({
+          id: doTWatchStocks.id,
+          stockCode: doTWatchStocks.stockCode,
+          stockName: doTWatchStocks.stockName,
+          monitorDuration: doTWatchStocks.monitorDuration,
+          monitorStartAt: doTWatchStocks.monitorStartAt,
+          monitorEndAt: doTWatchStocks.monitorEndAt,
+          monitorStatus: doTWatchStocks.monitorStatus,
+          targetPrice: doTWatchStocks.targetPrice,
+          note: doTWatchStocks.note,
+          updatedAt: doTWatchStocks.updatedAt,
+        })
+        .from(doTWatchStocks)
+        .where(and(...conditions));
+
+      const watchRows = rows.filter((row) => {
+        const endAt = row.monitorEndAt instanceof Date
+          ? row.monitorEndAt
+          : new Date(String(row.monitorEndAt));
+        const expired = row.monitorStatus === DOT_WATCH_STATUS.EXPIRED
+          || endAt.getTime() <= now.getTime();
+        if (status === DOT_ENTRY_STATUS.MONITORING) return !expired;
+        if (status === DOT_ENTRY_STATUS.EXPIRED) return expired;
+        return true;
+      });
+
+      // 惰性过期回写（并发安全：带 status='ACTIVE' 条件，重复请求只有第一个生效；
+      // 过期判定始终以 monitor_end_at 为准，回写失败/滞后不会影响列表与 P1 过滤结果）
+      const staleIds = watchRows
+        .filter((row) => row.monitorStatus === DOT_WATCH_STATUS.ACTIVE
+          && (row.monitorEndAt instanceof Date
+            ? row.monitorEndAt.getTime()
+            : new Date(String(row.monitorEndAt)).getTime()) <= now.getTime())
+        .map((row) => row.id);
+      if (staleIds.length > 0) {
+        await db.update(doTWatchStocks)
+          .set({ monitorStatus: DOT_WATCH_STATUS.EXPIRED })
+          .where(and(
+            inArray(doTWatchStocks.id, staleIds),
+            eq(doTWatchStocks.monitorStatus, DOT_WATCH_STATUS.ACTIVE),
+          ));
+      }
+
+      for (const row of watchRows) {
+        const endAt = row.monitorEndAt instanceof Date
+          ? row.monitorEndAt
+          : new Date(String(row.monitorEndAt));
+        const expired = row.monitorStatus === DOT_WATCH_STATUS.EXPIRED
+          || endAt.getTime() <= now.getTime();
+        const unified: DoTEntryStatus = expired
+          ? DOT_ENTRY_STATUS.EXPIRED
+          : DOT_ENTRY_STATUS.MONITORING;
+        watches.push({
+          entryType: 'WATCH',
+          id: row.id,
+          recordUuid: null,
+          watchId: row.id,
+          stockCode: row.stockCode,
+          stockName: row.stockName,
+          status: unified,
+          statusLabel: DOT_ENTRY_STATUS_LABEL[unified],
+          direction: null,
+          openPrice: null,
+          breakevenClosePrice: null,
+          targetClosePrice: null,
+          conditionOrderStatus: null,
+          monitorStartAt: formatLocalDateTime(row.monitorStartAt),
+          monitorEndAt: formatLocalDateTime(endAt),
+          remainingText: formatRemainingText(endAt, now),
+          monitorDuration: row.monitorDuration,
+          targetPrice: nullableNum(row.targetPrice),
+          note: row.note ?? null,
+          updatedAt: formatLocalDateTime(row.updatedAt),
+          inHolding: holdingCodes.has(row.stockCode),
+          hasTodayRecord: todayCodes.has(row.stockCode),
+        });
+      }
+    }
+
+    // 归并排序：默认 updatedAt 倒序；同时间用 (entryType, id) 兜底，保证翻页稳定无重复
+    const merged = [...records, ...watches];
+    merged.sort((a, b) => {
+      let cmp = 0;
+      if (sortField === 'stockCode') {
+        cmp = a.stockCode.localeCompare(b.stockCode);
+      } else if (sortField === 'status') {
+        cmp = STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
+      } else if (sortField === 'openPrice') {
+        const av = a.openPrice;
+        const bv = b.openPrice;
+        if (av === null && bv === null) cmp = 0;
+        else if (av === null) cmp = 1;
+        else if (bv === null) cmp = -1;
+        else cmp = av - bv;
+      } else {
+        cmp = toTime(a.updatedAt) - toTime(b.updatedAt);
+      }
+      if (cmp === 0) cmp = a.entryType.localeCompare(b.entryType) || a.id - b.id;
+      return ascOrder ? cmp : -cmp;
+    });
+
+    const total = merged.length;
+    const start = (page - 1) * pageSize;
+    return {
+      list: merged.slice(start, start + pageSize),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  /**
+   * 批量删除（软删；两类混合，整批事务）
+   *
+   * 入参：`{ items: [{ entryType: 'RECORD'|'WATCH', id }] }`（≤100，去重）
+   * 任一条不存在 / 不属于当前用户 / 已被删除 → 整批回滚，details.missingIds 返回缺失项。
+   *
+   * 状态规则：
+   *   - 允许删除 OPEN/PARTIAL（待回买/待回卖）记录：用户可能录错或已私下处理，
+   *     强制先「结束」反而会留下一条无法再从列表删除的 ABANDONED 记录；
+   *     删除后不再出现在待办，前端确认框有二次提示。
+   *   - 监听股票（含已过期）直接可删（软删，重新添加会恢复原行）。
+   *   - 只软删主表：成交明细（intraday_t_fills）与条件单流水（intraday_t_condition_logs）保留，
+   *     与单条删除 `/records/:id` 的处理口径一致，不做物理删除。
+   *
+   * 并发：事务内先 `SELECT ... FOR UPDATE` 锁定两类目标行，再判定 missing；
+   * 若同一行被并发删除，第二个事务会看到 deleted_at 非空并整批回滚。
+   */
+  async batchRemove(userId: number, body: unknown) {
+    const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const rawItems = payload.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      throw new DoTError(1001, '请选择要删除的条目');
+    }
+    if (rawItems.length > 100) {
+      throw new DoTError(1001, '单次最多删除 100 条');
+    }
+
+    const items: DoTEntryKey[] = [];
+    for (const raw of rawItems as any[]) {
+      const entryType = String(raw?.entryType ?? '').trim().toUpperCase();
+      if (entryType !== 'RECORD' && entryType !== 'WATCH') {
+        throw new DoTError(1001, 'items 的 entryType 仅支持 RECORD / WATCH');
+      }
+      const id = Number(raw?.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new DoTError(1001, 'items 的 id 需为正整数');
+      }
+      items.push({ entryType, id });
+    }
+
+    // 去重（同一类型 + id 重复提交不会重复删/误报 missing）
+    const uniqueMap = new Map<string, DoTEntryKey>();
+    for (const item of items) uniqueMap.set(`${item.entryType}:${item.id}`, item);
+    const uniqueItems = [...uniqueMap.values()];
+    const recordIds = uniqueItems.filter((item) => item.entryType === 'RECORD').map((item) => item.id);
+    const watchIds = uniqueItems.filter((item) => item.entryType === 'WATCH').map((item) => item.id);
+
+    const db = getDb();
+    return db.transaction(async (tx) => {
+      const recordRows = recordIds.length > 0
+        ? await tx.select({ id: intradayTRecords.id })
+          .from(intradayTRecords)
+          .where(and(
+            eq(intradayTRecords.userId, userId),
+            inArray(intradayTRecords.id, recordIds),
+            isNull(intradayTRecords.deletedAt),
+          ))
+          .for('update')
+        : [];
+      const watchRows = watchIds.length > 0
+        ? await tx.select({ id: doTWatchStocks.id })
+          .from(doTWatchStocks)
+          .where(and(
+            eq(doTWatchStocks.userId, userId),
+            inArray(doTWatchStocks.id, watchIds),
+            isNull(doTWatchStocks.deletedAt),
+          ))
+          .for('update')
+        : [];
+
+      const foundRecords = new Set(recordRows.map((row) => row.id));
+      const foundWatches = new Set(watchRows.map((row) => row.id));
+      const missingIds = uniqueItems.filter((item) => (item.entryType === 'RECORD'
+        ? !foundRecords.has(item.id)
+        : !foundWatches.has(item.id)));
+      if (missingIds.length > 0) {
+        throw new DoTError(1005, '部分条目不存在或无权限，整批已回滚', { missingIds });
+      }
+
+      const now = new Date();
+      if (recordIds.length > 0) {
+        await tx.update(intradayTRecords)
+          .set({ deletedAt: now, deletedBy: userId, updatedAt: now })
+          .where(and(
+            eq(intradayTRecords.userId, userId),
+            inArray(intradayTRecords.id, recordIds),
+            isNull(intradayTRecords.deletedAt),
+          ));
+      }
+      if (watchIds.length > 0) {
+        await tx.update(doTWatchStocks)
+          .set({ deletedAt: now, updatedAt: now })
+          .where(and(
+            eq(doTWatchStocks.userId, userId),
+            inArray(doTWatchStocks.id, watchIds),
+            isNull(doTWatchStocks.deletedAt),
+          ));
+      }
+
+      return {
+        deleted: { records: recordIds.length, watches: watchIds.length },
+        total: uniqueItems.length,
+      };
+    });
+  }
+
+  /** 当前持仓股票集合（quantity>0 且未软删） */
+  private async holdingCodes(userId: number): Promise<Set<string>> {
+    const db = getDb();
+    const rows = await db
+      .select({ stockCode: stockPool.stockCode })
+      .from(stockPool)
+      .where(and(
+        eq(stockPool.userId, userId),
+        isNull(stockPool.deletedAt),
+        sql`${stockPool.quantity} > 0`,
+      ));
+    return new Set(rows.map((row) => row.stockCode));
+  }
+
+  /** 当日已有做T 记录的股票集合（自然日口径） */
+  private async todayRecordCodes(userId: number): Promise<Set<string>> {
+    const todayKey = (formatLocalDateTime(new Date()) ?? '').slice(0, 10);
+    if (!todayKey) return new Set();
+    const db = getDb();
+    const rows = await db
+      .select({ stockCode: intradayTRecords.stockCode })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        isNull(intradayTRecords.deletedAt),
+        gte(intradayTRecords.tradeDate, dateKeyToDayStart(todayKey)),
+        lte(intradayTRecords.tradeDate, dateKeyToDayEnd(todayKey)),
+      ));
+    return new Set(rows.map((row) => row.stockCode));
+  }
+}
+
+export const doTEntryService = new DoTEntryService();

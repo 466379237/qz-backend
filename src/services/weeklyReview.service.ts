@@ -1,7 +1,8 @@
-import { eq, and, isNull, gte, lt, inArray, desc, count, sql } from 'drizzle-orm';
+import { eq, and, isNull, gte, gt, lt, asc, inArray, desc, count, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { weeklyReviews, weeklyReviewStocks, holdingSnapshots } from '../db/schema.js';
+import { weeklyReviews, weeklyReviewStocks, holdingSnapshots, stockPool } from '../db/schema.js';
+import { prevTradingDay } from '../utils/tradingDays.js';
 import { logger } from '../utils/logger.js';
 
 /** 个股决策枚举 */
@@ -44,6 +45,11 @@ function dayStart(key: string): Date {
   return new Date(`${key}T00:00:00`);
 }
 
+/** 本地时区今天 YYYY-MM-DD */
+function todayKey(): string {
+  return toDateKey(new Date());
+}
+
 /** 规范化日期入参为 YYYY-MM-DD（非法值返回 null） */
 function normalizeDateStr(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -70,7 +76,11 @@ function num(v: unknown): number | null {
 export class WeeklyReviewService {
   /**
    * 周内持仓数据：按「周区间内出现过持仓（quantity>0）的股票」分组，
-   * 输出周初价/周末价/周涨跌幅/周末浮盈/趋势，供周复盘页表格展示与决策填写
+   * 输出周初价/周末价/周涨跌幅/周末浮盈/趋势，供周复盘页表格展示与决策填写。
+   *
+   * 当前周兜底：所选周包含今天且周内完全没有快照时（如周一刚开盘），
+   * 回退到「上一个 A 股交易日」的持仓快照展示；此时周初价/周涨跌幅为空（待本周有快照后再算），
+   * 并返回实际快照日期 dataDate 供前端标注数据时效。
    */
   async getWeekData(userId: number, startDate: string, endDate: string) {
     const start = normalizeDateStr(startDate);
@@ -104,6 +114,24 @@ export class WeeklyReviewService {
         lt(holdingSnapshots.snapshotDate, rangeEndExclusive),
       ))
       .orderBy(holdingSnapshots.snapshotDate);
+
+    const today = todayKey();
+    const isCurrentWeek = today >= start && today <= end;
+
+    // 当前周完全没有快照：回退到上一个交易日快照（周初价/周涨跌留空）
+    if (rows.length === 0 && isCurrentWeek) {
+      const fallback = await this.getLatestHeldSnapshot(userId, prevTradingDay(today));
+      if (fallback.stocks.length) {
+        return {
+          weekStartDate: start,
+          weekEndDate: end,
+          isCurrentWeek,
+          fallback: true,
+          dataDate: fallback.dataDate,
+          stocks: fallback.stocks,
+        };
+      }
+    }
 
     // 按股票分组（组内已按快照时间升序）；仅保留周内出现过持仓的股票
     const groupMap = new Map<string, typeof rows>();
@@ -157,7 +185,117 @@ export class WeeklyReviewService {
         return pnlB - pnlA;
       });
 
-    return { weekStartDate: start, weekEndDate: end, stocks };
+    return {
+      weekStartDate: start,
+      weekEndDate: end,
+      isCurrentWeek,
+      fallback: false,
+      dataDate: null,
+      stocks,
+    };
+  }
+
+  /**
+   * 当前周无快照时的兜底数据：取「上一个交易日（含）之前」最近一个有快照的交易日批次。
+   * - 只取该批次当天的快照（避免把更早的老快照当成当前持仓，历史脏数据里可能有未清零的旧行）；
+   * - 每股按 id 升序覆盖，取该日最后一次上传的数据；
+   * - 再与 stock_pool 当前持仓（quantity>0）取交集，确保展示的都是当前仍持有的股票；
+   * - 周初价/周涨跌幅留空，避免把跨周数据伪造成本周涨跌。
+   * @param maxDateKey 兜底截止业务日期（上一个交易日 YYYY-MM-DD）
+   */
+  private async getLatestHeldSnapshot(userId: number, maxDateKey: string) {
+    const db = getDb();
+    const rangeEndExclusive = dayStart(maxDateKey);
+    rangeEndExclusive.setDate(rangeEndExclusive.getDate() + 1);
+
+    // 1) 找到截止日前最近一个有快照的业务日期（上一个交易日当天没有上传时继续往前找）
+    const [latestDay] = await db
+      .select({ snapshotDate: holdingSnapshots.snapshotDate })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        lt(holdingSnapshots.snapshotDate, rangeEndExclusive),
+      ))
+      .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
+      .limit(1);
+    if (!latestDay) return { dataDate: null, stocks: [] };
+
+    const dataDate = toDateKey(latestDay.snapshotDate);
+    const dayStartAt = dayStart(dataDate);
+    const dayEndExclusive = dayStart(dataDate);
+    dayEndExclusive.setDate(dayEndExclusive.getDate() + 1);
+
+    // 2) 只取该交易日批次的明细
+    const rows = await db
+      .select({
+        snapshotDate: holdingSnapshots.snapshotDate,
+        stockCode: holdingSnapshots.stockCode,
+        stockName: holdingSnapshots.stockName,
+        quantity: holdingSnapshots.quantity,
+        latestPrice: holdingSnapshots.latestPrice,
+        costPrice: holdingSnapshots.costPrice,
+        unrealizedPnl: holdingSnapshots.unrealizedPnl,
+        pnlRatio: holdingSnapshots.pnlRatio,
+        trendType: holdingSnapshots.trendType,
+        trendDays: holdingSnapshots.trendDays,
+      })
+      .from(holdingSnapshots)
+      .where(and(
+        eq(holdingSnapshots.userId, userId),
+        gte(holdingSnapshots.snapshotDate, dayStartAt),
+        lt(holdingSnapshots.snapshotDate, dayEndExclusive),
+      ))
+      .orderBy(asc(holdingSnapshots.id));
+
+    // 3) 当前实际持仓（以 stock_pool 为准，避免历史遗留的未清零旧快照被翻出来）
+    const poolRows = await db
+      .select({ stockCode: stockPool.stockCode })
+      .from(stockPool)
+      .where(and(
+        eq(stockPool.userId, userId),
+        gt(stockPool.quantity, 0),
+        isNull(stockPool.deletedAt),
+      ));
+    const heldCodes = new Set(poolRows.map((p) => p.stockCode));
+
+    const latestMap = new Map<string, (typeof rows)[number]>();
+    for (const r of rows) latestMap.set(r.stockCode, r);
+
+    const stocks = Array.from(latestMap.values())
+      .filter((r) => r.quantity > 0 && heldCodes.has(r.stockCode))
+      .map((r) => {
+        return {
+          stockCode: r.stockCode,
+          stockName: r.stockName,
+          weekStartPrice: null,
+          weekEndPrice: num(r.latestPrice),
+          costPrice: num(r.costPrice),
+          weekChangePct: null,
+          weekPnl: num(r.unrealizedPnl),
+          weekPnlRatio: num(r.pnlRatio),
+          quantity: r.quantity,
+          trendType: r.trendType || null,
+          trendDays: r.trendDays ?? null,
+          // 该批次实际快照日期（上一交易日未上传时可能是更早的交易日）
+          dataDate,
+          days: [{
+            date: dataDate,
+            latestPrice: num(r.latestPrice),
+            unrealizedPnl: num(r.unrealizedPnl),
+            pnlRatio: num(r.pnlRatio),
+            trendType: r.trendType || null,
+          }],
+        };
+      })
+      // 与正常路径一致：按周末浮盈降序
+      .sort((a, b) => {
+        const pnlA = a.weekPnl ?? Number.NEGATIVE_INFINITY;
+        const pnlB = b.weekPnl ?? Number.NEGATIVE_INFINITY;
+        if (pnlA === pnlB) return 0;
+        return pnlB - pnlA;
+      });
+
+    return { dataDate, stocks };
   }
 
   /**

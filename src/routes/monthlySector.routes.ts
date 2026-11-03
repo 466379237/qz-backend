@@ -17,6 +17,8 @@ export function registerMonthlySectorRoutes(app: Hono) {
   router.get('/ma38-indicators', (c) => monthlySectorController.ma38Indicators(c));
   // 查询某板块已落库的K线序列（点击板块名弹窗渲染K线+MA3/MA8）
   router.get('/ma38-kline', (c) => monthlySectorController.ma38Kline(c));
+  // 板块成分股名单（K线弹窗点击「成分 N 只」）
+  router.get('/ma38-members', (c) => monthlySectorController.ma38Members(c));
   // 保存全部概念板块38评分（个人复盘完成后落库，幂等）
   router.post('/ma38-scores', (c) => monthlySectorController.ma38Scores(c));
   // 某板块的评分落库记录（按交易日倒序，含每日热度分值），供「加分项明细」弹窗列表

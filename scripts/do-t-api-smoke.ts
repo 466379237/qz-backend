@@ -140,11 +140,11 @@ async function main() {
 
     // 2) 配置回显
     const settings = expectOk(await api(token, 'GET', '/api/v1/do-t/settings'), '读取配置');
-    assert.equal(settings.items.length, 11, 'do_t 配置应为 11 项（10 项费率/阈值 + 监听名单上限）');
+    assert.equal(settings.items.length, 13, 'do_t 配置应为 13 项（10 项费率/阈值 + 监听名单上限 + 监听时段 2 项）');
     const commission = settings.items.find((item: any) => item.key === 'do_t_commission_rate');
     assert.equal(commission.value, '0.00025');
     assert.equal(commission.source, 'db');
-    check('配置：11 项且佣金率为 0.00025、来源 db');
+    check('配置：13 项且佣金率为 0.00025、来源 db');
 
     // 3) 反T 创建成功
     const createdR1 = expectOk(await api(token, 'POST', '/api/v1/do-t/records', {

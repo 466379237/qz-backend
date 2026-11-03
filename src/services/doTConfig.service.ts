@@ -3,7 +3,9 @@ import {
   DOT_CONFIG_DEFINITIONS,
   DOT_CONFIG_GROUP,
   DOT_FEE_DEFAULTS,
+  DOT_WATCH_CLOSE_TIME_DEFAULT,
   DOT_WATCH_MAX_DEFAULT,
+  DOT_WATCH_WEEK_TRADING_DAYS_DEFAULT,
 } from '../constants/doTParams.js';
 import type { DoTFeeParams } from '../constants/doTParams.js';
 
@@ -19,9 +21,13 @@ export interface DoTConfig {
     cashReserveRatio: number;
     maxPositionRatio: number;
   };
-  /** 监听名单上限（「准备做T」名单，不含做T 记录本身） */
+  /** 监听名单上限与到期口径（「准备做T」名单，不含做T 记录本身） */
   watch: {
     max: number;
+    /** 到期收敛时刻 HH:mm（交易日收盘） */
+    closeTime: string;
+    /** 「1周」按交易日计数的天数 */
+    weekTradingDays: number;
   };
 }
 
@@ -32,6 +38,10 @@ export async function loadDoTConfig(): Promise<DoTConfig> {
     const raw = map.get(key);
     const n = Number(raw);
     return Number.isFinite(n) ? n : fallback;
+  };
+  const readText = (key: string, fallback: string) => {
+    const raw = map.get(key);
+    return raw && /^\d{2}:\d{2}$/.test(raw) ? raw : fallback;
   };
   return {
     fee: {
@@ -48,6 +58,8 @@ export async function loadDoTConfig(): Promise<DoTConfig> {
     },
     watch: {
       max: readNum('do_t_watch_max', DOT_WATCH_MAX_DEFAULT),
+      closeTime: readText('do_t_watch_close_time', DOT_WATCH_CLOSE_TIME_DEFAULT),
+      weekTradingDays: readNum('do_t_watch_week_trading_days', DOT_WATCH_WEEK_TRADING_DAYS_DEFAULT),
     },
   };
 }

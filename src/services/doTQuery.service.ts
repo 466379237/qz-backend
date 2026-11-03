@@ -1,6 +1,10 @@
-import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, like, lte, or, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { intradayTRecords, intradayTConditionLogs } from '../db/schema.js';
+import {
+  intradayTRecords,
+  intradayTConditionLogs,
+  doTWatchStocks,
+} from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import {
   DoTError,
@@ -16,6 +20,7 @@ import {
   DOT_CONDITION_ORDER_STATUS,
   DOT_DIRECTION,
   DOT_STATUS,
+  DOT_WATCH_STATUS,
 } from '../constants/doTParams.js';
 import type { DoTConditionOrderStatus, DoTDirection } from '../constants/doTParams.js';
 
@@ -33,6 +38,7 @@ export interface DoTListQuery {
   status?: string;
   stockCode?: string;
   conditionOrderStatus?: string;
+  keyword?: string;
   dateFrom?: string;
   dateTo?: string;
   sortField?: string;
@@ -147,11 +153,21 @@ export class DoTQueryService {
     return { list, total: num(total), page, pageSize };
   }
 
-  /** 统计摘要（与列表筛选项口径一致；按状态固定口径计算） */
+  /**
+   * 统计摘要（统一列表页统计条）
+   *
+   * 口径：
+   *   - 记录侧计数（待回买/待回卖/已完成/已结束/未挂条件单/净收益）沿用原口径；
+   *   - 新增监听侧计数（监控中/已过期）与两类总数（recordTotal/watchTotal）；
+   *   - 统一状态 EXPIRED = 记录 EXPIRED + 监听过期，避免前端两个口径；
+   *   - 统计条始终展示两类合计，因此**忽略 entryType / status**，但共用日期、代码、关键词、条件单筛选。
+   *   - WATCH 的日期口径与统一列表一致：monitor_start_at（加监听的时间）。
+   */
   async getStats(userId: number, query: DoTListQuery) {
     const db = getDb();
     assertDateKey(query.dateFrom, 'dateFrom');
     assertDateKey(query.dateTo, 'dateTo');
+    const keyword = String(query.keyword ?? '').trim().replace(/[%_]/g, '').slice(0, 32);
 
     const base = [
       eq(intradayTRecords.userId, userId),
@@ -161,6 +177,12 @@ export class DoTQueryService {
       query.conditionOrderStatus ? eq(intradayTRecords.conditionOrderStatus, query.conditionOrderStatus) : undefined,
       query.dateFrom ? gte(intradayTRecords.tradeDate, dateKeyToDayStart(query.dateFrom)) : undefined,
       query.dateTo ? lte(intradayTRecords.tradeDate, dateKeyToDayEnd(query.dateTo)) : undefined,
+      keyword
+        ? or(
+          like(intradayTRecords.stockCode, `%${keyword}%`),
+          like(intradayTRecords.stockName, `%${keyword}%`),
+        )
+        : undefined,
     ];
     const activeStatus = inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]);
 
@@ -175,6 +197,9 @@ export class DoTQueryService {
     const pendingBuy = await countWhere([activeStatus, eq(intradayTRecords.direction, DOT_DIRECTION.SELL_FIRST)]);
     const pendingSell = await countWhere([activeStatus, eq(intradayTRecords.direction, DOT_DIRECTION.BUY_FIRST)]);
     const closed = await countWhere([eq(intradayTRecords.status, DOT_STATUS.FILLED)]);
+    const abandoned = await countWhere([eq(intradayTRecords.status, DOT_STATUS.ABANDONED)]);
+    const recordExpired = await countWhere([eq(intradayTRecords.status, DOT_STATUS.EXPIRED)]);
+    const recordTotal = await countWhere([]);
     const noConditionOrder = await countWhere([
       activeStatus,
       inArray(intradayTRecords.conditionOrderStatus, [
@@ -188,12 +213,49 @@ export class DoTQueryService {
       .from(intradayTRecords)
       .where(and(...base, eq(intradayTRecords.status, DOT_STATUS.FILLED)));
 
+    const watchBase = [
+      eq(doTWatchStocks.userId, userId),
+      isNull(doTWatchStocks.deletedAt),
+      query.stockCode ? eq(doTWatchStocks.stockCode, query.stockCode) : undefined,
+      query.dateFrom ? gte(doTWatchStocks.monitorStartAt, dateKeyToDayStart(query.dateFrom)) : undefined,
+      query.dateTo ? lte(doTWatchStocks.monitorStartAt, dateKeyToDayEnd(query.dateTo)) : undefined,
+      keyword
+        ? or(
+          like(doTWatchStocks.stockCode, `%${keyword}%`),
+          like(doTWatchStocks.stockName, `%${keyword}%`),
+        )
+        : undefined,
+    ];
+    const now = new Date();
+    // 时间窗在 JS 侧判定（原因同统一列表：DATETIME 驱动时区与 raw sql Date 参数格式不一致）
+    const watchRows = await db
+      .select({
+        status: doTWatchStocks.monitorStatus,
+        endAt: doTWatchStocks.monitorEndAt,
+      })
+      .from(doTWatchStocks)
+      .where(and(...watchBase));
+    const toTime = (value: unknown) => {
+      const date = value instanceof Date ? value : new Date(String(value));
+      return Number.isNaN(date.getTime()) ? 0 : date.getTime();
+    };
+    const watchExpired = watchRows.filter((row) => row.status === DOT_WATCH_STATUS.EXPIRED
+      || toTime(row.endAt) <= now.getTime()).length;
+    const monitoring = watchRows.length - watchExpired;
+    const watchTotal = watchRows.length;
+
     return {
       pendingBuy,
       pendingSell,
       closed,
+      abandoned,
       noConditionOrder,
       netProfit: roundMoney(num(profitRow?.total)),
+      monitoring,
+      /** 统一「已过期」= 记录 EXPIRED + 监听过期 */
+      expired: watchExpired + recordExpired,
+      recordTotal,
+      watchTotal,
     };
   }
 
