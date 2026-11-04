@@ -29,6 +29,7 @@ import type {
 import { loadDoTConfig } from './doTConfig.service.js';
 import { calcFloatProfit, doTQuoteService } from './doTQuote.service.js';
 import type { DoTFloatProfitInput, DoTQuoteReason } from './doTQuote.service.js';
+import { buildRecordParent, distancePct, quoteSnapshot, STATUS_ORDER, toTime } from './doTEntryGroup.js';
 
 /**
  * 统一列表查询（做T 记录 + 监听股票，GET /do-t/entries）
@@ -79,6 +80,10 @@ export interface DoTEntryItem {
   updatedAt: string | null;
   inHolding: boolean;
   hasTodayRecord: boolean;
+  /** 首腿成交时间（父行「无现价时退化为最后登记笔」与子行排序依据） */
+  openTime: string | null;
+  /** 首腿数量（父行合计与「最近一笔」标注） */
+  openQty: number | null;
   /** 实时行情快照（监听行与未完成 RECORD 行合并；无数据为 null） */
   currentPrice: number | null;
   priceDirection: 'up' | 'down' | 'flat' | null;
@@ -91,10 +96,52 @@ export interface DoTEntryItem {
   diffTarget: number | null;
   /** 现价与不亏价的价差（元/股，正数=还差，负数=已越过） */
   diffBreakeven: number | null;
+  /** 距不亏价百分比：(现价-不亏价)/不亏价×100，保留 2 位；无现价为 null */
+  distBreakevenPct: number | null;
+  /** 距目标价百分比：(现价-目标价)/目标价×100，保留 2 位；无现价/无目标为 null */
+  distTargetPct: number | null;
+  /** 距首腿价百分比：(现价-首腿价)/首腿价×100，保留 2 位；无现价/无首腿为 null */
+  distOpenPct: number | null;
   /** 行情不可用原因（ok/stale/non_session/failed/not_applicable），前端 title 展示 */
   quoteReason: DoTQuoteReason;
   /** 行情时间（YYYY-MM-DD HH:mm:ss） */
   quoteTime: string | null;
+}
+
+/** 父行行情快照：现价/涨跌幅/是否过期，便于前端高亮与 title 说明 */
+export interface DoTEntryQuoteSnapshot {
+  currentPrice: number | null;
+  changePct: number | null;
+  priceDirection: 'up' | 'down' | 'flat' | null;
+  stale: boolean;
+  reason: DoTQuoteReason;
+  quoteTime: string | null;
+}
+
+/**
+ * 父行聚合附加字段（按 stockCode 聚合 RECORD）。
+ * 单笔股票不聚合：isGroup=false、children 为空，标量字段直接沿用该笔，保持旧口径。
+ */
+export interface DoTEntryGroup {
+  isGroup?: boolean;
+  /** 子行笔数（单笔为 1） */
+  childCount?: number;
+  /** 子行明细（openTime 正序，仅多笔父行返回） */
+  children?: DoTEntryItem[];
+  /** 数量合计（各子行首腿数量之和） */
+  totalQty?: number;
+  /** 父行关键价格所代表的子行 id（前端高亮用） */
+  selectedChildId?: number | null;
+  /** 多状态摘要（如「待回买 2 · 已完成 1」），单一状态为 null */
+  statusSummary?: string | null;
+  /** 多方向摘要（如「反T 2 · 正T 1」），单方向为 null */
+  directionSummary?: string | null;
+  /** 条件单聚合文案：已挂 / 2/3 已挂 / 未挂 */
+  conditionOrderSummary?: string | null;
+  /** 已进入目标区的未完成子行数（父行汇总用；与 childCount 同口径） */
+  targetReachedCount?: number;
+  /** 父行行情快照（与子行同股同源） */
+  quote?: DoTEntryQuoteSnapshot | null;
 }
 
 /** 批量删除的单条标识（类型 + 主键） */
@@ -106,16 +153,6 @@ export interface DoTEntryKey {
 /** 排序字段白名单（默认最近活动时间倒序） */
 const SORT_FIELDS = ['updatedAt', 'stockCode', 'status', 'openPrice'] as const;
 type EntrySortField = (typeof SORT_FIELDS)[number];
-
-/** 状态排序权重（与列表展示顺序一致） */
-const STATUS_ORDER: Record<DoTEntryStatus, number> = {
-  PENDING_BUY: 0,
-  PENDING_SELL: 1,
-  MONITORING: 2,
-  FILLED: 3,
-  ABANDONED: 4,
-  EXPIRED: 5,
-};
 
 function readEntryType(value: unknown): DoTEntryType {
   const text = String(value ?? '').trim().toUpperCase();
@@ -155,12 +192,6 @@ function recordEntryStatus(status: string, direction: string): DoTEntryStatus {
   if (status === DOT_STATUS.FILLED) return DOT_ENTRY_STATUS.FILLED;
   if (status === DOT_STATUS.ABANDONED) return DOT_ENTRY_STATUS.ABANDONED;
   return DOT_ENTRY_STATUS.EXPIRED;
-}
-
-function toTime(value: string | null): number {
-  if (!value) return 0;
-  const date = new Date(String(value).replace(' ', 'T'));
-  return Number.isNaN(date.getTime()) ? 0 : date.getTime();
 }
 
 export class DoTEntryService {
@@ -227,19 +258,8 @@ export class DoTEntryService {
           : undefined,
       ];
 
-      if (status === DOT_ENTRY_STATUS.PENDING_BUY) {
-        conditions.push(inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]));
-        conditions.push(eq(intradayTRecords.direction, DOT_DIRECTION.SELL_FIRST));
-      } else if (status === DOT_ENTRY_STATUS.PENDING_SELL) {
-        conditions.push(inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]));
-        conditions.push(eq(intradayTRecords.direction, DOT_DIRECTION.BUY_FIRST));
-      } else if (status === DOT_ENTRY_STATUS.FILLED) {
-        conditions.push(eq(intradayTRecords.status, DOT_STATUS.FILLED));
-      } else if (status === DOT_ENTRY_STATUS.ABANDONED) {
-        conditions.push(eq(intradayTRecords.status, DOT_STATUS.ABANDONED));
-      } else if (status === DOT_ENTRY_STATUS.EXPIRED) {
-        conditions.push(eq(intradayTRecords.status, DOT_STATUS.EXPIRED));
-      }
+      // 状态筛选不在这里下推：父行聚合后要「任一子行命中即整股展示」，
+      // 因此先取满足其余筛选条件的全部子行，再在分组阶段按状态过滤。
 
       const rows = await db
         .select({
@@ -254,6 +274,7 @@ export class DoTEntryService {
           targetClosePrice: intradayTRecords.targetClosePrice,
           conditionOrderStatus: intradayTRecords.conditionOrderStatus,
           note: intradayTRecords.note,
+          openTime: intradayTRecords.openTime,
           updatedAt: intradayTRecords.updatedAt,
           // 浮盈只依赖这些累计字段；不做 join，一并投影避免二次查询
           securityType: intradayTRecords.securityType,
@@ -310,6 +331,8 @@ export class DoTEntryService {
           updatedAt: formatLocalDateTime(row.updatedAt),
           inHolding: holdingCodes.has(row.stockCode),
           hasTodayRecord: todayCodes.has(row.stockCode),
+          openTime: formatLocalDateTime(row.openTime),
+          openQty: num(row.openQty),
           currentPrice: null,
           priceDirection: null,
           changePct: null,
@@ -318,6 +341,9 @@ export class DoTEntryService {
           floatProfit: null,
           diffTarget: null,
           diffBreakeven: null,
+          distBreakevenPct: null,
+          distTargetPct: null,
+          distOpenPct: null,
           // 未完成行稍后由行情服务覆盖；已完成/已结束保持 not_applicable
           quoteReason: 'not_applicable',
           quoteTime: null,
@@ -428,6 +454,8 @@ export class DoTEntryService {
           updatedAt: formatLocalDateTime(row.updatedAt),
           inHolding: holdingCodes.has(row.stockCode),
           hasTodayRecord: todayCodes.has(row.stockCode),
+          openTime: null,
+          openQty: null,
           currentPrice: null,
           priceDirection: null,
           changePct: null,
@@ -436,6 +464,9 @@ export class DoTEntryService {
           floatProfit: null,
           diffTarget: null,
           diffBreakeven: null,
+          distBreakevenPct: null,
+          distTargetPct: null,
+          distOpenPct: null,
           // 未完成行稍后由行情服务覆盖；已完成/已结束保持 not_applicable
           quoteReason: 'not_applicable',
           quoteTime: null,
@@ -484,10 +515,46 @@ export class DoTEntryService {
           item.diffBreakeven = fp.diffBreakeven;
         }
       }
+      // 三组距离统一在后端算（前端只格式化），避免与浮盈口径分叉；无现价时全部为 null → 前端显示「-」
+      if (item.entryType === 'RECORD' && quote.currentPrice != null) {
+        item.distBreakevenPct = distancePct(quote.currentPrice, item.breakevenClosePrice);
+        item.distTargetPct = distancePct(quote.currentPrice, item.targetClosePrice);
+        item.distOpenPct = distancePct(quote.currentPrice, item.openPrice);
+      }
     }
 
+    // 按股票聚合 RECORD（WATCH 本来就一只一条，保持独立行）：
+    // 父行只在「任一子行命中状态筛选」时出现，但子行全量返回，
+    // 避免筛「待回买」时把同股已完成的子行藏掉、父行状态也继续按聚合口径展示。
+    const groups = new Map<string, DoTEntryItem[]>();
+    for (const item of records) {
+      const list = groups.get(item.stockCode);
+      if (list) list.push(item);
+      else groups.set(item.stockCode, [item]);
+    }
+    const recordUnits: Array<DoTEntryItem & DoTEntryGroup> = [...groups.values()]
+      .filter((children) => status === null || children.some((child) => child.status === status))
+      .map((children) => {
+        if (children.length === 1) {
+          const single = children[0];
+          return {
+            ...single,
+            isGroup: false,
+            childCount: 1,
+            children: [] as DoTEntryItem[],
+            totalQty: single.openQty ?? 0,
+            selectedChildId: single.id,
+            statusSummary: null,
+            directionSummary: null,
+            conditionOrderSummary: null,
+            quote: quoteSnapshot(single),
+          };
+        }
+        return buildRecordParent(children);
+      });
+
     // 归并排序：默认 updatedAt 倒序；同时间用 (entryType, id) 兜底，保证翻页稳定无重复
-    const merged = [...records, ...watches];
+    const merged: Array<DoTEntryItem & DoTEntryGroup> = [...recordUnits, ...watches];
     merged.sort((a, b) => {
       let cmp = 0;
       if (sortField === 'stockCode') {
@@ -508,6 +575,7 @@ export class DoTEntryService {
       return ascOrder ? cmp : -cmp;
     });
 
+    // 服务端按父行分页（total = 去重后的股票/监听行数），页内子行全量返回
     const total = merged.length;
     const start = (page - 1) * pageSize;
     return {

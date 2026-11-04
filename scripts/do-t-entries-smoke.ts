@@ -26,6 +26,7 @@ import {
   intradayTFills, intradayTConditionLogs,
 } from '../src/db/schema.js';
 import { generateUuid } from '../src/utils/uuid.js';
+import { distancePct } from '../src/services/doTEntryGroup.js';
 
 let passed = 0;
 function check(label: string): void {
@@ -171,30 +172,33 @@ async function main() {
     assert.equal(noAuth.json?.code, 1003);
     check('鉴权：无 token → 401 / 1003');
 
-    // 2) 默认列表：两类混合、总数 8、无重复
+    // 2) 默认列表：按股票聚合后的父行 + 监听行，总数 5（600000/600001 两个父行 + 3 条监听）
     const all = expectOk(await api(token, 'GET', '/api/v1/do-t/entries'), '默认列表');
-    assert.equal(all.total, 8, '总数应为 5 条记录 + 3 条监听');
-    assert.equal(all.list.length, 8, '默认每页 20 条应一次返回全部');
+    assert.equal(all.total, 5, '总数应为 2 个做T父行 + 3 条监听');
+    assert.equal(all.list.length, 5, '默认每页 20 条应一次返回全部父行');
     const keys = all.list.map((item: any) => `${item.entryType}:${item.id}`);
-    assert.equal(new Set(keys).size, keys.length, '两类归并后不应出现重复行');
+    assert.equal(new Set(keys).size, keys.length, '两类归并后不应出现重复父行');
     assert.ok(all.list.some((item: any) => item.entryType === 'RECORD'), '应包含做T 记录');
     assert.ok(all.list.some((item: any) => item.entryType === 'WATCH'), '应包含监听股票');
-    check(`默认列表：total=8、无重复、两类混排（首行 ${all.list[0].stockName} / ${all.list[0].statusLabel}）`);
+    check(`默认列表：total=5、无重复（首行 ${all.list[0].stockName} / ${all.list[0].statusLabel}）`);
 
     // 3) entryType 过滤
     const onlyRecords = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?entryType=RECORD'), '仅记录');
-    assert.equal(onlyRecords.total, 5);
+    assert.equal(onlyRecords.total, 2, '5 条记录按股票聚合为 2 个父行');
     assert.ok(onlyRecords.list.every((item: any) => item.entryType === 'RECORD'));
     const onlyWatch = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?entryType=WATCH'), '仅监听');
     assert.equal(onlyWatch.total, 3);
     assert.ok(onlyWatch.list.every((item: any) => item.entryType === 'WATCH'));
-    check('entryType：RECORD=5 / WATCH=3');
+    check('entryType：RECORD=2（聚合后）/ WATCH=3');
 
     // 4) 统一状态映射
     const pendingBuy = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?status=PENDING_BUY'), '待回买');
     assert.equal(pendingBuy.total, 1, 'OPEN + 反T → 待回买');
     assert.equal(pendingBuy.list[0].direction, 'SELL_FIRST');
     assert.equal(pendingBuy.list[0].statusLabel, '待回买');
+    // 状态筛选命中子行，但父行带出同股全部子行（避免筛「待回买」时藏掉同股已完成/已结束的笔）
+    assert.equal(pendingBuy.list[0].childCount, 3);
+    assert.equal(pendingBuy.list[0].children.length, 3);
     const pendingSell = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?status=PENDING_SELL'), '待回卖');
     assert.equal(pendingSell.total, 1, 'PARTIAL + 正T → 待回卖');
     assert.equal(pendingSell.list[0].direction, 'BUY_FIRST');
@@ -240,11 +244,12 @@ async function main() {
 
     // 8) stockCode / keyword
     const byCode = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?stockCode=600000'), '按代码');
-    assert.equal(byCode.total, 4, '600000：3 条记录 + 1 条监听');
+    assert.equal(byCode.total, 2, '600000：1 个做T父行 + 1 条监听');
+    assert.equal(byCode.list.find((item: any) => item.entryType === 'RECORD').childCount, 3);
     const byKeyword = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?keyword=600002'), '关键词');
     assert.equal(byKeyword.total, 1, 'keyword 命中监听股 600002');
     assert.equal(byKeyword.list[0].entryType, 'WATCH');
-    check('代码/关键词：600000=4，keyword=600002 → 1');
+    check('代码/关键词：600000=2（1 父行 + 1 监听），keyword=600002 → 1');
 
     // 9) 排序：默认 updatedAt 倒序；stockCode 升序
     const firstTime = new Date(String(all.list[0].updatedAt).replace(' ', 'T')).getTime();
@@ -259,15 +264,17 @@ async function main() {
     }
     check(`排序：默认 updatedAt 倒序；stockCode 升序（${codes[0]} → ${codes.at(-1)}）`);
 
-    // 10) 分页：pageSize=3 三页，无重复且总数不变
+    // 10) 分页：按父行分页（pageSize=3 → 3/2/0，共 5 且跨页无重复，子行不跨页拆分）
     const page1 = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?page=1&pageSize=3'), '第1页');
     const page2 = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?page=2&pageSize=3'), '第2页');
     const page3 = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?page=3&pageSize=3'), '第3页');
-    assert.equal(page1.total, 8);
-    assert.equal(page1.list.length + page2.list.length + page3.list.length, 8);
+    assert.equal(page1.total, 5);
+    assert.equal(page1.list.length + page2.list.length + page3.list.length, 5);
     const pageKeys = [...page1.list, ...page2.list, ...page3.list].map((item: any) => `${item.entryType}:${item.id}`);
-    assert.equal(new Set(pageKeys).size, 8, '跨页不应出现重复行');
-    check('分页：pageSize=3 → 3/3/2，共 8 且跨页无重复');
+    assert.equal(new Set(pageKeys).size, 5, '跨页不应出现重复父行');
+    const groupOnPage = [...page1.list, ...page2.list].find((item: any) => item.isGroup);
+    assert.ok(groupOnPage && groupOnPage.children.length === groupOnPage.childCount, '同一父行的子行必须整组出现在同一页');
+    check('分页：按父行 pageSize=3 → 3/2/0，共 5 且跨页无重复');
 
     // 11) 惰性过期回写：状态仍为 ACTIVE 的过期行在查询后被置为 EXPIRED
     await api(token, 'GET', '/api/v1/do-t/entries?entryType=WATCH');
@@ -282,6 +289,73 @@ async function main() {
     const recordOnly = expectOk(await api(token, 'GET', '/api/v1/do-t/entries?entryType=RECORD'), '记录标记');
     assert.ok(recordOnly.list.every((item: any) => item.hasTodayRecord === false), '历史记录不属于今日做T');
     check('inHolding/hasTodayRecord：600002=false；历史记录 hasTodayRecord=false');
+
+    // 13) 父子聚合字段：同股 3 笔 → 父行；单笔 → 不聚合（无 children）
+    const parentRow = all.list.find((item: any) => item.entryType === 'RECORD' && item.stockCode === '600000');
+    assert.ok(parentRow, '应存在 600000 的父行');
+    assert.equal(parentRow.isGroup, true);
+    assert.equal(parentRow.childCount, 3);
+    assert.equal(parentRow.totalQty, 3000, '数量合计 = 1000 × 3');
+    assert.equal(parentRow.children.length, 3);
+    assert.deepEqual(
+      parentRow.children.map((child: any) => child.id),
+      [recordRows[0].id, recordRows[2].id, recordRows[3].id],
+      '子行按 openTime 正序（10-28 → 10-29 → 10-30）',
+    );
+    assert.equal(parentRow.conditionOrderSummary, '1/3 已挂');
+    assert.ok(String(parentRow.statusSummary).includes('待回买 1') && String(parentRow.statusSummary).includes('已完成 1'));
+    assert.equal(parentRow.directionSummary, null, '同股同方向不输出多方向摘要');
+    // 有现价时代表「离现价最近的未完成笔」（此处唯一未完成笔 = R1）；无现价退化为最后登记笔 R4
+    const expectedSelected = parentRow.quote?.currentPrice == null
+      ? recordRows[3].id
+      : recordRows[0].id;
+    assert.equal(parentRow.selectedChildId, expectedSelected);
+    assert.equal(typeof parentRow.quote?.stale, 'boolean');
+    const singleRow = expectOk(await api(
+      token, 'GET', '/api/v1/do-t/entries?entryType=RECORD&dateFrom=2026-10-28&dateTo=2026-10-28',
+    ), '单笔不聚合');
+    assert.equal(singleRow.total, 1);
+    assert.equal(singleRow.list[0].isGroup, false);
+    assert.equal(singleRow.list[0].childCount, 1);
+    assert.equal(singleRow.list[0].children.length, 0, '单笔不返回子列表');
+    assert.equal(singleRow.list[0].totalQty, 1000);
+    const watchRow = all.list.find((item: any) => item.entryType === 'WATCH');
+    assert.ok(watchRow && !watchRow.isGroup, '监听行不参与聚合');
+    check(`父子聚合：3 笔 → 父行（合计 3000 股 / 1/3 已挂 / 代表笔 ${expectedSelected}）；单笔无子列表`);
+
+    // 13.1) 距最新价的点数差：纯函数口径（手算对照）+ 接口一致性
+    //      反T 12.26×300（不亏 12.22 / 目标 12.15）：现价 12.30 → +0.65% / +1.23%
+    assert.equal(distancePct(12.30, 12.22), 0.65, '距不亏价应为 +0.65%');
+    assert.equal(distancePct(12.30, 12.15), 1.23, '距目标价应为 +1.23%');
+    // 正T 10.00×1000（不亏 10.02）：现价 9.98 → -0.40%（前端文案「还需再涨 0.40%」）
+    assert.equal(distancePct(9.98, 10.02), -0.4);
+    assert.equal(distancePct(12.22, 12.22), 0, '正好在不亏价时距离为 0，不出现 -0');
+    assert.equal(distancePct(12.3, null), null, '基准价缺失返回 null');
+    // 接口：无现价（非交易时段 / stale）三组距离必须全为 null；有现价时逐笔按同一公式复算
+    for (const row of recordOnly.list) {
+      const children = row.isGroup ? row.children : [row];
+      for (const child of children) {
+        if (child.currentPrice == null) {
+          assert.equal(child.distBreakevenPct, null, `子行 ${child.id} 无现价时距不亏应为 null`);
+          assert.equal(child.distTargetPct, null, `子行 ${child.id} 无现价时距目标应为 null`);
+          assert.equal(child.distOpenPct, null, `子行 ${child.id} 无现价时距首腿应为 null`);
+        } else {
+          assert.equal(child.distBreakevenPct, distancePct(child.currentPrice, child.breakevenClosePrice));
+          assert.equal(child.distTargetPct, distancePct(child.currentPrice, child.targetClosePrice));
+          assert.equal(child.distOpenPct, distancePct(child.currentPrice, child.openPrice));
+        }
+      }
+    }
+    // 父行距离取 selectedChildId 那笔（父行自身字段由代表笔展开而来）
+    if (parentRow.selectedChildId != null) {
+      const selectedChild = parentRow.children.find((child: any) => child.id === parentRow.selectedChildId);
+      assert.ok(selectedChild, 'selectedChildId 必须能在子行里找到');
+      assert.equal(parentRow.distBreakevenPct, selectedChild.distBreakevenPct);
+      assert.equal(parentRow.distTargetPct, selectedChild.distTargetPct);
+      assert.equal(parentRow.distOpenPct, selectedChild.distOpenPct);
+      assert.equal(typeof parentRow.targetReachedCount, 'number', '父行给出已进入目标区笔数');
+    }
+    check('距离口径：12.30/12.22=0.65%、12.30/12.15=1.23%、9.98/10.02=-0.40%；无现价全 null；父行取代表笔');
 
     // 13) 统计条：两类计数 + 原有字段
     const stats = expectOk(await api(token, 'GET', '/api/v1/do-t/stats'), '统计');
@@ -348,8 +422,9 @@ async function main() {
     assert.equal(mixedDelete.deleted.records, 1);
     assert.equal(mixedDelete.deleted.watches, 1);
     const afterMixed = expectOk(await api(token, 'GET', '/api/v1/do-t/entries'), '删除后列表');
-    assert.equal(afterMixed.total, 6, '删除 2 条后应剩 6 条');
+    assert.equal(afterMixed.total, 4, '删除 1 笔 + 1 监听后：2 个父行 + 2 条监听');
     assert.ok(!afterMixed.list.some((item: any) => item.entryType === 'RECORD' && item.id === r1Id));
+    assert.ok(!afterMixed.list.some((item: any) => item.children?.some((child: any) => child.id === r1Id)), '父行子列表也应移除已删记录');
     assert.ok(!afterMixed.list.some((item: any) => item.entryType === 'WATCH' && item.id === w1Id));
     const [r1Row] = await db.select().from(intradayTRecords).where(eq(intradayTRecords.id, r1Id)).limit(1);
     const [w1Row] = await db.select().from(doTWatchStocks).where(eq(doTWatchStocks.id, w1Id)).limit(1);
@@ -381,7 +456,7 @@ async function main() {
     assert.equal(w2Row.deletedAt, null, '整批回滚后监听不应被删');
     assert.equal(
       expectOk(await api(token, 'GET', '/api/v1/do-t/entries'), '回滚后列表').total,
-      6,
+      4,
       '回滚后总数不变',
     );
     check('批量删除回滚：含不存在 id → 1005 + missingIds，库内无变化');
@@ -418,7 +493,9 @@ async function main() {
 
     // 21) 删除后 total 与统计条同步变化
     const finalList = expectOk(await api(token, 'GET', '/api/v1/do-t/entries'), '最终列表');
-    assert.equal(finalList.total, 4, '剩余 R2/R3/R5 + W3');
+    assert.equal(finalList.total, 3, '剩余：600000 父行（R3）+ 600001 父行（R2/R5）+ W3');
+    assert.equal(finalList.list.find((item: any) => item.entryType === 'RECORD' && item.stockCode === '600000').isGroup, false);
+    assert.equal(finalList.list.find((item: any) => item.entryType === 'RECORD' && item.stockCode === '600001').childCount, 2);
     const finalStats = expectOk(await api(token, 'GET', '/api/v1/do-t/stats'), '最终统计');
     assert.equal(finalStats.pendingBuy, 0, '待回买记录已被删除');
     assert.equal(finalStats.pendingSell, 1);
@@ -428,7 +505,7 @@ async function main() {
     assert.equal(finalStats.expired, 2, 'R5 + W3');
     assert.equal(finalStats.recordTotal, 3);
     assert.equal(finalStats.watchTotal, 1);
-    check('删除后：列表 total=4，统计同步（待回买0/已结束0/监控中0/记录3/监听1）');
+    check('删除后：列表 total=3，统计同步（待回买0/已结束0/监控中0/记录3/监听1）');
 
     console.log(`\n全部通过：${passed} 组用例，0 失败（记录 id ${recordRows.map((r) => r.id).join(',')}；监听 id ${watchRows.map((w) => w.id).join(',')}）`);
   } finally {
