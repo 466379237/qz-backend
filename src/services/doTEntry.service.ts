@@ -26,6 +26,9 @@ import type {
   DoTEntryStatus,
   DoTEntryType,
 } from '../constants/doTParams.js';
+import { loadDoTConfig } from './doTConfig.service.js';
+import { calcFloatProfit, doTQuoteService } from './doTQuote.service.js';
+import type { DoTFloatProfitInput, DoTQuoteReason } from './doTQuote.service.js';
 
 /**
  * 统一列表查询（做T 记录 + 监听股票，GET /do-t/entries）
@@ -76,6 +79,22 @@ export interface DoTEntryItem {
   updatedAt: string | null;
   inHolding: boolean;
   hasTodayRecord: boolean;
+  /** 实时行情快照（监听行与未完成 RECORD 行合并；无数据为 null） */
+  currentPrice: number | null;
+  priceDirection: 'up' | 'down' | 'flat' | null;
+  changePct: number | null;
+  fetchIntervalSec: number | null;
+  divergence: 'top' | 'bottom' | null;
+  /** 浮盈（元）：假设此刻按现价平掉剩余数量，本轮做T 的预计净收益；监听行/已结束为 null */
+  floatProfit: number | null;
+  /** 距离目标收益额还差多少（元，负数=已超过） */
+  diffTarget: number | null;
+  /** 现价与不亏价的价差（元/股，正数=还差，负数=已越过） */
+  diffBreakeven: number | null;
+  /** 行情不可用原因（ok/stale/non_session/failed/not_applicable），前端 title 展示 */
+  quoteReason: DoTQuoteReason;
+  /** 行情时间（YYYY-MM-DD HH:mm:ss） */
+  quoteTime: string | null;
 }
 
 /** 批量删除的单条标识（类型 + 主键） */
@@ -183,6 +202,8 @@ export class DoTEntryService {
 
     const records: DoTEntryItem[] = [];
     const watches: DoTEntryItem[] = [];
+    /** 浮盈所需累计字段（按记录 id 缓存，行情取回后统一计算） */
+    const recordFinance = new Map<number, DoTFloatProfitInput>();
 
     // 记录侧：状态为 MONITORING 时不可能命中任何做T 记录，直接跳过查询
     const wantRecords = entryType !== DOT_ENTRY_TYPE.WATCH
@@ -234,12 +255,38 @@ export class DoTEntryService {
           conditionOrderStatus: intradayTRecords.conditionOrderStatus,
           note: intradayTRecords.note,
           updatedAt: intradayTRecords.updatedAt,
+          // 浮盈只依赖这些累计字段；不做 join，一并投影避免二次查询
+          securityType: intradayTRecords.securityType,
+          openQty: intradayTRecords.openQty,
+          closeQty: intradayTRecords.closeQty,
+          openAmount: intradayTRecords.openAmount,
+          openFeeCommission: intradayTRecords.openFeeCommission,
+          openFeeStamp: intradayTRecords.openFeeStamp,
+          openFeeTransfer: intradayTRecords.openFeeTransfer,
+          openFeeOther: intradayTRecords.openFeeOther,
+          closeAmount: intradayTRecords.closeAmount,
+          closeFee: intradayTRecords.closeFee,
+          targetAmount: intradayTRecords.targetAmount,
         })
         .from(intradayTRecords)
         .where(and(...conditions));
 
+      // 浮盈所需累计字段先缓存，等行情取回后再统一计算（避免在循环里提前算价）
       for (const row of rows) {
         const unified = recordEntryStatus(row.status, row.direction);
+        recordFinance.set(row.id, {
+          direction: row.direction,
+          securityType: row.securityType,
+          openAmount: num(row.openAmount),
+          openFeeTotal: num(row.openFeeCommission) + num(row.openFeeStamp)
+            + num(row.openFeeTransfer) + num(row.openFeeOther),
+          closeAmount: num(row.closeAmount),
+          closeFee: num(row.closeFee),
+          openQty: num(row.openQty),
+          closeQty: num(row.closeQty),
+          targetAmount: nullableNum(row.targetAmount),
+          breakevenClosePrice: nullableNum(row.breakevenClosePrice),
+        });
         records.push({
           entryType: 'RECORD',
           id: row.id,
@@ -263,6 +310,17 @@ export class DoTEntryService {
           updatedAt: formatLocalDateTime(row.updatedAt),
           inHolding: holdingCodes.has(row.stockCode),
           hasTodayRecord: todayCodes.has(row.stockCode),
+          currentPrice: null,
+          priceDirection: null,
+          changePct: null,
+          fetchIntervalSec: null,
+          divergence: null,
+          floatProfit: null,
+          diffTarget: null,
+          diffBreakeven: null,
+          // 未完成行稍后由行情服务覆盖；已完成/已结束保持 not_applicable
+          quoteReason: 'not_applicable',
+          quoteTime: null,
         });
       }
     }
@@ -370,7 +428,61 @@ export class DoTEntryService {
           updatedAt: formatLocalDateTime(row.updatedAt),
           inHolding: holdingCodes.has(row.stockCode),
           hasTodayRecord: todayCodes.has(row.stockCode),
+          currentPrice: null,
+          priceDirection: null,
+          changePct: null,
+          fetchIntervalSec: null,
+          divergence: null,
+          floatProfit: null,
+          diffTarget: null,
+          diffBreakeven: null,
+          // 未完成行稍后由行情服务覆盖；已完成/已结束保持 not_applicable
+          quoteReason: 'not_applicable',
+          quoteTime: null,
         });
+      }
+    }
+
+    // 实时行情与浮盈：只对「未完成 RECORD（待回买/待回卖）」与「监控中的监听行」取价；
+    // 交易时段内经 quoteScheduler 批量取价，非交易时段零请求（reason=non_session），
+    // stale（>90s 未更新）同样置 null 并给出原因，前端统一显示「-」+ title 说明。
+    const isPendingRecord = (item: DoTEntryItem) =>
+      item.status === DOT_ENTRY_STATUS.PENDING_BUY || item.status === DOT_ENTRY_STATUS.PENDING_SELL;
+    const pendingRecords = records.filter(isPendingRecord);
+    const pendingWatches = watches.filter((item) => item.status === DOT_ENTRY_STATUS.MONITORING);
+    const quoteCodes = [...new Set([...pendingRecords, ...pendingWatches].map((item) => item.stockCode))];
+
+    const quoteMap = await doTQuoteService.getListQuotes(
+      quoteCodes,
+      new Set(pendingRecords.map((item) => item.stockCode)),
+      now,
+    );
+    const feeParams = pendingRecords.length > 0 ? (await loadDoTConfig()).fee : null;
+
+    for (const item of [...records, ...watches]) {
+      if (!isPendingRecord(item) && item.status !== DOT_ENTRY_STATUS.MONITORING) continue;
+      const quote = quoteMap.get(item.stockCode);
+      if (!quote) {
+        item.quoteReason = 'failed';
+        continue;
+      }
+      item.currentPrice = quote.currentPrice;
+      item.priceDirection = quote.priceDirection;
+      item.changePct = quote.changePct;
+      item.fetchIntervalSec = quote.fetchIntervalSec;
+      item.divergence = quote.divergence;
+      item.quoteReason = quote.reason;
+      item.quoteTime = quote.quoteTime;
+
+      // 浮盈仅对做T 记录有意义（监听行没有首腿现金流）
+      if (item.entryType === 'RECORD' && feeParams) {
+        const finance = recordFinance.get(item.id);
+        if (finance) {
+          const fp = calcFloatProfit(finance, quote.currentPrice, feeParams);
+          item.floatProfit = fp.floatProfit;
+          item.diffTarget = fp.diffTarget;
+          item.diffBreakeven = fp.diffBreakeven;
+        }
       }
     }
 

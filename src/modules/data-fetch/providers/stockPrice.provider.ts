@@ -240,6 +240,66 @@ export class StockPriceService {
       throw error;
     }
   }
+
+  /**
+   * 批量获取多只股票实时行情快照（价/昨收/成交量）
+   * 为什么新增：监听需要成交量做 OBV 背离、昨收做涨跌参考；
+   * 不改 getBatchRealtimePrices 签名，避免影响网格等既有调用方。
+   * @param stockCodes 股票代码数组
+   * @returns 以股票代码为 key 的快照（仅含有效价格的代码）
+   */
+  async getBatchRealtimeQuoteSnapshots(
+    stockCodes: string[],
+  ): Promise<Record<string, { price: number; prevClose: number; volume: number }>> {
+    try {
+      const symbols = stockCodes.map((code) => `${getMarketPrefix(code)}${code}`);
+      const url = `https://hq.sinajs.cn/list=${symbols.join(',')}`;
+
+      const response = await fetch(url, {
+        headers: {
+          'Referer': 'https://finance.sina.com.cn',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+      });
+
+      // 新浪报文为 GBK，需按 GBK 解码避免名称乱码（此处虽不取名称，统一解码保证分隔符正确）
+      const raw = await response.arrayBuffer();
+      let text: string;
+      try {
+        text = new TextDecoder('gbk').decode(raw);
+      } catch {
+        text = new TextDecoder('utf-8').decode(raw);
+      }
+
+      const snapshots: Record<string, { price: number; prevClose: number; volume: number }> = {};
+      const lines = text.split('\n');
+
+      for (const line of lines) {
+        const match = line.match(/hq_str_(sh|sz)(\d+)="([^"]+)"/);
+        if (match && match[3]) {
+          const stockCode = match[2];
+          const parts = match[3].split(',');
+          const price = parseFloat(parts[3]);
+          const prevClose = parseFloat(parts[2]);
+          const volume = parseFloat(parts[8]);
+
+          if (!isNaN(price) && price > 0) {
+            snapshots[stockCode] = {
+              price,
+              prevClose: Number.isFinite(prevClose) ? prevClose : 0,
+              volume: Number.isFinite(volume) ? volume : 0,
+            };
+          }
+        }
+      }
+
+      logger.info(`批量获取 ${stockCodes.length} 只股票行情快照成功，有效数据 ${Object.keys(snapshots).length} 条`);
+      return snapshots;
+    } catch (error: any) {
+      logger.error('批量获取实时行情快照失败:', error.message);
+      throw error;
+    }
+  }
 }
 
 export const stockPriceService = new StockPriceService();

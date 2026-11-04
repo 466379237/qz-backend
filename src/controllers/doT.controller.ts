@@ -7,6 +7,8 @@ import { doTRecordService } from '../services/doTRecord.service.js';
 import { doTQueryService } from '../services/doTQuery.service.js';
 import { doTWatchService } from '../services/doTWatch.service.js';
 import { doTEntryService } from '../services/doTEntry.service.js';
+import { doTAlertService } from '../services/doTAlert.service.js';
+import { doTChatService } from '../services/doTChat.service.js';
 import { getDoTSettings } from '../services/doTConfig.service.js';
 import type { DoTListQuery } from '../services/doTQuery.service.js';
 
@@ -112,6 +114,42 @@ export const doTController = {
       return c.json(success(data, data.duplicated ? '重复提交：已返回原记录' : '创建成功'));
     } catch (error) {
       return handleError(c, error, '创建做T 记录');
+    }
+  },
+
+  /** POST /api/v1/do-t/records/batch —— 一句话多笔批量登记（整批一个事务，任一笔失败全回滚） */
+  async createRecordsBatch(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.createBatch(userId, await readJson(c));
+      return c.json(success(
+        data,
+        data.duplicated ? '重复提交：这批记录已全部存在' : `已登记 ${data.created} 笔`,
+      ));
+    } catch (error) {
+      return handleError(c, error, '批量创建做T 记录');
+    }
+  },
+
+  /** POST /api/v1/do-t/chat/parse —— 做T 一句话解析（意图 + 抽参 + 标的识别，含歧义候选） */
+  async chatParse(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTChatService.parseDraft(userId, (await readJson(c)) as any);
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '解析做T 指令');
+    }
+  },
+
+  /** POST /api/v1/do-t/chat/preview —— 做T 方案预览（与落库同一算价内核，不落库） */
+  async chatPreview(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTChatService.previewDraft(userId, await readJson(c));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '预览做T 方案');
     }
   },
 
@@ -273,6 +311,44 @@ export const doTController = {
       return c.json(success(data));
     } catch (error) {
       return handleError(c, error, '移除做T 监听股票');
+    }
+  },
+
+  /** GET /api/v1/do-t/alerts —— 提醒列表（since/unread/limit；宿主 30s 轮询用 unread=1） */
+  async listAlerts(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTAlertService.list(userId, {
+        since: c.req.query('since') || undefined,
+        unread: c.req.query('unread') === '1',
+        limit: c.req.query('limit') ? Number(c.req.query('limit')) : undefined,
+      });
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 提醒');
+    }
+  },
+
+  /** POST /api/v1/do-t/alerts/:id/read —— 标记已读（点击通知/卡片即已读，幂等） */
+  async readAlert(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTAlertService.markRead(userId, String(c.req.param('id')));
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '已读作T 提醒');
+    }
+  },
+
+  /** POST /api/v1/do-t/alerts/:id/mute —— 静音该股该条件（body: { minutes? }，默认配置 30 分钟） */
+  async muteAlert(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await readJson(c) as { minutes?: number } | null;
+      const data = await doTAlertService.mute(userId, String(c.req.param('id')), body?.minutes);
+      return c.json(success(data, '已静音该提醒'));
+    } catch (error) {
+      return handleError(c, error, '静音做T 提醒');
     }
   },
 };

@@ -1940,3 +1940,34 @@ export const doTWatchStocks = mysqlTable('do_t_watch_stocks', {
   idxDotWatchActive: index('idx_dot_watch_active').on(table.userId, table.monitorStatus, table.monitorEndAt),
 }));
 
+// 做T优先提醒与去重账本（迁移 161）：P1 doTMonitorRunner 命中条件后写入，
+// 去重键唯一索引 + 冷却/上限/静音落库，多端一致；不把提醒状态塞进主记录表
+export const intradayTAlerts = mysqlTable('intraday_t_alerts', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  recordId: bigint('record_id', { mode: 'number' }),
+  watchId: bigint('watch_id', { mode: 'number' }),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  direction: varchar('direction', { length: 16 }),
+  condition: varchar('condition', { length: 32 }).notNull(),
+  level: varchar('level', { length: 16 }).notNull(),
+  price: decimal('price', { precision: 10, scale: 3 }),
+  targetPrice: decimal('target_price', { precision: 10, scale: 3 }),
+  message: varchar('message', { length: 255 }).notNull(),
+  dedupeKey: varchar('dedupe_key', { length: 96 }).notNull(),
+  alertCount: int('alert_count').default(1).notNull(),
+  triggeredAt: datetime('triggered_at').notNull(),
+  deliveredAt: datetime('delivered_at'),
+  readAt: datetime('read_at'),
+  mutedUntil: datetime('muted_until'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukDotAlertUuid: unique('uk_dot_alert_uuid').on(table.uuid),
+  ukDotAlertDedupe: unique('uk_dot_alert_dedupe').on(table.userId, table.dedupeKey),
+  idxDotAlertUser: index('idx_dot_alert_user').on(table.userId, table.deliveredAt),
+  idxDotAlertRecord: index('idx_dot_alert_record').on(table.recordId, table.condition, table.triggeredAt),
+  idxDotAlertStock: index('idx_dot_alert_stock').on(table.userId, table.stockCode, table.condition, table.triggeredAt),
+  idxDotAlertTriggered: index('idx_dot_alert_triggered').on(table.userId, table.triggeredAt),
+}));
+

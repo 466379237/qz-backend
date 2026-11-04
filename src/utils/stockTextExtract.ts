@@ -118,6 +118,98 @@ export function extractDoTAmounts(text: string): DoTAmountHints {
   return { price, qty, timeText };
 }
 
+/* ==================== 多笔「价格/数量」配对（聊天批量登记） ==================== */
+
+/** 做T 单笔价格/数量线索 */
+export interface DoTPairHint {
+  /** 价格（元） */
+  price: number;
+  /** 数量（股；「手」已按 100 折算） */
+  qty: number;
+}
+
+/**
+ * 把全角数字/符号与中文标点归一成 ASCII，便于统一配对
+ * 只影响数字与符号，汉字与股票名不受影响（全角汉字本就不在 FF01-FF5E 区间）
+ */
+function normalizePairText(text: string): string {
+  return text
+    .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\u3000/g, ' ')
+    .replace(/[×✕✖]/g, '*')
+    .replace(/、/g, ',');
+}
+
+/** 价格×数量配对模式（按优先级声明；重叠命中只保留最先且最长的一段） */
+const PAIR_PATTERNS: { re: RegExp; pick: (m: RegExpExecArray) => DoTPairHint }[] = [
+  // 700股@28.55 / 700 股 @ 28.55
+  {
+    re: /(\d{1,6})\s*(股|手)\s*@\s*(\d{1,6}(?:\.\d{1,3})?)/g,
+    pick: (m) => ({ qty: Number(m[1]) * (m[2] === '手' ? 100 : 1), price: Number(m[3]) }),
+  },
+  // 28.55元700股 / 28.55 元 700 股
+  {
+    re: /(\d{1,6}(?:\.\d{1,3})?)\s*(?:元|块)\s*(\d{1,6})\s*(股|手)?/g,
+    pick: (m) => ({ price: Number(m[1]), qty: Number(m[2]) * (m[3] === '手' ? 100 : 1) }),
+  },
+  // 28.55*700 / 28.55×700 / 28.55x700（「价格*股数」这类说明文字不会被命中）
+  {
+    re: /(\d{1,6}(?:\.\d{1,3})?)\s*[*xX]\s*(\d{1,6})\s*(股|手)?/g,
+    pick: (m) => ({ price: Number(m[1]), qty: Number(m[2]) * (m[3] === '手' ? 100 : 1) }),
+  },
+];
+
+/**
+ * 提取文本中的多笔「价格/数量」组合（按出现顺序）
+ * 找不到任何配对返回空数组，由调用方回退到单笔 extractDoTAmounts。
+ */
+export function extractDoTPairs(text: string): DoTPairHint[] {
+  const normalized = normalizePairText(String(text || ''));
+  const candidates: Array<DoTPairHint & { start: number; end: number }> = [];
+  for (const pattern of PAIR_PATTERNS) {
+    for (const match of normalized.matchAll(pattern.re)) {
+      const picked = pattern.pick(match);
+      if (!Number.isFinite(picked.price) || picked.price <= 0) continue;
+      if (!Number.isFinite(picked.qty) || picked.qty <= 0) continue;
+      const start = match.index ?? 0;
+      candidates.push({ ...picked, start, end: start + match[0].length });
+    }
+  }
+  // 同一段被多个模式命中时只取一条，避免把「28.55元700股」算成两笔
+  candidates.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const pairs: DoTPairHint[] = [];
+  let lastEnd = -1;
+  for (const item of candidates) {
+    if (item.start < lastEnd) continue;
+    lastEnd = item.end;
+    pairs.push({ price: item.price, qty: item.qty });
+  }
+  return pairs;
+}
+
+/** 中文数字（仅用于「三笔」这类小数量说法） */
+const CN_DIGITS: Record<string, number> = {
+  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+};
+
+/**
+ * 提取用户声明的笔数（「做了3笔」「三笔」）
+ * 同一句里出现多个数字时取最大值（原文常见「做了3笔…记录3笔」，两者一致）。
+ */
+export function extractDoTDeclaredCount(text: string): number | null {
+  const normalized = normalizePairText(String(text || ''));
+  let count: number | null = null;
+  for (const match of normalized.matchAll(/(\d{1,2})\s*笔/g)) {
+    const n = Number(match[1]);
+    if (n > 0) count = count === null ? n : Math.max(count, n);
+  }
+  for (const match of normalized.matchAll(/([一二三四五六七八九十])\s*笔/g)) {
+    const n = CN_DIGITS[match[1]];
+    if (n) count = count === null ? n : Math.max(count, n);
+  }
+  return count;
+}
+
 /** 用今天的日期补全 HH:mm → 'YYYY-MM-DD HH:mm:ss'（本地时区） */
 export function todayTimeAt(hhmm: string): string {
   const now = new Date();

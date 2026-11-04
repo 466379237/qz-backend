@@ -1,9 +1,11 @@
 import { DoTError } from '../utils/doTCommon.js';
 import { normalizeDoTDraft } from '../types/doT.js';
-import { DOT_TARGET_MODE } from '../constants/doTParams.js';
+import { DOT_BATCH_MAX_RECORDS, DOT_TARGET_MODE } from '../constants/doTParams.js';
 import {
   extractStockHints,
   extractDoTAmounts,
+  extractDoTPairs,
+  extractDoTDeclaredCount,
   todayTimeAt,
   nowLocalDateTime,
 } from '../utils/stockTextExtract.js';
@@ -44,9 +46,15 @@ export interface DoTChatDraft {
 export interface DoTChatParseResult {
   /** 是否命中做T 意图（false 时前端走闲聊 SSE） */
   matched: boolean;
-  /** 当前累计草稿（含历史追问合并的结果；matched=false 时为 null） */
+  /** 单笔草稿（多笔时为首笔；保留兼容，前端单笔卡片用它） */
   draft: DoTChatDraft | null;
-  /** 第一个缺失项（stock > direction > qty > price，一次只问一个）；完整时为 null */
+  /** 多笔草稿：「28.55*700、28.21*1300」这类一句话多笔各自成条；单笔时长度为 1 */
+  records: DoTChatDraft[];
+  /** 文本声明的笔数（「做了3笔」）；未声明为 null，仅供前端展示与反问 */
+  declaredCount: number | null;
+  /** 单次批量上限（超过要明确提示，由前端禁用确认 / 接口拒绝） */
+  limit: number;
+  /** 第一个缺失项（stock > direction > 笔数不符 > qty > price，一次只问一个）；完整时为 null */
   missing: { field: 'stock' | 'direction' | 'qty' | 'price'; question: string } | null;
   /** 标的歧义候选（多只命中时非空，前端渲染成可选 chip） */
   candidates: StockCandidate[];
@@ -99,10 +107,20 @@ export class DoTChatService {
 
     const hints = extractStockHints(text);
     const amounts = extractDoTAmounts(text);
+    const pairs = extractDoTPairs(text);
+    const declaredCount = extractDoTDeclaredCount(text);
 
     // 意图门：明确做T 词，或正在补全上一轮的草稿
     if (!hints.hasDoTIntent && !hasPrevPartial) {
-      return { matched: false, draft: null, missing: null, candidates: [] };
+      return {
+        matched: false,
+        draft: null,
+        records: [],
+        declaredCount: null,
+        limit: DOT_BATCH_MAX_RECORDS,
+        missing: null,
+        candidates: [],
+      };
     }
 
     // ---- 标的解析（文本优先，文本无线索才沿用上一轮草稿）----
@@ -148,24 +166,42 @@ export class DoTChatService {
     }
 
     // ---- 意图字段（文本新值 > 上一轮草稿）----
-    const draft: DoTChatDraft = {
+    const baseFields = {
       direction: hints.direction ?? prev.direction,
       stockCode,
       stockName: stockName || prev.stockName || '',
-      openPrice: amounts.price ?? prev.openPrice,
-      openQty: amounts.qty ?? prev.openQty,
       openTime: amounts.timeText ? todayTimeAt(amounts.timeText) : prev.openTime,
       targetMode: DOT_TARGET_MODE.RATE,
       targetRate: prev.targetRate ?? DOT_CHAT_DEFAULT_TARGET_RATE,
       availableCash: prev.availableCash,
     };
+    // 每一组「价格*数量」各自成条；没有配对时回退单笔（含上一轮追问合并的口径）
+    const records: DoTChatDraft[] = pairs.length
+      ? pairs.map((pair) => ({ ...baseFields, openPrice: pair.price, openQty: pair.qty }))
+      : [{ ...baseFields, openPrice: amounts.price ?? prev.openPrice, openQty: amounts.qty ?? prev.openQty }];
+    const draft = records[0];
 
-    // 缺什么只问第一个：stock（含歧义反问）> direction > qty > price
-    const missing = stockAmbiguous
+    // 缺什么只问第一个：stock（含歧义反问）> direction > 笔数不符 > qty > price
+    let missing = stockAmbiguous
       ? { field: 'stock' as const, question: missingOf({ ...draft, stockCode: '' }, candidates)!.question }
       : missingOf(draft, candidates);
+    if (missing && missing.field !== 'stock' && missing.field !== 'direction'
+      && declaredCount !== null && declaredCount !== records.length) {
+      missing = {
+        field: 'price',
+        question: `你提到做了 ${declaredCount} 笔，目前只解析到 ${pairs.length} 笔；请把每一笔都按「价格*数量」写，如 28.55*700、28.21*1300`,
+      };
+    }
 
-    return { matched: true, draft, missing, candidates };
+    return {
+      matched: true,
+      draft,
+      records,
+      declaredCount,
+      limit: DOT_BATCH_MAX_RECORDS,
+      missing,
+      candidates,
+    };
   }
 
   /**
@@ -173,6 +209,16 @@ export class DoTChatService {
    * 只算不落库；成交时间缺省补当前时间（非交易时段会被内核拒绝并给中文原因）。
    */
   async previewDraft(userId: number, body: unknown) {
+    const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    // 批量形态：records 数组逐笔走同一算价内核；单笔形态保持原返回结构不变
+    if (Array.isArray(payload.records)) {
+      // 与单笔一致：缺成交时间的笔补当前时间（前端随后回写，保证确认落库与预览逐位一致）
+      const records = payload.records.map((item) => {
+        const normalized = normalizeDoTDraft(item);
+        return { ...normalized, openTime: normalized.openTime || nowLocalDateTime() };
+      });
+      return doTRecordService.previewRecords(userId, records);
+    }
     const normalized = normalizeDoTDraft(body);
     const openTime = normalized.openTime || nowLocalDateTime();
     return doTRecordService.previewRecord(userId, { ...normalized, openTime });

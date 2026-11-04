@@ -2,7 +2,8 @@ import { eq, and, isNull, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { stockPool } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
-import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
+import { quoteScheduler } from '../modules/data-fetch/providers/quoteScheduler.js';
+import { DOT_WATCH_PRIORITY } from '../constants/doTParams.js';
 import { roundPriceByType } from '../utils/securityType.js';
 
 /** 触发阈值：价差百分比 <= 0.5% 判定为触发（与需求一致） */
@@ -37,8 +38,9 @@ export interface GridMonitorRunResult {
  *
  * 职责分两块：
  * 1. run()：每分钟由调度器调用，遍历「当前持仓且配置网格」的股票，
- *    计算并落库「即将买入价/即将卖出价」，批量拉取实时价后按 |价差| ≤ 0.5% 判定触发标记，
+ *    计算并落库「即将买入价/即将卖出价」，经 quoteScheduler 统一取实时价后按 |价差| ≤ 0.5% 判定触发标记，
  *    结果持久化到 stock_pool 的 grid_monitor_* 列。
+ *    行情以 POOL 优先级订阅，stale/缺失一律视为无有效价，不用旧价误报。
  * 2. getSignals()：读取接口，供首页卡片消费（读已落库列，零额外计算）。
  *
  * 档位语义（与前端 gridTradingDict 一致）：gridTrading = "涨/卖%/跌/买%"，斜杠前=卖，斜杠后=买；
@@ -124,24 +126,24 @@ export class GridTradingMonitorService {
       return { monitoredCount: 0, priceFetched: 0, buyCount: 0, sellCount: 0, checkedAt: now.toISOString() };
     }
 
-    // 批量取实时价（一次 HTTP 请求，返回 key=6 位代码 → 最新价）
-    let priceMap: Record<string, number> = {};
-    try {
-      priceMap = await stockPriceService.getBatchRealtimePrices(targets.map(t => t.code));
-    } catch (err: any) {
-      logger.error(`网格交易监控批量取价失败，哨兵降级只更新目标价: ${err.message}`);
-    }
+    // 统一走 quoteScheduler：单飞/TTL/退避/同 tick 合并；stale 或缺失一律不触发
+    // maxCodes 传本轮网格标的数，避免默认 50 截断导致部分持仓不再更新监控列
+    const schedule = await quoteScheduler.getQuotes(
+      targets.map((t) => ({ code: t.code, priority: DOT_WATCH_PRIORITY.POOL })),
+      Math.max(targets.length, 1),
+    );
 
     let buyCount = 0;
     let sellCount = 0;
     let priceFetched = 0;
 
     for (const t of targets) {
-      const price = priceMap[t.code];
+      const quote = schedule.quotes.get(t.code);
+      const price = quote && !quote.stale && quote.price > 0 ? quote.price : null;
       const triggers: GridTriggerType[] = [];
 
-      // 取价失败：仅更新目标价 + 清空触发标记，避免误报
-      if (price == null || !(price > 0)) {
+      // 取价失败或行情 stale：仅更新目标价 + 清空触发标记，避免误报
+      if (price == null) {
         await db
           .update(stockPool)
           .set({
@@ -190,7 +192,8 @@ export class GridTradingMonitorService {
     }
 
     logger.info(
-      `网格交易监控完成: monitored=${targets.length}, 取价=${priceFetched}, 买入触发=${buyCount}, 卖出触发=${sellCount}`,
+      `网格交易监控完成: monitored=${targets.length}, 取价=${priceFetched}, 买入触发=${buyCount}, 卖出触发=${sellCount}, ` +
+      `行情[fetched=${schedule.fetched}, cached=${schedule.cached}, backoff=${schedule.backoff}, truncated=${schedule.truncated}, failed=${schedule.failed}]`,
     );
     return {
       monitoredCount: targets.length,

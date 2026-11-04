@@ -16,6 +16,8 @@ import {
   num,
 } from '../utils/doTCommon.js';
 import { roundMoney } from '../modules/data-analysis/providers/business/doT.provider.js';
+import { loadDoTConfig } from './doTConfig.service.js';
+import { calcFloatProfit, doTQuoteService } from './doTQuote.service.js';
 import {
   DOT_CONDITION_ORDER_STATUS,
   DOT_DIRECTION,
@@ -144,10 +146,44 @@ export class DoTQueryService {
       .limit(pageSize)
       .offset((page - 1) * pageSize);
 
+    // 实时行情：只对当日未完成记录取价（首页做T卡片/列表共用），
+    // 交易时段内经调度器批量取价，非交易时段零请求；stale>90s 不展示并给出原因。
+    const openRows = rows.filter((r) => r.status === DOT_STATUS.OPEN || r.status === DOT_STATUS.PARTIAL);
+    const openCodes = [...new Set(openRows.map((r) => r.stockCode))];
+    const quoteMap = await doTQuoteService.getListQuotes(openCodes, new Set(openCodes));
+    const feeParams = openRows.length > 0 ? (await loadDoTConfig()).fee : null;
+
     const list = rows.map((row) => {
       const formatted = formatDoTRecord(row);
       if (formatted.note) formatted.note = formatted.note.slice(0, 60);
-      return formatted;
+      const quote = quoteMap.get(row.stockCode);
+      const isOpen = row.status === DOT_STATUS.OPEN || row.status === DOT_STATUS.PARTIAL;
+      const fp = isOpen && feeParams
+        ? calcFloatProfit({
+          direction: row.direction,
+          securityType: row.securityType,
+          openAmount: num(row.openAmount),
+          openFeeTotal: num(row.openFeeCommission) + num(row.openFeeStamp)
+            + num(row.openFeeTransfer) + num(row.openFeeOther),
+          closeAmount: num(row.closeAmount),
+          closeFee: num(row.closeFee),
+          openQty: num(row.openQty),
+          closeQty: num(row.closeQty),
+          targetAmount: num(row.targetAmount) || null,
+          breakevenClosePrice: num(row.breakevenClosePrice),
+        }, quote?.currentPrice ?? null, feeParams)
+        : { floatProfit: null, diffTarget: null, diffBreakeven: null };
+      return {
+        ...formatted,
+        currentPrice: quote?.currentPrice ?? null,
+        priceDirection: quote?.priceDirection ?? null,
+        changePct: quote?.changePct ?? null,
+        quoteReason: quote?.reason ?? 'not_applicable',
+        quoteTime: quote?.quoteTime ?? null,
+        floatProfit: fp.floatProfit,
+        diffTarget: fp.diffTarget,
+        diffBreakeven: fp.diffBreakeven,
+      };
     });
 
     return { list, total: num(total), page, pageSize };

@@ -2,6 +2,7 @@ import { sysConfigService } from './sysConfig.service.js';
 import {
   DOT_CONFIG_DEFINITIONS,
   DOT_CONFIG_GROUP,
+  DOT_ALERT_DEFAULTS,
   DOT_FEE_DEFAULTS,
   DOT_WATCH_CLOSE_TIME_DEFAULT,
   DOT_WATCH_MAX_DEFAULT,
@@ -28,6 +29,19 @@ export interface DoTConfig {
     closeTime: string;
     /** 「1周」按交易日计数的天数 */
     weekTradingDays: number;
+  };
+  /** P1 调度器与提醒口径（交易时段轮询、去重/冷却/静音） */
+  alert: {
+    /** 尾盘决策提示时点 HH:mm（两方向共用） */
+    lateTime: string;
+    /** 常规行情检查间隔（秒） */
+    intervalSec: number;
+    /** 同条件提醒冷却（分钟） */
+    cooldownMin: number;
+    /** 同股同条件每日提醒上限 */
+    maxPerCondition: number;
+    /** 默认静音时长（分钟） */
+    muteMin: number;
   };
 }
 
@@ -60,6 +74,13 @@ export async function loadDoTConfig(): Promise<DoTConfig> {
       max: readNum('do_t_watch_max', DOT_WATCH_MAX_DEFAULT),
       closeTime: readText('do_t_watch_close_time', DOT_WATCH_CLOSE_TIME_DEFAULT),
       weekTradingDays: readNum('do_t_watch_week_trading_days', DOT_WATCH_WEEK_TRADING_DAYS_DEFAULT),
+    },
+    alert: {
+      lateTime: readText('do_t_late_time', DOT_ALERT_DEFAULTS.lateTime),
+      intervalSec: readNum('do_t_alert_interval_sec', DOT_ALERT_DEFAULTS.intervalSec),
+      cooldownMin: readNum('do_t_alert_cooldown_min', DOT_ALERT_DEFAULTS.cooldownMin),
+      maxPerCondition: readNum('do_t_alert_max_per_condition', DOT_ALERT_DEFAULTS.maxPerCondition),
+      muteMin: readNum('do_t_alert_mute_min', DOT_ALERT_DEFAULTS.muteMin),
     },
   };
 }

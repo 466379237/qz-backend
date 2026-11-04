@@ -218,6 +218,144 @@ async function main() {
       .where(and(eq(intradayTRecords.userId, userId), eq(intradayTRecords.stockCode, '600745')));
     assert.equal(total.length, 1, '全程只应有 confirm 那一条记录');
     check('取消确认不落库（记录总数仍为 1）');
+
+    // ---- 10) 一句话多笔：解析 / 批量预览 / 整批事务落库 / 幂等 ----
+    await db.insert(stockPool).values({
+      uuid: generateUuid(), userId, stockCode: '000063', stockName: '中兴通讯', securityType: 'STOCK',
+      quantity: 3800, costPrice: '28.000', latestPrice: '28.200',
+    });
+    stockCandidatesService.invalidate(userId);
+
+    const batchText = '帮我记录 中兴通讯 做了3笔做T 价格*股数 分别是 28.55*700、28.21*1300 、27.97*800 都是卖了 记录3笔';
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: batchText });
+    data = expectOk(res, '批量 parse');
+    assert.equal(data.matched, true);
+    assert.equal(data.declaredCount, 3, `声明笔数应为 3，实际 ${data.declaredCount}`);
+    assert.equal(data.records.length, 3, `应解析出 3 笔，实际 ${data.records.length}`);
+    assert.equal(data.draft.stockCode, '000063');
+    assert.equal(data.draft.stockName, '中兴通讯');
+    assert.equal(data.draft.direction, 'SELL_FIRST');
+    assert.deepEqual(
+      data.records.map((r: any) => [r.openPrice, r.openQty]),
+      [[28.55, 700], [28.21, 1300], [27.97, 800]],
+      `价格/数量应与原文一致，实际 ${JSON.stringify(data.records.map((r: any) => [r.openPrice, r.openQty]))}`,
+    );
+    assert.equal(data.missing, null);
+    check('批量解析：原文 → 3 笔（28.55*700 / 28.21*1300 / 27.97*800）');
+
+    // 全角数字 + 全角乘号/顿号
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', {
+      text: '中兴通讯 做T 卖了 ２８．５５＊７００、２８．２１＊１３００',
+    });
+    data = expectOk(res, '全角 parse');
+    assert.deepEqual(data.records.map((r: any) => [r.openPrice, r.openQty]), [[28.55, 700], [28.21, 1300]]);
+    check('写法兼容：全角数字/乘号/顿号');
+
+    // 倒序写法「700股@28.55」
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: '中兴通讯 做T 卖了 700股@28.55、1300股@28.21' });
+    data = expectOk(res, '股数@价格 parse');
+    assert.deepEqual(data.records.map((r: any) => [r.openPrice, r.openQty]), [[28.55, 700], [28.21, 1300]]);
+    check('写法兼容：700股@28.55');
+
+    // 只说 3 笔、没给价格数量 → 反问（不猜）
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: '中兴通讯 做了3笔做T 都是卖了' });
+    data = expectOk(res, '缺价量 parse');
+    assert.equal(data.missing?.field, 'price');
+    assert.ok(data.missing.question.includes('3 笔'), `反问应提到 3 笔，实际「${data.missing.question}」`);
+    assert.ok(data.missing.question.includes('0 笔'), `反问应说明只解析到 0 笔，实际「${data.missing.question}」`);
+    check('笔数不符：先说 3 笔但没给价格数量 → 反问');
+
+    // 批量预览（逐笔同一算价内核，不落库）
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: batchText });
+    data = expectOk(res, '批量 parse 复取');
+    const batchDrafts = data.records.map((r: any) => ({ ...r, openTime }));
+    res = await api(token, 'POST', '/api/v1/do-t/chat/preview', { records: batchDrafts });
+    const batchPreview = expectOk(res, '批量 preview');
+    assert.equal(batchPreview.feasible, true, `批量预览应可行，实际 ${JSON.stringify(batchPreview)}`);
+    assert.equal(batchPreview.items.length, 3);
+    assert.equal(batchPreview.summary.totalQty, 2800, `合计股数应为 2800，实际 ${batchPreview.summary.totalQty}`);
+    assert.equal(batchPreview.summary.totalAmount, 79034, `合计金额应为 79034，实际 ${batchPreview.summary.totalAmount}`);
+    const expectAmounts = [19985, 36673, 22376];
+    batchPreview.items.forEach((item: any, index: number) => {
+      assert.equal(item.openAmount, expectAmounts[index], `第 ${index + 1} 笔金额应为 ${expectAmounts[index]}，实际 ${item.openAmount}`);
+      assert.equal(Number(item.breakevenClosePrice.toFixed(2)), item.breakevenClosePrice, '不亏价应落在 0.01 tick 上');
+      assert.equal(Number(item.targetClosePrice.toFixed(2)), item.targetClosePrice, '目标价应落在 0.01 tick 上');
+    });
+    check(`批量预览：合计 ${batchPreview.summary.totalQty} 股 / ¥${batchPreview.summary.totalAmount} / 费用 ¥${batchPreview.summary.totalFee}`);
+
+    // 整批落库（同一事务）
+    res = await api(token, 'POST', '/api/v1/do-t/records/batch', { records: batchDrafts, source: 'CHAT' });
+    const batchCreated = expectOk(res, '批量 confirm');
+    assert.equal(batchCreated.created, 3, `应新建 3 笔，实际 ${batchCreated.created}`);
+    assert.equal(batchCreated.total, 3);
+    assert.equal(batchCreated.duplicated, false);
+    batchCreated.items.forEach((item: any, index: number) => {
+      const previewItem = batchPreview.items[index];
+      assert.equal(item.detail.record.stockCode, '000063');
+      assert.equal(Number(item.detail.record.breakevenClosePrice), previewItem.breakevenClosePrice, '落库不亏价应与预览逐位一致');
+      assert.equal(Number(item.detail.record.targetClosePrice), previewItem.targetClosePrice, '落库目标价应与预览逐位一致');
+    });
+    const batchRows = await db.select().from(intradayTRecords)
+      .where(and(eq(intradayTRecords.userId, userId), eq(intradayTRecords.stockCode, '000063')));
+    assert.equal(batchRows.length, 3, `库里应有 3 条，实际 ${batchRows.length}`);
+    assert.ok(batchRows.every((row) => row.sourceChannel === 'CHAT'), '批量落库来源应为 CHAT');
+    check('批量落库：一次事务写入 3 笔，数值与预览逐位一致');
+
+    // 重复确认：整批已存在 → duplicated=true，不重复落库
+    res = await api(token, 'POST', '/api/v1/do-t/records/batch', { records: batchDrafts, source: 'CHAT' });
+    const batchDup = expectOk(res, '批量重复 confirm');
+    assert.equal(batchDup.duplicated, true, '重复确认应返回 duplicated=true');
+    assert.equal(batchDup.created, 0);
+    const afterDup = await db.select().from(intradayTRecords)
+      .where(and(eq(intradayTRecords.userId, userId), eq(intradayTRecords.stockCode, '000063')));
+    assert.equal(afterDup.length, 3, `重复确认不应新增，实际 ${afterDup.length}`);
+    check('批量幂等：重复确认 only once（仍 3 条）');
+
+    // 非法数量（350 股）→ 指出第几笔，且整批不落库
+    const invalidRecords = batchDrafts.map((r: any, index: number) => (index === 2 ? { ...r, openQty: 350 } : r));
+    res = await api(token, 'POST', '/api/v1/do-t/chat/preview', { records: invalidRecords });
+    const invalidPreview = expectOk(res, '非法数量 preview');
+    assert.equal(invalidPreview.feasible, false);
+    assert.equal(invalidPreview.items[2].feasible, false);
+    assert.ok(invalidPreview.items[2].reason.includes('100 的整数倍'), `原因应提示 100 股整数倍，实际「${invalidPreview.items[2].reason}」`);
+    res = await api(token, 'POST', '/api/v1/do-t/records/batch', { records: invalidRecords, source: 'CHAT' });
+    assert.equal(res.json?.code, 1001);
+    assert.ok(String(res.json?.message).includes('第 3 笔'), `错误应指出第 3 笔，实际「${res.json?.message}」`);
+    const afterInvalid = await db.select().from(intradayTRecords)
+      .where(and(eq(intradayTRecords.userId, userId), eq(intradayTRecords.stockCode, '000063')));
+    assert.equal(afterInvalid.length, 3, '非法批次不应写入任何记录');
+    check(`非法数量：${invalidPreview.items[2].reason} → 「${res.json?.message}」，整批未写入`);
+
+    // 超出底仓（单行 5000 股 > 3800）→ 整批回滚
+    const overRecords = [
+      ...batchDrafts,
+      { ...batchDrafts[0], openPrice: 27.5, openQty: 5000 },
+    ];
+    res = await api(token, 'POST', '/api/v1/do-t/records/batch', { records: overRecords, source: 'CHAT' });
+    assert.notEqual(res.json?.code, 0, '超出底仓应被拒绝');
+    assert.ok(String(res.json?.message).includes('第 4 笔'), `错误应指出第 4 笔，实际「${res.json?.message}」`);
+    const afterOver = await db.select().from(intradayTRecords)
+      .where(and(eq(intradayTRecords.userId, userId), eq(intradayTRecords.stockCode, '000063')));
+    assert.equal(afterOver.length, 3, '超出底仓的批次必须整批回滚');
+    check(`超出底仓：${res.json?.message}（整批回滚，仍 3 条）`);
+
+    // 超过 10 笔 → 明确提示（不静默截断）
+    const elevenPairs = Array.from({ length: 11 }, (_, i) => `${(28.55 - i * 0.1).toFixed(2)}*100`).join('、');
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: `中兴通讯 做T 卖了 ${elevenPairs} 共11笔` });
+    data = expectOk(res, '11 笔 parse');
+    assert.equal(data.records.length, 11, `应解析出 11 笔，实际 ${data.records.length}`);
+    res = await api(token, 'POST', '/api/v1/do-t/chat/preview', {
+      records: data.records.map((r: any) => ({ ...r, openTime })),
+    });
+    const overLimitPreview = expectOk(res, '11 笔 preview');
+    assert.equal(overLimitPreview.feasible, false);
+    assert.ok(String(overLimitPreview.reason).includes('10 笔'), `应提示上限 10 笔，实际「${overLimitPreview.reason}」`);
+    res = await api(token, 'POST', '/api/v1/do-t/records/batch', {
+      records: data.records.map((r: any) => ({ ...r, openTime })), source: 'CHAT',
+    });
+    assert.equal(res.json?.code, 1001);
+    assert.ok(String(res.json?.message).includes('10 笔'), `接口应明确提示上限，实际「${res.json?.message}」`);
+    check(`超过上限：${overLimitPreview.reason}`);
   } finally {
     // ---- 清理测试数据 ----
     await db.delete(intradayTRecords).where(eq(intradayTRecords.userId, userId));

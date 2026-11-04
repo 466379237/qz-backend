@@ -24,9 +24,18 @@ export function registerDoTRoutes(app: Hono) {
   router.delete('/watchlist/:id', (c) => doTController.removeWatchStock(c));
   // 统计摘要（先于 /records/:id）
   router.get('/stats', (c) => doTController.getStats(c));
+  // 提醒账本（P1：宿主 30s 轮询 unread=1；静态路径，先于 /records/:id 注册）
+  router.get('/alerts', (c) => doTController.listAlerts(c));
+  router.post('/alerts/:id/read', (c) => doTController.readAlert(c));
+  router.post('/alerts/:id/mute', (c) => doTController.muteAlert(c));
   // 列表 / 创建
   router.get('/records', (c) => doTController.listRecords(c));
   router.post('/records', (c) => doTController.createRecord(c));
+  // 批量登记（一句话多笔；静态路径，必须先于 /records/:id 注册）
+  router.post('/records/batch', (c) => doTController.createRecordsBatch(c));
+  // 聊天登记（P1：解析 + 预览；落库复用 POST /records；静态路径无 :id 冲突）
+  router.post('/chat/parse', (c) => doTController.chatParse(c));
+  router.post('/chat/preview', (c) => doTController.chatPreview(c));
   // 静态子路径必须先注册，避免被 /records/:id 吞掉
   router.patch('/records/condition-order', (c) => doTController.markConditionOrder(c));
 

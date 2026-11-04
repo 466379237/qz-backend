@@ -80,6 +80,9 @@ export const DOT_TICK_BY_SECURITY: Record<DoTSecurityType, number> = {
 /** 幂等键中的价格固定 3 位小数（与 DB 价格列精度一致） */
 export const DOT_IDEMPOTENCY_PRICE_DIGITS = 3;
 
+/** 聊天批量登记单次上限（一次事务最多写 N 笔；超过明确提示，不静默截断） */
+export const DOT_BATCH_MAX_RECORDS = 10;
+
 /** 按证券类型取 tick */
 export function tickOf(securityType: DoTSecurityType): number {
   return DOT_TICK_BY_SECURITY[securityType] ?? DOT_TICK_BY_SECURITY.STOCK;
@@ -210,9 +213,113 @@ export const DOT_ENTRY_STATUS_BY_TYPE: Record<'RECORD' | 'WATCH', DoTEntryStatus
 };
 
 /**
- * 13 项配置的 key / 默认值 / 展示名 / 说明。
- * 用途：迁移 158（费率/阈值 10 项）、159（名单上限）、160（监听时段 2 项）落库、
- *       settings 接口返回默认值、迁移脚本校验。
+ * 提醒触发条件（intraday_t_alerts.condition）
+ *   ENTER_ZONE        进入建议回买/回卖区（warning）
+ *   BELOW_SUGGEST     反T：跌破建议回买下限（info）
+ *   ABOVE_SUGGEST     正T：冲过建议回卖上限（info）
+ *   LATE_DECISION     14:45 仍未完成（danger）
+ *   SUITABILITY_FLIP  适合度反转（warning，P2 规则引擎落地后启用）
+ *   KEY_PRICE_BREAK   监听名单现价到达目标买入价（info，无 record_id）
+ *   DIVERGENCE_TOP    上涨中 MACD/量能顶背离（warning，可能是价格变动节点）
+ *   DIVERGENCE_BOTTOM 下跌中 MACD/量能底背离（info，可能是价格变动节点）
+ */
+export const DOT_ALERT_CONDITION = {
+  ENTER_ZONE: 'ENTER_ZONE',
+  BELOW_SUGGEST: 'BELOW_SUGGEST',
+  ABOVE_SUGGEST: 'ABOVE_SUGGEST',
+  LATE_DECISION: 'LATE_DECISION',
+  SUITABILITY_FLIP: 'SUITABILITY_FLIP',
+  KEY_PRICE_BREAK: 'KEY_PRICE_BREAK',
+  DIVERGENCE_TOP: 'DIVERGENCE_TOP',
+  DIVERGENCE_BOTTOM: 'DIVERGENCE_BOTTOM',
+} as const;
+export type DoTAlertCondition = (typeof DOT_ALERT_CONDITION)[keyof typeof DOT_ALERT_CONDITION];
+
+/** 提醒级别（同 tick 多条件命中时 danger > warning > info 只下发最高一条） */
+export const DOT_ALERT_LEVEL = {
+  DANGER: 'danger',
+  WARNING: 'warning',
+  INFO: 'info',
+} as const;
+export type DoTAlertLevel = (typeof DOT_ALERT_LEVEL)[keyof typeof DOT_ALERT_LEVEL];
+
+/** 级别排序权重（数值越大越优先下发） */
+export const DOT_ALERT_LEVEL_WEIGHT: Record<DoTAlertLevel, number> = {
+  danger: 3,
+  warning: 2,
+  info: 1,
+};
+
+/** 提醒与调度默认值（与迁移 161 的 sys_configs 默认值必须一致） */
+export const DOT_ALERT_DEFAULTS = {
+  /** 尾盘决策提示时点（HH:mm，两方向共用） */
+  lateTime: '14:45',
+  /** 常规行情检查间隔（秒） */
+  intervalSec: 15,
+  /** 开盘前 15 分钟降噪间隔（秒） */
+  openIntervalSec: 30,
+  /** 尾盘 14:45 后提速间隔（秒） */
+  closeIntervalSec: 10,
+  /** 同条件冷却（分钟，与去重键 10 分钟时间桶同源） */
+  cooldownMin: 10,
+  /** 同股同条件每日提醒上限 */
+  maxPerCondition: 3,
+  /** 「暂时静音」默认时长（分钟） */
+  muteMin: 30,
+  /** 去重价格桶：以阈值价为基准按 0.5% 分桶 */
+  priceBucketPct: 0.005,
+  /** 去重时间桶（分钟） */
+  timeBucketMin: 10,
+  /** 行情超过该秒数未更新视为 stale，不触发任何提醒 */
+  staleSec: 90,
+  /** quoteScheduler 行情缓存 TTL（秒，同一代码 5s 内只发一次请求） */
+  quoteTtlSec: 5,
+  /** 单次批量取价上限（超出按优先级截断） */
+  quoteBatchSize: 50,
+  /** 单代码连续取价失败多少次后进入退避 */
+  quoteFailThreshold: 3,
+  /** 取价失败退避时长（秒） */
+  quoteBackoffSec: 60,
+} as const;
+
+/** 监听名单目标价提醒的文案级别（参考级，不干扰未平仓做T 的高优提醒） */
+export const DOT_WATCH_ALERT_LEVEL: DoTAlertLevel = DOT_ALERT_LEVEL.INFO;
+
+/**
+ * 监听行情（涨跌对比 + 动态取价频率 + MACD/量能背离）默认参数
+ * 为什么集中在此：doTWatchQuoteService 的动态频率与背离阈值需统一口径，避免散落魔法数。
+ */
+export const DO_T_WATCH_QUOTE_DEFAULTS = {
+  /** 默认取价间隔（秒） */
+  defaultIntervalSec: 30,
+  /** 取价间隔下限（秒，与 quoteScheduler TTL 对齐，低于 5s 无意义） */
+  minIntervalSec: 5,
+  /** 取价间隔上限（秒） */
+  maxIntervalSec: 60,
+  /** 加速阈值：相邻两次取价 |涨跌幅| ≥ 该值（%）时缩短取价间隔 */
+  acceleratePct: 0.3,
+  /** 活跃档：|涨跌幅| 处于 [calmPct, acceleratePct) 时固定为该间隔（秒） */
+  activeIntervalSec: 15,
+  /** 缓和阈值：|涨跌幅| < 该值（%）时拉长取价间隔 */
+  calmPct: 0.1,
+  /** 加速时间隔衰减系数（intervalSec *= 该系数） */
+  accelerateFactor: 0.5,
+  /** 缓和时间隔增长系数（intervalSec *= 该系数） */
+  calmFactor: 1.5,
+  /** tick 聚合分钟K 保留根数（约 1 小时，覆盖 MACD(12,26,9) 预热） */
+  minuteBarKeep: 60,
+  /** MACD 判定所需最少分钟K 根数（26+9 预热） */
+  macdMinBars: 35,
+  /** 背离判定的回看窗口（根）：价格创近 N 根新高/新低才参与背离比较 */
+  divergenceLookback: 10,
+  /** 背离提醒冷却（分钟，独立于目标价的 10min） */
+  divergenceCooldownMin: 30,
+} as const;
+
+/**
+ * 18 项配置的 key / 默认值 / 展示名 / 说明。
+ * 用途：迁移 158（费率/阈值 10 项）、159（名单上限）、160（监听时段 2 项）、
+ *       161（尾盘时点 + 提醒/调度 4 项）落库、settings 接口返回默认值、迁移脚本校验。
  */
 export const DOT_CONFIG_DEFINITIONS = [
   {
@@ -292,6 +399,36 @@ export const DOT_CONFIG_DEFINITIONS = [
     defaultValue: '5',
     name: '做T监听1周交易日数',
     description: '「1周」档按交易日计算的天数（默认 5 个交易日）',
+  },
+  {
+    key: 'do_t_late_time',
+    defaultValue: '14:45',
+    name: '做T尾盘决策提示时点',
+    description: '尾盘决策提醒时点（HH:mm），两方向共用；此时仍未平仓触发 LATE_DECISION',
+  },
+  {
+    key: 'do_t_alert_interval_sec',
+    defaultValue: '15',
+    name: '做T行情检查间隔(秒)',
+    description: '未完成做T股票的行情检查间隔（秒），尾盘 14:45 后自动提速到 10s',
+  },
+  {
+    key: 'do_t_alert_cooldown_min',
+    defaultValue: '10',
+    name: '做T同条件提醒冷却(分钟)',
+    description: '同股同条件提醒冷却时间（分钟），冷却期内不重复弹窗',
+  },
+  {
+    key: 'do_t_alert_max_per_condition',
+    defaultValue: '3',
+    name: '做T同条件每日提醒上限',
+    description: '同股同条件每个交易日最多提醒次数，达到上限当日静默',
+  },
+  {
+    key: 'do_t_alert_mute_min',
+    defaultValue: '30',
+    name: '做T提醒默认静音时长(分钟)',
+    description: '用户点击「暂时静音」时的默认静音时长（分钟），期间只入库不下发',
   },
 ] as const;
 

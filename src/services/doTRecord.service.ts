@@ -19,6 +19,7 @@ import {
   rateStr,
 } from '../utils/doTCommon.js';
 import {
+  DOT_BATCH_MAX_RECORDS,
   DOT_CONDITION_ORDER_STATUS,
   DOT_DIRECTION,
   DOT_STATUS,
@@ -360,6 +361,335 @@ export class DoTRecordService {
     }
   }
 
+  /**
+   * 批量预览（聊天一句话多笔）：逐笔 validateDoTDraft + prepareRecord，只算不落库。
+   * 单笔不可行只标记该行；笔数超过上限整体 feasible=false 并给明确原因（不静默截断）。
+   */
+  async previewRecords(userId: number, records: unknown[]) {
+    const list = Array.isArray(records) ? records : [];
+    if (!list.length) throw new DoTError(1001, '批量预览至少需要 1 笔记录');
+
+    const items: Array<Record<string, unknown>> = [];
+    const cumulative = new Map<string, number>();
+    let totalQty = 0;
+    let totalAmount = 0;
+    let totalFee = 0;
+
+    for (let i = 0; i < list.length; i += 1) {
+      const index = i + 1;
+      const validation = validateDoTDraft(list[i]);
+      if (!validation.ok) {
+        items.push({ index, feasible: false, code: 1001, reason: validation.errors[0], errors: validation.errors });
+        continue;
+      }
+      // 已登记的幂等键不再参与底仓/资金校验：重复确认要能原样回显，而不是误报「底仓不足」
+      const existingId = await this.findByKey(userId, this.keyOf(userId, validation.draft));
+      if (existingId) {
+        const record = (await this.getRecordDetail(userId, existingId, true)).record;
+        items.push({
+          index,
+          feasible: true,
+          duplicated: true,
+          code: 0,
+          reason: '该笔已登记，无需重复提交',
+          stockCode: record.stockCode,
+          stockName: record.stockName,
+          securityType: record.securityType,
+          direction: record.direction,
+          openPrice: record.openPrice,
+          openQty: record.openQty,
+          openTime: record.openTime,
+          targetMode: record.targetMode,
+          targetRate: record.targetRate,
+          targetAmount: record.targetAmount,
+          openAmount: record.openAmount,
+          openFee: record.openFee,
+          breakevenClosePrice: record.breakevenClosePrice,
+          targetClosePrice: record.targetClosePrice,
+          holdingQty: null,
+          sellableQty: null,
+        });
+        continue;
+      }
+      try {
+        const prepared = await this.prepareRecord(userId, validation.draft);
+        // 同股累计卖出不得超过可卖底仓（与 createBatch 同一口径，避免逐笔都通过、合计超卖）
+        if (prepared.direction === DOT_DIRECTION.SELL_FIRST) {
+          const sum = (cumulative.get(prepared.draft.stockCode) ?? 0) + prepared.openQty;
+          cumulative.set(prepared.draft.stockCode, sum);
+          if (sum > prepared.sellableQty) {
+            items.push({
+              index,
+              feasible: false,
+              code: 2001,
+              reason: `批量累计卖出 ${sum} 股超过可卖底仓 ${prepared.sellableQty} 股`,
+            });
+            continue;
+          }
+        }
+        totalQty += prepared.openQty;
+        totalAmount += prepared.openAmount;
+        totalFee += prepared.openFee.total;
+        items.push({
+          index,
+          feasible: true,
+          code: 0,
+          stockCode: prepared.draft.stockCode,
+          stockName: prepared.stockName,
+          securityType: prepared.securityType,
+          direction: prepared.direction,
+          openPrice: prepared.openPrice,
+          openQty: prepared.openQty,
+          openTime: prepared.openTime,
+          targetMode: prepared.draft.targetMode,
+          targetRate: prepared.draft.targetMode === DOT_TARGET_MODE.RATE ? num(prepared.draft.targetRate) : null,
+          targetAmount: prepared.targetAmount,
+          openAmount: prepared.openAmount,
+          openFee: prepared.openFee,
+          breakevenClosePrice: prepared.breakevenPrice,
+          targetClosePrice: prepared.targetPrice,
+          holdingQty: prepared.holdingQty,
+          sellableQty: prepared.sellableQty,
+        });
+      } catch (error) {
+        if (error instanceof DoTError) {
+          items.push({ index, feasible: false, code: error.code, reason: error.message });
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    const overLimit = list.length > DOT_BATCH_MAX_RECORDS;
+    const feasibleCount = items.filter((item) => item.feasible === true).length;
+    const feasible = !overLimit && feasibleCount === list.length;
+    return {
+      feasible,
+      code: feasible ? 0 : (overLimit ? 1001 : 2001),
+      reason: overLimit
+        ? `一次最多登记 ${DOT_BATCH_MAX_RECORDS} 笔（当前 ${list.length} 笔），请拆分后再提交`
+        : (feasible ? undefined : '存在不可行的行，请调整后再确认'),
+      items,
+      summary: {
+        count: list.length,
+        feasibleCount,
+        totalQty,
+        totalAmount: roundMoney(totalAmount),
+        totalFee: roundMoney(totalFee),
+      },
+    };
+  }
+
+  /**
+   * 批量创建首腿记录（聊天一句话多笔）
+   *
+   * 为什么单独开接口而不是前端循环调 POST /records：
+   *   循环调用每笔各自一个事务，中途失败会留下「写了一半」；这里把 N 笔放进同一事务，
+   *   任一笔校验/写入失败整批回滚。幂等按每笔独立键判断：已存在的复用原记录，
+   *   全部已存在时返回 duplicated=true。
+   */
+  async createBatch(userId: number, body: unknown) {
+    const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const sourceChannel: 'FORM' | 'CHAT' = payload.source === 'CHAT' ? 'CHAT' : 'FORM';
+    const records = Array.isArray(payload.records) ? payload.records : [];
+    if (!records.length) throw new DoTError(1001, '批量登记至少需要 1 笔记录');
+    if (records.length > DOT_BATCH_MAX_RECORDS) {
+      throw new DoTError(1001, `一次最多登记 ${DOT_BATCH_MAX_RECORDS} 笔（当前 ${records.length} 笔），请拆分后再提交`);
+    }
+
+    // 1) 逐笔校验：错误必须指出第几笔
+    const drafts: NormalizedDoTDraft[] = [];
+    for (let i = 0; i < records.length; i += 1) {
+      const validation = validateDoTDraft(records[i]);
+      if (!validation.ok) {
+        throw new DoTError(1001, `第 ${i + 1} 笔：${validation.errors[0]}`, {
+          index: i + 1,
+          errors: validation.errors,
+        });
+      }
+      drafts.push(validation.draft);
+    }
+
+    // 2) 先算幂等键：同批内重复直接拒绝；已登记的笔跳过算价（重复确认不应被底仓规则误拒）
+    const keys = drafts.map((draft) => this.keyOf(userId, draft));
+    const seen = new Map<string, number>();
+    for (let i = 0; i < keys.length; i += 1) {
+      const first = seen.get(keys[i]);
+      if (first) {
+        throw new DoTError(1001, `第 ${i + 1} 笔与第 ${first} 笔的价格、数量、成交时间完全相同，请调整后再提交`, {
+          index: i + 1,
+          duplicateOf: first,
+        });
+      }
+      seen.set(keys[i], i + 1);
+    }
+    const existingIds = new Map<string, number>();
+    for (const key of keys) {
+      const id = await this.findByKey(userId, key);
+      if (id) existingIds.set(key, id);
+    }
+
+    // 3) 仅对未登记的笔逐笔算价 + 累计底仓校验（与 previewRecords 同一口径）
+    const db = getDb();
+    const preparedByIndex = new Map<number, PreparedRecord>();
+    const cumulative = new Map<string, number>();
+    for (let i = 0; i < drafts.length; i += 1) {
+      if (existingIds.has(keys[i])) continue;
+      let prepared: PreparedRecord;
+      try {
+        prepared = await this.prepareRecord(userId, drafts[i]);
+      } catch (error) {
+        if (error instanceof DoTError) {
+          throw new DoTError(error.code, `第 ${i + 1} 笔：${error.message}`, { index: i + 1 });
+        }
+        throw error;
+      }
+      if (prepared.direction === DOT_DIRECTION.SELL_FIRST) {
+        const sum = (cumulative.get(prepared.draft.stockCode) ?? 0) + prepared.openQty;
+        cumulative.set(prepared.draft.stockCode, sum);
+        if (sum > prepared.sellableQty) {
+          throw new DoTError(2001, `第 ${i + 1} 笔：批量累计卖出 ${sum} 股超过可卖底仓 ${prepared.sellableQty} 股`, {
+            index: i + 1,
+          });
+        }
+      }
+      preparedByIndex.set(i, prepared);
+    }
+
+    // 4) 未登记的笔整批一个事务写入（任一笔失败全部回滚）
+    const createdIds = new Map<number, number>();
+    if (preparedByIndex.size) {
+      try {
+        await db.transaction(async (tx) => {
+          for (const [index, prepared] of preparedByIndex) {
+            const id = await this.insertRecordTx(tx, userId, prepared, sourceChannel);
+            createdIds.set(index, id);
+          }
+        });
+      } catch (err) {
+        if (isDuplicateKeyError(err)) {
+          throw new DoTError(2001, '提交冲突：有记录已被并发登记，请刷新列表确认后再试');
+        }
+        throw err;
+      }
+    }
+
+    // 5) 组装每笔结果（新建/已存在 + 详情）
+    const items: Array<{ index: number; duplicated: boolean; detail: unknown }> = [];
+    for (let i = 0; i < drafts.length; i += 1) {
+      const createdId = createdIds.get(i);
+      const id = createdId ?? existingIds.get(keys[i]);
+      if (!id) throw new DoTError(5000, `第 ${i + 1} 笔写入后未取到记录 ID`);
+      items.push({
+        index: i + 1,
+        duplicated: !createdId,
+        detail: await this.getRecordDetail(userId, id, !createdId),
+      });
+    }
+
+    return {
+      duplicated: createdIds.size === 0,
+      created: createdIds.size,
+      total: drafts.length,
+      items,
+    };
+  }
+
+  /** 由草稿生成幂等键（与 prepareRecord 内部同一规则），用于落库前预判「已存在」 */
+  private keyOf(userId: number, draft: NormalizedDoTDraft): string {
+    return buildIdempotencyKey({
+      userId,
+      stockCode: draft.stockCode,
+      direction: draft.direction as DoTDirection,
+      openPrice: Number(draft.openPrice),
+      openQty: Number(draft.openQty),
+      openTime: draft.openTime as string,
+    });
+  }
+
+  /** 查已存在的幂等键（软删记录不算存在） */
+  private async findByKey(userId: number, key: string): Promise<number | null> {
+    const db = getDb();
+    const [row] = await db
+      .select({ id: intradayTRecords.id })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        eq(intradayTRecords.idempotencyKey, key),
+        isNull(intradayTRecords.deletedAt),
+      ))
+      .limit(1);
+    return row?.id ?? null;
+  }
+
+  /** 事务内写入主表 + OPEN 明细（单笔与批量共用，避免两套字段口径漂移） */
+  private async insertRecordTx(
+    tx: any,
+    userId: number,
+    prepared: PreparedRecord,
+    sourceChannel: 'FORM' | 'CHAT',
+  ): Promise<number> {
+    const inserted = await tx.insert(intradayTRecords).values({
+      uuid: generateUuid(),
+      userId,
+      stockCode: prepared.draft.stockCode,
+      stockName: prepared.stockName,
+      securityType: prepared.securityType,
+      tradeDate: prepared.tradeDate,
+      direction: prepared.direction,
+      openSide: openSideOf(prepared.direction),
+      openPrice: priceStr(prepared.openPrice),
+      openQty: prepared.openQty,
+      openAmount: moneyStr(prepared.openAmount),
+      openTime: new Date(prepared.openTime),
+      openSource: 'MANUAL',
+      openFeeCommission: moneyStr(prepared.openFee.commission),
+      openFeeStamp: moneyStr(prepared.openFee.stamp),
+      openFeeTransfer: moneyStr(prepared.openFee.transfer),
+      openFeeOther: moneyStr(prepared.openFee.other),
+      feeOverride: prepared.feeOverride,
+      targetMode: prepared.draft.targetMode,
+      targetRate: prepared.draft.targetMode === DOT_TARGET_MODE.RATE
+        ? rateStr(num(prepared.draft.targetRate))
+        : null,
+      targetAmount: moneyStr(prepared.targetAmount),
+      breakevenClosePrice: priceStr(prepared.breakevenPrice),
+      targetClosePrice: priceStr(prepared.targetPrice),
+      holdingQtyAtOpen: prepared.holdingQty,
+      frozenQtyAtOpen: prepared.frozenQty,
+      availableQtyAtOpen: prepared.sellableQty,
+      availableCashAtOpen: prepared.availableCash === null ? null : moneyStr(prepared.availableCash),
+      positionRatioAfterOpen: prepared.positionRatio === null ? null : rateStr(prepared.positionRatio),
+      status: DOT_STATUS.OPEN,
+      idempotencyKey: prepared.idempotencyKey,
+      forcedByUser: prepared.draft.force,
+      sourceChannel,
+      conditionOrderStatus: DOT_CONDITION_ORDER_STATUS.NONE,
+      note: prepared.draft.note,
+    }).$returningId();
+    const id = inserted[0]?.id;
+    if (!id) throw new Error('写入做 T 记录失败');
+
+    await tx.insert(intradayTFills).values({
+      uuid: generateUuid(),
+      userId,
+      tRecordId: id,
+      stockCode: prepared.draft.stockCode,
+      leg: 'OPEN',
+      side: openSideOf(prepared.direction),
+      price: priceStr(prepared.openPrice),
+      qty: prepared.openQty,
+      amount: moneyStr(prepared.openAmount),
+      feeCommission: moneyStr(prepared.openFee.commission),
+      feeStamp: moneyStr(prepared.openFee.stamp),
+      feeTransfer: moneyStr(prepared.openFee.transfer),
+      feeOther: moneyStr(prepared.openFee.other),
+      filledAt: new Date(prepared.openTime),
+      source: 'MANUAL',
+    });
+    return id;
+  }
+
   /** 创建首腿记录（主表 + OPEN 明细同事务；幂等键冲突返回 duplicated） */
   async createRecord(userId: number, body: unknown) {
     // 来源渠道：表单（默认）或聊天确认卡片；validateDoTDraft 会丢弃未知字段，须在规范化前取出
@@ -384,67 +714,7 @@ export class DoTRecordService {
 
     let recordId: number;
     try {
-      recordId = await db.transaction(async (tx) => {
-        const inserted = await tx.insert(intradayTRecords).values({
-          uuid: generateUuid(),
-          userId,
-          stockCode: prepared.draft.stockCode,
-          stockName: prepared.stockName,
-          securityType: prepared.securityType,
-          tradeDate: prepared.tradeDate,
-          direction: prepared.direction,
-          openSide: openSideOf(prepared.direction),
-          openPrice: priceStr(prepared.openPrice),
-          openQty: prepared.openQty,
-          openAmount: moneyStr(prepared.openAmount),
-          openTime: new Date(prepared.openTime),
-          openSource: 'MANUAL',
-          openFeeCommission: moneyStr(prepared.openFee.commission),
-          openFeeStamp: moneyStr(prepared.openFee.stamp),
-          openFeeTransfer: moneyStr(prepared.openFee.transfer),
-          openFeeOther: moneyStr(prepared.openFee.other),
-          feeOverride: prepared.feeOverride,
-          targetMode: prepared.draft.targetMode,
-          targetRate: prepared.draft.targetMode === DOT_TARGET_MODE.RATE
-            ? rateStr(num(prepared.draft.targetRate))
-            : null,
-          targetAmount: moneyStr(prepared.targetAmount),
-          breakevenClosePrice: priceStr(prepared.breakevenPrice),
-          targetClosePrice: priceStr(prepared.targetPrice),
-          holdingQtyAtOpen: prepared.holdingQty,
-          frozenQtyAtOpen: prepared.frozenQty,
-          availableQtyAtOpen: prepared.sellableQty,
-          availableCashAtOpen: prepared.availableCash === null ? null : moneyStr(prepared.availableCash),
-          positionRatioAfterOpen: prepared.positionRatio === null ? null : rateStr(prepared.positionRatio),
-          status: DOT_STATUS.OPEN,
-          idempotencyKey: prepared.idempotencyKey,
-          forcedByUser: prepared.draft.force,
-          sourceChannel,
-          conditionOrderStatus: DOT_CONDITION_ORDER_STATUS.NONE,
-          note: prepared.draft.note,
-        }).$returningId();
-        const id = inserted[0]?.id;
-        if (!id) throw new Error('写入做 T 记录失败');
-
-        await tx.insert(intradayTFills).values({
-          uuid: generateUuid(),
-          userId,
-          tRecordId: id,
-          stockCode: prepared.draft.stockCode,
-          leg: 'OPEN',
-          side: openSideOf(prepared.direction),
-          price: priceStr(prepared.openPrice),
-          qty: prepared.openQty,
-          amount: moneyStr(prepared.openAmount),
-          feeCommission: moneyStr(prepared.openFee.commission),
-          feeStamp: moneyStr(prepared.openFee.stamp),
-          feeTransfer: moneyStr(prepared.openFee.transfer),
-          feeOther: moneyStr(prepared.openFee.other),
-          filledAt: new Date(prepared.openTime),
-          source: 'MANUAL',
-        });
-        return id;
-      });
+      recordId = await db.transaction(async (tx) => this.insertRecordTx(tx, userId, prepared, sourceChannel));
     } catch (err) {
       // 唯一键冲突（双击/网络重试）→ 返回原记录，不报错、不重复写
       if (isDuplicateKeyError(err)) {

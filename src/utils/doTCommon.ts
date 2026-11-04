@@ -100,6 +100,19 @@ export function isInTradingWindow(dateTime: string): boolean {
   return (minutes >= 570 && minutes <= 690) || (minutes >= 780 && minutes <= 900);
 }
 
+/**
+ * 是否处于 A 股连续竞价时段（本地时间 09:30–11:30 / 13:00–15:00）
+ *
+ * 为什么单独抽一份：列表取价、监控巡检、监听巡检三处都要用同一门禁；
+ * 非交易时段必须零请求（集合竞价/午休/收盘后取价既无意义也浪费行情额度）。
+ * 交易日判断由调用方用 isTradingDay 另行把关（本函数只判时段）。
+ */
+export function isTradingSession(date: Date): boolean {
+  const minutes = date.getHours() * 60 + date.getMinutes();
+  return (minutes >= 9 * 60 + 30 && minutes < 11 * 60 + 30)
+    || (minutes >= 13 * 60 && minutes < 15 * 60);
+}
+
 /** 记录统一出参格式化（详情 / 列表共用，列表投影缺的字段会返回 null） */
 export function formatDoTRecord(row: any) {
   return {
