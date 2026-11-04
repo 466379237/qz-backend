@@ -91,15 +91,6 @@ export function isDuplicateKeyError(err: any): boolean {
   return err?.code === 'ER_DUP_ENTRY' || err?.errno === 1062;
 }
 
-/** 首腿成交时间是否落在可登记时段（09:30-11:30 / 13:00-15:00） */
-export function isInTradingWindow(dateTime: string): boolean {
-  const hh = Number(dateTime.slice(11, 13));
-  const mm = Number(dateTime.slice(14, 16));
-  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return false;
-  const minutes = hh * 60 + mm;
-  return (minutes >= 570 && minutes <= 690) || (minutes >= 780 && minutes <= 900);
-}
-
 /**
  * 是否处于 A 股连续竞价时段（本地时间 09:30–11:30 / 13:00–15:00）
  *

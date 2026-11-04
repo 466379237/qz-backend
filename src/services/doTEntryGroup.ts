@@ -92,7 +92,7 @@ function groupQuoteSnapshot(children: DoTEntryItem[]): DoTEntryQuoteSnapshot {
  */
 function pickRepresentative(children: DoTEntryItem[]): DoTEntryItem {
   const latest = [...children].sort((a, b) => (
-    toTime(b.openTime) - toTime(a.openTime) || b.id - a.id
+    openTimeSortKey(b.openTime) - openTimeSortKey(a.openTime) || b.id - a.id
   ))[0];
   const pending = children.filter(isPendingEntry);
   if (pending.length === 0) return latest;
@@ -160,11 +160,22 @@ function conditionOrderSummaryOf(children: DoTEntryItem[]): string {
 }
 
 /**
+ * 首腿时间排序键：
+ * 新口径下 open_time 固定为当天 00:00:00（只登记日期），与存量带时刻记录同一天混排时，
+ * 若直接按时间戳比较会排到最前、看起来像「时间错位」，故零时记录按当天最后登记处理。
+ */
+export function openTimeSortKey(value: string | null): number {
+  if (!value) return 0;
+  const ts = toTime(value);
+  return String(value).includes(' 00:00:00') ? ts + 86_399_999 : ts;
+}
+
+/**
  * 构建父行：子行按 openTime 正序；父行标量字段取代表笔，聚合字段独立计算。
  * 数量合计与浮盈合计按子行累加（浮盈任一子行缺失则整体为 null，避免「半截合计」误导）。
  */
 export function buildRecordParent(children: DoTEntryItem[]): DoTEntryItem & DoTEntryGroup {
-  const sorted = [...children].sort((a, b) => toTime(a.openTime) - toTime(b.openTime) || a.id - b.id);
+  const sorted = [...children].sort((a, b) => openTimeSortKey(a.openTime) - openTimeSortKey(b.openTime) || a.id - b.id);
   const selected = pickRepresentative(sorted);
   const status = aggregateStatusOf(sorted);
   const totalQty = sorted.reduce((sum, child) => sum + (child.openQty ?? 0), 0);

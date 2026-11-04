@@ -37,7 +37,7 @@ export interface NormalizedDoTDraft {
   securityType: DoTSecurityType;
   openPrice: number | null;
   openQty: number | null;
-  /** 'YYYY-MM-DD HH:mm:ss' 本地时间 */
+  /** 'YYYY-MM-DD 00:00:00'（首腿只登记日期，时间部分固定零点） */
   openTime: string | null;
   availableCash: number | null;
   targetMode: DoTTargetMode;
@@ -58,6 +58,8 @@ export interface DoTDraftValidationResult {
 
 const DATE_TIME_PATTERN =
   /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/;
+/** 首腿登记只要求日期：允许前端直接提交 YYYY-MM-DD，统一补 00:00:00 */
+const DATE_ONLY_PATTERN = /^(\d{4})-(\d{1,2})-(\d{1,2})$/;
 
 /** 本地时间格式化 YYYY-MM-DD HH:mm:ss（与项目既有 formatLocalDateTime 口径一致） */
 function formatLocalDateTime(date: Date): string {
@@ -87,6 +89,17 @@ export function normalizeDateTime(value: unknown): string | null {
       || date.getDate() !== Number(d)
       || date.getHours() !== Number(h)
       || date.getMinutes() !== Number(mi)
+    ) return null;
+    return formatLocalDateTime(date);
+  }
+  const dateOnly = raw.match(DATE_ONLY_PATTERN);
+  if (dateOnly) {
+    const [, y, mo, d] = dateOnly;
+    const date = new Date(Number(y), Number(mo) - 1, Number(d), 0, 0, 0);
+    if (
+      date.getFullYear() !== Number(y)
+      || date.getMonth() !== Number(mo) - 1
+      || date.getDate() !== Number(d)
     ) return null;
     return formatLocalDateTime(date);
   }
@@ -148,7 +161,9 @@ function normalizeFees(value: unknown): DoTDraftFees | null {
 export function normalizeDoTDraft(input: unknown): NormalizedDoTDraft {
   const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const stockCode = toTrimmed(raw.stockCode);
-  const openTime = normalizeDateTime(raw.openTime) ?? normalizeDateTime(raw.filledAt);
+  // 首腿只登记日期：无论调用方传日期还是完整时刻，统一归到当天 00:00:00
+  const rawOpenTime = normalizeDateTime(raw.openTime) ?? normalizeDateTime(raw.filledAt);
+  const openTime = rawOpenTime ? `${rawOpenTime.slice(0, 10)} 00:00:00` : null;
   return {
     direction: normalizeDirection(raw.direction),
     stockCode,
@@ -206,7 +221,7 @@ export function validateDoTDraft(input: unknown): DoTDraftValidationResult {
   }
 
   if (!draft.openTime) {
-    errors.push('成交时间格式无效，应为 YYYY-MM-DD HH:mm 或 YYYY-MM-DD HH:mm:ss');
+    errors.push('登记日期格式无效，应为 YYYY-MM-DD');
   }
 
   // 正T 需要可用资金做开仓校验（P0 由用户手填，不做资金账本）

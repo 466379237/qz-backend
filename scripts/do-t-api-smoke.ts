@@ -120,7 +120,8 @@ async function main() {
   });
 
   const tradeDate = latestTradingDay();
-  const openTime = `${tradeDate} 10:00:00`;
+  // 首腿只登记日期：故意用收盘后时刻，验证时段硬门禁已移除，时间被归一到 00:00:00
+  const openTime = `${tradeDate} 16:40:00`;
   const baseBody = {
     stockCode: TARGET_CODE,
     stockName: '测试做T股',
@@ -158,6 +159,7 @@ async function main() {
     assert.equal(r1.status, 'OPEN');
     assert.equal(r1.openFee.commission, 5);
     assert.equal(r1.openFee.total, 10.1);
+    assert.equal(r1.openTime, `${tradeDate} 00:00:00`, '首腿时间应只保留日期，时间部分归零');
     assert.equal(r1.breakevenClosePrice, 9.98, '反T 不亏回买价应为 9.98');
     assert.equal(r1.targetClosePrice, 9.93, '反T 目标回买价应为 9.93');
     assert.equal(createdR1.fills.length, 1, '创建时应写入 1 条 OPEN 明细');

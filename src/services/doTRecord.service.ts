@@ -12,7 +12,6 @@ import {
   formatDoTRecord,
   formatLocalDateTime,
   isDuplicateKeyError,
-  isInTradingWindow,
   moneyStr,
   num,
   priceStr,
@@ -144,16 +143,14 @@ export class DoTRecordService {
   private async prepareRecord(userId: number, draft: NormalizedDoTDraft, excludeId?: number): Promise<PreparedRecord> {
     const cfg = await loadDoTConfig();
     const direction = draft.direction as DoTDirection;
-    const openTime = draft.openTime as string;
     const openPrice = draft.openPrice as number;
     const openQty = draft.openQty as number;
-    const tradeDateKey = openTime.slice(0, 10);
+    // 首腿只登记日期：open_time 统一写当天 00:00:00（保留 DATETIME 列，不新增迁移）
+    const tradeDateKey = (draft.openTime as string).slice(0, 10);
+    const openTime = `${tradeDateKey} 00:00:00`;
 
     if (!isTradingDay(tradeDateKey)) {
       throw new DoTError(2001, `${tradeDateKey} 不是交易日，无法登记做 T`);
-    }
-    if (!isInTradingWindow(openTime)) {
-      throw new DoTError(2001, '首腿成交时间需在 09:30-11:30 或 13:00-15:00 之间');
     }
 
     const holding = await this.getHolding(userId, draft.stockCode);

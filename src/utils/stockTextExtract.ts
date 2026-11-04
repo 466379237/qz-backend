@@ -210,12 +210,12 @@ export function extractDoTDeclaredCount(text: string): number | null {
   return count;
 }
 
-/** 用今天的日期补全 HH:mm → 'YYYY-MM-DD HH:mm:ss'（本地时区） */
-export function todayTimeAt(hhmm: string): string {
+/** 今天日期 → 'YYYY-MM-DD 00:00:00'（首腿只登记日期，本地时区） */
+export function todayDateAtZero(): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const day = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  return `${day} ${hhmm}:00`;
+  return `${day} 00:00:00`;
 }
 
 /** 当前时间 → 'YYYY-MM-DD HH:mm:ss'（本地时区） */

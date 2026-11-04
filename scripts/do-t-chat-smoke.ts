@@ -84,7 +84,8 @@ async function main() {
   ]);
 
   const tradeDay = latestTradingDay();
-  const openTime = `${tradeDay} 10:05:00`;
+  // 故意用收盘后时刻：验证时段硬门禁已移除，首腿时间只保留日期
+  const openTime = `${tradeDay} 16:40:00`;
 
   try {
     // ---- 1) 意图门：闲聊不触发 ----
@@ -102,9 +103,10 @@ async function main() {
     assert.equal(data.draft.direction, 'SELL_FIRST');
     assert.equal(data.draft.openQty, 300);
     assert.equal(data.draft.openPrice, 12.26);
+    assert.ok(data.draft.openTime?.endsWith('00:00:00'), `聊天默认首腿日期应为零点，实际 ${data.draft.openTime}`);
     assert.equal(data.missing, null, `完整指令不应有缺失项，实际 ${JSON.stringify(data.missing)}`);
     assert.equal(data.candidates.length, 0);
-    check('原文解析：闻泰→600745、反T、300股、12.26元');
+    check('原文解析：闻泰→600745、反T、300股、12.26元、日期零点');
 
     // ---- 3) preview：与落库同一内核 ----
     res = await api(token, 'POST', '/api/v1/do-t/chat/preview', { ...data.draft, openTime });
@@ -283,10 +285,20 @@ async function main() {
     });
     check(`批量预览：合计 ${batchPreview.summary.totalQty} 股 / ¥${batchPreview.summary.totalAmount} / 费用 ¥${batchPreview.summary.totalFee}`);
 
+    // 前端日期控件只传 YYYY-MM-DD：后端应接受并归一到当天 00:00:00
+    res = await api(token, 'POST', '/api/v1/do-t/chat/preview', {
+      records: batchDrafts.map((r: any) => ({ ...r, openTime: tradeDay })),
+    });
+    const dateOnlyPreview = expectOk(res, '批量 preview 仅日期');
+    assert.equal(dateOnlyPreview.feasible, true, '只传日期且非盘中时刻也应可行');
+    assert.equal(dateOnlyPreview.items[0].openTime, `${tradeDay} 00:00:00`, '仅日期入参应归一为零点');
+    check('日期-only 入参：非盘中可预览，openTime 归一为 00:00:00');
+
     // 整批落库（同一事务）
     res = await api(token, 'POST', '/api/v1/do-t/records/batch', { records: batchDrafts, source: 'CHAT' });
     const batchCreated = expectOk(res, '批量 confirm');
     assert.equal(batchCreated.created, 3, `应新建 3 笔，实际 ${batchCreated.created}`);
+    assert.equal(batchCreated.items[0].detail.record.openTime, `${tradeDay} 00:00:00`, '落库首腿时间应为当天零点');
     assert.equal(batchCreated.total, 3);
     assert.equal(batchCreated.duplicated, false);
     batchCreated.items.forEach((item: any, index: number) => {

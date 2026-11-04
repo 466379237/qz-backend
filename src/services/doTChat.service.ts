@@ -6,8 +6,7 @@ import {
   extractDoTAmounts,
   extractDoTPairs,
   extractDoTDeclaredCount,
-  todayTimeAt,
-  nowLocalDateTime,
+  todayDateAtZero,
 } from '../utils/stockTextExtract.js';
 import { stockCandidatesService } from './stockCandidates.service.js';
 import { stockLookupService } from '../modules/data-fetch/providers/stockLookup.provider.js';
@@ -170,7 +169,8 @@ export class DoTChatService {
       direction: hints.direction ?? prev.direction,
       stockCode,
       stockName: stockName || prev.stockName || '',
-      openTime: amounts.timeText ? todayTimeAt(amounts.timeText) : prev.openTime,
+      // 首腿只登记日期：聊天里即使提到时刻也不采用，默认当天，时间部分固定零点
+      openTime: prev.openTime || todayDateAtZero(),
       targetMode: DOT_TARGET_MODE.RATE,
       targetRate: prev.targetRate ?? DOT_CHAT_DEFAULT_TARGET_RATE,
       availableCash: prev.availableCash,
@@ -206,21 +206,21 @@ export class DoTChatService {
 
   /**
    * 方案预览：强制走 doTRecordService.previewRecord（validateDoTDraft + prepareRecord 内核），
-   * 只算不落库；成交时间缺省补当前时间（非交易时段会被内核拒绝并给中文原因）。
+   * 只算不落库；登记日期缺省补当天零时（只校验是否交易日，不再校验具体时刻）。
    */
   async previewDraft(userId: number, body: unknown) {
     const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     // 批量形态：records 数组逐笔走同一算价内核；单笔形态保持原返回结构不变
     if (Array.isArray(payload.records)) {
-      // 与单笔一致：缺成交时间的笔补当前时间（前端随后回写，保证确认落库与预览逐位一致）
+      // 与单笔一致：缺登记日期的笔补当天零时（前端随后回写，保证确认落库与预览逐位一致）
       const records = payload.records.map((item) => {
         const normalized = normalizeDoTDraft(item);
-        return { ...normalized, openTime: normalized.openTime || nowLocalDateTime() };
+        return { ...normalized, openTime: normalized.openTime || todayDateAtZero() };
       });
       return doTRecordService.previewRecords(userId, records);
     }
     const normalized = normalizeDoTDraft(body);
-    const openTime = normalized.openTime || nowLocalDateTime();
+    const openTime = normalized.openTime || todayDateAtZero();
     return doTRecordService.previewRecord(userId, { ...normalized, openTime });
   }
 
