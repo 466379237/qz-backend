@@ -368,6 +368,94 @@ async function main() {
     assert.equal(res.json?.code, 1001);
     assert.ok(String(res.json?.message).includes('10 笔'), `接口应明确提示上限，实际「${res.json?.message}」`);
     check(`超过上限：${overLimitPreview.reason}`);
+
+    // ---- 11) 方向词收尾差异：A/B 只差一个「了」，都必须解析成 3 笔（回归 bare 卖/买）----
+    const batchTextSellLe = '中兴通讯 做了3笔做T  价格*股数 分别是 28.55*700、28.21*1300 、27.97*800  都是卖了';
+    const batchTextSellBare = '中兴通讯 做了3笔做T  价格*股数 分别是 28.55*700、28.21*1300 、27.97*800  都是卖';
+    const expectPairs = [[28.55, 700], [28.21, 1300], [27.97, 800]];
+    for (const [label, text] of [
+      ['A（都是卖了）', batchTextSellLe],
+      ['B（都是卖）', batchTextSellBare],
+    ] as const) {
+      res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text });
+      data = expectOk(res, `${label} parse`);
+      assert.equal(data.matched, true, `${label} 应命中做T 意图`);
+      assert.equal(data.draft.direction, 'SELL_FIRST', `${label} 方向应为反T，实际 ${data.draft.direction}`);
+      assert.equal(data.records.length, 3, `${label} 应解析出 3 笔，实际 ${data.records.length}`);
+      assert.deepEqual(
+        data.records.map((r: any) => [r.openPrice, r.openQty]),
+        expectPairs,
+        `${label} 价格/数量应与原文一致，实际 ${JSON.stringify(data.records.map((r: any) => [r.openPrice, r.openQty]))}`,
+      );
+      assert.equal(data.missing, null, `${label} 不应有缺失项，实际 ${JSON.stringify(data.missing)}`);
+      const totalQty = data.records.reduce((sum: number, r: any) => sum + r.openQty, 0);
+      const totalAmount = data.records.reduce((sum: number, r: any) => sum + r.openPrice * r.openQty, 0);
+      assert.equal(totalQty, 2800, `${label} 合计股数应为 2800，实际 ${totalQty}`);
+      assert.equal(Number(totalAmount.toFixed(2)), 79034, `${label} 合计金额应为 79034，实际 ${totalAmount}`);
+      check(`方向收尾差异回归：${label} → 3 笔 / 2800 股 / ¥79034`);
+    }
+
+    // 方向说法变体：裸卖/裸买、都/全是/全部、句中/句末，卖=反T、买=正T
+    const directionVariants: { label: string; text: string; direction: string }[] = [
+      { label: '都是卖出', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 都是卖出', direction: 'SELL_FIRST' },
+      { label: '都卖了', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 都卖了', direction: 'SELL_FIRST' },
+      { label: '全是卖', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 全是卖', direction: 'SELL_FIRST' },
+      { label: '全部卖出', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 全部卖出', direction: 'SELL_FIRST' },
+      { label: '都是卖掉', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 都是卖掉', direction: 'SELL_FIRST' },
+      { label: '句末只剩卖字', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 卖', direction: 'SELL_FIRST' },
+      { label: '方向词在句中', text: '中兴通讯 都是卖 做了3笔做T 28.55*700、28.21*1300、27.97*800', direction: 'SELL_FIRST' },
+      { label: '都买了', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 都买了', direction: 'BUY_FIRST' },
+      { label: '全是买', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 全是买', direction: 'BUY_FIRST' },
+      { label: '全部买入', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 全部买入', direction: 'BUY_FIRST' },
+      { label: '都是买', text: '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800 都是买', direction: 'BUY_FIRST' },
+      { label: '先买后卖（不能误判反T）', text: '中兴通讯 先买后卖 做T 28.55*700、28.21*1300、27.97*800', direction: 'BUY_FIRST' },
+    ];
+    for (const item of directionVariants) {
+      res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: item.text });
+      data = expectOk(res, `方向变体 ${item.label}`);
+      assert.equal(data.draft.direction, item.direction, `${item.label} 方向应为 ${item.direction}，实际 ${data.draft.direction}`);
+      assert.equal(data.records.length, 3, `${item.label} 应解析出 3 笔，实际 ${data.records.length}`);
+      check(`方向变体：${item.label} → ${item.direction} / 3 笔`);
+    }
+
+    // 多笔只缺方向：追问回答「卖」时要保留每一笔，不能塌缩成单笔
+    const noDirectionText = '中兴通讯 做了3笔做T 28.55*700、28.21*1300、27.97*800';
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: noDirectionText });
+    data = expectOk(res, '缺方向 parse');
+    assert.equal(data.missing?.field, 'direction');
+    assert.equal(data.records.length, 3, `缺方向时也应保留 3 笔，实际 ${data.records.length}`);
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', {
+      text: '卖',
+      draft: data.records[0],
+      records: data.records,
+    });
+    const merged = expectOk(res, '缺方向追问合并');
+    assert.equal(merged.draft.direction, 'SELL_FIRST');
+    assert.equal(merged.records.length, 3, `追问补方向后不能塌缩，实际 ${merged.records.length} 笔`);
+    assert.deepEqual(merged.records.map((r: any) => [r.openPrice, r.openQty]), expectPairs);
+    assert.equal(merged.missing, null);
+    check('缺方向追问：只回答「卖」仍保留 3 笔，不塌缩成单笔');
+
+    // ---- 12) B 句落库：真写 3 条，且不被日期级幂等键当重复 ----
+    await db.insert(stockPool).values({
+      uuid: generateUuid(), userId, stockCode: '000002', stockName: '万科A', securityType: 'STOCK',
+      quantity: 3800, costPrice: '28.000', latestPrice: '28.200',
+    });
+    stockCandidatesService.invalidate(userId);
+    const bareSellText = '万科A 做了3笔做T 28.55*700、28.21*1300、27.97*800 都是卖';
+    res = await api(token, 'POST', '/api/v1/do-t/chat/parse', { text: bareSellText });
+    data = expectOk(res, 'B 句落库前 parse');
+    assert.equal(data.records.length, 3);
+    const bareDrafts = data.records.map((r: any) => ({ ...r, openTime }));
+    res = await api(token, 'POST', '/api/v1/do-t/records/batch', { records: bareDrafts, source: 'CHAT' });
+    const bareCreated = expectOk(res, 'B 句批量落库');
+    assert.equal(bareCreated.created, 3, `裸「卖」应真写 3 条，实际 ${bareCreated.created}`);
+    assert.equal(bareCreated.duplicated, false, '三笔价格数量各异，不应被幂等键当成重复');
+    assert.equal(bareCreated.total, 3);
+    res = await api(token, 'GET', '/api/v1/do-t/records?page=1&pageSize=50&stockCode=000002');
+    const bareList = expectOk(res, 'B 句落库后列表');
+    assert.equal(bareList.total, 3, `列表 total 应为 3，实际 ${bareList.total}`);
+    check('裸「卖」句落库：created=3、duplicated=false、GET /records total=3');
   } finally {
     // ---- 清理测试数据 ----
     await db.delete(intradayTRecords).where(eq(intradayTRecords.userId, userId));

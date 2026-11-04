@@ -12,18 +12,60 @@ const CODE_PATTERN = /(?<!\d)(\d{6})(?!\d)/g;
 /** 做T 意图词（含常见变体：做T / 做个T / 做t / 反T / 正T / T+0） */
 const DOT_INTENT_PATTERN = /做\s*[个这]?\s*[Tt](?![A-Za-z0-9])|[Tt]\s*\+\s*0|反\s*[Tt]|正\s*[Tt]/;
 
-/** 方向词 → 做T 方向（先匹配先赢：卖出类优先于买入类，避免「卖了又买回」误判） */
-const DIRECTION_PATTERNS: { direction: 'SELL_FIRST' | 'BUY_FIRST'; re: RegExp }[] = [
-  { direction: 'SELL_FIRST', re: /(卖了|卖出|卖掉|抛了|高抛|出了|出掉|先卖)/ },
-  { direction: 'BUY_FIRST', re: /(买入了|买入|买了|接了|低吸|吸了|先买|加仓)/ },
-];
+/**
+ * 方向关键词（长词在前，保证「卖出」不会被拆成「卖」）
+ * 包含裸动词：用户常写「都是卖」「全是买」「都卖」「就卖」，不加裸动词会整句判不出方向。
+ */
+const SELL_WORDS = ['先卖', '卖出', '卖了', '卖掉', '抛了', '高抛', '出了', '出掉', '卖', '抛'];
+const BUY_WORDS = ['先买', '买入', '买了', '接了', '低吸', '吸了', '加仓', '买', '接'];
+
+/** 紧贴在方向词前时否定方向的字/词（不卖、没买、回买价、反手卖） */
+const NEGATION_CHARS = new Set(['不', '没', '未', '别', '勿', '非', '回', '反']);
+const NEGATION_WORDS = /(没有|不要|不能|不想|不再|未曾|并未)$/;
+
+/** 该位置的方向词是否被否定/属于回买回卖等非方向表述 */
+function isNegatedDirection(text: string, index: number): boolean {
+  const prevChar = index > 0 ? text[index - 1] : '';
+  if (prevChar && NEGATION_CHARS.has(prevChar)) return true;
+  return NEGATION_WORDS.test(text.slice(Math.max(0, index - 2), index));
+}
+
+/** 某类方向词在句中最早的有效出现位置（无则 Infinity） */
+function firstDirectionIndex(text: string, words: string[]): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (const word of words) {
+    let from = 0;
+    while (from <= text.length) {
+      const index = text.indexOf(word, from);
+      if (index < 0) break;
+      if (!isNegatedDirection(text, index)) {
+        if (index < best) best = index;
+        break;
+      }
+      from = index + 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * 判定做T 方向：取句中「最先出现」的方向词，谁先出现谁决定方向
+ * 不用「卖出类优先」的固定优先级，否则「先买后卖」会被误判成反T；
+ * 也不要求方向词带「了/出」等收尾，句末只剩「卖」也能正常识别。
+ */
+function detectDirection(text: string): 'SELL_FIRST' | 'BUY_FIRST' | null {
+  const sellIndex = firstDirectionIndex(text, SELL_WORDS);
+  const buyIndex = firstDirectionIndex(text, BUY_WORDS);
+  if (sellIndex === Number.POSITIVE_INFINITY && buyIndex === Number.POSITIVE_INFINITY) return null;
+  return sellIndex <= buyIndex ? 'SELL_FIRST' : 'BUY_FIRST';
+}
 
 /** 剥离模式：从文本中剔除非名称内容，剩下的中文块就是股票名候选 */
 const STRIP_PATTERNS: RegExp[] = [
   /做\s*[个这]?\s*[Tt](?![A-Za-z0-9])/g, // 做T / 做个T
   /[Tt]\s*\+\s*0/g, // T+0
   /[反正]\s*[Tt]/g, // 反T / 正T
-  /(卖了|卖出|卖掉|抛了|高抛|出了|出掉|先卖|买入了|买入|买了|接了|低吸|吸了|先买|加仓|做t|登记|记录|一笔|一次|回买|回卖)/g,
+  /(卖了|卖出|卖掉|抛了|高抛|出了|出掉|先卖|买入了|买入|买了|接了|低吸|吸了|先买|加仓|做t|登记|记录|一笔|一次|回买|回卖|卖|买)/g,
   /\d+(\.\d+)?\s*(元|块|股|手)/g, // 12.26元 / 300股 / 3手
   /\d+(\.\d+)?/g, // 剩余裸数字（价格漏写单位）
   /\d{1,2}\s*[:：点]\s*\d{0,2}/g, // 10:05 / 10点05
@@ -64,18 +106,11 @@ export function extractStockHints(text: string): StockTextHints {
     if (m[1] && !codes.includes(m[1])) codes.push(m[1]);
     if (codes.length >= 3) break;
   }
-  let direction: StockTextHints['direction'] = null;
-  for (const item of DIRECTION_PATTERNS) {
-    if (item.re.test(raw)) {
-      direction = item.direction;
-      break;
-    }
-  }
   return {
     codes,
     nameChunks: extractNameChunks(raw),
     hasDoTIntent: DOT_INTENT_PATTERN.test(raw),
-    direction,
+    direction: detectDirection(raw),
   };
 }
 

@@ -103,6 +103,12 @@ export class DoTChatService {
     // 上一轮草稿（追问回答的合并基准；normalize 会把非法值清掉）
     const prev = normalizeDoTDraft((body as any)?.draft);
     const hasPrevPartial = Boolean(prev.stockCode || prev.direction || prev.openPrice || prev.openQty);
+    // 上一轮的多笔草稿：追问只补方向/日期等公共字段时逐笔保留，否则会塌缩成首笔
+    const prevRecords = Array.isArray((body as any)?.records)
+      ? ((body as any).records as unknown[])
+          .map((item) => normalizeDoTDraft(item))
+          .filter((item) => Boolean(item.stockCode || item.openPrice || item.openQty))
+      : [];
 
     const hints = extractStockHints(text);
     const amounts = extractDoTAmounts(text);
@@ -175,10 +181,17 @@ export class DoTChatService {
       targetRate: prev.targetRate ?? DOT_CHAT_DEFAULT_TARGET_RATE,
       availableCash: prev.availableCash,
     };
-    // 每一组「价格*数量」各自成条；没有配对时回退单笔（含上一轮追问合并的口径）
+    // 每一组「价格*数量」各自成条；没有新配对时，若上一轮已是多笔（如只回答了方向），
+    // 按上一轮逐笔保留价格/数量，避免「补一句方向」把 3 笔塌缩成 1 笔
     const records: DoTChatDraft[] = pairs.length
       ? pairs.map((pair) => ({ ...baseFields, openPrice: pair.price, openQty: pair.qty }))
-      : [{ ...baseFields, openPrice: amounts.price ?? prev.openPrice, openQty: amounts.qty ?? prev.openQty }];
+      : prevRecords.length > 1
+        ? prevRecords.map((item) => ({
+            ...baseFields,
+            openPrice: item.openPrice ?? prev.openPrice,
+            openQty: item.openQty ?? prev.openQty,
+          }))
+        : [{ ...baseFields, openPrice: amounts.price ?? prev.openPrice, openQty: amounts.qty ?? prev.openQty }];
     const draft = records[0];
 
     // 缺什么只问第一个：stock（含歧义反问）> direction > 笔数不符 > qty > price
