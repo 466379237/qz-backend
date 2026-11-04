@@ -14,6 +14,9 @@ import {
 import { generateUuid } from '../../../utils/uuid.js';
 import { logger } from '../../../utils/logger.js';
 import { stockEvalService } from './business/stockEval.provider.js';
+import { marketBreadthService } from '../../data-fetch/providers/marketBreadth.provider.js';
+import { stockCandidatesService } from '../../../services/stockCandidates.service.js';
+import { extractStockHints } from '../../../utils/stockTextExtract.js';
 
 /** 聊天智能体配置键（常用设置可改；空则回退股票智能体） */
 const CHAT_AI_MODE_CONFIG_KEY = 'chat_ai_mode_id';
@@ -66,6 +69,14 @@ export interface ChatStreamHandlers {
   signal?: AbortSignal;
 }
 
+/** 本次上下文应注入的目标标的；ambiguous 非空表示提到了多只、无法确定 */
+interface ContextTarget {
+  keyword: string | null;
+  /** true 表示从本次提问文本中识别 */
+  fromQuestion: boolean;
+  ambiguous: string[];
+}
+
 /**
  * AI 聊天服务
  * 会话/消息持久化 + 股票上下文装配 + 智能体解析 + LLM 流式问答
@@ -75,19 +86,14 @@ export class ChatService {
   // 会话
   // ============================================================
 
-  /** 新建会话 */
-  async createConversation(
-    userId: number,
-    dto: { title?: string; stockCode?: string; stockName?: string } = {},
-  ) {
+  /** 新建会话（标的绑定已废弃，标的一律从消息文本解析） */
+  async createConversation(userId: number, dto: { title?: string } = {}) {
     const db = getDb();
     const uuid = generateUuid();
     await db.insert(chatConversations).values({
       uuid,
       userId,
       title: (dto.title || '新对话').slice(0, 128),
-      stockCode: dto.stockCode ? String(dto.stockCode).slice(0, 16) : null,
-      stockName: dto.stockName ? String(dto.stockName).slice(0, 64) : null,
       messageCount: 0,
     });
     return this.getConversationMeta(userId, uuid);
@@ -125,19 +131,13 @@ export class ChatService {
     return { conversation: conv, messages };
   }
 
-  /** 修改会话（标题 / 绑定标的） */
-  async updateConversation(
-    userId: number,
-    uuid: string,
-    dto: { title?: string; stockCode?: string | null; stockName?: string | null },
-  ) {
+  /** 修改会话（标题；标的绑定已废弃，不接受 stockCode/stockName 写入） */
+  async updateConversation(userId: number, uuid: string, dto: { title?: string }) {
     const conv = await this.getConversationMeta(userId, uuid);
     if (!conv) throw new Error('会话不存在或已删除');
     const db = getDb();
     const patch: Record<string, any> = {};
     if (dto.title !== undefined) patch.title = String(dto.title).slice(0, 128);
-    if (dto.stockCode !== undefined) patch.stockCode = dto.stockCode ? String(dto.stockCode).slice(0, 16) : null;
-    if (dto.stockName !== undefined) patch.stockName = dto.stockName ? String(dto.stockName).slice(0, 64) : null;
     if (Object.keys(patch).length) {
       await db.update(chatConversations).set(patch).where(eq(chatConversations.id, conv.id));
     }
@@ -210,51 +210,6 @@ export class ChatService {
     } catch {
       return null;
     }
-  }
-
-  // ============================================================
-  // 标的预览（绑定股票时用）
-  // ============================================================
-
-  /** 股票预览：名称/代码/现价/涨跌/是否持仓 */
-  async previewStock(keyword: string, userId: number) {
-    const kw = String(keyword || '').trim();
-    if (!kw) throw new Error('请输入股票名称或代码');
-    const market = await stockEvalService.resolveMarketSnapshot(kw);
-    if (!market.identity) {
-      return { found: false, keyword: kw };
-    }
-    const { code, name } = market.identity;
-    const db = getDb();
-    const [pos] = await db
-      .select({
-        quantity: stockPool.quantity,
-        costPrice: stockPool.costPrice,
-        pnlRatio: stockPool.pnlRatio,
-      })
-      .from(stockPool)
-      .where(
-        and(
-          eq(stockPool.userId, userId),
-          eq(stockPool.stockCode, code),
-          isNull(stockPool.deletedAt),
-        ),
-      )
-      .limit(1);
-    const holding = pos && (pos.quantity ?? 0) > 0;
-    return {
-      found: true,
-      code,
-      name,
-      price: market.quote?.price ?? null,
-      changePct: market.quote?.changePct ?? null,
-      dataDate: market.quote?.dataDate ?? null,
-      dataTime: market.quote?.dataTime ?? null,
-      holding: !!holding,
-      quantity: holding ? pos!.quantity : 0,
-      costPrice: holding ? Number(pos!.costPrice) : null,
-      pnlRatio: holding ? Number(pos!.pnlRatio) : null,
-    };
   }
 
   // ============================================================
@@ -358,6 +313,80 @@ export class ChatService {
   // ============================================================
 
   /**
+   * 决定本次问答注入哪个标的的数据（每条消息独立解析，不继承上一条）。
+   * 确定性顺序：文本 6 位代码 → 持仓/自选/监听名单名称（全名+前两字）→ 名称块搜索 → 无。
+   * 硬规则：任一注入数据必须与用户本次提到的股票一致——
+   *   1) 文本里有 6 位代码 → 直接用代码；
+   *   2) 文本命中名单名称（全名或前两字）→ 用命中的那只；
+   *   3) 命中多只 → 不注入任何行情/持仓，让 AI 先向用户确认是哪只；
+   *   4) 文本没有任何股票线索 → 「未指定标的」语境（大盘广度），绝不拿历史绑定标的或其他持仓兜底
+   *      （标的绑定输入框已废弃；串标缺陷 512630 的根因就是这里的隐式兜底）。
+   */
+  private async resolveContextTarget(question: string, userId: number): Promise<ContextTarget> {
+    const hints = extractStockHints(question);
+
+    // 1) 文本中的 6 位代码最可信
+    if (hints.codes.length === 1) {
+      return { keyword: hints.codes[0], fromQuestion: true, ambiguous: [] };
+    }
+    if (hints.codes.length > 1) {
+      return { keyword: null, fromQuestion: true, ambiguous: hints.codes };
+    }
+
+    // 2) 本地名称匹配（零网络开销）：持仓 / 自选 / 做T 监听名单（共享服务，带缓存与上限）
+    const candidates = await stockCandidatesService.listForUser(userId);
+    const matched = candidates.filter((c) => {
+      if (!c.name) return false;
+      if (question.includes(c.name)) return true;
+      // 前两字兜底（如持仓「闻泰科技」、用户只说「闻泰」）
+      const prefix = c.name.slice(0, 2);
+      return prefix.length >= 2 && question.includes(prefix);
+    });
+    if (matched.length === 1) {
+      return { keyword: matched[0].code, fromQuestion: true, ambiguous: [] };
+    }
+    if (matched.length > 1) {
+      return {
+        keyword: null,
+        fromQuestion: true,
+        ambiguous: matched.map((m) => `${m.name}(${m.code})`),
+      };
+    }
+
+    // 2.5) 本地没命中、但文本带交易特征（价格/数量/做T词）时，用名称块搜一次
+    //      覆盖「提到一只不在名单里的股票」的场景；共享服务带缓存避免重复外呼
+    const tradeLike = /(\d+(\.\d+)?\s*(元|块|股|手))/.test(question) || hints.hasDoTIntent;
+    if (tradeLike && hints.nameChunks.length) {
+      for (const chunk of hints.nameChunks.slice(0, 2)) {
+        const items = await stockCandidatesService.searchByName(chunk);
+        if (items.length === 1) {
+          return { keyword: items[0].code, fromQuestion: true, ambiguous: [] };
+        }
+        if (items.length > 1) {
+          return {
+            keyword: null,
+            fromQuestion: true,
+            ambiguous: items.slice(0, 5).map((it) => `${it.name}(${it.code})`),
+          };
+        }
+      }
+    }
+
+    // 3) 文本没有任何股票线索：无标的语境（由 buildChatContext 注入大盘广度），不做任何兜底
+    return { keyword: null, fromQuestion: false, ambiguous: [] };
+  }
+
+  /** 提到多只股票时的上下文：不给任何标的行情，让 AI 先确认 */
+  private buildAmbiguousContext(names: string[]) {
+    const lines = [
+      `【标的识别】用户本次提问同时提到了多只股票（${names.join('、')}），无法确定在问哪一只。`,
+      '请先向用户确认具体标的，再回答；禁止把其中任何一只的行情或持仓数据安到另一只上。',
+    ];
+    return { lines, summary: { stock: { ambiguous: names, resolved: false } } };
+  }
+
+
+  /**
    * 装配「本次数据」块
    * 只放权威数据；取不到就明确写取不到，避免模型编造
    */
@@ -366,9 +395,37 @@ export class ChatService {
     const summary: Record<string, any> = {};
 
     if (!stockKeyword) {
+      // 「未指定标的」语境：只给大盘/板块公共数据，绝不兜底注入任何个股的行情/持仓
       lines.push(
-        '【本次未绑定标的】用户这次没有指定股票。如果问题涉及具体个股，请提醒用户在输入框旁绑定股票（代码或名称），这样才能拿到行情、持仓和板块数据。',
+        '【本次未指定标的】用户这次没有提到具体股票。请基于下方大盘/板块数据回答；如果问题涉及具体个股，请引导用户在消息里直接说明股票名称或代码（不要猜测是哪只）。',
       );
+      try {
+        const snap = marketBreadthService.read();
+        const b = snap?.breadth;
+        if (snap && b) {
+          lines.push(
+            `【大盘广度】上涨 ${b.up ?? '?'} 家 / 下跌 ${b.down ?? '?'} 家 / 平盘 ${b.flat ?? '?'} 家，`
+            + `涨停 ${b.limitUp ?? '?'} 家、跌停 ${b.limitDown ?? '?'} 家`
+            + `${snap.dataDate ? `，数据日期 ${snap.dataDate} ${snap.dataTime || ''}` : ''}。`,
+          );
+          summary.marketBreadth = {
+            up: b.up ?? null,
+            down: b.down ?? null,
+            flat: b.flat ?? null,
+            limitUp: b.limitUp ?? null,
+            limitDown: b.limitDown ?? null,
+            dataDate: snap.dataDate ?? null,
+            dataTime: snap.dataTime ?? null,
+          };
+        } else {
+          lines.push('【大盘广度】本次没有取到大盘广度数据，涉及大盘的内容请明确说明「暂无数据」。');
+          summary.marketBreadth = null;
+        }
+      } catch (e: any) {
+        logger.warn(`聊天装配大盘广度失败: ${e?.message || e}`);
+        lines.push('【大盘广度】本次没有取到大盘广度数据，涉及大盘的内容请明确说明「暂无数据」。');
+        summary.marketBreadth = null;
+      }
       return { lines, summary };
     }
 
@@ -496,7 +553,7 @@ export class ChatService {
     }
     const contextBlock = contextLines.length
       ? `【本次数据（由系统实时注入，只能引用这里面的数值）】\n${contextLines.join('\n')}`
-      : '【本次数据】无（未绑定标的）。';
+      : '【本次数据】无（未指定标的）。';
     messages.push({ role: 'user', content: `${contextBlock}\n\n【用户问题】${question}` });
     return messages;
   }
@@ -535,8 +592,18 @@ export class ChatService {
     });
 
     // 装配上下文（可能拉行情，耗时 1-3 秒）
-    const stockKeyword = conv.stockCode || conv.stockName || null;
-    const { lines, summary } = await this.buildChatContext(stockKeyword, userId);
+    // 每条消息独立解析标的：文本命中才注入；多只歧义不注入；无线索走「未指定标的」大盘语境，绝不兜底
+    const contextTarget = await this.resolveContextTarget(q, userId);
+    let lines: string[];
+    let summary: Record<string, any>;
+    if (contextTarget.ambiguous.length) {
+      ({ lines, summary } = this.buildAmbiguousContext(contextTarget.ambiguous));
+    } else {
+      ({ lines, summary } = await this.buildChatContext(contextTarget.keyword, userId));
+      if (contextTarget.fromQuestion && summary.stock) {
+        summary.stock.fromQuestion = true;
+      }
+    }
 
     const systemContent = this.buildSystemContent(agent, skills);
     const messages = this.buildMessages(systemContent, history, lines, q);

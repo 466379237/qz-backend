@@ -3,7 +3,8 @@ import { chatController } from '../controllers/chat.controller.js';
 
 /**
  * AI 聊天路由
- * 会话 CRUD + 流式/非流式提问 + 标的预览 + 消息反馈
+ * 会话 CRUD + 流式/非流式提问 + 消息反馈
+ * （标的绑定已废弃：标的一律从消息文本解析，见 chat.provider.resolveContextTarget）
  */
 export function registerChatRoutes(app: Hono) {
   const router = new Hono();
@@ -18,9 +19,6 @@ export function registerChatRoutes(app: Hono) {
   // 消息（流式主路径 + 非流式兜底）
   router.post('/conversations/:uuid/messages', (c) => chatController.askStream(c));
   router.post('/conversations/:uuid/messages/sync', (c) => chatController.askSync(c));
-
-  // 标的预览
-  router.get('/stocks/:keyword/preview', (c) => chatController.previewStock(c));
 
   // 消息反馈
   router.post('/messages/:uuid/feedback', (c) => chatController.feedback(c));

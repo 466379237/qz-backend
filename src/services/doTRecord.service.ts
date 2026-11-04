@@ -320,8 +320,50 @@ export class DoTRecordService {
     };
   }
 
+  /**
+   * 聊天预览：与 createRecord 完全同一套 validateDoTDraft + prepareRecord 内核，
+   * 只算不落库；业务拒绝（非交易日/底仓不足等）转成 feasible:false + 中文原因，
+   * 由前端确认卡片展示，而不是抛错断流。
+   */
+  async previewRecord(userId: number, body: unknown) {
+    const validation = validateDoTDraft(body);
+    if (!validation.ok) {
+      return { feasible: false, code: 1001, reason: validation.errors[0], errors: validation.errors };
+    }
+    try {
+      const prepared = await this.prepareRecord(userId, validation.draft);
+      return {
+        feasible: true,
+        code: 0,
+        stockCode: prepared.draft.stockCode,
+        stockName: prepared.stockName,
+        securityType: prepared.securityType,
+        direction: prepared.direction,
+        openPrice: prepared.openPrice,
+        openQty: prepared.openQty,
+        openTime: prepared.openTime,
+        targetMode: prepared.draft.targetMode,
+        targetRate: prepared.draft.targetMode === DOT_TARGET_MODE.RATE ? num(prepared.draft.targetRate) : null,
+        targetAmount: prepared.targetAmount,
+        openAmount: prepared.openAmount,
+        openFee: prepared.openFee,
+        breakevenClosePrice: prepared.breakevenPrice,
+        targetClosePrice: prepared.targetPrice,
+        holdingQty: prepared.holdingQty,
+        sellableQty: prepared.sellableQty,
+      };
+    } catch (error) {
+      if (error instanceof DoTError) {
+        return { feasible: false, code: error.code, reason: error.message };
+      }
+      throw error;
+    }
+  }
+
   /** 创建首腿记录（主表 + OPEN 明细同事务；幂等键冲突返回 duplicated） */
   async createRecord(userId: number, body: unknown) {
+    // 来源渠道：表单（默认）或聊天确认卡片；validateDoTDraft 会丢弃未知字段，须在规范化前取出
+    const sourceChannel = (body as any)?.source === 'CHAT' ? 'CHAT' : 'FORM';
     const validation = validateDoTDraft(body);
     if (!validation.ok) {
       throw new DoTError(1001, validation.errors[0], { errors: validation.errors });
@@ -377,7 +419,7 @@ export class DoTRecordService {
           status: DOT_STATUS.OPEN,
           idempotencyKey: prepared.idempotencyKey,
           forcedByUser: prepared.draft.force,
-          sourceChannel: 'FORM',
+          sourceChannel,
           conditionOrderStatus: DOT_CONDITION_ORDER_STATUS.NONE,
           note: prepared.draft.note,
         }).$returningId();

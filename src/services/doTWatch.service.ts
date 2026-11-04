@@ -99,6 +99,9 @@ function toDate(value: unknown): Date {
   return value instanceof Date ? value : new Date(String(value));
 }
 
+/** 监听起点比较的秒级舍入容差（DATETIME 仅秒精度，创建时刻可能被进位到下一秒） */
+const START_BOUNDARY_GRACE_MS = 1_000;
+
 function formatItem(row: any, ctx: FormatContext): DoTWatchItem {
   const endAt = toDate(row.monitorEndAt);
   const expired = row.monitorStatus === DOT_WATCH_STATUS.EXPIRED || endAt.getTime() <= ctx.now.getTime();
@@ -420,6 +423,9 @@ export const doTWatchService = new DoTWatchService();
  */
 export async function listWatchStockCodes(userId: number): Promise<string[]> {
   const now = new Date();
+  // DATETIME 秒级精度会把「创建时刻」四舍五入到下一秒（如 14:41:09.8 → 14:41:10），
+  // 起点比较留 1s 容差，避免刚加入/刚恢复的监听在同一秒内被短暂漏掉
+  const startGraceAt = now.getTime() + START_BOUNDARY_GRACE_MS;
   const db = getDb();
   const rows = await db
     .select({
@@ -433,7 +439,7 @@ export async function listWatchStockCodes(userId: number): Promise<string[]> {
     .orderBy(desc(doTWatchStocks.updatedAt));
   return rows
     .filter((row) => row.status === DOT_WATCH_STATUS.ACTIVE
-      && toDate(row.startAt).getTime() <= now.getTime()
+      && toDate(row.startAt).getTime() <= startGraceAt
       && toDate(row.endAt).getTime() > now.getTime())
     .map((row) => row.stockCode)
     .filter((code) => Boolean(code));

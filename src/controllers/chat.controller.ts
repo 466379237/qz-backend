@@ -23,8 +23,6 @@ export const chatController = {
       const body = await c.req.json().catch(() => ({}));
       const data = await chatService.createConversation(userId, {
         title: body?.title,
-        stockCode: body?.stockCode,
-        stockName: body?.stockName,
       });
       return c.json(success(data));
     } catch (error: any) {
@@ -61,7 +59,7 @@ export const chatController = {
     }
   },
 
-  /** PATCH /api/v1/chat/conversations/:uuid 改标题 / 换绑定标的 */
+  /** PATCH /api/v1/chat/conversations/:uuid 改标题 */
   async update(c: Context) {
     try {
       const userId = getCurrentUserId(c);
@@ -69,8 +67,6 @@ export const chatController = {
       const body = await c.req.json().catch(() => ({}));
       const data = await chatService.updateConversation(userId, uuid, {
         title: body?.title,
-        stockCode: body?.stockCode,
-        stockName: body?.stockName,
       });
       return c.json(success(data));
     } catch (error: any) {
@@ -89,19 +85,6 @@ export const chatController = {
     } catch (error: any) {
       logger.error('删除会话失败:', error.message);
       return c.json(fail(bizCode(error?.message || ''), error?.message || '删除会话失败'));
-    }
-  },
-
-  /** GET /api/v1/chat/stocks/:keyword/preview 绑定标的预览 */
-  async previewStock(c: Context) {
-    try {
-      const userId = getCurrentUserId(c);
-      const keyword = decodeURIComponent(c.req.param('keyword') || '');
-      const data = await chatService.previewStock(keyword, userId);
-      return c.json(success(data));
-    } catch (error: any) {
-      logger.error('查询标的预览失败:', error.message);
-      return c.json(fail(bizCode(error?.message || ''), error?.message || '查询标的预览失败'));
     }
   },
 
