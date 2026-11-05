@@ -1971,3 +1971,218 @@ export const intradayTAlerts = mysqlTable('intraday_t_alerts', {
   idxDotAlertTriggered: index('idx_dot_alert_triggered').on(table.userId, table.triggeredAt),
 }));
 
+// ============================================================
+// AI 工作流 P0（B1）—— 6 张表：定义 / 版本 / 节点 / 执行记录 / 节点 trace / 只读工具注册表
+// 与 migrations/162~164 的 DDL 一一对应。注意：
+//   1) aiWorkflowRuns 主表刻意不放任何 text/mediumtext，避免列表排序触发 ER_OUT_OF_SORTMEMORY；
+//   2) 大字段只有 aiWorkflowStepRuns.inputJson / outputJson 两处。
+// ============================================================
+
+/**
+ * AI 工作流定义（元数据）ai_workflows
+ * 只存元数据与「当前生效版本指针」，不放任何大字段
+ */
+export const aiWorkflows = mysqlTable('ai_workflows', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 稳定业务键，代码只认这个（如 stock_eval_v1） */
+  workflowKey: varchar('workflow_key', { length: 64 }).notNull(),
+  workflowName: varchar('workflow_name', { length: 128 }).notNull(),
+  description: varchar('description', { length: 500 }),
+  /** 业务场景归属 */
+  bizScene: varchar('biz_scene', { length: 32 }).default('STOCK_EVAL').notNull(),
+  /** DRAFT / PUBLISHED / DISABLED */
+  status: varchar('status', { length: 16 }).default('DRAFT').notNull(),
+  /** 当前生效版本 id，NULL 表示从未发布 */
+  currentVersionId: bigint('current_version_id', { mode: 'number' }),
+  /** 单流程开关（与 sys_configs 双保险，读取以配置优先） */
+  enabled: boolean('enabled').default(false).notNull(),
+  createdBy: bigint('created_by', { mode: 'number' }),
+  updatedBy: bigint('updated_by', { mode: 'number' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  ukAiWfWorkflowUuid: unique('uk_ai_wf_workflow_uuid').on(table.uuid),
+  ukAiWfWorkflowKey: unique('uk_ai_wf_workflow_key').on(table.workflowKey),
+  idxAiWfWorkflowStatus: index('idx_ai_wf_workflow_status').on(table.status),
+  idxAiWfWorkflowScene: index('idx_ai_wf_workflow_scene').on(table.bizScene, table.status),
+}));
+
+/**
+ * AI 工作流版本 ai_workflow_versions
+ * 版本快照不可变；definition 是 JSON，列表接口不得 select
+ */
+export const aiWorkflowVersions = mysqlTable('ai_workflow_versions', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  workflowId: bigint('workflow_id', { mode: 'number' }).notNull(),
+  /** 同 workflow 内从 1 递增 */
+  versionNo: int('version_no').notNull(),
+  /** 版本快照 {nodes:[],edges:[]} */
+  definition: json('definition').notNull(),
+  /** 规范化 JSON 的 sha256，用于判重 */
+  definitionHash: varchar('definition_hash', { length: 64 }).notNull(),
+  /** DRAFT / PUBLISHED / ARCHIVED */
+  status: varchar('status', { length: 16 }).default('DRAFT').notNull(),
+  publishedAt: datetime('published_at'),
+  publishedBy: bigint('published_by', { mode: 'number' }),
+  remark: varchar('remark', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  ukAiWfVersionUuid: unique('uk_ai_wf_version_uuid').on(table.uuid),
+  ukAiWfVersionNo: unique('uk_ai_wf_version_no').on(table.workflowId, table.versionNo),
+  idxAiWfVersionStatus: index('idx_ai_wf_version_status').on(table.workflowId, table.status),
+  idxAiWfVersionPublished: index('idx_ai_wf_version_published').on(table.status, table.publishedAt),
+}));
+
+/**
+ * AI 工作流节点定义 ai_workflow_nodes
+ * definition 的摊平视图：发布前校验与按类型统计都走这张表
+ */
+export const aiWorkflowNodes = mysqlTable('ai_workflow_nodes', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  versionId: bigint('version_id', { mode: 'number' }).notNull(),
+  /** 版本内唯一节点键 */
+  nodeKey: varchar('node_key', { length: 64 }).notNull(),
+  /** start / llm / rule / tool / end（P0 闭集，无 retrieve） */
+  nodeType: varchar('node_type', { length: 16 }).notNull(),
+  nodeName: varchar('node_name', { length: 128 }).notNull(),
+  /** llm/rule/tool 必填；start/end 为空 */
+  handlerKey: varchar('handler_key', { length: 64 }),
+  /** 声明顺序（仅展示与排错，执行以 edges 为准） */
+  seq: int('seq').default(0).notNull(),
+  /** 节点参数，只允许白名单标量键 */
+  config: json('config'),
+  /** 为空取全局 ai_workflow_node_timeout_ms */
+  timeoutMs: int('timeout_ms'),
+  /** 为空取全局 ai_workflow_node_max_retry */
+  maxRetry: int('max_retry'),
+  /** 单出边冗余，便于排查 */
+  nextNodeKey: varchar('next_node_key', { length: 64 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfNodeUuid: unique('uk_ai_wf_node_uuid').on(table.uuid),
+  ukAiWfNodeKey: unique('uk_ai_wf_node_key').on(table.versionId, table.nodeKey),
+  idxAiWfNodeType: index('idx_ai_wf_node_type').on(table.versionId, table.nodeType),
+  idxAiWfNodeSeq: index('idx_ai_wf_node_seq').on(table.versionId, table.seq),
+}));
+
+/**
+ * AI 工作流执行记录 ai_workflow_runs
+ * 主表零大字段：列表查询怎么查都不会把 mediumtext 带进 filesort
+ */
+export const aiWorkflowRuns = mysqlTable('ai_workflow_runs', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  workflowId: bigint('workflow_id', { mode: 'number' }).notNull(),
+  /** 记录跑的是哪个版本，便于复现 */
+  versionId: bigint('version_id', { mode: 'number' }).notNull(),
+  /** WF{workflowId}-{yyyymmddHHmmss}-{4位随机} */
+  runNo: varchar('run_no', { length: 40 }).notNull(),
+  /** MANUAL / API / SCHEDULED */
+  triggerType: varchar('trigger_type', { length: 16 }).default('MANUAL').notNull(),
+  triggerUserId: bigint('trigger_user_id', { mode: 'number' }).notNull(),
+  /** 业务关联键（股票 keyword/code 等） */
+  bizKey: varchar('biz_key', { length: 128 }),
+  /** RUNNING / SUCCESS / FAILED / CANCELLED / INTERRUPTED */
+  status: varchar('status', { length: 16 }).default('RUNNING').notNull(),
+  /** 断点节点，供 resume */
+  currentNodeKey: varchar('current_node_key', { length: 64 }),
+  totalSteps: int('total_steps').default(0).notNull(),
+  llmCalls: int('llm_calls').default(0).notNull(),
+  toolCalls: int('tool_calls').default(0).notNull(),
+  promptTokens: int('prompt_tokens').default(0).notNull(),
+  completionTokens: int('completion_tokens').default(0).notNull(),
+  /** 与 ai_mode_runs.cost_yuan 同精度 */
+  costYuan: decimal('cost_yuan', { precision: 10, scale: 6 }).default('0').notNull(),
+  durationMs: int('duration_ms').default(0).notNull(),
+  errorCode: int('error_code'),
+  /** 截断到 500，完整堆栈进 trace */
+  errorMessage: varchar('error_message', { length: 500 }),
+  /** 是否回落旧路径 */
+  fallbackUsed: boolean('fallback_used').default(false).notNull(),
+  startedAt: datetime('started_at').notNull(),
+  finishedAt: datetime('finished_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfRunUuid: unique('uk_ai_wf_run_uuid').on(table.uuid),
+  ukAiWfRunNo: unique('uk_ai_wf_run_no').on(table.runNo),
+  idxAiWfRunWfStarted: index('idx_ai_wf_run_wf_started').on(table.workflowId, table.startedAt),
+  idxAiWfRunUserStatusStarted: index('idx_ai_wf_run_user_status_started').on(table.triggerUserId, table.status, table.startedAt),
+  idxAiWfRunStatusStarted: index('idx_ai_wf_run_status_started').on(table.status, table.startedAt),
+}));
+
+/**
+ * AI 工作流节点 trace ai_workflow_step_runs
+ * 大字段唯一落点：inputJson / outputJson 只允许按 runId 或单条 stepId 读取
+ */
+export const aiWorkflowStepRuns = mysqlTable('ai_workflow_step_runs', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  runId: bigint('run_id', { mode: 'number' }).notNull(),
+  nodeKey: varchar('node_key', { length: 64 }).notNull(),
+  nodeType: varchar('node_type', { length: 16 }).notNull(),
+  handlerKey: varchar('handler_key', { length: 64 }),
+  /** 本次执行内的实际顺序，从 1 起 */
+  seq: int('seq').notNull(),
+  /** RUNNING / SUCCESS / FAILED / SKIPPED */
+  status: varchar('status', { length: 16 }).notNull(),
+  /** 重试序号，1=首跑 */
+  attemptNo: int('attempt_no').default(1).notNull(),
+  inputSummary: varchar('input_summary', { length: 500 }),
+  outputSummary: varchar('output_summary', { length: 500 }),
+  /** 仅详情接口按 runId/stepId 读取 */
+  inputJson: mediumtext('input_json'),
+  /** resume 的断点数据源 */
+  outputJson: mediumtext('output_json'),
+  /** 完整错误 */
+  errorMessage: text('error_message'),
+  durationMs: int('duration_ms').default(0).notNull(),
+  startedAt: datetime('started_at').notNull(),
+  finishedAt: datetime('finished_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfStepUuid: unique('uk_ai_wf_step_uuid').on(table.uuid),
+  idxAiWfStepRunSeq: index('idx_ai_wf_step_run_seq').on(table.runId, table.seq),
+  idxAiWfStepRunNode: index('idx_ai_wf_step_run_node').on(table.runId, table.nodeKey),
+}));
+
+/**
+ * 只读工具注册表 ai_tools
+ * 接口注册制事实源：登记即可审计可见，「可被模型调用」由 ai_enabled 逐条放开
+ */
+export const aiTools = mysqlTable('ai_tools', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 模型唯一可见标识，如 quote.get */
+  toolKey: varchar('tool_key', { length: 64 }).notNull(),
+  toolName: varchar('tool_name', { length: 128 }).notNull(),
+  /** QUOTE / PORTFOLIO / SECTOR / FUNDAMENTAL / STRATEGY / REVIEW */
+  toolGroup: varchar('tool_group', { length: 32 }).notNull(),
+  /** P0 只允许 READ */
+  riskLevel: varchar('risk_level', { length: 16 }).default('READ').notNull(),
+  /** ACTIVE / DISABLED / RESERVED */
+  status: varchar('status', { length: 16 }).default('ACTIVE').notNull(),
+  /** 白名单开关，默认关 */
+  aiEnabled: boolean('ai_enabled').default(false).notNull(),
+  /** P0 恒为 true；WRITE 工具必须为 false */
+  readOnly: boolean('read_only').default(true).notNull(),
+  /** 登记即可审计可见 */
+  auditVisible: boolean('audit_visible').default(true).notNull(),
+  ownerModule: varchar('owner_module', { length: 64 }).notNull(),
+  /** 只含 key/name/summary/inputSchema，不含 url/method */
+  capabilityBrief: json('capability_brief'),
+  inputSchema: json('input_schema'),
+  outputSummary: varchar('output_summary', { length: 500 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiToolUuid: unique('uk_ai_tool_uuid').on(table.uuid),
+  ukAiToolKey: unique('uk_ai_tool_key').on(table.toolKey),
+  idxAiToolGroupEnabled: index('idx_ai_tool_group_enabled').on(table.toolGroup, table.aiEnabled),
+  idxAiToolStatus: index('idx_ai_tool_status').on(table.status),
+}));
+

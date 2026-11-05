@@ -2,6 +2,7 @@ import 'dotenv/config';
 import mysql from 'mysql2/promise';
 import { CONFIG } from './config/index.js';
 import { logger } from './utils/logger.js';
+import { checkMigrationCoverage, formatCoverage } from './utils/migrationCoverage.js';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +29,15 @@ function parseSqlFile(filePath: string): string[] {
  */
 async function runMigrations() {
   logger.info('开始执行数据库迁移...');
+
+  // 迁移覆盖率自检：只把 SQL 放进 migrations/ 并不会被执行，必须在本文件显式注册。
+  // 这里只做不到 3ms 的只读文件比对，缺注册只告警不阻断（避免历史欠账把正常迁移卡死）。
+  const coverage = checkMigrationCoverage();
+  if (coverage.missing.length > 0 || coverage.orphaned.length > 0) {
+    logger.warn(`[migrate] 迁移覆盖率不一致：${formatCoverage(coverage)}`);
+  } else {
+    logger.info(`[migrate] 迁移覆盖率一致（${coverage.totalFiles} 个文件全部已注册）`);
+  }
 
   try {
     const connection = await mysql.createConnection(CONFIG.databaseUrl);
@@ -1288,6 +1298,76 @@ async function runMigrations() {
       logger.info('160AddDoTWatchMonitorWindow.sql 迁移完成（monitor 时段字段 / idx_dot_watch_active）');
     } catch (error: any) {
       logger.warn('160 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // ============================================================
+    // 161：盘中做T提醒表（历史缺口补注册）
+    // 为什么单独补：该 SQL 文件早已存在，但本文件从未注册，重新初始化库时不会被执行，
+    // 依赖它的盘中提醒查询会直接 Failed query。本批与「迁移覆盖率自检」一起修掉这个机制缺口。
+    // 幂等：文件内为 CREATE TABLE IF NOT EXISTS。
+    // ============================================================
+    try {
+      const intradayAlertsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '161CreateIntradayTAlerts.sql'));
+      for (const stmt of intradayAlertsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('161CreateIntradayTAlerts.sql 迁移完成（intraday_t_alerts）');
+    } catch (error: any) {
+      // 本批新增的迁移失败必须显式失败，不再静默跳过（静默跳过曾导致后续建表缺失）
+      logger.error('161 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // ============================================================
+    // 162~165：AI 工作流 P0 B1（表结构 + 只读工具注册表 + 灰度配置）
+    // 幂等口径：162/163/164 为 CREATE TABLE IF NOT EXISTS，
+    //           164/165 的 seed 为 INSERT ... ON DUPLICATE KEY UPDATE。
+    // 失败策略：任一文件失败即抛错终止（不静默跳过），由外层 catch 统一 process.exit(1)。
+    // ============================================================
+    // 逐块显式注册（不使用循环 + 变量拼路径）：覆盖率自检靠正则识别本文件里
+    // 「join(__dirname, '..', 'migrations', '文件名')」这类字面量调用，用变量会让自检误判"未注册"。
+    try {
+      const aiWorkflowTablesStatements = parseSqlFile(join(__dirname, '..', 'migrations', '162CreateAiWorkflowTables.sql'));
+      for (const stmt of aiWorkflowTablesStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('162CreateAiWorkflowTables.sql 迁移完成（AI 工作流定义/版本/节点三表）');
+    } catch (error: any) {
+      logger.error('162 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    try {
+      const aiWorkflowRunStatements = parseSqlFile(join(__dirname, '..', 'migrations', '163CreateAiWorkflowRunTables.sql'));
+      for (const stmt of aiWorkflowRunStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('163CreateAiWorkflowRunTables.sql 迁移完成（AI 工作流执行记录/节点 trace 两表）');
+    } catch (error: any) {
+      logger.error('163 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    try {
+      const aiToolsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '164CreateAiTools.sql'));
+      for (const stmt of aiToolsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('164CreateAiTools.sql 迁移完成（只读工具注册表 ai_tools + 12 条 seed）');
+    } catch (error: any) {
+      logger.error('164 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    try {
+      const aiWorkflowConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '165SeedAiWorkflowConfigs.sql'));
+      for (const stmt of aiWorkflowConfigStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('165SeedAiWorkflowConfigs.sql 迁移完成（AI 工作流 8 个灰度/执行参数）');
+    } catch (error: any) {
+      logger.error('165 迁移执行失败:', error.message);
+      throw error;
     }
 
     await connection.end();
