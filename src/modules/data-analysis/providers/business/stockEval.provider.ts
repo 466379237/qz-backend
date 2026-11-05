@@ -1,6 +1,6 @@
 import { eq, and, isNull, like, or } from 'drizzle-orm';
 import { getDb } from '../../../../config/database.js';
-import { aiModes, aiModels, stockPrices } from '../../../../db/schema.js';
+import { aiModes, aiModels, aiModeRuns, stockPrices } from '../../../../db/schema.js';
 import { stockPool } from '../../../../db/schema.js';
 import { aiModeService } from '../aiMode.provider.js';
 import { aiModelService } from '../aiModel.provider.js';
@@ -843,9 +843,12 @@ export class StockEvalService {
     }
 
     if (outcome?.status === 'SUCCESS') {
-      // 战法方向 / MA3-MA8 相差落库是既有业务副作用，工作流路径同样补一次（与 legacy 一致）
+      // 顺序必须与 legacy 一致：先按未落库的 signals 回写并生成响应，再落战法副作用。
+      // persistMaDiffHistory 会就地改写 signals.diffChange/prevDiffPct（「较昨日放大/缩小」），
+      // 若先落库再回写，本次响应会带出 legacy 下一次才会出现的取值，造成 L1 权威字段分叉。
+      const response = await this.buildWorkflowResponse(keyword, mode, model, prepared, outcome);
       await this.persistStrategySideEffects(userId, prepared);
-      return this.buildWorkflowResponse(keyword, mode, model, prepared, outcome);
+      return response;
     }
 
     const errorCode = outcome?.errorCode
@@ -949,7 +952,7 @@ export class StockEvalService {
   }
 
   /** 工作流成功响应：与 legacy 同构的字段 + workflowRunId / fallbackUsed */
-  private buildWorkflowResponse(
+  private async buildWorkflowResponse(
     keyword: string,
     mode: { id: number; modeName: string },
     model: { id: number; modelName: string },
@@ -958,14 +961,29 @@ export class StockEvalService {
   ) {
     const out = outcome.output && typeof outcome.output === 'object' ? outcome.output : {};
     const bundle = out.bundle && Array.isArray(out.bundle.stocks) ? out.bundle : null;
-    const parsed = out.parsed && typeof out.parsed === 'object'
-      ? out.parsed
-      : (bundle?.stocks?.[0] ?? null);
+    const stockRaw = (bundle?.stocks?.[0] && typeof bundle.stocks[0] === 'object')
+      ? bundle.stocks[0]
+      : (out.parsed && typeof out.parsed === 'object' ? out.parsed : null);
 
-    const missing: string[] = [];
-    if (!parsed?.code) missing.push('code');
-    if (!parsed?.name) missing.push('name');
-    if (!parsed?.suggest && !parsed?.advice && !parsed?.assessment) missing.push('suggest/assessment');
+    // B6 逻辑分叉修复：legacy 的 parsed 是 normalizeParsed 产出的固定 33 字段骨架，
+    // 工作流图的 backfill 节点只做权威回写、不做展示骨架归一。此处必须复用同一套
+    // normalizeParsed + 同序权威回写，否则 parsed 语义（字段集合/parseOk/parseMessage）会分叉。
+    const normalized = this.normalizeParsed(stockRaw, keyword);
+    const quoted = this.applyQuoteToParsed(normalized.parsed, prepared.market?.quote ?? null, prepared.market?.identity);
+    const withHolder = this.applyHolderToParsed(quoted, prepared.holder);
+    const withMargin = this.applyMarginToParsed(withHolder, prepared.margin);
+    if (withMargin && prepared.strategyMetas.length && prepared.strategyBlock?.signals) {
+      stockEvalAuthority.backfillStrategy(
+        withMargin,
+        bundle,
+        prepared.strategyMetas,
+        prepared.strategyBlock.signals,
+      );
+    }
+
+    // legacy 的 result 是 aiModeService.run 的完整返回（前端用它做失败兜底与原始文本回退），
+    // 工作流路径按 llm 节点记录的 aiModeRunId 回查同一行，保持 result 语义一致。
+    const result = await this.loadWorkflowAiModeResult(out.aiModeRunId);
 
     return {
       keyword,
@@ -974,15 +992,45 @@ export class StockEvalService {
       marketQuote: prepared.market?.quote ?? null,
       holderInfo: prepared.holder,
       marginInfo: prepared.margin,
-      result: null,
-      parsed,
+      result,
+      parsed: withMargin,
       bundle,
-      parseOk: missing.length === 0,
-      parseMessage: missing.length ? `结构化结果缺少必要字段：${missing.join('、')}` : 'ok',
+      parseOk: normalized.parseOk,
+      parseMessage: normalized.parseMessage,
       workflowRunId: outcome.runId,
       workflowRunNo: outcome.runNo,
       fallbackUsed: false,
     };
+  }
+
+  /** 按 run id 回查 ai_mode_runs，组装与 legacy result 同形的对象（查不到返回 null） */
+  private async loadWorkflowAiModeResult(aiModeRunId: unknown) {
+    const id = Number(aiModeRunId);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    try {
+      const db = getDb();
+      const rows = await db.select().from(aiModeRuns).where(eq(aiModeRuns.id, id)).limit(1);
+      const row = rows[0];
+      if (!row) return null;
+      let parseResult: Record<string, any> | null = null;
+      if (row.parseResult) {
+        try {
+          parseResult = JSON.parse(String(row.parseResult));
+        } catch {
+          parseResult = null;
+        }
+      }
+      return {
+        run: row,
+        parseStatus: row.parseStatus,
+        parseResult,
+        responseLog: row.responseLog ?? '',
+        errorMessage: row.errorMessage ?? null,
+      };
+    } catch (error: any) {
+      logger.warn(`[ai-workflow] 回查 ai_mode_runs 失败: id=${id}, error=${error?.message || error}`);
+      return null;
+    }
   }
 
   /**
