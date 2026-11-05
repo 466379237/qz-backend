@@ -10,6 +10,15 @@ import { selectBranchEdge } from './handlers/branch.handlers.js';
 import { normalizeDefinition } from './definition.js';
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
+import {
+  applyVariableWrites,
+  collectVariableWrites,
+  fallbackOutputOf,
+  isWriteGuarded,
+  resolveEffectiveLimits,
+  resolveNodeInputs,
+  resolveOnErrorPolicy,
+} from './runtime.js';
 import { getRunController, registerRun, unregisterRun } from './runRegistry.js';
 import {
   ENGINE_ERRORS,
@@ -18,6 +27,7 @@ import {
   type NodeContext,
   type NodeExecutionResult,
   type NodeMetrics,
+  type NodeProposal,
   type RunStatus,
   type WorkflowDefinition,
   type WorkflowEdgeDef,
@@ -45,6 +55,8 @@ const ENGINE_DEFAULTS: EngineConfig = {
   nodeMaxRetry: 1,
   maxSteps: 20,
   maxLlmCalls: 4,
+  // 未配置全局成本上限 = 不限；老流程不配 limits 时行为与今天完全一致
+  maxCostYuan: null,
   fallbackPolicy: 'legacy_on_error',
 };
 
@@ -72,8 +84,20 @@ function parsePositiveInt(raw: string | undefined, fallback: number, label: stri
   return Math.floor(parsed);
 }
 
+/** 可选数值配置：未配置（空）返回 null，非法值告警后也按「未配置」处理 */
+function parseOptionalNumber(raw: string | undefined, label: string): number | null {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const parsed = Number(text);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    logger.warn(`[ai-workflow] 配置 ${label} 非法（${raw}），按未配置处理`);
+    return null;
+  }
+  return parsed;
+}
+
 /**
- * 批量读取 8 个 ai_workflow_* 配置（每次执行前读，不做进程内缓存，保证开关即时生效）
+ * 批量读取 ai_workflow_* 配置（每次执行前读，不做进程内缓存，保证开关即时生效）
  */
 export async function loadEngineConfig(): Promise<EngineConfig> {
   const rows = await sysConfigService.getList('ai_workflow');
@@ -99,6 +123,8 @@ export async function loadEngineConfig(): Promise<EngineConfig> {
     nodeMaxRetry: parsePositiveInt(map.get('ai_workflow_node_max_retry'), ENGINE_DEFAULTS.nodeMaxRetry, 'node_max_retry'),
     maxSteps: parsePositiveInt(map.get('ai_workflow_max_steps'), ENGINE_DEFAULTS.maxSteps, 'max_steps') || ENGINE_DEFAULTS.maxSteps,
     maxLlmCalls: parsePositiveInt(map.get('ai_workflow_max_llm_calls'), ENGINE_DEFAULTS.maxLlmCalls, 'max_llm_calls') || ENGINE_DEFAULTS.maxLlmCalls,
+    // 该键非必配（165 未 seed）：不配置 = 不限，保证老流程数值与今天完全相同
+    maxCostYuan: parseOptionalNumber(map.get('ai_workflow_max_cost_yuan'), 'max_cost_yuan'),
     fallbackPolicy,
   };
 }
@@ -211,8 +237,35 @@ async function executeBranchNode(node: WorkflowNodeDef, ctx: NodeContext): Promi
   return { output: { branch: decision } };
 }
 
+/**
+ * 影子执行：只描述「本来会写什么」，绝不调用真实 handler（C-D5）
+ * 目标表写入行数恒为 0 的证据链：dispatchNode 在 writeEffect=true 时根本不会走到
+ * executeTool / rule handler，所有副作用代码路径都被短路。
+ */
+async function proposeNodeWrite(node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeProposal> {
+  if (node.nodeType === 'rule') {
+    const handler = getRuleHandler(String(node.handlerKey ?? ''));
+    if (handler?.propose) return handler.propose(node, ctx);
+  }
+  const config = (node.config || {}) as Record<string, any>;
+  const isTool = node.nodeType === 'tool';
+  return {
+    nodeKey: node.nodeKey,
+    nodeType: node.nodeType,
+    handlerKey: node.handlerKey ?? null,
+    target: isTool ? `tool:${node.handlerKey ?? ''}` : null,
+    params: isTool && config.params && typeof config.params === 'object' ? config.params : config,
+    summary: `影子模式拦截写副作用节点 ${node.nodeKey}（${node.nodeType}）`,
+  };
+}
+
 /** 派发单个节点：未知类型/未注册 handler 一律 2001，不静默跳过 */
 async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeExecutionResult> {
+  // C-D5 写守卫：影子 run 下 writeEffect 节点只 propose，不执行真实 handler
+  if (isWriteGuarded(node, Boolean(ctx.shadowMode))) {
+    const proposal = await proposeNodeWrite(node, ctx);
+    return { output: { shadowBlocked: true, wouldWrite: proposal } };
+  }
   switch (node.nodeType) {
     case 'start':
     case 'end':
@@ -272,13 +325,31 @@ interface ExecuteCoreParams {
   /** resume 时已成功节点的输出（空对象表示全新执行） */
   resumeOutputs: Record<string, any>;
   isResume: boolean;
+  /** C-D5 影子执行 */
+  shadowMode: boolean;
 }
 
 /**
- * 主循环：单出边顺序执行 + 超时重试 + 步数/LLM 上限 + 取消 + resume 跳过已成功节点
+ * 不允许被节点级 onError 吞掉的错误（配置/契约/配额类，降级只会把问题藏起来）
+ */
+const NON_DEGRADABLE_ERROR_CODES = new Set<string>([
+  ENGINE_ERRORS.CANCELLED.errorCode,
+  ENGINE_ERRORS.MAX_STEPS.errorCode,
+  ENGINE_ERRORS.MAX_LLM_CALLS.errorCode,
+  ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED.errorCode,
+  ENGINE_ERRORS.UNKNOWN_NODE_TYPE.errorCode,
+  ENGINE_ERRORS.MISSING_HANDLER.errorCode,
+  ENGINE_ERRORS.INVALID_DEFINITION.errorCode,
+  ENGINE_ERRORS.VAR_MISSING.errorCode,
+  ENGINE_ERRORS.VAR_REDEFINED.errorCode,
+  ENGINE_ERRORS.BRANCH_INPUT_MISSING.errorCode,
+]);
+
+/**
+ * 主循环：顺序执行 + 超时重试 + 生效配额 + 节点级 onError + 变量快照 + 影子守卫 + resume
  */
 async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcome> {
-  const { loaded, runId, runNo, userId, bizKey, input, config, resumeOutputs, isResume } = params;
+  const { loaded, runId, runNo, userId, bizKey, input, config, resumeOutputs, isResume, shadowMode } = params;
   const { definition, workflowId, workflowKey, versionId } = loaded;
   const nodeMap = new Map<string, WorkflowNodeDef>();
   const nextMap = new Map<string, string>();
@@ -298,6 +369,19 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '工作流没有 start 节点，也找不到入度为 0 的起点');
   }
 
+  // C-D2：definition.limits > 全局 sys_configs > 内置默认；老定义全 null 时与今天数值一致
+  const limits = resolveEffectiveLimits(definition, {
+    maxSteps: config.maxSteps,
+    maxLlmCalls: config.maxLlmCalls,
+    maxCostYuan: config.maxCostYuan,
+  });
+  const effectiveConfig: EngineConfig = {
+    ...config,
+    maxSteps: limits.maxSteps,
+    maxLlmCalls: limits.maxLlmCalls,
+    maxCostYuan: limits.maxCostYuan,
+  };
+
   const controller = registerRun(runId);
   // resume 时把已执行步数带进计数器：既保证 seq 连续，也让步数上限对跨进程续跑同样有效
   const priorSteps = isResume ? await countExecutedSteps(runId) : 0;
@@ -311,11 +395,26 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     durationMs: 0,
     llmAttempts: 0,
   };
+
+  // C-B4：resume 先恢复变量快照与归属表，保证变量值与中断前一致
+  const vars: Record<string, any> = {};
+  const varOwners = new Map<string, string>();
+  if (isResume) {
+    const storedVars = await aiWorkflowRunService.getRunVars(runId);
+    for (const item of storedVars) {
+      vars[item.varName] = item.value;
+      varOwners.set(item.varName, item.sourceNodeKey);
+    }
+  }
+
   const runStartedAt = Date.now();
   let currentNodeKey: string | null = startNode.nodeKey;
   let prevOutput: any = undefined;
   let finalOutput: any = null;
   let cycleDetected = false;
+  let partial = false;
+  let shadowBlocked = 0;
+  const partialNotes: string[] = [];
   const visited = new Set<string>();
   let stepCursor = priorSteps;
 
@@ -341,19 +440,29 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
       }
 
       if (visited.has(node.nodeKey)) cycleDetected = true;
-      if (counters.totalSteps >= config.maxSteps) {
+      if (counters.totalSteps >= effectiveConfig.maxSteps) {
         throw WorkflowError.from(
           ENGINE_ERRORS.MAX_STEPS,
-          `超过最大步数 ai_workflow_max_steps=${config.maxSteps}（第 ${counters.totalSteps + 1} 步被截断${cycleDetected ? '，疑似 edges 成环' : ''}）`,
+          `超过最大步数 max_steps=${effectiveConfig.maxSteps}（第 ${counters.totalSteps + 1} 步被截断${cycleDetected ? '，疑似 edges 成环' : ''}）`,
+        );
+      }
+      // C-D2：成本上限硬停（进入节点前先看已有花费，避免超预算还继续跑）
+      if (effectiveConfig.maxCostYuan !== null && counters.costYuan >= effectiveConfig.maxCostYuan) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED,
+          `超过流程成本上限 maxCostYuan=${effectiveConfig.maxCostYuan}（已花费 ${counters.costYuan}，节点 ${node.nodeKey}）`,
         );
       }
 
+      // 步数在进入节点时即计数（重试不重复计步，失败的节点也算一步）
+      counters.totalSteps += 1;
+      const stepSeq = stepCursor + 1;
+      stepCursor += 1;
+
+      let result: NodeExecutionResult = { output: undefined };
+      let degradedPolicy: string | null = null;
       try {
-        // 步数在进入节点时即计数（重试不重复计步，失败的节点也算一步）
-        counters.totalSteps += 1;
-        const stepSeq = stepCursor + 1;
-        stepCursor += 1;
-        const result = await executeNodeWithRetry(node, {
+        result = await executeNodeWithRetry(node, {
           runId,
           workflowId,
           versionId,
@@ -364,55 +473,96 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
           prevOutput,
           outputs: resumeOutputs,
           attemptsSignal: controller.signal,
-          config,
+          config: effectiveConfig,
           counters,
           stepSeq,
           outgoingEdges: outEdgesMap.get(node.nodeKey) ?? [],
+          vars,
+          iteration: {},
+          shadowMode,
         });
-        visited.add(node.nodeKey);
-        applyMetrics(counters, result.metrics);
-
-        const output = result.output !== undefined ? result.output : prevOutput;
-        const isBranch = node.nodeType === 'branch';
-        if (!isBranch) {
-          prevOutput = output;
-          currentOutputs(resumeOutputs, node.nodeKey, output);
-        }
-
-        await aiWorkflowRunService.updateProgress(runId, snapshotProgress(counters, node.nodeKey));
-
-        if (node.nodeType === 'end') {
-          finalOutput = output;
-          currentNodeKey = null;
-          cursor = null;
-        } else if (isBranch) {
-          // branch 的输出只是选择决策（记录在 trace），不覆盖 prevOutput，下游仍拿上游业务输出
-          const target = String((result.output as any)?.branch?.nextNodeKey ?? '').trim();
-          if (!target) {
-            throw WorkflowError.from(
-              ENGINE_ERRORS.INVALID_DEFINITION,
-              `branch 节点 ${node.nodeKey} 未产出下一节点（trace 见 output_json.branch）`,
-            );
-          }
-          cursor = target;
-          currentNodeKey = target;
-        } else {
-          cursor = nextNodeKey(node, nextMap);
-          currentNodeKey = cursor;
-        }
       } catch (error) {
         const workflowError = normalizeError(error);
-        if (workflowError.errorCode === ENGINE_ERRORS.CANCELLED.errorCode && controller.signal.aborted) {
-          throw workflowError;
+        // 取消 / 配额 / 契约错误：无论节点 onError 怎么配都必须终止
+        if (NON_DEGRADABLE_ERROR_CODES.has(workflowError.errorCode)) {
+          throw Object.assign(workflowError, { failedNodeKey: node.nodeKey });
         }
-        throw Object.assign(workflowError, { failedNodeKey: node.nodeKey });
+        degradedPolicy = resolveOnErrorPolicy(node, effectiveConfig.fallbackPolicy);
+        if (degradedPolicy === 'fail') {
+          throw Object.assign(workflowError, { failedNodeKey: node.nodeKey });
+        }
+        // C-D1：skip / continue / fallback 后继续，run 整体记 PARTIAL（不算成功，也不回落旧路径）
+        partial = true;
+        partialNotes.push(`节点 ${node.nodeKey} ${workflowError.errorCode}，按 onError=${degradedPolicy} 继续`);
+        if (degradedPolicy === 'skip') {
+          result = { output: undefined };
+        } else if (degradedPolicy === 'continue') {
+          result = { output: {} };
+        } else {
+          result = { output: fallbackOutputOf(node) };
+        }
+      }
+
+      visited.add(node.nodeKey);
+      applyMetrics(counters, result.metrics);
+      if (result.output && typeof result.output === 'object' && (result.output as any).shadowBlocked) {
+        shadowBlocked += 1;
+      }
+      // 成本超限：节点已花出去的钱不可能退回，硬停并允许 resume
+      if (effectiveConfig.maxCostYuan !== null && counters.costYuan > effectiveConfig.maxCostYuan) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED,
+          `超过流程成本上限 maxCostYuan=${effectiveConfig.maxCostYuan}（已花费 ${counters.costYuan}，节点 ${node.nodeKey}）`,
+        );
+      }
+
+      const output = result.output !== undefined ? result.output : prevOutput;
+      const isBranch = node.nodeType === 'branch';
+      const skipped = degradedPolicy === 'skip';
+      if (!isBranch && !skipped) {
+        prevOutput = output;
+        currentOutputs(resumeOutputs, node.nodeKey, output);
+      }
+
+      // C-B3/B4：写变量（skip 不产出变量；continue/fallback 产出占位或兜底值）
+      if (node.outputs?.length && !skipped) {
+        const writes = degradedPolicy === 'continue'
+          ? Object.fromEntries(node.outputs.map((name) => [name, {}]))
+          : collectVariableWrites(node, output, varOwners);
+        applyVariableWrites(node, writes, vars, varOwners);
+        for (const [name, value] of Object.entries(writes)) {
+          await aiWorkflowRunService.upsertRunVar(runId, name, value, node.nodeKey);
+        }
+      }
+
+      await aiWorkflowRunService.updateProgress(runId, snapshotProgress(counters, node.nodeKey));
+
+      if (node.nodeType === 'end') {
+        finalOutput = output;
+        currentNodeKey = null;
+        cursor = null;
+      } else if (isBranch) {
+        // branch 的输出只是选择决策（记录在 trace），不覆盖 prevOutput，下游仍拿上游业务输出
+        const target = String((result.output as any)?.branch?.nextNodeKey ?? '').trim();
+        if (!target) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.INVALID_DEFINITION,
+            `branch 节点 ${node.nodeKey} 未产出下一节点（trace 见 output_json.branch）`,
+          );
+        }
+        cursor = target;
+        currentNodeKey = target;
+      } else {
+        cursor = nextNodeKey(node, nextMap);
+        currentNodeKey = cursor;
       }
     }
 
     // 没有 end 节点时按「隐式结束」处理（单出边走完即成功）
     const successOutcome = await finishOutcome({
-      runId, runNo, loaded, counters, runStartedAt, status: 'SUCCESS',
-      currentNodeKey: null, output: finalOutput, error: null, config, cycleDetected,
+      runId, runNo, loaded, counters, runStartedAt, status: partial ? 'PARTIAL' : 'SUCCESS',
+      currentNodeKey: null, output: finalOutput, error: null, config: effectiveConfig, cycleDetected,
+      notes: partialNotes, shadowBlocked,
     });
     return successOutcome;
   } catch (error: any) {
@@ -427,8 +577,10 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
       currentNodeKey: failedNodeKey,
       output: null,
       error: workflowError,
-      config,
+      config: effectiveConfig,
       cycleDetected,
+      notes: partialNotes,
+      shadowBlocked,
     });
     return outcome;
   } finally {
@@ -485,6 +637,35 @@ interface NodeAttemptParams {
   stepSeq: number;
   /** 本节点出边（branch 求值用；其他类型用不到） */
   outgoingEdges: WorkflowEdgeDef[];
+  /** C-B3：run 级变量快照（只读） */
+  vars: Record<string, any>;
+  /** C-C 预留：迭代作用域（单节点执行为空对象） */
+  iteration: { item?: any; index?: number; key?: string };
+  /** C-D5 影子执行 */
+  shadowMode: boolean;
+}
+
+/**
+ * trace 附加列：影子拦截 / 写副作用 / branch 命中边
+ * 统一在这里算，避免 4 处 createStepRun 各自漏字段。
+ */
+function traceFlags(node: WorkflowNodeDef, output: any, shadowMode: boolean): {
+  writeEffect: boolean;
+  shadowBlocked: boolean;
+  wouldWriteJson: string | null;
+  edgeKey: string | null;
+} {
+  const shadowBlocked = Boolean(shadowMode && node.writeEffect === true
+    && output && typeof output === 'object' && (output as any).shadowBlocked);
+  const matchedEdgeKey = node.nodeType === 'branch'
+    ? String((output as any)?.branch?.matchedEdgeKey ?? '').trim()
+    : '';
+  return {
+    writeEffect: node.writeEffect === true,
+    shadowBlocked,
+    wouldWriteJson: shadowBlocked ? safeJson(output) : null,
+    edgeKey: matchedEdgeKey || null,
+  };
 }
 
 /**
@@ -572,6 +753,9 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
       attemptNo: attempt,
       signal: attemptController.signal,
       outgoingEdges: params.outgoingEdges,
+      vars: params.vars,
+      iteration: params.iteration,
+      shadowMode: params.shadowMode,
     };
     const inputTrace = {
       nodeKey: node.nodeKey,
@@ -584,6 +768,12 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
     };
 
     try {
+      // C-B3：inputs 白名单映射先解析；缺变量在进入 handler 前抛 VAR_MISSING（带 node/var/source）
+      ctx.resolvedInputs = resolveNodeInputs(node, {
+        vars: params.vars,
+        input: params.input,
+        iteration: params.iteration,
+      });
       const result = await Promise.race([dispatchNode(node, ctx), abortRejection]);
       const durationMs = Date.now() - startMs;
       // 业务阻断（如占位净化后仍不放行）：trace 记 FAILED 但保留处理后的 output_json，且不重试
@@ -607,6 +797,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           inputJson: safeJson(inputTrace),
           outputJson: safeJson(result.output),
           errorMessage: truncate(`[${blockError.code}] ${blockError.errorCode}: ${blockError.message}`, 2000),
+          ...traceFlags(node, result.output, params.shadowMode),
           durationMs,
           startedAt,
           finishedAt: new Date(),
@@ -625,6 +816,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         outputSummary: truncate(safeJson(result?.output), TRACE_SUMMARY_LIMIT),
         inputJson: safeJson(inputTrace),
         outputJson: safeJson(result?.output),
+        ...traceFlags(node, result?.output, params.shadowMode),
         durationMs,
         startedAt,
         finishedAt: new Date(),
@@ -649,6 +841,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         inputJson: safeJson(inputTrace),
         outputJson: null,
         errorMessage: truncate(`[${workflowError.code}] ${workflowError.errorCode}: ${workflowError.message}`, 2000),
+        ...traceFlags(node, null, params.shadowMode),
         durationMs,
         startedAt,
         finishedAt: new Date(),
@@ -660,11 +853,16 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
       if (
         workflowError.errorCode === ENGINE_ERRORS.MAX_STEPS.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.MAX_LLM_CALLS.errorCode
+        || workflowError.errorCode === ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.UNKNOWN_NODE_TYPE.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.MISSING_HANDLER.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.INVALID_DEFINITION.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.OUTPUT_CONTRACT_INVALID.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.PLACEHOLDER_REMAINS.errorCode
+        // C-B3 变量契约错误：重试不会让缺失的变量出现，直接终止
+        || workflowError.errorCode === ENGINE_ERRORS.VAR_MISSING.errorCode
+        || workflowError.errorCode === ENGINE_ERRORS.VAR_REDEFINED.errorCode
+        || workflowError.errorCode === ENGINE_ERRORS.BRANCH_INPUT_MISSING.errorCode
       ) {
         break;
       }
@@ -689,12 +887,18 @@ interface FinishParams {
   error: WorkflowError | null;
   config: EngineConfig;
   cycleDetected: boolean;
+  /** C-D1：PARTIAL 的降级说明（按节点列出 errorCode 与生效策略） */
+  notes?: string[];
+  /** C-D5：影子拦截节点数 */
+  shadowBlocked?: number;
 }
 
 async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> {
   const durationMs = Date.now() - params.runStartedAt;
-  const failed = params.status !== 'SUCCESS';
+  // PARTIAL 不算失败：它表示「有节点降级但流程走完了」，不能触发 legacy 回落
+  const failed = params.status === 'FAILED' || params.status === 'CANCELLED';
   const fallbackRequired = failed && params.config.fallbackPolicy === 'legacy_on_error';
+  const noteText = params.notes && params.notes.length ? params.notes.join(' | ') : null;
 
   await aiWorkflowRunService.finishRun(params.runId, {
     status: params.status,
@@ -707,13 +911,17 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
     costYuan: params.counters.costYuan,
     durationMs,
     errorCode: params.error ? params.error.code : null,
-    errorMessage: params.error ? `[${params.error.code}] ${params.error.errorCode}: ${params.error.message}` : null,
+    errorMessage: params.error
+      ? `[${params.error.code}] ${params.error.errorCode}: ${params.error.message}`
+      : (noteText ? truncate(noteText, 2000) : null),
     // 真正回落旧路径由 B5 rollout 承担；引擎只负责标记「需要回落」，不虚报 fallback_used
     fallbackUsed: false,
   });
 
   if (params.error) {
     logger.warn(`[ai-workflow] run 结束: runNo=${params.runNo}, status=${params.status}, code=${params.error.code}, msg=${params.error.message}`);
+  } else if (params.status === 'PARTIAL') {
+    logger.warn(`[ai-workflow] run 结束: runNo=${params.runNo}, status=PARTIAL, notes=${noteText ?? ''}`);
   } else {
     logger.info(`[ai-workflow] run 结束: runNo=${params.runNo}, status=${params.status}, steps=${params.counters.totalSteps}`);
   }
@@ -732,10 +940,14 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
     costYuan: Number(params.counters.costYuan.toFixed(6)),
     durationMs,
     errorCode: params.error ? params.error.code : null,
-    errorMessage: params.error ? `[${params.error.code}] ${params.error.errorCode}: ${params.error.message}` : null,
+    errorMessage: params.error
+      ? `[${params.error.code}] ${params.error.errorCode}: ${params.error.message}`
+      : (noteText ? truncate(noteText, 500) : null),
     output: params.output,
     fallbackRequired,
     cycleDetected: params.cycleDetected,
+    partial: params.status === 'PARTIAL',
+    shadowBlocked: params.shadowBlocked ?? 0,
   };
 }
 
@@ -747,35 +959,93 @@ export interface RunWorkflowOptions {
   triggerType?: 'MANUAL' | 'API' | 'SCHEDULED';
   /** 显式指定版本（默认取 current_version_id） */
   versionId?: number;
+  /** C-D3 幂等键：同 (workflow_id, idem_key) 只建一条 run，后续触发直接返回既有 run */
+  idemKey?: string | null;
+  /** C-D5 影子执行：writeEffect 节点只 propose，不写库 */
+  shadowMode?: boolean;
+}
+
+/** 幂等命中：返回既有 run 的最小结果（不重跑、不新增写库） */
+async function replayRunOutcome(runId: number): Promise<WorkflowRunOutcome> {
+  const run = await aiWorkflowRunService.getRunById(runId);
+  if (!run) {
+    throw WorkflowError.from(ENGINE_ERRORS.NOT_FOUND, `幂等键指向的执行记录不存在: runId=${runId}`);
+  }
+  return {
+    runId: Number(run.id),
+    runNo: run.runNo,
+    workflowId: Number(run.workflowId),
+    versionId: Number(run.versionId),
+    status: run.status as RunStatus,
+    totalSteps: Number(run.totalSteps ?? 0),
+    llmCalls: Number(run.llmCalls ?? 0),
+    toolCalls: Number(run.toolCalls ?? 0),
+    promptTokens: Number(run.promptTokens ?? 0),
+    completionTokens: Number(run.completionTokens ?? 0),
+    costYuan: Number(run.costYuan ?? 0),
+    durationMs: Number(run.durationMs ?? 0),
+    errorCode: run.errorCode == null ? null : Number(run.errorCode),
+    errorMessage: run.errorMessage ?? null,
+    output: null,
+    fallbackRequired: false,
+    cycleDetected: false,
+    idempotentReplay: true,
+  };
 }
 
 /**
  * 手动/接口触发一次工作流执行
- * 顺序：读配置 → 加载定义（含类型校验）→ 建 run → 执行
+ * 顺序：读配置 → 加载定义（含类型校验）→ 幂等预留 → 建 run → 执行
  */
 export async function runWorkflow(options: RunWorkflowOptions): Promise<WorkflowRunOutcome> {
   const config = await loadEngineConfig();
   const loaded = await loadWorkflowByKey(options.workflowKey, options.versionId);
   assertHandlers(loaded.definition);
 
-  const { runId, runNo } = await aiWorkflowRunService.createRun({
-    workflowId: loaded.workflowId,
-    versionId: loaded.versionId,
-    triggerType: options.triggerType || 'MANUAL',
-    userId: options.userId,
-    bizKey: options.bizKey ?? null,
-  });
+  const idemKey = String(options.idemKey ?? '').trim().slice(0, 128) || null;
+
+  // C-D3：先占键再建 run。占不到说明已有同键 run（或另一请求正在建），直接复用/报进行中
+  if (idemKey) {
+    const reservation = await aiWorkflowRunService.reserveIdempotency(loaded.workflowId, idemKey);
+    if (!reservation.acquired) {
+      if (reservation.runId === null) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.IDEMPOTENCY_IN_PROGRESS,
+          `幂等键 ${idemKey} 的 run 正在建立，请稍后重试`,
+        );
+      }
+      return replayRunOutcome(reservation.runId);
+    }
+  }
+
+  let created: { runId: number; runNo: string };
+  try {
+    created = await aiWorkflowRunService.createRun({
+      workflowId: loaded.workflowId,
+      versionId: loaded.versionId,
+      triggerType: options.triggerType || 'MANUAL',
+      userId: options.userId,
+      bizKey: options.bizKey ?? null,
+      shadowMode: options.shadowMode,
+    });
+  } catch (error) {
+    if (idemKey) await aiWorkflowRunService.releaseIdempotency(loaded.workflowId, idemKey);
+    throw error;
+  }
+
+  if (idemKey) await aiWorkflowRunService.bindIdempotencyRun(loaded.workflowId, idemKey, created.runId);
 
   return executeCore({
     loaded,
-    runId,
-    runNo,
+    runId: created.runId,
+    runNo: created.runNo,
     userId: options.userId,
     bizKey: options.bizKey ?? null,
     input: options.input && typeof options.input === 'object' ? options.input : {},
     config,
     resumeOutputs: {},
     isResume: false,
+    shadowMode: Boolean(options.shadowMode),
   });
 }
 
@@ -793,17 +1063,23 @@ function assertHandlers(definition: WorkflowDefinition): void {
   }
 }
 
+/** 允许续跑的终态（C-D4）：INTERRUPTED / FAILED / WAITING_APPROVAL */
+export const RESUMABLE_RUN_STATUSES = ['INTERRUPTED', 'FAILED', 'WAITING_APPROVAL'] as const;
+
 /**
  * 续跑：从第一个未完成节点继续，已 SUCCESS 节点不重跑
- * 只允许 INTERRUPTED / FAILED 的 run 续跑。
+ * C-B4：先恢复 ai_workflow_run_vars 再跑；C-D5：沿用原 run 的 shadow_mode。
  */
 export async function resumeWorkflowRun(runId: number): Promise<WorkflowRunOutcome> {
   const run = await aiWorkflowRunService.getRunById(runId);
   if (!run) {
     throw WorkflowError.from(ENGINE_ERRORS.NOT_FOUND, `执行记录不存在: runId=${runId}`);
   }
-  if (run.status !== 'INTERRUPTED' && run.status !== 'FAILED') {
-    throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `仅 INTERRUPTED / FAILED 的执行可续跑，当前状态 ${run.status}`);
+  if (!(RESUMABLE_RUN_STATUSES as readonly string[]).includes(String(run.status))) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.NODE_FAILED,
+      `仅 ${RESUMABLE_RUN_STATUSES.join(' / ')} 的执行可续跑，当前状态 ${run.status}`,
+    );
   }
 
   const loaded = await loadWorkflowByIds(Number(run.workflowId), Number(run.versionId));
@@ -822,6 +1098,7 @@ export async function resumeWorkflowRun(runId: number): Promise<WorkflowRunOutco
     config,
     resumeOutputs,
     isResume: true,
+    shadowMode: Boolean(run.shadowMode),
   });
 }
 

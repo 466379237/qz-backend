@@ -10,6 +10,7 @@ import { aiWorkflowRegistryService } from '../services/aiWorkflowRegistry.servic
 import { aiWorkflowRunService } from '../services/aiWorkflowRun.service.js';
 import { aiWorkflowAuthoringService } from '../services/aiWorkflowAuthoring.service.js';
 import { WorkflowError } from '../modules/ai-workflow/types.js';
+import { resumeWorkflowRun } from '../modules/ai-workflow/engine.js';
 
 /** 列表 pageSize 上限，避免前端一次拉全表 */
 const MAX_PAGE_SIZE = 100;
@@ -131,6 +132,35 @@ export const aiWorkflowController = {
       return c.json(success({ run, steps }));
     } catch (error: any) {
       logger.error('查询 AI 工作流执行详情失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/v1/ai-workflows/runs/:runId/resume —— 续跑（C-D4）
+   * 权限：SUPER_ADMIN，或该 run 的触发人本人（自助续跑）；
+   * 状态：仅 INTERRUPTED / FAILED / WAITING_APPROVAL（引擎内二次校验）。
+   * C-B4：引擎会先恢复 ai_workflow_run_vars，再跳过已 SUCCESS 的节点。
+   */
+  async resumeRun(c: Context) {
+    const runId = Number(c.req.param('runId'));
+    if (!Number.isFinite(runId) || runId <= 0) return c.json(fail(1001, 'runId 不合法'));
+    const user = c.get('user');
+    try {
+      const run = await aiWorkflowRunService.getRunById(runId);
+      if (!run) return c.json(fail(1005, '执行记录不存在'));
+      const isSuper = user?.role === 'SUPER_ADMIN';
+      const isOwner = Number(run.triggerUserId) === Number(user?.id ?? 0);
+      if (!isSuper && !isOwner) {
+        return c.json(fail(1004, '无权限续跑该执行（仅超级管理员或触发人可操作）'));
+      }
+      const outcome = await resumeWorkflowRun(runId);
+      logger.info(`[ai-workflow] 续跑完成: runId=${runId}, status=${outcome.status}, by=${user?.id}`);
+      return c.json(success(outcome));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('续跑 AI 工作流失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

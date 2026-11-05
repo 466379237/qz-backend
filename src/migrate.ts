@@ -1565,6 +1565,26 @@ async function runMigrations() {
       throw error;
     }
 
+    try {
+      // 168：C-D 运行期列 + 变量快照表 + 幂等表。逐条执行，1060/1061 视为「已存在」跳过，保证可重跑
+      const aiWorkflowRuntimeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '168AddAiWorkflowRuntimeColumns.sql'));
+      for (const stmt of aiWorkflowRuntimeStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) {
+            logger.warn(`168 跳过已存在的列/索引: ${error.message}`);
+            continue;
+          }
+          throw error;
+        }
+      }
+      logger.info('168AddAiWorkflowRuntimeColumns.sql 迁移完成（shadow_mode/迭代列/变量快照/幂等表）');
+    } catch (error: any) {
+      logger.error('168 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

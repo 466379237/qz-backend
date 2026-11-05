@@ -31,6 +31,8 @@ const MIGRATION_FILES = [
   '165SeedAiWorkflowConfigs.sql',
   // B5 追加：stock_eval_v1 工作流定义 seed（编号从 167 起，166 留作灰度补充）
   '167SeedStockEvalWorkflow.sql',
+  // C-D 追加：shadow_mode / 迭代列 / 变量快照表 / 幂等表
+  '168AddAiWorkflowRuntimeColumns.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -51,12 +53,19 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
     'uuid', 'id', 'workflow_id', 'version_id', 'run_no', 'trigger_type', 'trigger_user_id', 'biz_key',
     'status', 'current_node_key', 'total_steps', 'llm_calls', 'tool_calls', 'prompt_tokens',
     'completion_tokens', 'cost_yuan', 'duration_ms', 'error_code', 'error_message', 'fallback_used',
-    'started_at', 'finished_at', 'created_at',
+    'shadow_mode', 'started_at', 'finished_at', 'created_at',
   ],
   ai_workflow_step_runs: [
     'uuid', 'id', 'run_id', 'node_key', 'node_type', 'handler_key', 'seq', 'status', 'attempt_no',
     'input_summary', 'output_summary', 'input_json', 'output_json', 'error_message',
-    'duration_ms', 'started_at', 'finished_at', 'created_at',
+    'iteration_no', 'iteration_key', 'parent_step_id', 'edge_key', 'write_effect', 'shadow_blocked',
+    'would_write_json', 'duration_ms', 'started_at', 'finished_at', 'created_at',
+  ],
+  ai_workflow_run_vars: [
+    'uuid', 'id', 'run_id', 'var_name', 'value_json', 'source_node_key', 'created_at', 'updated_at',
+  ],
+  ai_workflow_idempotency: [
+    'uuid', 'id', 'workflow_id', 'idem_key', 'run_id', 'created_at', 'updated_at',
   ],
   ai_tools: [
     'uuid', 'id', 'tool_key', 'tool_name', 'tool_group', 'risk_level', 'status', 'ai_enabled',
@@ -85,6 +94,13 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   ],
   ai_workflow_step_runs: [
     'PRIMARY', 'uk_ai_wf_step_uuid', 'idx_ai_wf_step_run_seq', 'idx_ai_wf_step_run_node',
+    'idx_ai_wf_step_run_edge',
+  ],
+  ai_workflow_run_vars: [
+    'PRIMARY', 'uk_ai_wf_run_var_uuid', 'uk_ai_wf_run_var_name', 'idx_ai_wf_run_var_run',
+  ],
+  ai_workflow_idempotency: [
+    'PRIMARY', 'uk_ai_wf_idem_uuid', 'uk_ai_wf_idem_key', 'idx_ai_wf_idem_run',
   ],
   ai_tools: [
     'PRIMARY', 'uk_ai_tool_uuid', 'uk_ai_tool_key',
@@ -194,7 +210,24 @@ async function verifyRoundTrip(connection: mysql.Connection): Promise<void> {
     );
     if ((stepRows as any[]).length !== 1) throw new Error(`step_runs 连通性校验失败：期望 1 行，实际 ${(stepRows as any[]).length}`);
 
-    console.log('  ✔ 5 张关联表插入-查询连通性通过（含 JSON 大字段列），即将回滚测试数据');
+    // C-B4 / C-D3：变量快照表与幂等表也要可写可读
+    await connection.execute(
+      `INSERT INTO ai_workflow_run_vars (uuid, run_id, var_name, value_json, source_node_key)
+       VALUES (UUID(), ?, 'stocks', '["600000"]', 'start')`,
+      [runId],
+    );
+    await connection.execute(
+      `INSERT INTO ai_workflow_idempotency (uuid, workflow_id, idem_key, run_id)
+       VALUES (UUID(), ?, ?, ?)`,
+      [workflowId, tag, runId],
+    );
+    const [varRows] = await connection.query<any>(
+      `SELECT var_name FROM ai_workflow_run_vars WHERE run_id = ?`,
+      [runId],
+    );
+    if ((varRows as any[]).length !== 1) throw new Error('run_vars 连通性校验失败');
+
+    console.log('  ✔ 7 张关联表插入-查询连通性通过（含 JSON 大字段列），即将回滚测试数据');
   } finally {
     await connection.rollback();
   }
@@ -225,7 +258,7 @@ async function main() {
     console.log('  ✘ 本次范围内仍有未注册（这些文件不会被执行）：');
     for (const name of missingRequired) console.log(`    - ${name}`);
   } else {
-    console.log('  ✔ 本次范围（161、162、163、164、165）全部已注册');
+    console.log(`  ✔ 本次范围（${REQUIRED_REGISTERED.map((name) => name.slice(0, 3)).join('、')}）全部已注册`);
   }
 
   if (legacyMissing.length > 0) {
@@ -249,7 +282,16 @@ async function main() {
   for (const file of MIGRATION_FILES) {
     const statements = parseSqlFile(join(__dirname, '..', 'migrations', file));
     for (const stmt of statements) {
-      await connection.execute(stmt);
+      try {
+        await connection.execute(stmt);
+      } catch (error: any) {
+        // 168 的 ADD COLUMN/ADD INDEX 在重复执行时返回 1060/1061，视为已落地跳过
+        if (error?.errno === 1060 || error?.errno === 1061) {
+          console.log(`  ⚠ 跳过已存在的列/索引：${error.message}`);
+          continue;
+        }
+        throw error;
+      }
     }
     console.log(`✔ ${file} 执行完成`);
   }
@@ -265,7 +307,7 @@ async function main() {
   const existing = (tables as any[]).map((row) => String(row.TABLE_NAME));
   const missingTables = tableNames.filter((name) => !existing.includes(name));
   if (missingTables.length > 0) throw new Error(`表不存在：${missingTables.join(', ')}`);
-  console.log(`  ✔ 6 张表全部存在：${tableNames.join(', ')}`);
+  console.log(`  ✔ ${tableNames.length} 张表全部存在：${tableNames.join(', ')}`);
 
   for (const table of tableNames) {
     assertColumns(table, await getColumns(connection, table), EXPECTED_COLUMNS[table]);

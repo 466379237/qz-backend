@@ -16,8 +16,14 @@
 export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'end'] as const;
 export type WorkflowNodeType = (typeof WORKFLOW_NODE_TYPES)[number];
 
-/** run 状态机：PENDING → RUNNING → SUCCESS / FAILED / CANCELLED；重启兜底置 INTERRUPTED */
-export const RUN_STATUSES = ['PENDING', 'RUNNING', 'SUCCESS', 'FAILED', 'CANCELLED', 'INTERRUPTED'] as const;
+/**
+ * run 状态机：PENDING → RUNNING → SUCCESS / PARTIAL / FAILED / CANCELLED；重启兜底置 INTERRUPTED。
+ * PARTIAL（C-D1）：有节点按 onError=skip/continue/fallback 失败后被降级继续，run 整体不算成功也不算失败。
+ * WAITING_APPROVAL（C-F 预留）：人工确认节点挂起，可续跑。
+ */
+export const RUN_STATUSES = [
+  'PENDING', 'RUNNING', 'SUCCESS', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED', 'WAITING_APPROVAL',
+] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
 /** step 状态：正常路径只有 SUCCESS / FAILED；RUNNING 保留给未来「先落 running 再补终态」的写法 */
@@ -46,6 +52,16 @@ export const ENGINE_ERRORS = {
   VERSION_IMMUTABLE: { code: 2001, errorCode: 'VERSION_IMMUTABLE' },
   /** 回滚目标不是曾发布过的版本（草稿不能回滚） */
   VERSION_NOT_ROLLBACKABLE: { code: 2001, errorCode: 'VERSION_NOT_ROLLBACKABLE' },
+  /** 读取未声明的 run 变量 / input 路径（字段级：node / var / source） */
+  VAR_MISSING: { code: 2001, errorCode: 'VAR_MISSING' },
+  /** 同一 run 内变量被第二个节点重复写入（写一次不可变） */
+  VAR_REDEFINED: { code: 2001, errorCode: 'VAR_REDEFINED' },
+  /** 分支条件缺少 source 或 source 指向的变量/路径不存在（字段级：node / edge / var） */
+  BRANCH_INPUT_MISSING: { code: 2001, errorCode: 'BRANCH_INPUT_MISSING' },
+  /** 超过流程级 maxCostYuan：硬停，但允许 resume */
+  MAX_COST_YUAN_EXCEEDED: { code: 2001, errorCode: 'MAX_COST_YUAN_EXCEEDED' },
+  /** 幂等键已有 run 正在建立（并发窗口） */
+  IDEMPOTENCY_IN_PROGRESS: { code: 2001, errorCode: 'IDEMPOTENCY_IN_PROGRESS' },
   INTERNAL: { code: 5000, errorCode: 'INTERNAL_ERROR' },
 } as const;
 
@@ -136,6 +152,11 @@ export interface WorkflowEdgeDef {
   priority?: number;
   /** 分支条件 handler 标识；非分支边为 null */
   conditionKey?: string | null;
+  /**
+   * 分支条件的白名单参数（C-B1）：只允许 handler 声明的键，禁止表达式。
+   * 变量型条件统一用 { source: 'vars.xxx' | 'input.xxx', value?, values? }。
+   */
+  conditionArgs?: Record<string, any> | null;
   /** 是否默认兜底边（分支节点必须恰有 1 条） */
   isDefault?: boolean;
 }
@@ -199,9 +220,35 @@ export interface NodeContext {
    * 引擎传入的是规范化后的边（priority 已补默认值），branch 内部再按 priority 排序求值。
    */
   outgoingEdges?: WorkflowEdgeDef[];
+
+  // —— C-B3/C-D 运行期上下文（引擎注入；handler 只读） ——
+  /** run 级变量快照（写一次不可变；resume 时从 ai_workflow_run_vars 恢复） */
+  vars?: Record<string, any>;
+  /** 本节点 inputs 白名单映射解析后的别名 -> 值（VAR_MISSING 在进入 handler 前抛出） */
+  resolvedInputs?: Record<string, any>;
+  /** 迭代作用域（C-C 批量容器写入；单节点执行为空对象） */
+  iteration?: { item?: any; index?: number; key?: string };
+  /** 影子执行：为 true 时所有 writeEffect 节点只 propose、不真正写库 */
+  shadowMode?: boolean;
+  /** 本节点这次是否被影子写守卫拦截 */
+  writeGuarded?: boolean;
 }
 
-export type NodeHandler = (node: WorkflowNodeDef, ctx: NodeContext) => Promise<NodeExecutionResult>;
+/** 节点在执行前给出的「将要写什么」描述（影子模式只落 would_write_json，不执行） */
+export interface NodeProposal {
+  nodeKey: string;
+  nodeType: string;
+  handlerKey?: string | null;
+  params?: Record<string, any>;
+  target?: string | null;
+  summary?: string;
+}
+
+/** 节点 handler 契约：可额外挂 propose()，供影子执行描述写操作（不产生副作用） */
+export interface NodeHandler {
+  (node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeExecutionResult>;
+  propose?: (node: WorkflowNodeDef, ctx: NodeContext) => NodeProposal | Promise<NodeProposal>;
+}
 
 /** 引擎可调参数（来自 sys_configs，全部有默认值；脏值按默认值处理并告警） */
 export interface EngineConfig {
@@ -213,6 +260,8 @@ export interface EngineConfig {
   nodeMaxRetry: number;
   maxSteps: number;
   maxLlmCalls: number;
+  /** 全局成本上限（元）；未配置为 null = 不限。流程 limits.maxCostYuan 可覆盖 */
+  maxCostYuan: number | null;
   fallbackPolicy: 'legacy_on_error' | 'fail_fast';
 }
 
@@ -237,4 +286,10 @@ export interface WorkflowRunOutcome {
   /** 是否「需要回落旧路径」：fallback_policy=legacy_on_error 且执行失败时为 true（真正回落由 B5 rollout 完成） */
   fallbackRequired: boolean;
   cycleDetected: boolean;
+  /** C-D1：是否有节点按 onError 降级继续（run.status=PARTIAL） */
+  partial?: boolean;
+  /** C-D5：影子执行中被写守卫拦截的节点数（正常执行恒为 0） */
+  shadowBlocked?: number;
+  /** C-D3：命中了既有幂等键，本次未新建 run（runId 为既有 run） */
+  idempotentReplay?: boolean;
 }

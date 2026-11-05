@@ -1,6 +1,11 @@
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { aiWorkflowRuns, aiWorkflowStepRuns } from '../db/schema.js';
+import {
+  aiWorkflowIdempotency,
+  aiWorkflowRuns,
+  aiWorkflowRunVars,
+  aiWorkflowStepRuns,
+} from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import type { RunStatus, StepStatus } from '../modules/ai-workflow/types.js';
@@ -20,6 +25,8 @@ export interface CreateRunInput {
   triggerType?: 'MANUAL' | 'API' | 'SCHEDULED';
   userId: number;
   bizKey?: string | null;
+  /** C-D5：影子执行标记，随 run 落库 */
+  shadowMode?: boolean;
 }
 
 export interface StepRunInput {
@@ -35,6 +42,18 @@ export interface StepRunInput {
   inputJson?: string | null;
   outputJson?: string | null;
   errorMessage?: string | null;
+  /** C-C 迭代作用域（单节点执行传 null） */
+  iterationNo?: number | null;
+  iterationKey?: string | null;
+  parentStepId?: number | null;
+  /** branch 命中的边 / 实际走过的边 */
+  edgeKey?: string | null;
+  /** 是否声明写副作用 */
+  writeEffect?: boolean;
+  /** 影子模式被写守卫拦截 */
+  shadowBlocked?: boolean;
+  /** 影子模式 propose 的写入描述 */
+  wouldWriteJson?: string | null;
   durationMs: number;
   startedAt: Date;
   finishedAt?: Date | null;
@@ -100,6 +119,12 @@ function toDecimalString(value: number): string {
   return value.toFixed(6);
 }
 
+/** MySQL 唯一键冲突（ER_DUP_ENTRY 1062）；其他错误照常抛出 */
+function isDuplicateKeyError(error: any): boolean {
+  return error?.errno === 1062 || error?.code === 'ER_DUP_ENTRY'
+    || String(error?.message ?? '').includes('Duplicate entry');
+}
+
 export class AiWorkflowRunService {
   /** 建 run（状态 PENDING，随后由引擎置 RUNNING，保证状态机有据可查） */
   async createRun(input: CreateRunInput): Promise<{ runId: number; runNo: string }> {
@@ -114,6 +139,7 @@ export class AiWorkflowRunService {
       triggerUserId: input.userId,
       bizKey: input.bizKey ?? null,
       status: 'PENDING',
+      shadowMode: Boolean(input.shadowMode),
       startedAt: new Date(),
     } as any).$returningId();
     const runId = Number(result[0]?.id);
@@ -192,11 +218,103 @@ export class AiWorkflowRunService {
       inputJson: input.inputJson ?? null,
       outputJson: input.outputJson ?? null,
       errorMessage: input.errorMessage ?? null,
+      iterationNo: input.iterationNo ?? null,
+      iterationKey: input.iterationKey ?? null,
+      parentStepId: input.parentStepId ?? null,
+      edgeKey: input.edgeKey ? input.edgeKey.slice(0, 160) : null,
+      writeEffect: Boolean(input.writeEffect),
+      shadowBlocked: input.shadowBlocked ? 1 : 0,
+      wouldWriteJson: input.wouldWriteJson ?? null,
       durationMs: Math.max(0, Math.round(input.durationMs)),
       startedAt: input.startedAt,
       finishedAt: input.finishedAt ?? null,
     } as any).$returningId();
     return Number(result[0]?.id);
+  }
+
+  /**
+   * C-B4：变量写后快照（UPSERT）
+   * 写一次不可变由上层 collectVariableWrites 保证；这里用唯一键兜底并发与重放。
+   */
+  async upsertRunVar(runId: number, varName: string, value: any, sourceNodeKey: string): Promise<void> {
+    const db = getDb();
+    const valueJson = JSON.stringify(value === undefined ? null : value);
+    await db.insert(aiWorkflowRunVars).values({
+      uuid: generateUuid(),
+      runId,
+      varName: varName.slice(0, 64),
+      valueJson: valueJson ?? 'null',
+      sourceNodeKey: sourceNodeKey.slice(0, 64),
+    } as any).onDuplicateKeyUpdate({
+      set: { valueJson: valueJson ?? 'null', updatedAt: new Date() } as any,
+    });
+  }
+
+  /** C-B4：resume 前恢复变量快照（含首次写入节点，用于重建写冲突归属表） */
+  async getRunVars(runId: number): Promise<Array<{ varName: string; value: any; sourceNodeKey: string }>> {
+    const db = getDb();
+    const rows = await db
+      .select({
+        varName: aiWorkflowRunVars.varName,
+        valueJson: aiWorkflowRunVars.valueJson,
+        sourceNodeKey: aiWorkflowRunVars.sourceNodeKey,
+      })
+      .from(aiWorkflowRunVars)
+      .where(eq(aiWorkflowRunVars.runId, runId))
+      .orderBy(asc(aiWorkflowRunVars.id));
+    return rows.map((row) => {
+      let value: any = null;
+      try {
+        value = row.valueJson ? JSON.parse(row.valueJson) : null;
+      } catch {
+        logger.warn(`[ai-workflow] resume 解析变量失败，按 null 处理: runId=${runId}, var=${row.varName}`);
+      }
+      return { varName: row.varName, value, sourceNodeKey: row.sourceNodeKey };
+    });
+  }
+
+  /**
+   * C-D3：预留幂等键（先占键再建 run，避免并发下同键建出两条 run）
+   * 返回 acquired=false 时 runId 可能为 null（另一请求刚占键还没建完 run）。
+   */
+  async reserveIdempotency(workflowId: number, idemKey: string): Promise<{ acquired: boolean; runId: number | null }> {
+    const db = getDb();
+    try {
+      await db.insert(aiWorkflowIdempotency).values({
+        uuid: generateUuid(),
+        workflowId,
+        idemKey: idemKey.slice(0, 128),
+        runId: null,
+      } as any);
+      return { acquired: true, runId: null };
+    } catch (error: any) {
+      if (!isDuplicateKeyError(error)) throw error;
+      const [row] = await db
+        .select({ runId: aiWorkflowIdempotency.runId })
+        .from(aiWorkflowIdempotency)
+        .where(and(eq(aiWorkflowIdempotency.workflowId, workflowId), eq(aiWorkflowIdempotency.idemKey, idemKey)))
+        .limit(1);
+      return { acquired: false, runId: row?.runId == null ? null : Number(row.runId) };
+    }
+  }
+
+  /** 建 run 后把幂等键绑定到 runId（同键后续触发直接返回该 run） */
+  async bindIdempotencyRun(workflowId: number, idemKey: string, runId: number): Promise<void> {
+    const db = getDb();
+    await db.update(aiWorkflowIdempotency)
+      .set({ runId, updatedAt: new Date() } as any)
+      .where(and(eq(aiWorkflowIdempotency.workflowId, workflowId), eq(aiWorkflowIdempotency.idemKey, idemKey)));
+  }
+
+  /** 建 run 失败时释放未绑定的幂等预留（run_id 仍为 NULL 的行），避免同键永久卡死 */
+  async releaseIdempotency(workflowId: number, idemKey: string): Promise<void> {
+    const db = getDb();
+    await db.delete(aiWorkflowIdempotency)
+      .where(and(
+        eq(aiWorkflowIdempotency.workflowId, workflowId),
+        eq(aiWorkflowIdempotency.idemKey, idemKey),
+        isNull(aiWorkflowIdempotency.runId),
+      ));
   }
 
   async getRunById(runId: number) {
@@ -317,6 +435,7 @@ export class AiWorkflowRunService {
       errorCode: aiWorkflowRuns.errorCode,
       errorMessage: aiWorkflowRuns.errorMessage,
       fallbackUsed: aiWorkflowRuns.fallbackUsed,
+      shadowMode: aiWorkflowRuns.shadowMode,
       startedAt: aiWorkflowRuns.startedAt,
       finishedAt: aiWorkflowRuns.finishedAt,
     };

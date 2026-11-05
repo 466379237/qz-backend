@@ -39,6 +39,8 @@ export function registerAiWorkflowRoutes(app: Hono) {
   router.post('/workflows/:idOrKey/rollback', superAdminMiddleware, (c) => aiWorkflowController.rollbackWorkflow(c));
   router.get('/runs', (c) => aiWorkflowController.getRuns(c));
   router.get('/runs/:runId', (c) => aiWorkflowController.getRunDetail(c));
+  // C-D4 续跑：路由不强制超管，控制器按「超管或触发人本人」判定
+  router.post('/runs/:runId/resume', (c) => aiWorkflowController.resumeRun(c));
   router.get('/steps/:stepId', (c) => aiWorkflowController.getStepDetail(c));
 
   app.route('/api/v1/ai-workflows', router);

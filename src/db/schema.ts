@@ -2104,6 +2104,8 @@ export const aiWorkflowRuns = mysqlTable('ai_workflow_runs', {
   errorMessage: varchar('error_message', { length: 500 }),
   /** 是否回落旧路径 */
   fallbackUsed: boolean('fallback_used').default(false).notNull(),
+  /** C-D5 影子执行：1=只 propose、不写库；老 run 默认 0 */
+  shadowMode: boolean('shadow_mode').default(false).notNull(),
   startedAt: datetime('started_at').notNull(),
   finishedAt: datetime('finished_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -2140,6 +2142,19 @@ export const aiWorkflowStepRuns = mysqlTable('ai_workflow_step_runs', {
   outputJson: mediumtext('output_json'),
   /** 完整错误 */
   errorMessage: text('error_message'),
+  /** C-C：迭代序号 / 迭代键（单节点执行为 NULL） */
+  iterationNo: int('iteration_no'),
+  iterationKey: varchar('iteration_key', { length: 128 }),
+  /** C-C：父容器 step id */
+  parentStepId: bigint('parent_step_id', { mode: 'number' }),
+  /** 实际走过的边（branch 命中边可据此复盘） */
+  edgeKey: varchar('edge_key', { length: 160 }),
+  /** 是否声明了写副作用 */
+  writeEffect: boolean('write_effect').default(false).notNull(),
+  /** 影子模式下被写守卫拦截的次数 */
+  shadowBlocked: int('shadow_blocked').default(0).notNull(),
+  /** C-D5：影子执行 propose 的「本来会写什么」 */
+  wouldWriteJson: mediumtext('would_write_json'),
   durationMs: int('duration_ms').default(0).notNull(),
   startedAt: datetime('started_at').notNull(),
   finishedAt: datetime('finished_at'),
@@ -2148,6 +2163,46 @@ export const aiWorkflowStepRuns = mysqlTable('ai_workflow_step_runs', {
   ukAiWfStepUuid: unique('uk_ai_wf_step_uuid').on(table.uuid),
   idxAiWfStepRunSeq: index('idx_ai_wf_step_run_seq').on(table.runId, table.seq),
   idxAiWfStepRunNode: index('idx_ai_wf_step_run_node').on(table.runId, table.nodeKey),
+}));
+
+/**
+ * run 级变量快照 ai_workflow_run_vars（C-B4）
+ * 写一次不可变：同 run 内 (run_id, var_name) 唯一；resume 先恢复此表再继续跑
+ */
+export const aiWorkflowRunVars = mysqlTable('ai_workflow_run_vars', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  runId: bigint('run_id', { mode: 'number' }).notNull(),
+  varName: varchar('var_name', { length: 64 }).notNull(),
+  /** JSON 编码的变量值（任意类型） */
+  valueJson: mediumtext('value_json').notNull(),
+  /** 首次写入的节点（写冲突定位 / 审计） */
+  sourceNodeKey: varchar('source_node_key', { length: 64 }).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfRunVarUuid: unique('uk_ai_wf_run_var_uuid').on(table.uuid),
+  ukAiWfRunVarName: unique('uk_ai_wf_run_var_name').on(table.runId, table.varName),
+  idxAiWfRunVarRun: index('idx_ai_wf_run_var_run').on(table.runId),
+}));
+
+/**
+ * 幂等键 ai_workflow_idempotency（C-D3）
+ * (workflow_id, idem_key) 唯一：同键 3 次触发只产生 1 条 run
+ */
+export const aiWorkflowIdempotency = mysqlTable('ai_workflow_idempotency', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  workflowId: bigint('workflow_id', { mode: 'number' }).notNull(),
+  idemKey: varchar('idem_key', { length: 128 }).notNull(),
+  /** 预留期可为 NULL（先占键、后建 run），用于并发窗口识别 */
+  runId: bigint('run_id', { mode: 'number' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfIdemUuid: unique('uk_ai_wf_idem_uuid').on(table.uuid),
+  ukAiWfIdemKey: unique('uk_ai_wf_idem_key').on(table.workflowId, table.idemKey),
+  idxAiWfIdemRun: index('idx_ai_wf_idem_run').on(table.runId),
 }));
 
 /**

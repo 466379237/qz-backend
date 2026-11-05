@@ -1,5 +1,5 @@
 import { RULE_HANDLER_CONFIG_KEYS } from './handlers/rule.handlers.js';
-import { BRANCH_NODE_CONFIG_KEYS, getBranchConditionHandler } from './handlers/branch.handlers.js';
+import { BRANCH_NODE_CONFIG_KEYS, getBranchConditionHandler, validateBranchConditionArgs } from './handlers/branch.handlers.js';
 import {
   ENGINE_ERRORS,
   WORKFLOW_NODE_TYPES,
@@ -120,7 +120,7 @@ export function assertNodeConfigAllowed(node: WorkflowNodeDef): void {
 /** v2 节点字段名（规范化时补默认值；剥离时整体移除） */
 const NODE_V2_KEYS = ['outputs', 'inputs', 'onError', 'maxAttempts', 'fallbackOutput', 'writeEffect', 'parentBatchKey'] as const;
 /** v2 边字段名（同上） */
-const EDGE_V2_KEYS = ['edgeKey', 'label', 'priority', 'conditionKey', 'isDefault'] as const;
+const EDGE_V2_KEYS = ['edgeKey', 'label', 'priority', 'conditionKey', 'conditionArgs', 'isDefault'] as const;
 
 /** 去掉对象上的指定键（用于「剥回 P0 形态」证据工具） */
 function omitKeys<T extends Record<string, any>>(source: T, keys: readonly string[]): Record<string, any> {
@@ -222,7 +222,19 @@ function normalizeEdge(raw: any, index: number, seenEdgeKeys: Set<string>): Work
   }
   const isDefault = raw?.isDefault === undefined || raw?.isDefault === null ? false : Boolean(raw.isDefault);
 
-  return {
+  // C-B1：边的条件参数只允许对象（具体键的白名单在 branch 节点校验里按 handler 办）
+  let conditionArgs: Record<string, any> | null = null;
+  if (raw?.conditionArgs !== undefined && raw?.conditionArgs !== null) {
+    if (typeof raw.conditionArgs !== 'object' || Array.isArray(raw.conditionArgs)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '边 ' + edgeKey + ' 的 conditionArgs 必须是对象',
+      );
+    }
+    conditionArgs = raw.conditionArgs as Record<string, any>;
+  }
+
+  const normalized: WorkflowEdgeDef = {
     ...raw,
     from,
     to,
@@ -233,6 +245,10 @@ function normalizeEdge(raw: any, index: number, seenEdgeKeys: Set<string>): Work
     conditionKey,
     isDefault,
   };
+  // 缺省不写该键（而不是写 undefined），保证老定义 normalize 后 hash 逐字节不变
+  if (conditionArgs) normalized.conditionArgs = conditionArgs;
+  else delete (normalized as Record<string, any>).conditionArgs;
+  return normalized;
 }
 
 /** 规范化节点的 v2 字段（纯加法：缺省即老行为） */
@@ -428,6 +444,12 @@ function assertBranchShape(node: WorkflowNodeDef, edges: WorkflowEdgeDef[]): voi
           'branch 节点 ' + node.nodeKey + ' 的默认边 ' + edgeKey + ' 不能配置 conditionKey',
         );
       }
+      if (edge.conditionArgs && Object.keys(edge.conditionArgs).length) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          'branch 节点 ' + node.nodeKey + ' 的默认边 ' + edgeKey + ' 不能配置 conditionArgs（默认边无条件执行）',
+        );
+      }
       continue;
     }
     if (!conditionKey) {
@@ -448,6 +470,8 @@ function assertBranchShape(node: WorkflowNodeDef, edges: WorkflowEdgeDef[]): voi
         'branch 节点 ' + node.nodeKey + ' 的分支边 ' + edgeKey + ' 缺少 label（画布与 trace 需要它定位分支）',
       );
     }
+    // C-B1：条件参数只允许 handler 声明的白名单键（source/value/values），不接受表达式
+    validateBranchConditionArgs(node, edge);
   }
 }
 

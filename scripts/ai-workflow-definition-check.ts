@@ -11,7 +11,15 @@ import {
 } from '../src/modules/ai-workflow/definition.js';
 import { hashDefinition, stableStringify } from '../src/modules/ai-workflow/hash.js';
 import { selectBranchEdge } from '../src/modules/ai-workflow/handlers/branch.handlers.js';
-import type { WorkflowDefinition } from '../src/modules/ai-workflow/types.js';
+import {
+  applyVariableWrites,
+  collectVariableWrites,
+  isWriteGuarded,
+  resolveEffectiveLimits,
+  resolveNodeInputs,
+  resolveOnErrorPolicy,
+} from '../src/modules/ai-workflow/runtime.js';
+import type { WorkflowDefinition, WorkflowNodeDef } from '../src/modules/ai-workflow/types.js';
 
 /**
  * C-A / C-B 定义契约检查（不依赖 DB / API，可离线执行）
@@ -380,6 +388,220 @@ async function main(): Promise<void> {
   check('branch 空数组判定为「无内容」', async () => {
     const decision = await selectBranchEdge(branchNode, branchEdges, { prevOutput: [], input: {} } as any);
     assertEqual(decision.nextNodeKey, 'emptyPath', 'nextNodeKey');
+  });
+
+  // ⑨ C-B1 变量型条件：定义期白名单 + 运行期短路 + 缺失字段定位
+  const varBranchRaw = () => ({
+    nodes: [
+      { nodeKey: 'start', nodeType: 'start', nodeName: '开始' },
+      { nodeKey: 'prepare', nodeType: 'rule', nodeName: '准备', handlerKey: 'noop', outputs: ['stocks'] },
+      { nodeKey: 'decide', nodeType: 'branch', nodeName: '按变量分支' },
+      { nodeKey: 'enough', nodeType: 'rule', nodeName: '够数', handlerKey: 'noop' },
+      { nodeKey: 'few', nodeType: 'rule', nodeName: '不够', handlerKey: 'noop' },
+      { nodeKey: 'other', nodeType: 'rule', nodeName: '默认路', handlerKey: 'noop' },
+      { nodeKey: 'end', nodeType: 'end', nodeName: '结束' },
+    ],
+    edges: [
+      { from: 'start', to: 'prepare' },
+      { from: 'prepare', to: 'decide' },
+      {
+        from: 'decide', to: 'enough', label: '数量>=3', conditionKey: 'var.gte',
+        conditionArgs: { source: 'vars.stocks', value: 3 }, priority: 0,
+      },
+      {
+        from: 'decide', to: 'few', label: '数量<3', conditionKey: 'var.lte',
+        conditionArgs: { source: 'vars.stocks', value: 2 }, priority: 1,
+      },
+      { from: 'decide', to: 'other', label: '默认', isDefault: true, priority: 2 },
+      { from: 'enough', to: 'end' },
+      { from: 'few', to: 'end' },
+      { from: 'other', to: 'end' },
+    ],
+  });
+
+  check('变量型条件图通过校验（conditionArgs 白名单参数齐全）', () => {
+    validateGraphShape(normalizeDefinition(varBranchRaw()));
+  });
+
+  check('变量型条件：source 缺失被定义期拒绝', () => {
+    const raw = varBranchRaw();
+    raw.edges = raw.edges.map((e: any) => (e.from === 'decide' && e.to === 'enough'
+      ? { ...e, conditionArgs: { value: 3 } } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '缺少必需参数 source');
+  });
+
+  check('变量型条件：未知参数键被定义期拒绝（不开表达式后门）', () => {
+    const raw = varBranchRaw();
+    raw.edges = raw.edges.map((e: any) => (e.from === 'decide' && e.to === 'enough'
+      ? { ...e, conditionArgs: { source: 'vars.stocks', value: 3, expression: 'stocks.length > 2' } } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '未知条件参数');
+  });
+
+  check('变量型条件：values 非数组被定义期拒绝', () => {
+    const raw = varBranchRaw();
+    raw.edges = raw.edges.map((e: any) => (e.from === 'decide' && e.to === 'enough'
+      ? { ...e, conditionKey: 'var.in', conditionArgs: { source: 'vars.stocks', values: '600000' } } : e));
+    expectInvalid(() => normalizeAndValidate(raw), 'values 必须是数组');
+  });
+
+  check('默认边不允许配置 conditionArgs', () => {
+    const raw = varBranchRaw();
+    raw.edges = raw.edges.map((e: any) => (e.isDefault ? { ...e, conditionArgs: { source: 'vars.stocks' } } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '不能配置 conditionArgs');
+  });
+
+  const varDef = normalizeDefinition(varBranchRaw());
+  const varBranchNode = varDef.nodes.find((n) => n.nodeKey === 'decide') as WorkflowNodeDef;
+  const varBranchEdges = varDef.edges.filter((e) => e.from === 'decide');
+
+  check('变量条件短路：var.gte 首个命中，其余未求值', async () => {
+    const decision = await selectBranchEdge(varBranchNode, varBranchEdges, { vars: { stocks: 5 }, input: {} } as any);
+    assertEqual(decision.nextNodeKey, 'enough', 'nextNodeKey');
+    assertEqual(decision.evaluated.length, 1, 'evaluated.length');
+    assertEqual(decision.evaluated[0].conditionKey, 'var.gte', 'first condition');
+    assertEqual(decision.notEvaluated.length, 1, 'notEvaluated.length');
+  });
+
+  check('变量条件全不命中走 default（var.lte 值为 2，实际 5 不命中）', async () => {
+    const decision = await selectBranchEdge(varBranchNode, varBranchEdges, { vars: { stocks: 5 }, input: {} } as any);
+    // 5>=3 已命中，构造 2 走第二条
+    const second = await selectBranchEdge(varBranchNode, varBranchEdges, { vars: { stocks: 2 }, input: {} } as any);
+    assertEqual(decision.defaulted, false, 'first run defaulted');
+    assertEqual(second.nextNodeKey, 'few', 'second run nextNodeKey');
+    assertEqual(second.evaluated.length, 2, 'second run evaluated');
+    assertEqual(second.defaulted, false, 'second run defaulted');
+  });
+
+  check('变量条件读 input 路径（input.stocks）', async () => {
+    const edges = varBranchEdges.map((edge: any) => (edge.isDefault ? edge
+      : { ...edge, conditionArgs: { source: 'input.stocks', value: 3 } }));
+    const decision = await selectBranchEdge(varBranchNode, edges, { vars: {}, input: { stocks: 4 } } as any);
+    assertEqual(decision.nextNodeKey, 'enough', 'nextNodeKey');
+  });
+
+  check('变量缺失报 BRANCH_INPUT_MISSING（node/edge/var 三要素）', async () => {
+    let message = '';
+    try {
+      await selectBranchEdge(varBranchNode, varBranchEdges, { vars: {}, input: {} } as any);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    for (const token of ['BRANCH_INPUT_MISSING', 'node=decide', 'var=vars.stocks']) {
+      if (!message.includes(token)) throw new Error('报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  check('变量条件 var.in / var.enum 命中白名单', async () => {
+    const node = varBranchNode;
+    const edges = [
+      {
+        from: 'decide', to: 'enough', label: '在白名单', conditionKey: 'var.in',
+        conditionArgs: { source: 'vars.stocks', values: [600000, 600519] }, priority: 0, edgeKey: 'd->enough',
+      },
+      { from: 'decide', to: 'few', label: '默认', isDefault: true, priority: 1, edgeKey: 'd->few' },
+    ] as any;
+    const decision = await selectBranchEdge(node, edges, { vars: { stocks: 600519 }, input: {} } as any);
+    assertEqual(decision.nextNodeKey, 'enough', 'nextNodeKey');
+  });
+
+  // ⑩ C-B3 变量写读契约
+  const writeNode = { nodeKey: 'prepare', nodeType: 'rule', outputs: ['stocks'] } as WorkflowNodeDef;
+  const missingNode: WorkflowNodeDef = {
+    nodeKey: 'consume', nodeType: 'rule', inputs: { stockList: 'vars.stocks' },
+  };
+
+  check('inputs 白名单映射：vars / input / 裸名三种路径都能解析', () => {
+    const node: WorkflowNodeDef = {
+      nodeKey: 'consume', nodeType: 'rule',
+      inputs: { a: 'vars.stocks', b: 'input.keyword', c: 'legacy' },
+    };
+    assertEqual(
+      resolveNodeInputs(node, { vars: { stocks: ['600000'], legacy: 1 }, input: { keyword: '茅台' } }),
+      { a: ['600000'], b: '茅台', c: 1 },
+      'resolvedInputs',
+    );
+  });
+
+  check('缺失读报 VAR_MISSING（node / var / source 字段级）', () => {
+    let message = '';
+    try {
+      resolveNodeInputs(missingNode, { vars: {}, input: {} });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    for (const token of ['VAR_MISSING', 'node=consume', 'var=stockList', 'source=vars.stocks']) {
+      if (!message.includes(token)) throw new Error('报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  check('写变量：单 output 时整体写入；同节点重跑允许', () => {
+    const owners = new Map<string, string>();
+    const vars: Record<string, any> = {};
+    const writes = collectVariableWrites(writeNode, ['600000'], owners);
+    applyVariableWrites(writeNode, writes, vars, owners);
+    assertEqual(vars.stocks, ['600000'], 'vars.stocks');
+    const again = collectVariableWrites(writeNode, ['600519'], owners);
+    assertEqual(again.stocks, ['600519'], 'same-node rewrite allowed');
+  });
+
+  check('写冲突报 VAR_REDEFINED（node / var / owner）', () => {
+    const owners = new Map<string, string>([['stocks', 'prepare']]);
+    const other: WorkflowNodeDef = { nodeKey: 'prepare2', nodeType: 'rule', outputs: ['stocks'] };
+    let message = '';
+    try {
+      collectVariableWrites(other, { stocks: ['600519'] }, owners);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    for (const token of ['VAR_REDEFINED', 'node=prepare2', 'var=stocks', 'owner=prepare']) {
+      if (!message.includes(token)) throw new Error('报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  check('多 outputs 时 output 缺同名字段报 VAR_MISSING（不整包复制）', () => {
+    const multi: WorkflowNodeDef = { nodeKey: 'multi', nodeType: 'rule', outputs: ['a', 'b'] };
+    let message = '';
+    try {
+      collectVariableWrites(multi, { a: 1 }, new Map());
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    for (const token of ['VAR_MISSING', 'node=multi', 'var=b', 'source=node.output.b']) {
+      if (!message.includes(token)) throw new Error('报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  // ⑪ C-D1 onError 四态 + 继承
+  check('onError 四态原样生效，inherit 在两种全局策略下都等价 fail（与今天一致）', () => {
+    assertEqual(resolveOnErrorPolicy({ nodeKey: 'n' } as any, 'legacy_on_error'), 'fail', 'inherit/legacy');
+    assertEqual(resolveOnErrorPolicy({ nodeKey: 'n' } as any, 'fail_fast'), 'fail', 'inherit/fail_fast');
+    for (const policy of ['fail', 'skip', 'continue', 'fallback'] as const) {
+      assertEqual(resolveOnErrorPolicy({ nodeKey: 'n', onError: policy } as any, 'legacy_on_error'), policy, policy);
+    }
+  });
+
+  // ⑫ C-D2 limits 优先级
+  check('limits 优先级：definition null → 全局 → 默认，老流程数值与今天完全相同', () => {
+    const global = { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: null };
+    assertEqual(resolveEffectiveLimits(normalized, global), { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: null }, 'all inherit');
+    const def = normalizeDefinition({
+      nodes: original.nodes, edges: original.edges,
+      limits: { maxSteps: 8, maxLlmCalls: 6, maxCostYuan: 0.5 },
+    });
+    assertEqual(resolveEffectiveLimits(def, global), { maxSteps: 8, maxLlmCalls: 6, maxCostYuan: 0.5 }, 'definition wins');
+    assertEqual(
+      resolveEffectiveLimits(normalized, { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2 }),
+      { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2 },
+      'global cost applies',
+    );
+  });
+
+  // ⑬ C-D5 影子写守卫
+  check('影子写守卫：仅 writeEffect=true 且 shadowMode=true 被拦截', () => {
+    assertEqual(isWriteGuarded({ nodeKey: 'w', writeEffect: true } as any, true), true, 'write+shadow');
+    assertEqual(isWriteGuarded({ nodeKey: 'w', writeEffect: true } as any, false), false, 'write only');
+    assertEqual(isWriteGuarded({ nodeKey: 'r', writeEffect: false } as any, true), false, 'read+shadow');
+    assertEqual(isWriteGuarded({ nodeKey: 'r' } as any, true), false, 'default read');
   });
 
   // ⑧ 基线快照

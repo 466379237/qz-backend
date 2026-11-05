@@ -1,3 +1,4 @@
+import { readVariablePath } from '../runtime.js';
 import { ENGINE_ERRORS, WorkflowError, type NodeContext, type WorkflowEdgeDef, type WorkflowNodeDef } from '../types.js';
 
 /**
@@ -22,6 +23,11 @@ export interface BranchConditionHandler {
   description: string;
   /** 允许在 branch 节点 config 里出现的参数键（当前全部无条件参数，保留扩展位） */
   configKeys: readonly string[];
+  /**
+   * 允许在「边」的 conditionArgs 里出现的参数键（C-B1）。
+   * 变量型条件统一为 source / value / values，仍走白名单，不开表达式后门。
+   */
+  argKeys: readonly string[];
   evaluate: BranchConditionEvaluator;
 }
 
@@ -48,20 +54,83 @@ function hasContent(value: any): boolean {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// C-B1 变量型条件
+//
+// 只读「变量 / input 路径」，值比较走固定 handler；source 缺失或路径不存在一律
+// BRANCH_INPUT_MISSING（字段级带 node / edge / var），不允许用表达式兜底。
+// ---------------------------------------------------------------------------
+
+function conditionArgsOf(edge: WorkflowEdgeDef): Record<string, any> {
+  const args = edge.conditionArgs;
+  return args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, any> : {};
+}
+
+/** source 是变量/入参路径（vars.xxx / input.xxx / item / index） */
+function sourceOf(node: WorkflowNodeDef, edge: WorkflowEdgeDef): string {
+  const source = String(conditionArgsOf(edge).source ?? '').trim();
+  if (!source) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.BRANCH_INPUT_MISSING,
+      'BRANCH_INPUT_MISSING: node=' + node.nodeKey + ', edge=' + edgeKeyOf(edge) + ', var=(空)（conditionArgs 缺少 source）',
+    );
+  }
+  return source;
+}
+
+function readSource(node: WorkflowNodeDef, edge: WorkflowEdgeDef, ctx: NodeContext): { source: string; value: any } {
+  const source = sourceOf(node, edge);
+  const lookup = readVariablePath(source, { vars: ctx.vars, input: ctx.input, iteration: ctx.iteration });
+  if (!lookup.found) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.BRANCH_INPUT_MISSING,
+      'BRANCH_INPUT_MISSING: node=' + node.nodeKey + ', edge=' + edgeKeyOf(edge) + ', var=' + source +
+        '（' + (lookup.scope || 'vars') + ' 作用域中不存在）',
+    );
+  }
+  return { source, value: lookup.value };
+}
+
+/** 严格相等：原始类型直接比，对象/数组按稳定 JSON 比（避免 [1] 与 ['1'] 混为一谈） */
+function isSameValue(left: any, right: any): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  try {
+    return JSON.stringify(left) === JSON.stringify(right);
+  } catch {
+    return false;
+  }
+}
+
+function numericOf(value: any): number | null {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function typeMismatch(node: WorkflowNodeDef, edge: WorkflowEdgeDef, source: string, detail: string): WorkflowError {
+  return WorkflowError.from(
+    ENGINE_ERRORS.BRANCH_INPUT_MISSING,
+    'BRANCH_INPUT_MISSING: node=' + node.nodeKey + ', edge=' + edgeKeyOf(edge) + ', var=' + source + '（' + detail + '）',
+  );
+}
+
 export const BRANCH_CONDITION_HANDLERS: Record<string, BranchConditionHandler> = {
   'output.hasContent': {
     description: '上游输出有内容（非空数组 / 非空对象 / 非空字符串）',
     configKeys: [],
+    argKeys: [],
     evaluate: ({ ctx }) => hasContent(upstreamOf(ctx)),
   },
   'output.noContent': {
     description: '上游输出为空（空数组 / 空对象 / null）',
     configKeys: [],
+    argKeys: [],
     evaluate: ({ ctx }) => !hasContent(upstreamOf(ctx)),
   },
   'output.arrayNotEmpty': {
     description: '上游输出本身是数组且非空',
     configKeys: [],
+    argKeys: [],
     evaluate: ({ ctx }) => {
       const value = upstreamOf(ctx);
       return Array.isArray(value) && value.length > 0;
@@ -70,9 +139,83 @@ export const BRANCH_CONDITION_HANDLERS: Record<string, BranchConditionHandler> =
   'output.arrayEmpty': {
     description: '上游输出本身是空数组或不是数组',
     configKeys: [],
+    argKeys: [],
     evaluate: ({ ctx }) => {
       const value = upstreamOf(ctx);
       return !Array.isArray(value) || value.length === 0;
+    },
+  },
+  'var.equals': {
+    description: '变量 == 指定值',
+    configKeys: [],
+    argKeys: ['source', 'value'],
+    evaluate: ({ node, edge, ctx }) => {
+      const { value } = readSource(node, edge, ctx);
+      return isSameValue(value, conditionArgsOf(edge).value);
+    },
+  },
+  'var.notEquals': {
+    description: '变量 != 指定值',
+    configKeys: [],
+    argKeys: ['source', 'value'],
+    evaluate: ({ node, edge, ctx }) => {
+      const { value } = readSource(node, edge, ctx);
+      return !isSameValue(value, conditionArgsOf(edge).value);
+    },
+  },
+  'var.exists': {
+    description: '变量/入参路径存在且非 null',
+    configKeys: [],
+    argKeys: ['source'],
+    evaluate: ({ node, edge, ctx }) => {
+      const { value } = readSource(node, edge, ctx);
+      return value !== undefined && value !== null;
+    },
+  },
+  'var.in': {
+    description: '变量命中白名单数组',
+    configKeys: [],
+    argKeys: ['source', 'values'],
+    evaluate: ({ node, edge, ctx }) => {
+      const { source, value } = readSource(node, edge, ctx);
+      const values = conditionArgsOf(edge).values;
+      if (!Array.isArray(values)) throw typeMismatch(node, edge, source, 'conditionArgs.values 必须是数组');
+      return values.some((item) => isSameValue(value, item));
+    },
+  },
+  'var.enum': {
+    description: '变量属于枚举白名单（语义与 var.in 一致，单独登记便于审计）',
+    configKeys: [],
+    argKeys: ['source', 'values'],
+    evaluate: ({ node, edge, ctx }) => {
+      const { source, value } = readSource(node, edge, ctx);
+      const values = conditionArgsOf(edge).values;
+      if (!Array.isArray(values)) throw typeMismatch(node, edge, source, 'conditionArgs.values 必须是数组');
+      return values.some((item) => isSameValue(value, item));
+    },
+  },
+  'var.gte': {
+    description: '变量 >= 指定值（数值比较）',
+    configKeys: [],
+    argKeys: ['source', 'value'],
+    evaluate: ({ node, edge, ctx }) => {
+      const { source, value } = readSource(node, edge, ctx);
+      const left = numericOf(value);
+      const right = numericOf(conditionArgsOf(edge).value);
+      if (left === null || right === null) throw typeMismatch(node, edge, source, 'source 或 value 不是数值');
+      return left >= right;
+    },
+  },
+  'var.lte': {
+    description: '变量 <= 指定值（数值比较）',
+    configKeys: [],
+    argKeys: ['source', 'value'],
+    evaluate: ({ node, edge, ctx }) => {
+      const { source, value } = readSource(node, edge, ctx);
+      const left = numericOf(value);
+      const right = numericOf(conditionArgsOf(edge).value);
+      if (left === null || right === null) throw typeMismatch(node, edge, source, 'source 或 value 不是数值');
+      return left <= right;
     },
   },
 };
@@ -82,6 +225,57 @@ export const BRANCH_CONDITION_KEYS = Object.keys(BRANCH_CONDITION_HANDLERS);
 
 export function getBranchConditionHandler(key: string): BranchConditionHandler | null {
   return BRANCH_CONDITION_HANDLERS[String(key ?? '').trim()] ?? null;
+}
+
+/**
+ * 定义期校验边的条件参数（C-B1）
+ *
+ * 目的：把「存得进、跑不动」挡在发布前。这里只校验白名单键与必需参数，
+ * 不执行任何表达式；source 的路径是否真的存在只能在运行时判断（VAR_MISSING）。
+ */
+export function validateBranchConditionArgs(node: WorkflowNodeDef, edge: WorkflowEdgeDef): void {
+  const conditionKey = String(edge.conditionKey ?? '').trim();
+  const handler = getBranchConditionHandler(conditionKey);
+  if (!handler) return; // 缺失 handler 由调用方用 MISSING_HANDLER 风格的报错处理
+  const args = conditionArgsOf(edge);
+  const edgeKey = edgeKeyOf(edge);
+
+  for (const key of Object.keys(args)) {
+    if (!handler.argKeys.includes(key)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        'branch 节点 ' + node.nodeKey + ' 的边 ' + edgeKey + ' 含未知条件参数 [' + key + ']（' + conditionKey +
+          ' 允许: ' + (handler.argKeys.length ? handler.argKeys.join(', ') : '无') + '；不接受表达式）',
+      );
+    }
+  }
+
+  if (handler.argKeys.includes('source') && !String(args.source ?? '').trim()) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      'branch 节点 ' + node.nodeKey + ' 的边 ' + edgeKey + ' 缺少必需参数 source（如 vars.xxx / input.xxx）',
+    );
+  }
+  if (handler.argKeys.includes('value') && args.value === undefined) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      'branch 节点 ' + node.nodeKey + ' 的边 ' + edgeKey + ' 缺少必需参数 value',
+    );
+  }
+  if (handler.argKeys.includes('values') && !Array.isArray(args.values)) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      'branch 节点 ' + node.nodeKey + ' 的边 ' + edgeKey + ' 的 values 必须是数组',
+    );
+  }
+  if ((conditionKey === 'var.gte' || conditionKey === 'var.lte') && args.value !== undefined) {
+    if (!Number.isFinite(Number(args.value))) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        'branch 节点 ' + node.nodeKey + ' 的边 ' + edgeKey + ' 的 value 必须是数值（' + conditionKey + '）',
+      );
+    }
+  }
 }
 
 /** branch 节点是否允许带 config（当前所有条件 handler 都无参数，config 只允许空对象） */
