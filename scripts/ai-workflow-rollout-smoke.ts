@@ -31,6 +31,36 @@ const STUB_LLM = process.argv.includes('--stub-llm');
 const TEST_USER_ID = 1;
 const KEYWORD = '600519';
 
+/**
+ * 冻结行情快照（B8：去掉实时行情相等断言的非确定性）
+ *
+ * 原实现直接拿 stockPriceService 实时行情做「AC-01 与回落结果价格/日期一致」的相等断言，
+ * 盘中两次串行取价必然逐笔漂移，重跑也会挂。这里只保留 DB 身份解析（确定性），
+ * 行情替换为固定快照，使断言比较的始终是同一份数据，而不是放宽比较口径。
+ */
+const FIXED_QUOTE = {
+  code: KEYWORD,
+  name: '贵州茅台',
+  price: 1500,
+  changePct: 0.5,
+  volume: 25000,
+  volumeText: '2.5万手',
+  prevClose: 1492.54,
+  dataDate: '2026-11-05',
+  dataTime: '15:00:00',
+};
+
+function freezeMarketSnapshot(): void {
+  (stockEvalService as any).resolveMarketSnapshot = async (keyword: string) => {
+    const identity = await (stockEvalService as any).resolveStockIdentity(keyword);
+    if (!identity?.code) return { identity: null, quote: null };
+    return {
+      identity,
+      quote: { ...FIXED_QUOTE, code: identity.code, name: identity.name || FIXED_QUOTE.name },
+    };
+  };
+}
+
 /** legacy runEval 的返回字段集合（AC-01/AC-03 同构比对基准，按字典序排列与 keysOf 对齐） */
 const LEGACY_KEYS = [
   'bundle', 'holderInfo', 'keyword', 'marginInfo', 'marketQuote',
@@ -153,6 +183,7 @@ async function assertAiConfigured(): Promise<{ modeId: number; modelId: number }
 
 async function main() {
   await initDatabase();
+  freezeMarketSnapshot();
   const { workflowId } = await requireWorkflow();
   const ai = await assertAiConfigured();
   console.log(`stock_eval_v1 workflowId=${workflowId}；模式=${ai.modeId}，模型=${ai.modelId}；LLM=${STUB_LLM ? '桩' : '真实调用'}`);
