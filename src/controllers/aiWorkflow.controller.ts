@@ -225,7 +225,7 @@ export const aiWorkflowController = {
     try {
       const result = await aiWorkflowAuthoringService.saveDraft(
         idOrKey,
-        { definition: body.definition, remark: body.remark },
+        { definition: body.definition, remark: body.remark, versionId: body.versionId },
         Number(user?.id ?? 0),
       );
       logger.info(
@@ -237,6 +237,65 @@ export const aiWorkflowController = {
       const mapped = failFromWorkflowError(error);
       if (mapped) return c.json(mapped);
       logger.error('保存 AI 工作流草稿失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  // ------------------------------------------------------------- 发布 / 回滚（E2）
+
+  /** POST /api/v1/ai-workflows/workflows/:idOrKey/publish —— 草稿转 PUBLISHED 并切换 current_version_id */
+  async publishWorkflow(c: Context) {
+    const idOrKey = String(c.req.param('idOrKey') ?? '').trim();
+    if (!idOrKey) return c.json(fail(1001, '工作流标识不能为空'));
+    const user = c.get('user');
+    try {
+      const result = await aiWorkflowAuthoringService.publishWorkflow(idOrKey, Number(user?.id ?? 0));
+      logger.info(
+        `[ai-workflow] 发布: key=${result.workflowKey}, v${result.publishedVersionNo} ` +
+        `(替换 v${result.archivedVersionNo ?? '无'}), enabled=${result.enabled}, by=${user?.id}`,
+      );
+      return c.json(success(result));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('发布 AI 工作流失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** POST /api/v1/ai-workflows/workflows/:idOrKey/rollback —— 只把 current_version_id 指回历史发布版本 */
+  async rollbackWorkflow(c: Context) {
+    const idOrKey = String(c.req.param('idOrKey') ?? '').trim();
+    if (!idOrKey) return c.json(fail(1001, '工作流标识不能为空'));
+
+    let body: any;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(fail(1001, '请求体必须是 JSON（需指定 versionId 或 versionNo）'));
+    }
+    const versionId = body?.versionId == null ? null : Number(body.versionId);
+    const versionNo = body?.versionNo == null ? null : Number(body.versionNo);
+    if ((versionId == null || !Number.isFinite(versionId)) && (versionNo == null || !Number.isFinite(versionNo))) {
+      return c.json(fail(1001, '缺少回滚目标：请传 versionId 或 versionNo'));
+    }
+
+    const user = c.get('user');
+    try {
+      const result = await aiWorkflowAuthoringService.rollbackWorkflow(
+        idOrKey,
+        { versionId, versionNo },
+        Number(user?.id ?? 0),
+      );
+      logger.info(
+        `[ai-workflow] 回滚: key=${result.workflowKey}, v${result.fromVersionNo ?? '无'} → v${result.currentVersionNo}, ` +
+        `版本总数=${result.versionCount}, enabled=${result.enabled}, by=${user?.id}`,
+      );
+      return c.json(success(result));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('回滚 AI 工作流失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

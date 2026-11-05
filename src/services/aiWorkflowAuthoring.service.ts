@@ -45,6 +45,38 @@ export interface SaveDraftResult {
   definitionHash: string;
 }
 
+export interface PublishResult {
+  workflowId: number;
+  workflowKey: string;
+  /** 刚发布的版本（原 DRAFT） */
+  publishedVersionId: number;
+  publishedVersionNo: number;
+  /** 被降级为 ARCHIVED 的上一个线上版本（首次发布为 null） */
+  archivedVersionId: number | null;
+  archivedVersionNo: number | null;
+  currentVersionId: number;
+  currentVersionNo: number;
+  nodeCount: number;
+  edgeCount: number;
+  /** 发布不改变单流程开关：ai_workflows.enabled 原样返回 */
+  enabled: boolean;
+}
+
+export interface RollbackResult {
+  workflowId: number;
+  workflowKey: string;
+  /** 回滚前的线上版本 */
+  fromVersionId: number | null;
+  fromVersionNo: number | null;
+  /** 回滚后的线上版本（只改指针，不复制版本） */
+  currentVersionId: number;
+  currentVersionNo: number;
+  targetNodeCount: number;
+  /** 回滚前后版本总数应完全相同（证明没有复制新版本） */
+  versionCount: number;
+  enabled: boolean;
+}
+
 /** 递归按 key 排序，保证同样的图得到同样的 hash（判断「草稿是否有改动」用） */
 function stableStringify(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
@@ -185,8 +217,15 @@ class AiWorkflowAuthoringService {
   /**
    * 保存草稿：同一工作流只维护一个草稿版本（存在则覆盖，不存在则新开 versionNo+1）。
    * 绝不修改 ai_workflows.current_version_id —— 这是「草稿不影响线上」的唯一保证点。
+   *
+   * E2 不可变性：允许客户端显式传 versionId，但只要该版本不是 DRAFT（PUBLISHED / ARCHIVED），
+   * 一律拒绝。读取路径与事务内都重查状态，不依赖「客户端不会传」。
    */
-  async saveDraft(idOrKey: string, input: { definition: unknown; remark?: string | null }, userId: number): Promise<SaveDraftResult> {
+  async saveDraft(
+    idOrKey: string,
+    input: { definition: unknown; remark?: string | null; versionId?: number | null },
+    userId: number,
+  ): Promise<SaveDraftResult> {
     const db = getDb();
     const workflow = await this.resolveWorkflow(idOrKey);
 
@@ -195,22 +234,68 @@ class AiWorkflowAuthoringService {
     const definitionHash = hashDefinition(definition);
 
     return db.transaction(async (tx) => {
-      const [draft] = await tx
-        .select({ id: aiWorkflowVersions.id, versionNo: aiWorkflowVersions.versionNo })
-        .from(aiWorkflowVersions)
-        .where(and(
-          eq(aiWorkflowVersions.workflowId, workflow.id),
-          eq(aiWorkflowVersions.status, 'DRAFT'),
-          isNull(aiWorkflowVersions.deletedAt),
-        ))
-        .orderBy(desc(aiWorkflowVersions.versionNo))
-        .limit(1);
+      let draft: { id: number; versionNo: number; status: string } | undefined;
+
+      if (input.versionId != null) {
+        // 显式指定版本时只允许 DRAFT：已发布版本的定义不可再写
+        const [row] = await tx
+          .select({
+            id: aiWorkflowVersions.id,
+            versionNo: aiWorkflowVersions.versionNo,
+            status: aiWorkflowVersions.status,
+          })
+          .from(aiWorkflowVersions)
+          .where(and(
+            eq(aiWorkflowVersions.id, Number(input.versionId)),
+            eq(aiWorkflowVersions.workflowId, workflow.id),
+            isNull(aiWorkflowVersions.deletedAt),
+          ))
+          .limit(1);
+        if (!row) {
+          throw WorkflowError.from(ENGINE_ERRORS.NOT_FOUND, `版本不存在于工作流 ${workflow.workflowKey}: versionId=${input.versionId}`);
+        }
+        if (row.status !== 'DRAFT') {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.VERSION_IMMUTABLE,
+            `版本 v${row.versionNo} 状态为 ${row.status}，已发布版本不可修改（草稿保存只允许写 DRAFT）`,
+          );
+        }
+        draft = row;
+      } else {
+        const [row] = await tx
+          .select({
+            id: aiWorkflowVersions.id,
+            versionNo: aiWorkflowVersions.versionNo,
+            status: aiWorkflowVersions.status,
+          })
+          .from(aiWorkflowVersions)
+          .where(and(
+            eq(aiWorkflowVersions.workflowId, workflow.id),
+            eq(aiWorkflowVersions.status, 'DRAFT'),
+            isNull(aiWorkflowVersions.deletedAt),
+          ))
+          .orderBy(desc(aiWorkflowVersions.versionNo))
+          .limit(1);
+        draft = row;
+      }
 
       let versionId: number;
       let versionNo: number;
       let action: 'created' | 'updated';
 
       if (draft) {
+        // 事务内二次确认状态：并发发布后这里会拿到 PUBLISHED，直接拒绝
+        const [recheck] = await tx
+          .select({ status: aiWorkflowVersions.status })
+          .from(aiWorkflowVersions)
+          .where(eq(aiWorkflowVersions.id, draft.id))
+          .limit(1);
+        if (!recheck || recheck.status !== 'DRAFT') {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.VERSION_IMMUTABLE,
+            `版本 v${draft.versionNo} 状态为 ${recheck?.status ?? '已删除'}，已发布版本不可修改（草稿保存只允许写 DRAFT）`,
+          );
+        }
         versionId = Number(draft.id);
         versionNo = Number(draft.versionNo);
         action = 'updated';
@@ -221,7 +306,7 @@ class AiWorkflowAuthoringService {
             definitionHash,
             remark: input.remark ? String(input.remark).slice(0, 255) : null,
           })
-          .where(eq(aiWorkflowVersions.id, versionId));
+          .where(and(eq(aiWorkflowVersions.id, versionId), eq(aiWorkflowVersions.status, 'DRAFT')));
         // 节点表是草稿的摊平镜像：整版重写，避免残留已删除节点
         await tx.delete(aiWorkflowNodes).where(eq(aiWorkflowNodes.versionId, versionId));
       } else {
@@ -264,6 +349,254 @@ class AiWorkflowAuthoringService {
         nodeCount: definition.nodes.length,
         edgeCount: definition.edges.length,
         definitionHash,
+      };
+    });
+  }
+
+  /**
+   * 发布（E2）：把当前 DRAFT 版本转为 PUBLISHED，并把 current_version_id 指向它。
+   *
+   * 语义：
+   *   1) 发布前重新跑权威校验（normalize + 图结构 + tool_key 注册），不信前端校验；
+   *   2) 上一个 PUBLISHED 版本降级为 ARCHIVED（历史版本），同一工作流最多一个 PUBLISHED；
+   *   3) 版本状态切换 + current_version_id 更新 + ai_workflows.status 全部在同一事务里；
+   *   4) 不改 ai_workflows.enabled —— 发布 ≠ 打开灰度；
+   *   5) 没有草稿直接报 NO_DRAFT_TO_PUBLISH，不静默复用旧版本。
+   */
+  async publishWorkflow(idOrKey: string, userId: number): Promise<PublishResult> {
+    const db = getDb();
+    const workflow = await this.resolveWorkflow(idOrKey);
+
+    const [draftRow] = await db
+      .select()
+      .from(aiWorkflowVersions)
+      .where(and(
+        eq(aiWorkflowVersions.workflowId, workflow.id),
+        eq(aiWorkflowVersions.status, 'DRAFT'),
+        isNull(aiWorkflowVersions.deletedAt),
+      ))
+      .orderBy(desc(aiWorkflowVersions.versionNo))
+      .limit(1);
+    if (!draftRow) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.NO_DRAFT_TO_PUBLISH,
+        `工作流 ${workflow.workflowKey} 没有待发布的草稿：请先保存草稿再发布（发布不会复用已上线的旧版本）`,
+      );
+    }
+
+    // 权威校验：以库里的 definition 为准，前端校验结果不作数
+    const definition = assertDefinitionForSave(draftRow.definition);
+    await this.assertToolNodesRegistered(definition);
+
+    const draftVersionId = Number(draftRow.id);
+    const draftVersionNo = Number(draftRow.versionNo);
+
+    return db.transaction(async (tx) => {
+      // 事务内重查：并发删除/发布后不允许半发布
+      const [inside] = await tx
+        .select({ id: aiWorkflowVersions.id, versionNo: aiWorkflowVersions.versionNo, status: aiWorkflowVersions.status })
+        .from(aiWorkflowVersions)
+        .where(and(eq(aiWorkflowVersions.id, draftVersionId), isNull(aiWorkflowVersions.deletedAt)))
+        .limit(1);
+      if (!inside || inside.status !== 'DRAFT') {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.NO_DRAFT_TO_PUBLISH,
+          `草稿 v${draftVersionNo} 已不是 DRAFT 状态（实际 ${inside?.status ?? '不存在'}），发布中止`,
+        );
+      }
+
+      const [wfRow] = await tx
+        .select({ currentVersionId: aiWorkflows.currentVersionId, enabled: aiWorkflows.enabled })
+        .from(aiWorkflows)
+        .where(eq(aiWorkflows.id, workflow.id))
+        .limit(1);
+
+      // 上一个线上版本 → ARCHIVED（历史版本，仍保留原 definition 与 published_at）
+      let archivedVersionId: number | null = null;
+      let archivedVersionNo: number | null = null;
+      if (wfRow?.currentVersionId != null) {
+        const [prev] = await tx
+          .select({ id: aiWorkflowVersions.id, versionNo: aiWorkflowVersions.versionNo, status: aiWorkflowVersions.status })
+          .from(aiWorkflowVersions)
+          .where(eq(aiWorkflowVersions.id, Number(wfRow.currentVersionId)))
+          .limit(1);
+        if (prev && prev.status === 'PUBLISHED') {
+          await tx
+            .update(aiWorkflowVersions)
+            .set({ status: 'ARCHIVED' })
+            .where(eq(aiWorkflowVersions.id, Number(prev.id)));
+          archivedVersionId = Number(prev.id);
+          archivedVersionNo = Number(prev.versionNo);
+        }
+      }
+
+      // 兜底：任何其他 PUBLISHED（数据漂移时）一并降级，保证「最多一个 PUBLISHED」
+      await tx
+        .update(aiWorkflowVersions)
+        .set({ status: 'ARCHIVED' })
+        .where(and(
+          eq(aiWorkflowVersions.workflowId, workflow.id),
+          eq(aiWorkflowVersions.status, 'PUBLISHED'),
+        ));
+
+      const now = new Date();
+      await tx
+        .update(aiWorkflowVersions)
+        .set({
+          status: 'PUBLISHED',
+          publishedAt: now,
+          publishedBy: userId,
+        })
+        .where(and(eq(aiWorkflowVersions.id, draftVersionId), eq(aiWorkflowVersions.status, 'DRAFT')));
+
+      await tx
+        .update(aiWorkflows)
+        .set({
+          currentVersionId: draftVersionId,
+          status: 'PUBLISHED',
+          updatedAt: now,
+          updatedBy: userId,
+        })
+        .where(eq(aiWorkflows.id, workflow.id));
+
+      return {
+        workflowId: workflow.id,
+        workflowKey: workflow.workflowKey,
+        publishedVersionId: draftVersionId,
+        publishedVersionNo: draftVersionNo,
+        archivedVersionId,
+        archivedVersionNo,
+        currentVersionId: draftVersionId,
+        currentVersionNo: draftVersionNo,
+        nodeCount: definition.nodes.length,
+        edgeCount: definition.edges.length,
+        enabled: Boolean(wfRow?.enabled),
+      };
+    });
+  }
+
+  /**
+   * 回滚（E2）：只把 current_version_id 指回目标版本，不复制版本、不改定义。
+   *
+   * 语义：
+   *   1) 目标版本必须「曾发布过」（published_at 非空，状态 PUBLISHED/ARCHIVED），DRAFT 不能回滚；
+   *   2) 当前 PUBLISHED 一并降级为 ARCHIVED，保证同一时刻最多一个 PUBLISHED；
+   *   3) 目标版本的 published_at/published_by 保留首次发布信息（可审计），本次操作人记在 ai_workflows.updated_by；
+   *   4) 不改 ai_workflows.enabled；不新增版本行。
+   */
+  async rollbackWorkflow(
+    idOrKey: string,
+    input: { versionId?: number | null; versionNo?: number | null },
+    userId: number,
+  ): Promise<RollbackResult> {
+    const db = getDb();
+    const workflow = await this.resolveWorkflow(idOrKey);
+
+    const versionId = input.versionId == null ? null : Number(input.versionId);
+    const versionNo = input.versionNo == null ? null : Number(input.versionNo);
+    if ((versionId == null || !Number.isFinite(versionId)) && (versionNo == null || !Number.isFinite(versionNo))) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, '缺少回滚目标：请传 versionId 或 versionNo');
+    }
+
+    const targetWhere = versionId != null && Number.isFinite(versionId) && versionId > 0
+      ? and(eq(aiWorkflowVersions.workflowId, workflow.id), eq(aiWorkflowVersions.id, versionId), isNull(aiWorkflowVersions.deletedAt))
+      : and(eq(aiWorkflowVersions.workflowId, workflow.id), eq(aiWorkflowVersions.versionNo, Number(versionNo)), isNull(aiWorkflowVersions.deletedAt));
+
+    const [target] = await db
+      .select({
+        id: aiWorkflowVersions.id,
+        versionNo: aiWorkflowVersions.versionNo,
+        status: aiWorkflowVersions.status,
+        publishedAt: aiWorkflowVersions.publishedAt,
+      })
+      .from(aiWorkflowVersions)
+      .where(targetWhere)
+      .limit(1);
+    if (!target) {
+      throw WorkflowError.from(ENGINE_ERRORS.NOT_FOUND, `回滚目标版本不存在于工作流 ${workflow.workflowKey}`);
+    }
+    if (target.status === 'DRAFT' || target.publishedAt == null) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.VERSION_NOT_ROLLBACKABLE,
+        `版本 v${target.versionNo} 从未发布（状态 ${target.status}），不能回滚；回滚只能指向历史发布版本`,
+      );
+    }
+
+    const targetId = Number(target.id);
+    const targetVersionNo = Number(target.versionNo);
+
+    return db.transaction(async (tx) => {
+      const [inside] = await tx
+        .select({ status: aiWorkflowVersions.status, publishedAt: aiWorkflowVersions.publishedAt })
+        .from(aiWorkflowVersions)
+        .where(and(eq(aiWorkflowVersions.id, targetId), isNull(aiWorkflowVersions.deletedAt)))
+        .limit(1);
+      if (!inside || inside.status === 'DRAFT' || inside.publishedAt == null) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.VERSION_NOT_ROLLBACKABLE,
+          `版本 v${targetVersionNo} 已不可回滚（实际状态 ${inside?.status ?? '不存在'}）`,
+        );
+      }
+
+      const [wfRow] = await tx
+        .select({ currentVersionId: aiWorkflows.currentVersionId, enabled: aiWorkflows.enabled })
+        .from(aiWorkflows)
+        .where(eq(aiWorkflows.id, workflow.id))
+        .limit(1);
+      const fromVersionId = wfRow?.currentVersionId == null ? null : Number(wfRow.currentVersionId);
+      let fromVersionNo: number | null = null;
+      if (fromVersionId != null) {
+        const [fromRow] = await tx
+          .select({ versionNo: aiWorkflowVersions.versionNo })
+          .from(aiWorkflowVersions)
+          .where(eq(aiWorkflowVersions.id, fromVersionId))
+          .limit(1);
+        fromVersionNo = fromRow ? Number(fromRow.versionNo) : null;
+      }
+
+      // 先降级所有 PUBLISHED（含当前版本），再把目标置为 PUBLISHED
+      await tx
+        .update(aiWorkflowVersions)
+        .set({ status: 'ARCHIVED' })
+        .where(and(
+          eq(aiWorkflowVersions.workflowId, workflow.id),
+          eq(aiWorkflowVersions.status, 'PUBLISHED'),
+        ));
+      await tx
+        .update(aiWorkflowVersions)
+        .set({ status: 'PUBLISHED' })
+        .where(eq(aiWorkflowVersions.id, targetId));
+
+      const now = new Date();
+      await tx
+        .update(aiWorkflows)
+        .set({
+          currentVersionId: targetId,
+          status: 'PUBLISHED',
+          updatedAt: now,
+          updatedBy: userId,
+        })
+        .where(eq(aiWorkflows.id, workflow.id));
+
+      const countRows = await tx
+        .select({ c: sql<number>`count(*)` })
+        .from(aiWorkflowVersions)
+        .where(and(eq(aiWorkflowVersions.workflowId, workflow.id), isNull(aiWorkflowVersions.deletedAt)));
+      const nodeRows = await tx
+        .select({ c: sql<number>`count(*)` })
+        .from(aiWorkflowNodes)
+        .where(eq(aiWorkflowNodes.versionId, targetId));
+
+      return {
+        workflowId: workflow.id,
+        workflowKey: workflow.workflowKey,
+        fromVersionId,
+        fromVersionNo,
+        currentVersionId: targetId,
+        currentVersionNo: targetVersionNo,
+        targetNodeCount: Number(nodeRows[0]?.c ?? 0),
+        versionCount: Number(countRows[0]?.c ?? 0),
+        enabled: Boolean(wfRow?.enabled),
       };
     });
   }
@@ -319,6 +652,7 @@ class AiWorkflowAuthoringService {
       workflowKey: workflow.workflowKey,
       status: workflow.status,
       currentVersionId: workflow.currentVersionId == null ? null : Number(workflow.currentVersionId),
+      enabled: Boolean(workflow.enabled),
     };
   }
 

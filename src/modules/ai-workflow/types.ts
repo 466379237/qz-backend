@@ -35,6 +35,12 @@ export const ENGINE_ERRORS = {
   /** 纠偏重做后仍存在占位内容：已净化置空但不放行 */
   PLACEHOLDER_REMAINS: { code: 2001, errorCode: 'PLACEHOLDER_REMAINS' },
   CANCELLED: { code: 2001, errorCode: 'RUN_CANCELLED' },
+  /** 发布时没有待发布草稿（不静默复用旧版本） */
+  NO_DRAFT_TO_PUBLISH: { code: 2001, errorCode: 'NO_DRAFT_TO_PUBLISH' },
+  /** 已发布/归档版本不可再改（草稿保存路径显式拒绝） */
+  VERSION_IMMUTABLE: { code: 2001, errorCode: 'VERSION_IMMUTABLE' },
+  /** 回滚目标不是曾发布过的版本（草稿不能回滚） */
+  VERSION_NOT_ROLLBACKABLE: { code: 2001, errorCode: 'VERSION_NOT_ROLLBACKABLE' },
   INTERNAL: { code: 5000, errorCode: 'INTERNAL_ERROR' },
 } as const;
 

@@ -135,6 +135,44 @@ class AiWorkflowRegistryService {
       .where(and(eq(aiWorkflowVersions.workflowId, Number(workflow.id)), isNull(aiWorkflowVersions.deletedAt)))
       .orderBy(desc(aiWorkflowVersions.versionNo));
 
+    // E2 版本列表：状态 / 版本号 / 节点数 / 创建时间 / 是否当前版本 / 是否可回滚
+    const versionIds = versions.map((v) => Number(v.id));
+    const nodeCountRows = versionIds.length
+      ? await db
+        .select({ versionId: aiWorkflowNodes.versionId, count: sql<number>`count(*)` })
+        .from(aiWorkflowNodes)
+        .where(inArray(aiWorkflowNodes.versionId, versionIds))
+        .groupBy(aiWorkflowNodes.versionId)
+      : [];
+    const nodeCountMap = new Map(nodeCountRows.map((r) => [Number(r.versionId), Number(r.count)]));
+    // 早期版本可能没有节点表镜像，回退 definition.nodes 长度
+    const defLenRows = versionIds.length
+      ? await db
+        .select({
+          id: aiWorkflowVersions.id,
+          len: sql<number>`coalesce(json_length(${aiWorkflowVersions.definition}, '$.nodes'), 0)`,
+        })
+        .from(aiWorkflowVersions)
+        .where(inArray(aiWorkflowVersions.id, versionIds))
+      : [];
+    const defLenMap = new Map(defLenRows.map((r) => [Number(r.id), Number(r.len)]));
+
+    const currentVersionId = workflow.currentVersionId == null ? null : Number(workflow.currentVersionId);
+    const currentVersionNo = currentVersionId == null
+      ? null
+      : Number(versions.find((v) => Number(v.id) === currentVersionId)?.versionNo ?? 0) || null;
+    const versionItems = versions.map((v) => {
+      const id = Number(v.id);
+      const fromNodeRows = nodeCountMap.get(id) ?? 0;
+      return {
+        ...v,
+        nodeCount: fromNodeRows > 0 ? fromNodeRows : (defLenMap.get(id) ?? 0),
+        isCurrent: currentVersionId === id,
+        /** 可回滚 = 曾发布过（published_at 非空）且不是草稿；当前版本无需回滚 */
+        rollbackable: v.publishedAt != null && v.status !== 'DRAFT',
+      };
+    });
+
     // 选中版本：显式 versionId（须属于该工作流）→ 当前生效版本 → 最新版本
     let selected = versionId
       ? versions.find((v) => Number(v.id) === Number(versionId))
@@ -191,12 +229,13 @@ class AiWorkflowRegistryService {
         status: workflow.status,
         enabled: workflow.enabled,
         currentVersionId: workflow.currentVersionId == null ? null : Number(workflow.currentVersionId),
+        currentVersionNo,
         updatedAt: workflow.updatedAt,
       },
       draftVersion: draftVersion
         ? { id: Number(draftVersion.id), versionNo: Number(draftVersion.versionNo), status: draftVersion.status }
         : null,
-      versions,
+      versions: versionItems,
       selectedVersion,
       nodes,
       edges,

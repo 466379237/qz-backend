@@ -150,6 +150,23 @@ async function loadWorkflowByKey(workflowKey: string, versionId?: number): Promi
   if (!effectiveVersionId) {
     throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `工作流未设置当前版本（未发布）: ${workflowKey}`);
   }
+  // E2：默认执行路径只认 PUBLISHED 版本；指针由发布/回滚维护，这里再兜一道，防数据漂移
+  if (versionId == null) {
+    const [current] = await db
+      .select({ status: aiWorkflowVersions.status, versionNo: aiWorkflowVersions.versionNo })
+      .from(aiWorkflowVersions)
+      .where(and(eq(aiWorkflowVersions.id, effectiveVersionId), isNull(aiWorkflowVersions.deletedAt)))
+      .limit(1);
+    if (!current) {
+      throw WorkflowError.from(ENGINE_ERRORS.NOT_FOUND, `当前版本不存在: id=${effectiveVersionId}`);
+    }
+    if (current.status !== 'PUBLISHED') {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        `当前版本 v${current.versionNo} 状态为 ${current.status}，引擎只执行 PUBLISHED 版本（请先发布或回滚）`,
+      );
+    }
+  }
   return loadWorkflowByIds(Number(workflow.id), effectiveVersionId, workflow.workflowKey);
 }
 

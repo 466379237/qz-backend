@@ -16,8 +16,10 @@ import { superAdminMiddleware } from '../middleware/auth.middleware.js';
  * 写：仅 SUPER_ADMIN
  *   - PUT /configs/:key
  *   - POST /workflows                新建工作流（落 v1 草稿）
- *   - PUT  /workflows/:idOrKey/draft 保存草稿（不动 current_version_id）
- * 发布/回滚属于 E2，尚未开放；写接口不登记进 ai_tools（注册制只允许只读）。
+ *   - PUT  /workflows/:idOrKey/draft 保存草稿（不动 current_version_id；显式拒绝写已发布版本）
+ *   - POST /workflows/:idOrKey/publish   发布：草稿 → PUBLISHED，旧线上版本 → ARCHIVED（E2）
+ *   - POST /workflows/:idOrKey/rollback  回滚：只改 current_version_id 指向历史发布版本（E2）
+ * 写接口不登记进 ai_tools（注册制只允许只读）。
  */
 export function registerAiWorkflowRoutes(app: Hono) {
   const router = new Hono();
@@ -33,6 +35,8 @@ export function registerAiWorkflowRoutes(app: Hono) {
   router.get('/workflows/:idOrKey', (c) => aiWorkflowController.getWorkflowDetail(c));
   router.get('/workflows/:idOrKey/draft', (c) => aiWorkflowController.getDraft(c));
   router.put('/workflows/:idOrKey/draft', superAdminMiddleware, (c) => aiWorkflowController.saveDraft(c));
+  router.post('/workflows/:idOrKey/publish', superAdminMiddleware, (c) => aiWorkflowController.publishWorkflow(c));
+  router.post('/workflows/:idOrKey/rollback', superAdminMiddleware, (c) => aiWorkflowController.rollbackWorkflow(c));
   router.get('/runs', (c) => aiWorkflowController.getRuns(c));
   router.get('/runs/:runId', (c) => aiWorkflowController.getRunDetail(c));
   router.get('/steps/:stepId', (c) => aiWorkflowController.getStepDetail(c));
