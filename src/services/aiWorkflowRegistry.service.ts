@@ -195,6 +195,16 @@ class AiWorkflowRegistryService {
       edges = Array.isArray(definition?.edges) ? definition.edges : [];
 
       // 节点表是执行事实源；历史版本可能未落节点表，回退 definition.nodes
+      // 画布坐标只存在于 definition.nodes[].position（节点表无坐标列），因此从 definition 合并回投影
+      const defNodes: any[] = Array.isArray(definition?.nodes) ? definition.nodes : [];
+      const positionMap = new Map<string, { x: number; y: number }>();
+      for (const item of defNodes) {
+        const position = item?.position;
+        if (!position) continue;
+        const x = Number(position.x);
+        const y = Number(position.y);
+        if (Number.isFinite(x) && Number.isFinite(y)) positionMap.set(String(item.nodeKey), { x, y });
+      }
       const nodeRows = await db
         .select({
           nodeKey: aiWorkflowNodes.nodeKey,
@@ -211,8 +221,11 @@ class AiWorkflowRegistryService {
         .where(eq(aiWorkflowNodes.versionId, Number(selected.id)))
         .orderBy(asc(aiWorkflowNodes.seq), asc(aiWorkflowNodes.id));
       nodes = nodeRows.length
-        ? nodeRows
-        : (Array.isArray(definition?.nodes) ? definition.nodes : []);
+        ? nodeRows.map((row) => {
+            const position = positionMap.get(String(row.nodeKey));
+            return position ? { ...row, position } : row;
+          })
+        : defNodes;
       selectedVersion = { id: Number(selected.id), versionNo: Number(selected.versionNo), status: selected.status };
     }
 
