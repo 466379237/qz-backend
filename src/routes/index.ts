@@ -96,6 +96,8 @@ import { registerMemosRoutes } from './memos.routes.js';
 
 // 导入周复盘路由注册函数
 import { registerWeeklyReviewRoutes } from './weeklyReview.routes.js';
+// 导入 AI 工作流只读工具注册表路由注册函数
+import { registerAiToolRoutes } from './aiTool.routes.js';
 // 导入 AI 聊天路由注册函数
 import { registerChatRoutes } from './chat.routes.js';
 import { registerAnalyticsRoutes } from './analytics.routes.js';
@@ -207,6 +209,9 @@ export function registerRoutes(app: Hono) {
 
   // 周复盘（复盘管理 - 周复盘子模块）
   registerWeeklyReviewRoutes(app);
+
+  // AI 工作流只读工具注册表（/api/v1/ai/tools）
+  registerAiToolRoutes(app);
 
   // AI 聊天窗口
   registerChatRoutes(app);

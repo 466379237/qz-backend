@@ -8,6 +8,7 @@ import { startGridTradingMonitorRunner } from './jobs/gridTradingMonitorRunner.j
 import { startDoTMonitorRunner } from './jobs/doTMonitorRunner.js';
 import { startAnalyticsCleanupRunner } from './jobs/analyticsCleanupRunner.js';
 import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
+import { initToolHandlerRegistry } from './modules/ai-workflow/handlers/tool.handler.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
@@ -27,6 +28,15 @@ async function main() {
       await aiModeService.markInterruptedRuns();
     } catch (err: any) {
       logger.warn(`清理 running 调试记录失败: ${err.message}`);
+    }
+    // 写工具硬门禁：库中一旦出现 WRITE/read_only<>1 行，拒绝注册全部只读工具并告警
+    try {
+      const gate = await initToolHandlerRegistry();
+      if (!gate.ok) {
+        logger.error(`[ai-tool-gate] 启动自检未通过，只读工具已全部拒绝注册（${gate.offending.length} 条异常行）`);
+      }
+    } catch (err: any) {
+      logger.error(`[ai-tool-gate] 启动自检异常，只读工具已全部拒绝注册: ${err.message}`);
     }
   } catch (error: any) {
     logger.warn(`数据库连接失败: ${error.message}`);
