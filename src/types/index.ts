@@ -894,6 +894,10 @@ export interface RunAiModeDto {
   systemPrompt?: string;
   /** 为 true 时跳过热点的权威快照注入（用于个股分析，避免兄弟股 analysis 污染） */
   skipSnapshotEnrich?: boolean;
+  /** 临时覆盖采样温度（缺省用模式配置）；工作流 llm 节点从节点 config 注入 */
+  temperature?: number;
+  /** 临时覆盖输出长度上限（缺省用模式配置） */
+  maxTokens?: number;
 }
 
 /** 智能体调试运行结果 */

@@ -357,6 +357,11 @@ export interface ExecuteToolInput {
   runId: number;
   nodeKey?: string;
   seq?: number;
+  /**
+   * 是否由本入口自写审计行（默认 true，B2 直调口径）
+   * 工作流引擎会为每个节点统一写一条 step trace，此时传 false 避免同一节点出现两行。
+   */
+  audit?: boolean;
 }
 
 /**
@@ -402,31 +407,35 @@ export async function executeTool(input: ExecuteToolInput): Promise<any> {
 
     const data = await handler(params, { userId: input.userId, runId: input.runId });
     const cleanResult = stripRouteFields(data);
-    await writeToolTrace({
-      runId: input.runId,
-      nodeKey,
-      toolKey,
-      seq,
-      status: 'SUCCESS',
-      params,
-      result: cleanResult,
-      startedAt,
-      durationMs: Date.now() - startMs,
-    });
+    if (input.audit !== false) {
+      await writeToolTrace({
+        runId: input.runId,
+        nodeKey,
+        toolKey,
+        seq,
+        status: 'SUCCESS',
+        params,
+        result: cleanResult,
+        startedAt,
+        durationMs: Date.now() - startMs,
+      });
+    }
     return cleanResult;
   } catch (error: any) {
     const toolError = normalizeToolError(error);
-    await writeToolTrace({
-      runId: input.runId,
-      nodeKey,
-      toolKey,
-      seq,
-      status: 'FAILED',
-      params,
-      error: toolError,
-      startedAt,
-      durationMs: Date.now() - startMs,
-    });
+    if (input.audit !== false) {
+      await writeToolTrace({
+        runId: input.runId,
+        nodeKey,
+        toolKey,
+        seq,
+        status: 'FAILED',
+        params,
+        error: toolError,
+        startedAt,
+        durationMs: Date.now() - startMs,
+      });
+    }
     throw toolError;
   }
 }

@@ -448,9 +448,14 @@ export class AiModeService {
       : dto.input;
     const enrichedDto: RunAiModeDto = { ...dto, input };
     // 模式级采样参数：NULL 走默认（温度 0.1 / 输出 6000，汇总步 ×2）
+    // dto 级覆盖供工作流 llm 节点使用（未传时行为与改造前完全一致）
     const llmOptions: { temperature?: number; maxTokens?: number; signal?: AbortSignal } = {
-      temperature: (mode as any).temperature != null ? Number((mode as any).temperature) : undefined,
-      maxTokens: (mode as any).maxTokens != null ? Number((mode as any).maxTokens) : undefined,
+      temperature: dto.temperature != null
+        ? Number(dto.temperature)
+        : ((mode as any).temperature != null ? Number((mode as any).temperature) : undefined),
+      maxTokens: dto.maxTokens != null
+        ? Number(dto.maxTokens)
+        : ((mode as any).maxTokens != null ? Number((mode as any).maxTokens) : undefined),
       signal: exec.signal,
     };
 

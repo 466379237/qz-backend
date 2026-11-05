@@ -9,6 +9,7 @@ import { startDoTMonitorRunner } from './jobs/doTMonitorRunner.js';
 import { startAnalyticsCleanupRunner } from './jobs/analyticsCleanupRunner.js';
 import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
 import { initToolHandlerRegistry } from './modules/ai-workflow/handlers/tool.handler.js';
+import { interruptStaleRuns } from './modules/ai-workflow/runRegistry.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
@@ -37,6 +38,12 @@ async function main() {
       }
     } catch (err: any) {
       logger.error(`[ai-tool-gate] 启动自检异常，只读工具已全部拒绝注册: ${err.message}`);
+    }
+    // 重启兜底：上次进程遗留的 RUNNING / PENDING 工作流执行置 INTERRUPTED，供续跑接管
+    try {
+      await interruptStaleRuns();
+    } catch (err: any) {
+      logger.warn(`工作流执行记录重启兜底失败: ${err.message}`);
     }
   } catch (error: any) {
     logger.warn(`数据库连接失败: ${error.message}`);

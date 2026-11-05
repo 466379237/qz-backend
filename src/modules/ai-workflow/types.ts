@@ -1,0 +1,152 @@
+/**
+ * AI 工作流引擎契约（拆解 T05 / T11~T16）
+ *
+ * P0 边界：
+ *   1) 只支持单出边顺序执行，不支持并行、分支、子流程；
+ *   2) 节点类型闭集 start / llm / rule / tool / validate / end，出现未知类型直接失败（不静默跳过）；
+ *   3) 没有任何 retrieve 节点（知识库 P2 才上，口径 A4）。
+ */
+
+/** 节点类型闭集（P0） */
+export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'end'] as const;
+export type WorkflowNodeType = (typeof WORKFLOW_NODE_TYPES)[number];
+
+/** run 状态机：PENDING → RUNNING → SUCCESS / FAILED / CANCELLED；重启兜底置 INTERRUPTED */
+export const RUN_STATUSES = ['PENDING', 'RUNNING', 'SUCCESS', 'FAILED', 'CANCELLED', 'INTERRUPTED'] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
+
+/** step 状态：正常路径只有 SUCCESS / FAILED；RUNNING 保留给未来「先落 running 再补终态」的写法 */
+export const STEP_STATUSES = ['RUNNING', 'SUCCESS', 'FAILED', 'SKIPPED'] as const;
+export type StepStatus = (typeof STEP_STATUSES)[number];
+
+/** 引擎内部错误语义（对外的 code 沿用项目错误码，不新造码） */
+export const ENGINE_ERRORS = {
+  INVALID_INPUT: { code: 1001, errorCode: 'INVALID_INPUT' },
+  NOT_FOUND: { code: 1005, errorCode: 'WORKFLOW_NOT_FOUND' },
+  INVALID_DEFINITION: { code: 2001, errorCode: 'INVALID_DEFINITION' },
+  UNKNOWN_NODE_TYPE: { code: 2001, errorCode: 'UNKNOWN_NODE_TYPE' },
+  MISSING_HANDLER: { code: 2001, errorCode: 'HANDLER_NOT_REGISTERED' },
+  MAX_STEPS: { code: 2001, errorCode: 'MAX_STEPS_EXCEEDED' },
+  MAX_LLM_CALLS: { code: 2001, errorCode: 'MAX_LLM_CALLS_EXCEEDED' },
+  NODE_TIMEOUT: { code: 2001, errorCode: 'NODE_TIMEOUT' },
+  NODE_FAILED: { code: 2001, errorCode: 'NODE_FAILED' },
+  CANCELLED: { code: 2001, errorCode: 'RUN_CANCELLED' },
+  INTERNAL: { code: 5000, errorCode: 'INTERNAL_ERROR' },
+} as const;
+
+/** 带项目错误码的引擎异常：engine 用它写 run.error_code / step.error_message */
+export class WorkflowError extends Error {
+  code: number;
+  errorCode: string;
+
+  constructor(code: number, errorCode: string, message: string) {
+    super(message);
+    this.name = 'WorkflowError';
+    this.code = code;
+    this.errorCode = errorCode;
+  }
+
+  static from(spec: { code: number; errorCode: string }, message: string): WorkflowError {
+    return new WorkflowError(spec.code, spec.errorCode, message);
+  }
+}
+
+/** 工作流节点定义（对应 ai_workflow_nodes 的摊平行） */
+export interface WorkflowNodeDef {
+  nodeKey: string;
+  nodeType: WorkflowNodeType | string;
+  nodeName?: string;
+  /** llm / rule / tool / validate 必填；start / end 为空 */
+  handlerKey?: string | null;
+  /** 声明顺序，仅用于展示与排错 */
+  seq?: number;
+  /** 节点参数，只允许白名单标量键 */
+  config?: Record<string, any> | null;
+  /** 为空取全局 ai_workflow_node_timeout_ms */
+  timeoutMs?: number | null;
+  /** 为空取全局 ai_workflow_node_max_retry */
+  maxRetry?: number | null;
+  /** 单出边冗余 */
+  nextNodeKey?: string | null;
+}
+
+export interface WorkflowEdgeDef {
+  from: string;
+  to: string;
+}
+
+/** ai_workflow_versions.definition 的形态 */
+export interface WorkflowDefinition {
+  nodes: WorkflowNodeDef[];
+  edges: WorkflowEdgeDef[];
+}
+
+/** 节点执行结果：output 进 output_json 并作为下游 prevOutput；metrics 汇总到 run 计数器 */
+export interface NodeMetrics {
+  llmCalls?: number;
+  toolCalls?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  costYuan?: number;
+}
+
+export interface NodeExecutionResult {
+  output?: any;
+  metrics?: NodeMetrics;
+}
+
+/** 传给各节点 handler 的运行上下文 */
+export interface NodeContext {
+  runId: number;
+  workflowId: number;
+  versionId: number;
+  workflowKey: string;
+  userId: number;
+  bizKey?: string | null;
+  /** 本次执行的初始入参（resume 时沿用原 run 的入参） */
+  input: Record<string, any>;
+  /** 上游节点输出 */
+  prevOutput: any;
+  /** 历史已成功节点输出（resume 用） */
+  outputs: Record<string, any>;
+  /** 第几次尝试，从 1 起 */
+  attemptNo: number;
+  /** 取消信号：节点实现可用它提前退出（拿不到信号的实现由引擎侧 race 兜住） */
+  signal: AbortSignal;
+}
+
+export type NodeHandler = (node: WorkflowNodeDef, ctx: NodeContext) => Promise<NodeExecutionResult>;
+
+/** 引擎可调参数（来自 sys_configs，全部有默认值；脏值按默认值处理并告警） */
+export interface EngineConfig {
+  enabled: boolean;
+  rolloutUserIds: string;
+  nodeTimeoutMs: number;
+  nodeMaxRetry: number;
+  maxSteps: number;
+  maxLlmCalls: number;
+  fallbackPolicy: 'legacy_on_error' | 'fail_fast';
+}
+
+/** 一次执行的对外结果 */
+export interface WorkflowRunOutcome {
+  runId: number;
+  runNo: string;
+  workflowId: number;
+  versionId: number;
+  status: RunStatus;
+  totalSteps: number;
+  llmCalls: number;
+  toolCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  costYuan: number;
+  durationMs: number;
+  errorCode: number | null;
+  errorMessage: string | null;
+  /** 终态 output（end 节点的 prevOutput 或最后成功节点输出） */
+  output: any;
+  /** 是否「需要回落旧路径」：fallback_policy=legacy_on_error 且执行失败时为 true（真正回落由 B5 rollout 完成） */
+  fallbackRequired: boolean;
+  cycleDetected: boolean;
+}
