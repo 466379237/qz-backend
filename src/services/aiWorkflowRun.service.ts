@@ -119,10 +119,22 @@ function toDecimalString(value: number): string {
   return value.toFixed(6);
 }
 
-/** MySQL 唯一键冲突（ER_DUP_ENTRY 1062）；其他错误照常抛出 */
+/**
+ * MySQL 唯一键冲突（ER_DUP_ENTRY 1062）；其他错误照常抛出。
+ * Drizzle 会把驱动错误包成 DrizzleQueryError，真正的 code/errno/sqlMessage 在 cause 链上，
+ * 必须逐层展开，否则幂等占键在真实库上会直接把 1062 抛给调用方（C-D3 真跑发现的回归）。
+ */
 function isDuplicateKeyError(error: any): boolean {
-  return error?.errno === 1062 || error?.code === 'ER_DUP_ENTRY'
-    || String(error?.message ?? '').includes('Duplicate entry');
+  let cursor: any = error;
+  for (let depth = 0; cursor && depth < 5; depth += 1) {
+    if (cursor?.errno === 1062 || cursor?.code === 'ER_DUP_ENTRY'
+      || String(cursor?.message ?? '').includes('Duplicate entry')
+      || String(cursor?.sqlMessage ?? '').includes('Duplicate entry')) {
+      return true;
+    }
+    cursor = cursor?.cause;
+  }
+  return false;
 }
 
 export class AiWorkflowRunService {
