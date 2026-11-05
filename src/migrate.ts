@@ -23,6 +23,177 @@ function parseSqlFile(filePath: string): string[] {
     .filter(s => s.length > 0);
 }
 
+type Connection = Awaited<ReturnType<typeof mysql.createConnection>>;
+
+/** 迁移幂等探测目标 */
+type MigrationTarget =
+  | { kind: 'table'; name: string }
+  | { kind: 'column'; table: string; name: string }
+  | { kind: 'index'; table: string; name: string };
+
+interface MigrationGuardOptions {
+  /** 任一目标已存在即视为该文件已生效（用于与后续迁移重叠、或已被后续迁移覆盖的历史文件） */
+  skipWhenAnyExists?: MigrationTarget[];
+  /** 额外探测 SQL；返回非空结果即视为已生效（用于纯数据迁移） */
+  skipWhenSql?: string;
+  /** 逐语句幂等：已存在的对象只跳过对应语句，缺失对象继续补建（用于同一文件内部分已存在、部分缺失） */
+  perStatement?: boolean;
+}
+
+/**
+ * 从单条 SQL 中提取「应已存在的对象」（CREATE TABLE / ADD / MODIFY）与「应不存在的对象」（DROP）。
+ * 为什么需要：MySQL 8 不支持 ADD COLUMN IF NOT EXISTS，靠 information_schema 预判才能保证重跑不报错。
+ */
+function collectStatementTargets(statement: string): {
+  required: MigrationTarget[];
+  forbidden: MigrationTarget[];
+} {
+  const required: MigrationTarget[] = [];
+  const forbidden: MigrationTarget[] = [];
+  const createTable = /^\s*CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+`?([A-Za-z0-9_]+)`?/i.exec(statement);
+  if (createTable) {
+    required.push({ kind: 'table', name: createTable[1] });
+    return { required, forbidden };
+  }
+  const alterTable = /^\s*ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+([\s\S]*)$/i.exec(statement);
+  if (!alterTable) return { required, forbidden };
+  const table = alterTable[1];
+  const body = alterTable[2];
+  // ADD/MODIFY 后面紧跟这些关键字时是索引/约束，不是列
+  const NON_COLUMN_KEYWORDS = new Set(['INDEX', 'KEY', 'UNIQUE', 'PRIMARY', 'CONSTRAINT', 'FOREIGN', 'FULLTEXT', 'SPATIAL', 'CHECK']);
+  for (const match of body.matchAll(/(?:ADD|MODIFY)\s+(?:COLUMN\s+)?`?([A-Za-z0-9_]+)`?/gi)) {
+    if (NON_COLUMN_KEYWORDS.has(match[1].toUpperCase())) continue;
+    required.push({ kind: 'column', table, name: match[1] });
+  }
+  for (const match of body.matchAll(/(ADD|DROP)\s+(?:UNIQUE\s+|PRIMARY\s+|FULLTEXT\s+|SPATIAL\s+)?(?:INDEX|KEY)\s+`?([A-Za-z0-9_]+)`?/gi)) {
+    const target: MigrationTarget = { kind: 'index', table, name: match[2] };
+    if (match[1].toUpperCase() === 'ADD') required.push(target);
+    else forbidden.push(target);
+  }
+  for (const match of body.matchAll(/DROP\s+COLUMN\s+`?([A-Za-z0-9_]+)`?/gi)) {
+    forbidden.push({ kind: 'column', table, name: match[1] });
+  }
+  return { required, forbidden };
+}
+
+/** 查询 information_schema，判断表/列/索引是否存在 */
+async function migrationTargetExists(connection: Connection, target: MigrationTarget): Promise<boolean> {
+  const sql =
+    target.kind === 'table'
+      ? 'SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? LIMIT 1'
+      : target.kind === 'column'
+        ? 'SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1'
+        : 'SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ? LIMIT 1';
+  const params = target.kind === 'table' ? [target.name] : [target.table, target.name];
+  const [rows] = await connection.query(sql, params);
+  return (rows as unknown[]).length > 0;
+}
+
+/**
+ * 幂等执行迁移文件。
+ * 判定：文件内所有 ADD/CREATE 目标都已存在、且待 DROP 对象均不存在 → 视为已在库生效，整体跳过；
+ * 否则照旧执行，失败只告警（保留历史行为，不阻断启动）。
+ * 目的：重复执行时不出现 Duplicate column / Duplicate key / Table already exists 报错。
+ */
+async function applyMigration(
+  connection: Connection,
+  filePath: string,
+  options: MigrationGuardOptions = {}
+): Promise<void> {
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
+  let statements: string[];
+  try {
+    statements = parseSqlFile(filePath);
+  } catch (error: any) {
+    logger.warn(`${fileName} 文件不存在或读取失败，跳过:`, error.message);
+    return;
+  }
+
+  const required: MigrationTarget[] = [];
+  const forbidden: MigrationTarget[] = [];
+  for (const statement of statements) {
+    const targets = collectStatementTargets(statement);
+    required.push(...targets.required);
+    forbidden.push(...targets.forbidden);
+  }
+
+  // 逐语句模式：同一文件里既有已存在对象、又有缺失对象时使用（以现库为准，不重建已存在对象）
+  if (options.perStatement) {
+    for (const statement of statements) {
+      const { required: stmtRequired, forbidden: stmtForbidden } = collectStatementTargets(statement);
+      let satisfied = stmtRequired.length > 0;
+      for (const target of stmtRequired) {
+        if (!(await migrationTargetExists(connection, target))) {
+          satisfied = false;
+          break;
+        }
+      }
+      if (satisfied) {
+        for (const target of stmtForbidden) {
+          if (await migrationTargetExists(connection, target)) {
+            satisfied = false;
+            break;
+          }
+        }
+      }
+      if (satisfied) {
+        logger.info(`⏭️  ${fileName} 该语句已生效，跳过`);
+        continue;
+      }
+      try {
+        await connection.execute(statement);
+        logger.info(`✅ ${fileName} 该语句执行完成`);
+      } catch (error: any) {
+        logger.warn(`${fileName} 该语句执行失败，跳过:`, error.message);
+      }
+    }
+    return;
+  }
+
+  let applied = false;
+  for (const target of options.skipWhenAnyExists ?? []) {
+    if (await migrationTargetExists(connection, target)) {
+      applied = true;
+      break;
+    }
+  }
+  if (!applied && options.skipWhenSql) {
+    const [rows] = await connection.query(options.skipWhenSql);
+    applied = (rows as unknown[]).length > 0;
+  }
+  if (!applied && required.length > 0) {
+    applied = true;
+    for (const target of required) {
+      if (!(await migrationTargetExists(connection, target))) {
+        applied = false;
+        break;
+      }
+    }
+    if (applied) {
+      for (const target of forbidden) {
+        if (await migrationTargetExists(connection, target)) {
+          applied = false;
+          break;
+        }
+      }
+    }
+  }
+
+  if (applied) {
+    logger.info(`⏭️  ${fileName} 已生效，跳过`);
+    return;
+  }
+
+  try {
+    for (const statement of statements) {
+      await connection.execute(statement);
+    }
+    logger.info(`✅ ${fileName} 执行完成`);
+  } catch (error: any) {
+    logger.warn(`${fileName} 执行失败，跳过:`, error.message);
+  }
+}
+
 /**
  * 数据库迁移脚本
  * 执行 migrations/ 目录下的SQL文件
@@ -138,38 +309,73 @@ async function runMigrations() {
       logger.warn('review_records batchId 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 执行 v1.x weekly_plans 新增 priority/content/color 列迁移
-    try {
-      const wpColStatements = parseSqlFile(join(__dirname, '..', 'migrations', '034AddWeeklyPlanColumns.sql'));
-      for (const stmt of wpColStatements) {
-        await connection.execute(stmt);
-      }
-      logger.info('034AddWeeklyPlanColumns.sql 迁移完成');
-    } catch (error: any) {
-      logger.warn('weekly_plans 新增列迁移文件不存在或执行失败，跳过:', error.message);
-    }
+    // 029：weekly_plans 复盘字段（含 week_start_date/week_end_date）。与 035 有 5 列重叠，
+    // 故必须排在 034/035 之前：先由 029 建齐全列，035 因列已存在而整体跳过。
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '029AddReviewFieldsToWeeklyPlans.sql'));
 
-    // 执行 v1.x 补全 weekly_plans 缺失列（plan_date / plan_year / plan_month / target_reached / actual_price / review_note / reviewed_at）
-    try {
-      const missingStatements = parseSqlFile(join(__dirname, '..', 'migrations', '035AddMissingWeeklyPlanColumns.sql'));
-      for (const stmt of missingStatements) {
-        await connection.execute(stmt);
-      }
-      logger.info('035AddMissingWeeklyPlanColumns.sql 迁移完成');
-    } catch (error: any) {
-      logger.warn('weekly_plans 补全列迁移文件不存在或执行失败，跳过:', error.message);
-    }
+    // 034：weekly_plans 新增 priority/content/color 列（幂等：列已存在则整体跳过）
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '034AddWeeklyPlanColumns.sql'));
 
-    // 复盘模块索引补全（review_records / review_holdings 列表与关联查询索引；索引已存在时整体跳过）
-    try {
-      const reviewIndexStatements = parseSqlFile(join(__dirname, '..', 'migrations', '036AddReviewIndexes.sql'));
-      for (const stmt of reviewIndexStatements) {
-        await connection.execute(stmt);
-      }
-      logger.info('036AddReviewIndexes.sql 迁移完成（复盘模块索引）');
-    } catch (error: any) {
-      logger.warn('复盘索引迁移文件不存在或执行失败（索引可能已存在），跳过:', error.message);
-    }
+    // 035：补全 weekly_plans 缺失列（幂等：列已存在则整体跳过）
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '035AddMissingWeeklyPlanColumns.sql'));
+
+    // 036 口径（以现库为准）：
+    // - review_records.idx_review_records_user_time 现库已是 4 列（由 130 覆盖），文件里的 3 列同名定义不执行，也不 DROP 重建；
+    // - review_holdings 的 idx_review_holdings_review / idx_review_holdings_stock 现库缺失，按「缺失对象」补建。
+    // 因此用逐语句幂等：已存在的索引跳过该语句，缺失的索引继续创建。
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '036AddReviewIndexes.sql'), {
+      perStatement: true,
+    });
+
+    // ============================================================
+    // P1 补注册：A 类「已在库生效」的历史迁移（逐块显式注册）
+    // 幂等由 applyMigration 的存在性判定保证：重复执行不产生 Duplicate 报错。
+    // 口径（以现库为准）：迁移文件只用于补齐缺失对象，绝不覆盖/改写现库既有结构。
+    //   - 036：idx_review_records_user_time 现库 4 列（130 覆盖）→ 文件 3 列不执行；review_holdings 两索引缺失 → 补建。
+    //   - 110：scheduled_ai_runs.direction 现库 varchar(255) → 文件 varchar(32) 不执行，不做 MODIFY。
+    // 排除项：010/014/023/026/039/054（破坏式数据迁移，等 P3 改为「只补缺失」）、
+    //        038（字典项需先补数据，P3）、096/007/020/021Set/100（B/C/D 类，废弃）。
+    // ============================================================
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '008RemoveDictTypeNotNull.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '009AddDictRowType.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '011AddHoldingSnapshots.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '012AddWarningWithdrawalLine.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '013AddDictKeyConstraints.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '015AddAssessmentFields.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '017AddBatchIdToSnapshots.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '018AddStockPool.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '019AddProfitMetricsToSnapshots.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '021AddVersionToStockPool.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '024AddStockSourceToStockPool.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '025AddStockAssessmentConditions.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '027AddLockFieldsToStockPool.sql'));
+    // 028 为纯 INSERT 数据迁移，靠字典行存在性判断是否已生效
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '028AddDeficientStatusToDict.sql'), {
+      skipWhenSql: "SELECT 1 FROM data_dicts WHERE dict_key = 'holding_status' AND dict_value = '欠缺' AND deleted_at IS NULL LIMIT 1",
+    });
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '030AddReviewTables.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '031UpdateReviewStatus.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '033AddReviewHoldingStatus.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '036AddCalendarEventsTable.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '037ExtendCalendarEventColor.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '053AddCompletionRateToWeeklyPlans.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '055AddDkStatusToTables.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '056AddIsProfitToStockPool.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '060CreateAiModels.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '063AddStockSourceToTradingRounds.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '064CreateClearedHoldingsHistory.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '068AddUserIdIsolation.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '079AddWatchlistPurchaseCheck.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '082AddInvestmentEvents.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '094SeedChannels.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '102AddClearedConditionTypesAndBackup.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '103ExpandWatchlistSourceEnum.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '104AddConditionTradingExtendedFields.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '126SetStockAiModeToHoldingAnalysis.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '129AddChipSnapshots.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '130AddReviewRecordsListIndex.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '148AddStockPoolMarketStatus.sql'));
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '152AddStockPoolMarketStatusAck.sql'));
 
     // 执行 UUID 字段迁移（所有表新增 uuid 列）
     try {
@@ -755,27 +961,12 @@ async function runMigrations() {
       logger.warn('108 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 网格交易冻结点功能：stock_pool 新增 grid_freeze_points 列
-    try {
-      const freezePointsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '109AddGridFreezePoints.sql'));
-      for (const stmt of freezePointsStatements) {
-        await connection.execute(stmt);
-      }
-      logger.info('109AddGridFreezePoints.sql 迁移完成（网格交易冻结点 grid_freeze_points）');
-    } catch (error: any) {
-      logger.warn('109 迁移文件不存在或执行失败，跳过:', error.message);
-    }
+    // 109：网格交易冻结点 grid_freeze_points 列（幂等：列已存在则整体跳过）
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '109AddGridFreezePoints.sql'));
 
-    // 定时计划AI盯盘分析：scheduled_plans.ai_template + scheduled_ai_runs 结果表（幂等）
-    try {
-      const aiAnalysisStatements = parseSqlFile(join(__dirname, '..', 'migrations', '110AddScheduledPlanAiAnalysis.sql'));
-      for (const stmt of aiAnalysisStatements) {
-        await connection.execute(stmt);
-      }
-      logger.info('110AddScheduledPlanAiAnalysis.sql 迁移完成（定时计划AI盯盘分析 ai_template + scheduled_ai_runs）');
-    } catch (error: any) {
-      logger.warn('110 迁移文件不存在或执行失败，跳过:', error.message);
-    }
+    // 110 口径（以现库为准）：scheduled_ai_runs.direction 现库为 varchar(255)，文件里的 varchar(32) 不执行；
+    // 目标对象（ai_template 列 / direction 列 / scheduled_ai_runs 表）已存在即整体跳过，不做 MODIFY。
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '110AddScheduledPlanAiAnalysis.sql'));
 
     // 全局提示系统：待办计划提醒时间点配置（幂等）
     try {
@@ -1107,16 +1298,8 @@ async function runMigrations() {
       logger.warn('142 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
-    // 板块38评分表新增 K线数据来源列（data_source：mx/eastmoney/no_data，幂等）
-    try {
-      const ma38SourceStatements = parseSqlFile(join(__dirname, '..', 'migrations', '143AddSectorMa38DataSource.sql'));
-      for (const stmt of ma38SourceStatements) {
-        await connection.execute(stmt);
-      }
-      logger.info('143AddSectorMa38DataSource.sql 迁移完成（sector_ma38_score.data_source 列）');
-    } catch (error: any) {
-      logger.warn('143 迁移文件不存在或执行失败，跳过:', error.message);
-    }
+    // 143：sector_ma38_score.data_source 列（幂等：列已存在则整体跳过）
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '143AddSectorMa38DataSource.sql'));
 
     // 股票类价格统一 2 位小数（ETF/可转债保留 3 位，列定义保持不变）
     try {
