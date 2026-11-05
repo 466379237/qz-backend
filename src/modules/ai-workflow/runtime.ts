@@ -198,6 +198,10 @@ export interface EffectiveLimits {
   maxSteps: number;
   maxLlmCalls: number;
   maxCostYuan: number | null;
+  /** C-C2：流程级并发上限；未配置为 null，由容器/执行器兜底 4 */
+  maxConcurrency: number | null;
+  /** C-C2：流程级批量项数上限；未配置为 null，由容器 maxItems 兜底 */
+  batchMaxItems: number | null;
 }
 
 export function resolveEffectiveLimits(
@@ -217,5 +221,7 @@ export function resolveEffectiveLimits(
     maxSteps: pickInt(limits.maxSteps, global.maxSteps),
     maxLlmCalls: pickInt(limits.maxLlmCalls, global.maxLlmCalls),
     maxCostYuan: pickNumber(limits.maxCostYuan, global.maxCostYuan),
+    maxConcurrency: pickNumber(limits.maxConcurrency, null),
+    batchMaxItems: pickNumber(limits.batchMaxItems, null),
   };
 }

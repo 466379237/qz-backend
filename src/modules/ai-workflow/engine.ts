@@ -7,7 +7,15 @@ import { logger } from '../../utils/logger.js';
 import { executeTool } from './handlers/tool.handler.js';
 import { getRuleHandler, RULE_HANDLERS } from './handlers/rule.handlers.js';
 import { selectBranchEdge } from './handlers/branch.handlers.js';
-import { normalizeDefinition } from './definition.js';
+import { normalizeDefinition, resolveBatchContainer, type BatchContainerInfo } from './definition.js';
+import {
+  aggregateBatchResults,
+  batchFailureItem,
+  normalizeBatchConfig,
+  resolveBatchConcurrency,
+  resolveBatchItems,
+  type BatchNodeConfig,
+} from './batch.js';
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
 import {
@@ -18,6 +26,7 @@ import {
   resolveEffectiveLimits,
   resolveNodeInputs,
   resolveOnErrorPolicy,
+  type EffectiveLimits,
 } from './runtime.js';
 import { getRunController, registerRun, unregisterRun } from './runRegistry.js';
 import {
@@ -155,6 +164,272 @@ function normalizeError(error: any): WorkflowError {
 /** 单出边：取第一条出边的目标；走到多出边说明不是 P0 定义 */
 function nextNodeKey(node: WorkflowNodeDef, nextMap: Map<string, string>): string | null {
   return nextMap.get(node.nodeKey) ?? (node.nextNodeKey ? String(node.nextNodeKey) : null);
+}
+
+interface BatchNodeParams {
+  node: WorkflowNodeDef;
+  def: WorkflowDefinition;
+  runId: number;
+  workflowId: number;
+  versionId: number;
+  workflowKey: string;
+  userId: number;
+  bizKey?: string | null;
+  input: Record<string, any>;
+  config: EngineConfig;
+  limits: EffectiveLimits;
+  counters: Counters;
+  vars: Record<string, any>;
+  signal: AbortSignal;
+  shadowMode: boolean;
+  isResume: boolean;
+  /** 主循环已为该 batch 节点分配的步序号（容器步骤行直接复用，避免序号空洞） */
+  stepSeq: number;
+  allocStepSeq: () => number;
+}
+
+/**
+ * C-C2 批量容器执行器
+ *
+ * 逐项跑容器子图（入口 → 出口），并发上限来自 config.concurrency / limits.maxConcurrency / 4；
+ * 每项的子节点 trace 带 iteration_no / iteration_key / parent_step_id；
+ * 单项失败按 onItemError 处理并保留 {_error} 下标；取消沿 attemptsSignal 传播到在跑子节点。
+ */
+async function executeBatchNode(params: BatchNodeParams): Promise<NodeExecutionResult> {
+  const { node, def, counters, config, limits } = params;
+  const batchConfig: BatchNodeConfig = normalizeBatchConfig(node);
+  const container: BatchContainerInfo = resolveBatchContainer(node.nodeKey, def);
+  const items = resolveBatchItems(node, batchConfig, { vars: params.vars, input: params.input }, limits.batchMaxItems);
+  const concurrency = resolveBatchConcurrency(batchConfig, limits.maxConcurrency);
+  const nodeMap = new Map<string, WorkflowNodeDef>();
+  const nextMap = new Map<string, string>();
+  for (const item of def.nodes) nodeMap.set(item.nodeKey, item);
+  for (const edge of def.edges) {
+    if (!nextMap.has(edge.from)) nextMap.set(edge.from, edge.to);
+  }
+
+  const startedAt = new Date();
+  const startMs = Date.now();
+  // C-C5：resume 找到上次未完成的容器步骤行，复用其 id 作为子步骤 parent_step_id
+  let parentStepId: number | null = null;
+  let completedItems = new Map<number, any>();
+  if (params.isResume) {
+    const open = await aiWorkflowRunService.findOpenBatchStep(params.runId, node.nodeKey);
+    if (open) {
+      parentStepId = open.id;
+      const steps = await aiWorkflowRunService.getIterationSteps(open.id);
+      const exitSteps = steps.filter((step) => step.nodeKey === container.exitKey
+        && step.status === 'SUCCESS' && step.iterationNo !== null);
+      completedItems = new Map<number, any>();
+      for (const step of exitSteps) {
+        let output: any = null;
+        try {
+          output = step.outputJson ? JSON.parse(step.outputJson) : null;
+        } catch {
+          output = null;
+        }
+        completedItems.set(Number(step.iterationNo), output);
+      }
+    }
+  }
+  if (parentStepId === null) {
+    parentStepId = await aiWorkflowRunService.createStepRun({
+      runId: params.runId,
+      nodeKey: node.nodeKey,
+      nodeType: node.nodeType,
+      handlerKey: node.handlerKey ?? null,
+      seq: params.stepSeq,
+      status: 'RUNNING',
+      attemptNo: 1,
+      inputSummary: truncate(`batch:${node.nodeKey} items=${items.length} concurrency=${concurrency}`, TRACE_SUMMARY_LIMIT),
+      inputJson: safeJson({ nodeKey: node.nodeKey, sourceVar: batchConfig.sourceVar, total: items.length, concurrency,
+        aggregate: batchConfig.aggregate, onItemError: batchConfig.onItemError }),
+      durationMs: 0,
+      startedAt,
+    });
+  }
+
+  const results: any[] = new Array(items.length);
+  const notes: string[] = [];
+  let partial = false;
+  let shadowBlocked = 0;
+  let nextIndex = 0;
+  let aborted = false;
+
+  const runItem = async (index: number): Promise<any> => {
+    if (params.signal.aborted) throw WorkflowError.from(ENGINE_ERRORS.CANCELLED, '执行已取消');
+    if (completedItems.has(index)) return completedItems.get(index);
+    const iteration = { item: items[index], index, key: `${node.nodeKey}#${index}` };
+    let cursor: string | null = container.entryKey;
+    let prev: any = undefined;
+    let itemOutput: any = undefined;
+    const guard = new Set<string>();
+    while (cursor) {
+      if (params.signal.aborted) throw WorkflowError.from(ENGINE_ERRORS.CANCELLED, '执行已取消');
+      if (!container.memberSet.has(cursor)) {
+        throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `容器 ${node.nodeKey} 内节点 ${cursor} 试图离开容器`);
+      }
+      if (guard.has(cursor)) {
+        throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `容器 ${node.nodeKey} 内出现环: ${cursor}`);
+      }
+      guard.add(cursor);
+      const current = nodeMap.get(cursor);
+      if (!current) {
+        throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `容器 ${node.nodeKey} 内边指向不存在的节点: ${cursor}`);
+      }
+      if (counters.totalSteps >= config.maxSteps) {
+        throw WorkflowError.from(ENGINE_ERRORS.MAX_STEPS,
+          `超过最大步数 max_steps=${config.maxSteps}（容器 ${node.nodeKey} 第 ${index} 项，节点 ${current.nodeKey}）`);
+      }
+      if (config.maxCostYuan !== null && counters.costYuan >= config.maxCostYuan) {
+        throw WorkflowError.from(ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED,
+          `超过流程成本上限 maxCostYuan=${config.maxCostYuan}（容器 ${node.nodeKey} 第 ${index} 项，节点 ${current.nodeKey}）`);
+      }
+      counters.totalSteps += 1;
+      const stepSeq = params.allocStepSeq();
+      let result: NodeExecutionResult;
+      let skipped = false;
+      try {
+        result = await executeNodeWithRetry(current, {
+          runId: params.runId,
+          workflowId: params.workflowId,
+          versionId: params.versionId,
+          workflowKey: params.workflowKey,
+          userId: params.userId,
+          bizKey: params.bizKey ?? null,
+          input: params.input,
+          prevOutput: prev,
+          outputs: {},
+          attemptsSignal: params.signal,
+          config,
+          counters,
+          stepSeq,
+          outgoingEdges: def.edges.filter((edge) => edge.from === current.nodeKey),
+          vars: params.vars,
+          iteration,
+          iterationNo: index,
+          iterationKey: iteration.key,
+          parentStepId,
+          shadowMode: params.shadowMode,
+        });
+      } catch (error) {
+        const workflowError = normalizeError(error);
+        if (NON_DEGRADABLE_ERROR_CODES.has(workflowError.errorCode)) {
+          throw Object.assign(workflowError, { failedNodeKey: current.nodeKey });
+        }
+        const policy = resolveOnErrorPolicy(current, config.fallbackPolicy);
+        if (policy === 'fail') {
+          throw Object.assign(workflowError, { failedNodeKey: current.nodeKey });
+        }
+        partial = true;
+        notes.push(`容器 ${node.nodeKey} 第 ${index} 项节点 ${current.nodeKey} ${workflowError.errorCode}，按 onError=${policy} 继续`);
+        if (policy === 'skip') {
+          skipped = true;
+          result = { output: undefined };
+        } else if (policy === 'continue') {
+          result = { output: {} };
+        } else {
+          result = { output: fallbackOutputOf(current) };
+        }
+      }
+      applyMetrics(counters, result.metrics);
+      if (result.output && typeof result.output === 'object' && (result.output as any).shadowBlocked) shadowBlocked += 1;
+      if (result.shadowBlockedCount) shadowBlocked += Number(result.shadowBlockedCount);
+      if (config.maxCostYuan !== null && counters.costYuan > config.maxCostYuan) {
+        throw WorkflowError.from(ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED,
+          `超过流程成本上限 maxCostYuan=${config.maxCostYuan}（容器 ${node.nodeKey} 第 ${index} 项，节点 ${current.nodeKey}）`);
+      }
+      const output = result.output !== undefined ? result.output : prev;
+      if (!skipped) prev = output;
+      itemOutput = output;
+      // C-C1：容器内部 branch 只允许在容器内短路（校验期已拦住出容器）
+      if (current.nodeType === 'branch') {
+        const target = String((result.output as any)?.branch?.nextNodeKey ?? '').trim();
+        if (!target) {
+          throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION,
+            `容器 ${node.nodeKey} 内 branch 节点 ${current.nodeKey} 未产出下一节点`);
+        }
+        cursor = target;
+      } else if (current.nodeKey === container.exitKey) {
+        cursor = null;
+      } else {
+        cursor = nextNodeKey(current, nextMap);
+      }
+    }
+    return itemOutput === undefined ? null : itemOutput;
+  };
+
+  const runner = async (): Promise<void> => {
+    while (!aborted) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      try {
+        results[index] = await runItem(index);
+      } catch (error) {
+        const workflowError = normalizeError(error);
+        // 取消 / 配额 / 契约错误：整批终止，不再启动新项
+        const fatal = NON_DEGRADABLE_ERROR_CODES.has(workflowError.errorCode);
+        const failPolicy = batchConfig.onItemError === 'fail';
+        if (fatal || failPolicy) {
+          aborted = true;
+          results[index] = batchFailureItem(index, (error as any)?.failedNodeKey ?? node.nodeKey, workflowError);
+          throw Object.assign(workflowError, {
+            errorCode: failPolicy && !fatal ? ENGINE_ERRORS.BATCH_ITEM_FAILED.errorCode : workflowError.errorCode,
+            message: failPolicy && !fatal
+              ? `BATCH_ITEM_FAILED: 容器 ${node.nodeKey} 第 ${index} 项失败（${workflowError.errorCode}），onItemError=fail`
+              : workflowError.message,
+            failedNodeKey: node.nodeKey,
+          });
+        }
+        // C-C3：失败项保留下标占位，数组长度不变；nodeKey 指向真正失败的子节点，便于定位
+        partial = true;
+        let placeholder: any;
+        const failedNodeKey = String((error as any)?.failedNodeKey ?? node.nodeKey);
+        if (batchConfig.onItemError === 'fallback') {
+          const failingNode = nodeMap.get(failedNodeKey);
+          placeholder = failingNode ? fallbackOutputOf(failingNode) : batchFailureItem(index, failedNodeKey, workflowError);
+        } else {
+          placeholder = batchFailureItem(index, failedNodeKey, workflowError);
+        }
+        results[index] = placeholder;
+        notes.push(`容器 ${node.nodeKey} 第 ${index} 项失败（${workflowError.errorCode} @ ${(error as any)?.failedNodeKey ?? node.nodeKey}），按 onItemError=${batchConfig.onItemError} 继续`);
+      }
+    }
+  };
+
+  const workers = new Array(Math.max(1, Math.min(concurrency, Math.max(items.length, 1)))).fill(0).map(() => runner());
+  const settled = await Promise.allSettled(workers);
+  const rejected = settled.find((item) => item.status === 'rejected');
+  if (rejected && rejected.status === 'rejected') {
+    await aiWorkflowRunService.updateStepRun(parentStepId, {
+      status: 'FAILED',
+      errorMessage: truncate(normalizeError(rejected.reason).message, 2000),
+      durationMs: Date.now() - startMs,
+      finishedAt: new Date(),
+    });
+    throw rejected.reason;
+  }
+
+  const aggregated = aggregateBatchResults(batchConfig.aggregate, results, items.length);
+  const failed = aggregated.summary.failed;
+  await aiWorkflowRunService.updateStepRun(parentStepId, {
+    status: 'SUCCESS',
+    outputSummary: truncate(`batch:${node.nodeKey} success=${aggregated.summary.success} failed=${failed} concurrency=${concurrency}`, TRACE_SUMMARY_LIMIT),
+    outputJson: safeJson(aggregated.value),
+    durationMs: Date.now() - startMs,
+    finishedAt: new Date(),
+    shadowBlocked: shadowBlocked > 0,
+    wouldWriteJson: shadowBlocked > 0 ? safeJson({ blockedNodes: shadowBlocked }) : null,
+  });
+
+  // 聚合结果（array 按输入序 / mergeByKey / summaryVar）由主循环按 outputs 写入 run 变量
+  return {
+    output: aggregated.value,
+    partial: partial || failed > 0,
+    notes,
+    shadowBlockedCount: shadowBlocked,
+  };
 }
 
 interface LoadedWorkflow {
@@ -343,6 +618,9 @@ const NON_DEGRADABLE_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.VAR_MISSING.errorCode,
   ENGINE_ERRORS.VAR_REDEFINED.errorCode,
   ENGINE_ERRORS.BRANCH_INPUT_MISSING.errorCode,
+  ENGINE_ERRORS.BATCH_SOURCE_INVALID.errorCode,
+  ENGINE_ERRORS.BATCH_MAX_ITEMS_EXCEEDED.errorCode,
+  ENGINE_ERRORS.BATCH_ITEM_FAILED.errorCode,
 ]);
 
 /**
@@ -435,7 +713,14 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
       // resume：已 SUCCESS 的节点直接从 output_json 恢复，不重跑、不新增 trace
       if (isResume && Object.prototype.hasOwnProperty.call(resumeOutputs, node.nodeKey)) {
         prevOutput = resumeOutputs[node.nodeKey];
-        cursor = node.nodeType === 'end' ? null : nextNodeKey(node, nextMap);
+        if (node.nodeType === 'batch') {
+          // 容器已整批完成：主链同样从容器出口往下走，绝不回到容器入口
+          const container = resolveBatchContainer(node.nodeKey, definition);
+          const exitNode = nodeMap.get(container.exitKey);
+          cursor = exitNode ? nextNodeKey(exitNode, nextMap) : null;
+        } else {
+          cursor = node.nodeType === 'end' ? null : nextNodeKey(node, nextMap);
+        }
         continue;
       }
 
@@ -462,25 +747,52 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
       let result: NodeExecutionResult = { output: undefined };
       let degradedPolicy: string | null = null;
       try {
-        result = await executeNodeWithRetry(node, {
-          runId,
-          workflowId,
-          versionId,
-          workflowKey,
-          userId,
-          bizKey,
-          input,
-          prevOutput,
-          outputs: resumeOutputs,
-          attemptsSignal: controller.signal,
-          config: effectiveConfig,
-          counters,
-          stepSeq,
-          outgoingEdges: outEdgesMap.get(node.nodeKey) ?? [],
-          vars,
-          iteration: {},
-          shadowMode,
-        });
+        // C-C2：批量容器走独立执行器（逐项跑子图 + 并发上限 + 迭代 trace）
+        if (node.nodeType === 'batch') {
+          result = await executeBatchNode({
+            node,
+            def: definition,
+            runId,
+            workflowId,
+            versionId,
+            workflowKey,
+            userId,
+            bizKey,
+            input,
+            config: effectiveConfig,
+            limits,
+            counters,
+            vars,
+            signal: controller.signal,
+            shadowMode,
+            isResume,
+            stepSeq,
+            allocStepSeq: () => {
+              stepCursor += 1;
+              return stepCursor;
+            },
+          });
+        } else {
+          result = await executeNodeWithRetry(node, {
+            runId,
+            workflowId,
+            versionId,
+            workflowKey,
+            userId,
+            bizKey,
+            input,
+            prevOutput,
+            outputs: resumeOutputs,
+            attemptsSignal: controller.signal,
+            config: effectiveConfig,
+            counters,
+            stepSeq,
+            outgoingEdges: outEdgesMap.get(node.nodeKey) ?? [],
+            vars,
+            iteration: {},
+            shadowMode,
+          });
+        }
       } catch (error) {
         const workflowError = normalizeError(error);
         // 取消 / 配额 / 契约错误：无论节点 onError 怎么配都必须终止
@@ -505,6 +817,11 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
 
       visited.add(node.nodeKey);
       applyMetrics(counters, result.metrics);
+      if (result.partial) {
+        partial = true;
+        if (result.notes?.length) partialNotes.push(...result.notes);
+      }
+      if (result.shadowBlockedCount) shadowBlocked += Number(result.shadowBlockedCount);
       if (result.output && typeof result.output === 'object' && (result.output as any).shadowBlocked) {
         shadowBlocked += 1;
       }
@@ -541,6 +858,16 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
         finalOutput = output;
         currentNodeKey = null;
         cursor = null;
+      } else if (node.nodeType === 'batch') {
+        // C-C2：容器内部图已在 executeBatchNode 里跑完，主链从「容器出口」的唯一出边继续
+        const container = resolveBatchContainer(node.nodeKey, definition);
+        const exitNode = nodeMap.get(container.exitKey);
+        if (!exitNode) {
+          throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION,
+            `批量容器 ${node.nodeKey} 的出口节点不存在: ${container.exitKey}`);
+        }
+        cursor = nextNodeKey(exitNode, nextMap);
+        currentNodeKey = cursor;
       } else if (isBranch) {
         // branch 的输出只是选择决策（记录在 trace），不覆盖 prevOutput，下游仍拿上游业务输出
         const target = String((result.output as any)?.branch?.nextNodeKey ?? '').trim();
@@ -641,6 +968,10 @@ interface NodeAttemptParams {
   vars: Record<string, any>;
   /** C-C 预留：迭代作用域（单节点执行为空对象） */
   iteration: { item?: any; index?: number; key?: string };
+  /** C-C5：迭代 trace 列（容器子节点必填；主链节点为 null） */
+  iterationNo?: number | null;
+  iterationKey?: string | null;
+  parentStepId?: number | null;
   /** C-D5 影子执行 */
   shadowMode: boolean;
 }
@@ -701,6 +1032,9 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           seq: params.stepSeq,
           status: 'FAILED',
           attemptNo: attempt,
+          iterationNo: params.iterationNo ?? null,
+          iterationKey: params.iterationKey ?? null,
+          parentStepId: params.parentStepId ?? null,
           inputSummary: truncate(`${node.nodeType}:${node.nodeKey} 命中 LLM 调用上限`, TRACE_SUMMARY_LIMIT),
           outputSummary: truncate(`[${lastError.code}] ${lastError.errorCode}`, TRACE_SUMMARY_LIMIT),
           inputJson: safeJson({ nodeKey: node.nodeKey, attemptNo: attempt, quota: params.config.maxLlmCalls }),
@@ -792,6 +1126,9 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           seq: params.stepSeq,
           status: 'FAILED',
           attemptNo: attempt,
+          iterationNo: params.iterationNo ?? null,
+          iterationKey: params.iterationKey ?? null,
+          parentStepId: params.parentStepId ?? null,
           inputSummary: truncate(`${node.nodeType}:${node.nodeKey} ${safeJson(inputTrace)}`, TRACE_SUMMARY_LIMIT),
           outputSummary: truncate(result.block.message, TRACE_SUMMARY_LIMIT),
           inputJson: safeJson(inputTrace),
@@ -812,6 +1149,9 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         seq: params.stepSeq,
         status: 'SUCCESS',
         attemptNo: attempt,
+        iterationNo: params.iterationNo ?? null,
+        iterationKey: params.iterationKey ?? null,
+        parentStepId: params.parentStepId ?? null,
         inputSummary: truncate(`${node.nodeType}:${node.nodeKey} ${safeJson(inputTrace)}`, TRACE_SUMMARY_LIMIT),
         outputSummary: truncate(safeJson(result?.output), TRACE_SUMMARY_LIMIT),
         inputJson: safeJson(inputTrace),
@@ -836,6 +1176,9 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         seq: params.stepSeq,
         status: 'FAILED',
         attemptNo: attempt,
+        iterationNo: params.iterationNo ?? null,
+        iterationKey: params.iterationKey ?? null,
+        parentStepId: params.parentStepId ?? null,
         inputSummary: truncate(`${node.nodeType}:${node.nodeKey} ${safeJson(inputTrace)}`, TRACE_SUMMARY_LIMIT),
         outputSummary: truncate(`[${workflowError.code}] ${workflowError.errorCode}`, TRACE_SUMMARY_LIMIT),
         inputJson: safeJson(inputTrace),
@@ -948,6 +1291,7 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
     cycleDetected: params.cycleDetected,
     partial: params.status === 'PARTIAL',
     shadowBlocked: params.shadowBlocked ?? 0,
+    llmAttempts: params.counters.llmAttempts,
   };
 }
 

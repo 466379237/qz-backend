@@ -12,6 +12,13 @@ import {
 import { hashDefinition, stableStringify } from '../src/modules/ai-workflow/hash.js';
 import { selectBranchEdge } from '../src/modules/ai-workflow/handlers/branch.handlers.js';
 import {
+  aggregateBatchResults,
+  batchFailureItem,
+  normalizeBatchConfig,
+  resolveBatchConcurrency,
+  resolveBatchItems,
+} from '../src/modules/ai-workflow/batch.js';
+import {
   applyVariableWrites,
   collectVariableWrites,
   isWriteGuarded,
@@ -583,15 +590,17 @@ async function main(): Promise<void> {
   // ⑫ C-D2 limits 优先级
   check('limits 优先级：definition null → 全局 → 默认，老流程数值与今天完全相同', () => {
     const global = { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: null };
-    assertEqual(resolveEffectiveLimits(normalized, global), { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: null }, 'all inherit');
+    assertEqual(resolveEffectiveLimits(normalized, global),
+      { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: null, maxConcurrency: null, batchMaxItems: null }, 'all inherit');
     const def = normalizeDefinition({
       nodes: original.nodes, edges: original.edges,
-      limits: { maxSteps: 8, maxLlmCalls: 6, maxCostYuan: 0.5 },
+      limits: { maxSteps: 8, maxLlmCalls: 6, maxCostYuan: 0.5, maxConcurrency: 6, batchMaxItems: 50 },
     });
-    assertEqual(resolveEffectiveLimits(def, global), { maxSteps: 8, maxLlmCalls: 6, maxCostYuan: 0.5 }, 'definition wins');
+    assertEqual(resolveEffectiveLimits(def, global),
+      { maxSteps: 8, maxLlmCalls: 6, maxCostYuan: 0.5, maxConcurrency: 6, batchMaxItems: 50 }, 'definition wins');
     assertEqual(
       resolveEffectiveLimits(normalized, { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2 }),
-      { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2 },
+      { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2, maxConcurrency: null, batchMaxItems: null },
       'global cost applies',
     );
   });
@@ -602,6 +611,224 @@ async function main(): Promise<void> {
     assertEqual(isWriteGuarded({ nodeKey: 'w', writeEffect: true } as any, false), false, 'write only');
     assertEqual(isWriteGuarded({ nodeKey: 'r', writeEffect: false } as any, true), false, 'read+shadow');
     assertEqual(isWriteGuarded({ nodeKey: 'r' } as any, true), false, 'default read');
+  });
+
+  // ⑭ C-C1 容器定义校验
+  const batchDefinition = (overrides: { nodes?: any[]; edges?: any[]; batchConfig?: Record<string, any> } = {}) => ({
+    nodes: overrides.nodes ?? [
+      { nodeKey: 'start', nodeType: 'start' },
+      {
+        nodeKey: 'batch', nodeType: 'batch', outputs: ['results'], config: {
+          sourceVar: 'vars.stocks', concurrency: 4, onItemError: 'continue',
+          aggregate: { type: 'array' }, maxItems: 200, ...(overrides.batchConfig ?? {}),
+        },
+      },
+      { nodeKey: 'itemRead', nodeType: 'rule', handlerKey: 'noop', parentBatchKey: 'batch' },
+      { nodeKey: 'itemExit', nodeType: 'rule', handlerKey: 'noop', parentBatchKey: 'batch' },
+      { nodeKey: 'after', nodeType: 'rule', handlerKey: 'noop' },
+      { nodeKey: 'end', nodeType: 'end' },
+    ],
+    edges: overrides.edges ?? [
+      { from: 'start', to: 'batch' },
+      { from: 'batch', to: 'itemRead' },
+      { from: 'itemRead', to: 'itemExit' },
+      { from: 'itemExit', to: 'after' },
+      { from: 'after', to: 'end' },
+    ],
+  });
+
+  check('容器合法：单入口单出口 / 内部节点 parentBatchKey 归属 / branch 不出容器', () => {
+    const def = assertDefinitionForSave(batchDefinition());
+    if (def.nodes.filter((node) => node.parentBatchKey === 'batch').length !== 2) {
+      throw new Error('容器成员数应为 2');
+    }
+  });
+
+  check('容器非法：入口有第二条入边 → 保存期 node 级拒绝', () => {
+    let message = '';
+    try {
+      assertDefinitionForSave(batchDefinition({
+        nodes: [
+          { nodeKey: 'start', nodeType: 'start' },
+          { nodeKey: 'batch', nodeType: 'batch', outputs: ['results'], config: { sourceVar: 'vars.stocks' } },
+          { nodeKey: 'itemRead', nodeType: 'rule', handlerKey: 'noop', parentBatchKey: 'batch' },
+          { nodeKey: 'itemExit', nodeType: 'rule', handlerKey: 'noop', parentBatchKey: 'batch' },
+          { nodeKey: 'end', nodeType: 'end' },
+        ],
+        edges: [
+          { from: 'start', to: 'batch' },
+          { from: 'batch', to: 'itemRead' },
+          { from: 'itemRead', to: 'itemExit' },
+          // 第二条入边来自容器内部节点：入口不再是「只有 batch 一条入边」
+          { from: 'itemExit', to: 'itemRead' },
+        ],
+      }));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    for (const token of ['batch', '单入口', 'itemRead']) {
+      if (!message.includes(token)) throw new Error('报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  check('容器非法：内部 branch 出容器 → 保存期拒绝（并指出节点）', () => {
+    let message = '';
+    try {
+      assertDefinitionForSave(batchDefinition({
+        nodes: [
+          { nodeKey: 'start', nodeType: 'start' },
+          { nodeKey: 'batch', nodeType: 'batch', outputs: ['results'], config: { sourceVar: 'vars.stocks' } },
+          { nodeKey: 'itemBranch', nodeType: 'branch', parentBatchKey: 'batch' },
+          { nodeKey: 'itemExit', nodeType: 'rule', handlerKey: 'noop', parentBatchKey: 'batch' },
+          { nodeKey: 'after', nodeType: 'rule', handlerKey: 'noop' },
+          { nodeKey: 'end', nodeType: 'end' },
+        ],
+        edges: [
+          { from: 'start', to: 'batch' },
+          { from: 'batch', to: 'itemBranch' },
+          { from: 'itemBranch', to: 'itemExit', priority: 1, isDefault: false, label: '命中', conditionKey: 'var.exists', conditionArgs: { source: 'item.code' } },
+          { from: 'itemBranch', to: 'after', priority: 99, isDefault: true, label: '默认' },
+          { from: 'itemExit', to: 'after' },
+          { from: 'after', to: 'end' },
+        ],
+      }));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    for (const token of ['itemBranch', '不允许 branch 出容器']) {
+      if (!message.includes(token)) throw new Error('报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  check('容器内节点声明 outputs → 保存期拒绝（迭代级不写 run 变量）', () => {
+    let message = '';
+    try {
+      assertDefinitionForSave(batchDefinition({
+        nodes: [
+          { nodeKey: 'start', nodeType: 'start' },
+          { nodeKey: 'batch', nodeType: 'batch', outputs: ['results'], config: { sourceVar: 'vars.stocks' } },
+          { nodeKey: 'itemRead', nodeType: 'rule', handlerKey: 'noop', parentBatchKey: 'batch', outputs: ['tmp'] },
+          { nodeKey: 'itemExit', nodeType: 'rule', handlerKey: 'noop', parentBatchKey: 'batch' },
+          { nodeKey: 'after', nodeType: 'rule', handlerKey: 'noop' },
+          { nodeKey: 'end', nodeType: 'end' },
+        ],
+      }));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    for (const token of ['itemRead', '不能声明 outputs']) {
+      if (!message.includes(token)) throw new Error('报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  // ⑮ C-C1 容器 config 规范化
+  check('容器 config 默认值：itemVar=item / concurrency=null / onItemError=continue / aggregate=array', () => {
+    const normalizedConfig = normalizeBatchConfig({
+      nodeKey: 'batch', nodeType: 'batch', outputs: ['results'], config: { sourceVar: 'vars.stocks' },
+    } as any);
+    assertEqual(normalizedConfig, {
+      sourceVar: 'vars.stocks', itemVar: 'item', concurrency: null,
+      onItemError: 'continue', aggregate: { type: 'array' }, maxItems: null,
+    }, 'batch defaults');
+  });
+
+  check('容器 config 非法：sourceVar 缺失 / concurrency 越界 / aggregate 缺 key → 节点级报错', () => {
+    const cases: Array<[Record<string, any>, string]> = [
+      [{}, 'sourceVar 必填'],
+      [{ sourceVar: 'vars.stocks', concurrency: 65 }, 'concurrency'],
+      [{ sourceVar: 'vars.stocks', aggregate: { type: 'mergeByKey' } }, '必须指定 key'],
+      [{ sourceVar: 'vars.stocks', aggregate: { type: 'summaryVar' } }, '必须指定 var'],
+    ];
+    for (const [config, token] of cases) {
+      let message = '';
+      try {
+        normalizeBatchConfig({ nodeKey: 'batch', nodeType: 'batch', outputs: ['results'], config } as any);
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      if (!message.includes(token)) throw new Error('配置 ' + JSON.stringify(config) + ' 报错缺少 ' + token + '：' + message);
+    }
+  });
+
+  check('容器 config：array 聚合必须声明 outputs；summaryVar 的 var 必须与 outputs 一致', () => {
+    let noOutputs = '';
+    try {
+      normalizeBatchConfig({ nodeKey: 'batch', nodeType: 'batch', config: { sourceVar: 'vars.stocks' } } as any);
+    } catch (error) {
+      noOutputs = error instanceof Error ? error.message : String(error);
+    }
+    if (!noOutputs.includes('必须声明 outputs')) throw new Error('缺少 outputs 未被拦截：' + noOutputs);
+    let mismatch = '';
+    try {
+      normalizeBatchConfig({
+        nodeKey: 'batch', nodeType: 'batch', outputs: ['other'],
+        config: { sourceVar: 'vars.stocks', aggregate: { type: 'summaryVar', var: 'summary' } },
+      } as any);
+    } catch (error) {
+      mismatch = error instanceof Error ? error.message : String(error);
+    }
+    if (!mismatch.includes('必须与 outputs 一致')) throw new Error('summaryVar 不一致未被拦截：' + mismatch);
+  });
+
+  // ⑯ C-C2 数据源 / 并发
+  check('批量数据源：缺失 / 非数组 → BATCH_SOURCE_INVALID（带 node+var），超 maxItems → 拦截', () => {
+    const node = { nodeKey: 'batch', nodeType: 'batch', outputs: ['results'] } as any;
+    const config = normalizeBatchConfig({ ...node, config: { sourceVar: 'vars.stocks', maxItems: 2 } } as any);
+    const messages: string[] = [];
+    for (const scope of [{ vars: {} }, { vars: { stocks: { a: 1 } } }, { vars: { stocks: [1, 2, 3] } }]) {
+      try {
+        resolveBatchItems(node, config, scope as any, null);
+      } catch (error) {
+        messages.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (messages.length !== 3) throw new Error('期望 3 次拒绝，实际 ' + messages.length);
+    for (const token of ['BATCH_SOURCE_INVALID', 'node=batch', 'var=vars.stocks']) {
+      if (!messages[0].includes(token)) throw new Error('缺失错误缺少 ' + token + '：' + messages[0]);
+    }
+    if (!messages[2].includes('BATCH_MAX_ITEMS_EXCEEDED')) throw new Error('maxItems 未拦截：' + messages[2]);
+    assertEqual(resolveBatchItems(node, config, { vars: { stocks: [1] } } as any, null), [1], 'source ok');
+  });
+
+  check('并发优先级：config > definition.limits > 默认 4，硬夹 1..64', () => {
+    const base = { nodeKey: 'batch', nodeType: 'batch', outputs: ['results'], config: { sourceVar: 'vars.stocks' } } as any;
+    assertEqual(resolveBatchConcurrency(normalizeBatchConfig(base), null), 4, 'default 4');
+    assertEqual(resolveBatchConcurrency(normalizeBatchConfig(base), 8), 8, 'limits 8');
+    assertEqual(resolveBatchConcurrency(normalizeBatchConfig({ ...base, config: { sourceVar: 'vars.stocks', concurrency: 3 } } as any), 8), 3, 'config 3');
+    assertEqual(resolveBatchConcurrency(normalizeBatchConfig(base), 999), 64, 'clamped 64');
+  });
+
+  // ⑰ C-C3 聚合
+  check('array 聚合按输入序、失败项保留 {_error} 且下标对得上', () => {
+    const results = [
+      { code: 'A' },
+      batchFailureItem(1, 'itemRead', { code: 2001, errorCode: 'NODE_FAILED', message: 'boom' }),
+      { code: 'C' },
+    ];
+    const aggregated = aggregateBatchResults({ type: 'array' }, results, 3);
+    assertEqual(aggregated.value.length, 3, 'length unchanged');
+    assertEqual(aggregated.value.map((item: any) => item.code ?? item._error.iterationNo), ['A', 1, 'C'], 'input order');
+    assertEqual(aggregated.summary.failedIndexes, [1], 'failed index');
+    assertEqual((aggregated.value[1] as any)._error.iterationNo, 1, 'placeholder index');
+  });
+
+  check('mergeByKey 聚合：按 key 合并并保留首次出现顺序', () => {
+    const aggregated = aggregateBatchResults({ type: 'mergeByKey', key: 'code' }, [
+      { code: 'A', v: 1 },
+      { code: 'B', v: 2 },
+      { code: 'A', w: 3 },
+    ], 3);
+    assertEqual(aggregated.value, [{ code: 'A', v: 1, w: 3 }, { code: 'B', v: 2 }], 'merged');
+    assertEqual(aggregated.summary.failedIndexes, [], 'no failure');
+  });
+
+  check('summaryVar 聚合：输出 {var: {total, success, failed, failedIndexes}}', () => {
+    const aggregated = aggregateBatchResults({ type: 'summaryVar', var: 'batchSummary' }, [
+      { code: 'A' },
+      batchFailureItem(1, 'itemExit', { errorCode: 'NODE_FAILED', message: 'x' }),
+    ], 2);
+    assertEqual(aggregated.summaryVar?.name, 'batchSummary', 'var name');
+    assertEqual(aggregated.value, { batchSummary: { total: 2, success: 1, failed: 1, failedIndexes: [1] } }, 'summary value');
   });
 
   // ⑧ 基线快照

@@ -95,6 +95,19 @@ export interface StepRunLean {
   createdAt: Date;
 }
 
+/** C-C5 迭代步骤投影：用于按项续跑（只取判定所需列） */
+export interface IterationStepLean {
+  id: number;
+  nodeKey: string;
+  nodeType: string;
+  status: string;
+  iterationNo: number | null;
+  iterationKey: string | null;
+  parentStepId: number | null;
+  outputJson: string | null;
+  seq: number;
+}
+
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
@@ -358,6 +371,79 @@ export class AiWorkflowRunService {
       .where(eq(aiWorkflowStepRuns.runId, runId))
       .orderBy(asc(aiWorkflowStepRuns.seq), asc(aiWorkflowStepRuns.id));
     return rows as StepRunLean[];
+  }
+
+  /**
+   * C-C5：按项续跑的数据源——容器子步骤（带 iteration_no / iteration_key / parent_step_id）
+   * 只查指定容器父步骤下的记录，避免把主链步骤误当成迭代步骤。
+   */
+  async getIterationSteps(parentStepId: number): Promise<IterationStepLean[]> {
+    const db = getDb();
+    const rows = await db
+      .select({
+        id: aiWorkflowStepRuns.id,
+        nodeKey: aiWorkflowStepRuns.nodeKey,
+        nodeType: aiWorkflowStepRuns.nodeType,
+        status: aiWorkflowStepRuns.status,
+        iterationNo: aiWorkflowStepRuns.iterationNo,
+        iterationKey: aiWorkflowStepRuns.iterationKey,
+        parentStepId: aiWorkflowStepRuns.parentStepId,
+        outputJson: aiWorkflowStepRuns.outputJson,
+        seq: aiWorkflowStepRuns.seq,
+      })
+      .from(aiWorkflowStepRuns)
+      .where(eq(aiWorkflowStepRuns.parentStepId, parentStepId))
+      .orderBy(asc(aiWorkflowStepRuns.seq), asc(aiWorkflowStepRuns.id));
+    return rows.map((row) => ({
+      ...row,
+      iterationNo: row.iterationNo == null ? null : Number(row.iterationNo),
+      parentStepId: row.parentStepId == null ? null : Number(row.parentStepId),
+    })) as IterationStepLean[];
+  }
+
+  /**
+   * C-C5：resume 时找回上一次未完成的容器步骤行（复用其 id 作为子步骤 parent_step_id）
+   * 已 SUCCESS 的容器不会走到这里（主循环按 resumeOutputs 直接跳过整批）。
+   */
+  async findOpenBatchStep(runId: number, nodeKey: string): Promise<{ id: number; status: string } | null> {
+    const db = getDb();
+    const [row] = await db
+      .select({ id: aiWorkflowStepRuns.id, status: aiWorkflowStepRuns.status })
+      .from(aiWorkflowStepRuns)
+      .where(and(
+        eq(aiWorkflowStepRuns.runId, runId),
+        eq(aiWorkflowStepRuns.nodeKey, nodeKey),
+        eq(aiWorkflowStepRuns.nodeType, 'batch'),
+      ))
+      .orderBy(desc(aiWorkflowStepRuns.seq), desc(aiWorkflowStepRuns.id))
+      .limit(1);
+    if (!row || row.status === 'SUCCESS') return null;
+    return { id: Number(row.id), status: row.status };
+  }
+
+  /** C-C2：容器步骤行先建 RUNNING，子节点全部结束后再回写终态与聚合结果 */
+  async updateStepRun(stepId: number, patch: {
+    status?: StepStatus;
+    outputSummary?: string | null;
+    outputJson?: string | null;
+    errorMessage?: string | null;
+    durationMs?: number;
+    finishedAt?: Date | null;
+    shadowBlocked?: boolean;
+    wouldWriteJson?: string | null;
+  }): Promise<void> {
+    const db = getDb();
+    const values: Record<string, any> = {};
+    if (patch.status !== undefined) values.status = patch.status;
+    if (patch.outputSummary !== undefined) values.outputSummary = patch.outputSummary;
+    if (patch.outputJson !== undefined) values.outputJson = patch.outputJson;
+    if (patch.errorMessage !== undefined) values.errorMessage = patch.errorMessage;
+    if (patch.durationMs !== undefined) values.durationMs = Math.max(0, Math.round(patch.durationMs));
+    if (patch.finishedAt !== undefined) values.finishedAt = patch.finishedAt;
+    if (patch.shadowBlocked !== undefined) values.shadowBlocked = patch.shadowBlocked ? 1 : 0;
+    if (patch.wouldWriteJson !== undefined) values.wouldWriteJson = patch.wouldWriteJson;
+    if (Object.keys(values).length === 0) return;
+    await db.update(aiWorkflowStepRuns).set(values as any).where(eq(aiWorkflowStepRuns.id, stepId));
   }
 
   /**

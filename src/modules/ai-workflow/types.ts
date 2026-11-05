@@ -12,8 +12,9 @@
  *
  * P0：start / llm / rule / tool / validate / end（单出边顺序执行）
  * C-B：新增 branch —— 按边 priority 顺序求值、第一条命中即短路，未命中走 default 边
+ * C-C：新增 batch —— 数组驱动容器，按 parentBatchKey 归子图，逐项执行后聚合
  */
-export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'end'] as const;
+export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'batch', 'end'] as const;
 export type WorkflowNodeType = (typeof WORKFLOW_NODE_TYPES)[number];
 
 /**
@@ -62,6 +63,12 @@ export const ENGINE_ERRORS = {
   MAX_COST_YUAN_EXCEEDED: { code: 2001, errorCode: 'MAX_COST_YUAN_EXCEEDED' },
   /** 幂等键已有 run 正在建立（并发窗口） */
   IDEMPOTENCY_IN_PROGRESS: { code: 2001, errorCode: 'IDEMPOTENCY_IN_PROGRESS' },
+  /** 批量容器 sourceVar 未配置 / 读不到 / 不是数组（C-C1/C-C2） */
+  BATCH_SOURCE_INVALID: { code: 2001, errorCode: 'BATCH_SOURCE_INVALID' },
+  /** 批量项数超过 maxItems（防止一次扇出把库和预算打穿） */
+  BATCH_MAX_ITEMS_EXCEEDED: { code: 2001, errorCode: 'BATCH_MAX_ITEMS_EXCEEDED' },
+  /** onItemError=fail 时单项失败终止整批 */
+  BATCH_ITEM_FAILED: { code: 2001, errorCode: 'BATCH_ITEM_FAILED' },
   INTERNAL: { code: 5000, errorCode: 'INTERNAL_ERROR' },
 } as const;
 
@@ -195,6 +202,12 @@ export interface NodeExecutionResult {
   metrics?: NodeMetrics;
   /** 命中该字段即视为阻断：trace=FAILED、run 立即失败、不进入下游节点 */
   block?: NodeBlockSignal;
+  /** C-C：容器内有项按 onItemError 降级继续（run 整体记 PARTIAL） */
+  partial?: boolean;
+  /** C-C：PARTIAL 的项级说明（哪一项、哪个节点、什么错误） */
+  notes?: string[];
+  /** C-C：容器内影子写守卫拦截次数（子节点 trace 已各自记录） */
+  shadowBlockedCount?: number;
 }
 
 /** 传给各节点 handler 的运行上下文 */
@@ -292,4 +305,6 @@ export interface WorkflowRunOutcome {
   shadowBlocked?: number;
   /** C-D3：命中了既有幂等键，本次未新建 run（runId 为既有 run） */
   idempotentReplay?: boolean;
+  /** C-C4：已发起的 LLM 调用尝试数（配额拦截后不再自增，可证明「超限真实调用 0」） */
+  llmAttempts?: number;
 }

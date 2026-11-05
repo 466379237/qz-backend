@@ -1,5 +1,6 @@
 import { RULE_HANDLER_CONFIG_KEYS } from './handlers/rule.handlers.js';
 import { BRANCH_NODE_CONFIG_KEYS, getBranchConditionHandler, validateBranchConditionArgs } from './handlers/branch.handlers.js';
+import { BATCH_NODE_CONFIG_KEYS, normalizeBatchConfig } from './batch.js';
 import {
   ENGINE_ERRORS,
   WORKFLOW_NODE_TYPES,
@@ -76,6 +77,8 @@ export const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
   validate: ['requiredKeys', 'enums', 'expectArrayKey'],
   // C-B：branch 的条件参数登记在边条件 handler 上（当前全部无条件），节点 config 只允许空对象
   branch: BRANCH_NODE_CONFIG_KEYS,
+  // C-C：批量容器配置（sourceVar / itemVar / concurrency / onItemError / aggregate / maxItems）
+  batch: BATCH_NODE_CONFIG_KEYS,
 };
 
 function allowedText(allowed: readonly string[] | undefined): string {
@@ -476,6 +479,195 @@ function assertBranchShape(node: WorkflowNodeDef, edges: WorkflowEdgeDef[]): voi
 }
 
 /**
+ * 批量容器的解析结果（C-C1）
+ *
+ * 容器 = batch 节点 + 所有 parentBatchKey 指向它的节点 + 容器内部边。
+ * 保存期与运行期共用同一份解析，避免「校验认为的入口」和「执行器实际入口」漂移。
+ */
+export interface BatchContainerInfo {
+  batchKey: string;
+  memberKeys: string[];
+  memberSet: Set<string>;
+  entryKey: string;
+  exitKey: string;
+}
+
+/** 解析容器入口/出口（默认定义已通过 validateBatchContainers；运行期再兜一道） */
+export function resolveBatchContainer(batchKey: string, def: WorkflowDefinition): BatchContainerInfo {
+  const batchNode = def.nodes.find((node) => node.nodeKey === batchKey && node.nodeType === 'batch');
+  if (!batchNode) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '批量容器节点不存在: ' + batchKey);
+  }
+  const members = def.nodes.filter((node) => node.parentBatchKey === batchKey);
+  const memberSet = new Set(members.map((node) => node.nodeKey));
+  const entry = def.edges.find((edge) => edge.from === batchKey && memberSet.has(edge.to));
+  const exitNode = members.find((node) => def.edges.some((edge) => edge.from === node.nodeKey && !memberSet.has(edge.to)));
+  if (!members.length || !entry || !exitNode) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      '批量容器 ' + batchKey + ' 结构非法（成员 ' + members.length + ' / 入口 ' + (entry?.to ?? '无') + ' / 出口 ' + (exitNode?.nodeKey ?? '无') + '）',
+    );
+  }
+  return {
+    batchKey,
+    memberKeys: members.map((node) => node.nodeKey),
+    memberSet,
+    entryKey: entry.to,
+    exitKey: exitNode.nodeKey,
+  };
+}
+
+/**
+ * 容器结构校验（C-C1，保存期即拒绝，报错到 node 级）
+ *
+ * 规则：
+ *   1) parentBatchKey 必须指向已存在的 batch 节点；start/end/batch 不能进容器（不支持嵌套容器）；
+ *   2) 容器必须单入口：batch 节点的唯一下游就是容器入口，且入口只有这一条入边；
+ *   3) 容器必须单出口：恰好 1 个成员有容器外出边；其余成员的出边必须留在容器内；
+ *   4) 容器内 branch 的任何出边都不得指向容器外（内部不允许 branch 出容器）；
+ *   5) 所有成员从入口可达（否则有节点永远不会被执行）。
+ */
+export function validateBatchContainers(def: WorkflowDefinition): void {
+  const nodeMap = new Map(def.nodes.map((node) => [node.nodeKey, node]));
+
+  // 1) 归属字段本身是否合法（即使没有 batch 节点也要查，防止脏数据静默存在）
+  for (const node of def.nodes) {
+    const parentKey = String(node.parentBatchKey ?? '').trim();
+    if (!parentKey) continue;
+    const parent = nodeMap.get(parentKey);
+    if (!parent) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 parentBatchKey 指向不存在的节点: ' + parentKey,
+      );
+    }
+    if (parent.nodeType !== 'batch') {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 parentBatchKey=' + parentKey + ' 不是 batch 容器节点（实际 ' + parent.nodeType + '）',
+      );
+    }
+    if (node.nodeKey === parentKey) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + node.nodeKey + ' 不能把自己声明为容器');
+    }
+    if (node.nodeType === 'start' || node.nodeType === 'end') {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' (' + node.nodeType + ') 不能归属批量容器（start/end 必须在容器外）',
+      );
+    }
+    if (node.nodeType === 'batch') {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + node.nodeKey + ' 不能归属另一个容器（暂不支持嵌套容器）',
+      );
+    }
+  }
+
+  // 2) 逐个容器校验入口/出口/可达性
+  for (const batchNode of def.nodes.filter((node) => node.nodeType === 'batch')) {
+    normalizeBatchConfig(batchNode);
+    const members = def.nodes.filter((node) => node.parentBatchKey === batchNode.nodeKey);
+    if (!members.length) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + batchNode.nodeKey + ' 没有任何成员节点（子节点需设置 parentBatchKey=' + batchNode.nodeKey + '）',
+      );
+    }
+    const memberSet = new Set(members.map((node) => node.nodeKey));
+
+    const batchOutgoing = def.edges.filter((edge) => edge.from === batchNode.nodeKey);
+    if (batchOutgoing.length !== 1) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + batchNode.nodeKey + ' 必须恰有 1 条出边指向容器入口（实际 ' + batchOutgoing.length + ' 条）',
+      );
+    }
+    const entryKey = batchOutgoing[0].to;
+    if (!memberSet.has(entryKey)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + batchNode.nodeKey + ' 的唯一出边必须指向容器内入口节点（实际 ' + entryKey + '）',
+      );
+    }
+    const entryIncoming = def.edges.filter((edge) => edge.to === entryKey);
+    if (entryIncoming.length !== 1) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + batchNode.nodeKey + ' 必须单入口：入口 ' + entryKey + ' 只能有 batch 一条入边（实际 ' + entryIncoming.length + ' 条）',
+      );
+    }
+
+    for (const member of members) {
+      if (member.nodeKey === entryKey) continue;
+      const incoming = def.edges.filter((edge) => edge.to === member.nodeKey);
+      if (incoming.some((edge) => !memberSet.has(edge.from))) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '批量容器 ' + batchNode.nodeKey + ' 内节点 ' + member.nodeKey + ' 存在来自容器外的入边（容器必须单入口）',
+        );
+      }
+    }
+
+    // 迭代级输出不写 run 变量（否则第二项就会 VAR_REDEFINED）；聚合由容器的 outputs 承担
+    for (const member of members) {
+      if ((member.outputs ?? []).length) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '批量容器 ' + batchNode.nodeKey + ' 内节点 ' + member.nodeKey + ' 不能声明 outputs（迭代级输出不写 run 变量，请用容器的 outputs 聚合）',
+        );
+      }
+    }
+
+    for (const member of members) {
+      if (member.nodeType !== 'branch') continue;
+      const outside = def.edges.find((edge) => edge.from === member.nodeKey && !memberSet.has(edge.to));
+      if (outside) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '批量容器 ' + batchNode.nodeKey + ' 内的 branch 节点 ' + member.nodeKey + ' 有出边指向容器外 ' + outside.to +
+            '（容器内部不允许 branch 出容器）',
+        );
+      }
+    }
+
+    const exits = members.filter((member) => def.edges.some((edge) => edge.from === member.nodeKey && !memberSet.has(edge.to)));
+    if (exits.length !== 1) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + batchNode.nodeKey + ' 必须单出口（实际 ' + exits.length + ' 个：' + exits.map((node) => node.nodeKey).join(', ') + '）',
+      );
+    }
+    if (exits[0].nodeType === 'branch') {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + batchNode.nodeKey + ' 的出口不能是 branch 节点（' + exits[0].nodeKey + '）',
+      );
+    }
+
+    // 可达性：入口沿容器内部边必须能到达每个成员
+    const reached = new Set<string>([entryKey]);
+    const queue = [entryKey];
+    while (queue.length) {
+      const current = queue.shift() as string;
+      for (const edge of def.edges) {
+        if (edge.from === current && memberSet.has(edge.to) && !reached.has(edge.to)) {
+          reached.add(edge.to);
+          queue.push(edge.to);
+        }
+      }
+    }
+    const unreached = members.filter((node) => !reached.has(node.nodeKey)).map((node) => node.nodeKey);
+    if (unreached.length) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '批量容器 ' + batchNode.nodeKey + ' 内节点从入口 ' + entryKey + ' 不可达: ' + unreached.join(', '),
+      );
+    }
+  }
+}
+
+/**
  * 图结构约束（编辑器保存草稿前必过，引擎执行时同样成立）：
  *   1) 有且仅有一个 start、一个 end；
  *   2) start 无入边、end 无出边；
@@ -538,6 +730,9 @@ export function validateGraphShape(def: WorkflowDefinition): void {
       );
     }
   }
+
+  // C-C1：批量容器结构（单入口/单出口、branch 不出容器、成员可达），非法定义在保存期即拒绝
+  validateBatchContainers(def);
 
   // 环检测：三色 DFS，把环路径直接写进报错，便于定位
   const visiting = new Set<string>();
