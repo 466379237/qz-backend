@@ -1,13 +1,14 @@
 import type { NodeHandler } from '../types.js';
+import { placeholderSanitizeHandler, stockEvalAuthorityBackfillHandler } from './stockEval.handlers.js';
+import { outputContractValidateHandler } from './outputContract.handler.js';
 
 /**
- * rule 节点 handler 白名单注册表（拆解 T17 的 B3 雏形）
+ * rule 节点 handler 白名单注册表（拆解 T17~T20）
  *
  * 硬约束：
  *   1) handler 只能在编译期注册进这张表，`ai_workflow_nodes.config` 只能带标量参数；
- *   2) 引擎加载工作流时按 handler_key 反查本表，未注册的 key 直接 2001 拒绝；
- *   3) B4 会在此表上补 stockEvalBuildContext / stockEvalAuthorityBackfill /
- *      placeholderSanitize / outputContractValidate；B3 只提供 noop 与 echo 供测试与串联。
+ *   2) 引擎加载工作流时按 handler_key 反查本表，未注册的 key 直接 2001 HANDLER_NOT_REGISTERED；
+ *   3) 引擎还会按 RULE_HANDLER_CONFIG_KEYS 校验 config 键，出现 expression/script 等实现类字段在定义期即拒绝。
  */
 
 const TRUNCATE_LIMIT = 2000;
@@ -36,6 +37,35 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
     const target = ctx.prevOutput !== undefined && ctx.prevOutput !== null ? ctx.prevOutput : ctx.input;
     return { output: { digest: safeStringify(target, 500) } };
   },
+
+  /** 权威回写：行情 / 股东 / 融资 / 战法 signal+values 以服务端数据覆盖模型输出（实现见 stockEvalAuthority.ts） */
+  stockEvalAuthorityBackfill: stockEvalAuthorityBackfillHandler,
+
+  /** 防占位：检出 → 触发重做；重做用尽仍占位 → 净化置空但不放行 */
+  placeholderSanitize: placeholderSanitizeHandler,
+
+  /** 业务输出契约校验：必填/类型/枚举/数组长度/战法维度/持仓口径，失败精确到字段路径 */
+  outputContractValidate: outputContractValidateHandler,
+};
+
+/**
+ * rule handler 允许的 config 键白名单（引擎定义期校验用）。
+ * 未在此表登记的 handler 不做键白名单限制，但仍受引擎的「实现类字段」黑名单约束。
+ */
+export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
+  noop: [],
+  echo: [],
+  digest: [],
+  stockEvalAuthorityBackfill: [],
+  placeholderSanitize: ['onPlaceholder', 'maxRedo'],
+  outputContractValidate: [
+    'requiredKeys',
+    'enums',
+    'arrayLength',
+    'strategyDimensions',
+    'holdingContract',
+    'skipTypeCheck',
+  ],
 };
 
 export function getRuleHandler(handlerKey: string): NodeHandler | undefined {

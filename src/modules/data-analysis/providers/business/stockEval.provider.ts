@@ -11,6 +11,8 @@ import { dataFetch } from '../../../data-fetch/index.js';
 import { hotspotSnapshotService } from '../../../data-fetch/providers/hotspotSnapshot.provider.js';
 import { strategyIndicatorService } from '../strategyIndicator.provider.js';
 import { dataAnalysis } from '../../index.js';
+// 权威回写纯函数（拆解 T18）：legacy 链路与本文件调用同一份实现，`rule` 节点 handler 也复用它
+import * as stockEvalAuthority from './stockEvalAuthority.js';
 import { calcVolumeStats, calcMa3Ma8 } from '../../../../utils/techIndicators.js';
 import { type StrategySignalResult } from '../../../../constants/strategyContract.js';
 import { roundPriceByType } from '../../../../utils/securityType.js';
@@ -463,23 +465,13 @@ export class StockEvalService {
     return lines.join('\n');
   }
 
-  /** 用权威行情覆盖 AI 可能写错的价/量/日期 */
+  /** 用权威行情覆盖 AI 可能写错的价/量/日期（实现见 stockEvalAuthority.ts） */
   private applyQuoteToParsed(
     parsed: StockEvalParsed | null,
     quote: StockRealtimeQuote | null,
     identity: { code: string; name: string } | null,
   ): StockEvalParsed | null {
-    if (!parsed) return parsed;
-    if (identity?.code) parsed.code = identity.code;
-    // 覆盖名称前先过滤乱码，避免外部行情（如新浪 GBK）乱码覆盖库表正确名称
-    if (identity?.name && !isLikelyGarbledName(identity.name)) parsed.name = identity.name || parsed.name;
-    if (!quote) return parsed;
-    parsed.price = quote.price;
-    parsed.changePct = quote.changePct;
-    if (quote.volumeText) parsed.volume = quote.volumeText;
-    if (quote.dataDate) parsed.dataDate = quote.dataDate;
-    if (quote.name && !parsed.name && !isLikelyGarbledName(quote.name)) parsed.name = quote.name;
-    return parsed;
+    return stockEvalAuthority.backfillQuoteOnParsed(parsed, quote, identity);
   }
 
   private applyQuoteToBundle(
@@ -487,20 +479,7 @@ export class StockEvalService {
     quote: StockRealtimeQuote | null,
     identity: { code: string; name: string } | null,
   ): StockAiBundle | null {
-    if (!bundle?.stocks?.length) return bundle;
-    const stock = bundle.stocks[0];
-    if (identity?.code) stock.code = identity.code;
-    // 覆盖名称前先过滤乱码，避免外部行情（如新浪 GBK）乱码覆盖库表正确名称
-    if (identity?.name && !isLikelyGarbledName(identity.name)) stock.name = identity.name || stock.name;
-    if (quote) {
-      stock.price = quote.price;
-      stock.currentPrice = quote.price;
-      stock.changePct = quote.changePct;
-      stock.volume = quote.volumeText || quote.volume;
-      stock.dataDate = quote.dataDate;
-      if (quote.name && !isLikelyGarbledName(quote.name)) stock.name = quote.name;
-    }
-    return bundle;
+    return stockEvalAuthority.backfillQuoteOnBundle(bundle, quote, identity);
   }
 
   /** 用权威股东户数覆盖 parsed 字段，空值则保留 null（防止 AI 编造户数） */
@@ -508,12 +487,7 @@ export class StockEvalService {
     parsed: StockEvalParsed | null,
     holder?: StockHolderInfo | null,
   ): StockEvalParsed | null {
-    if (!parsed || !holder) return parsed;
-    parsed.holderNum = holder.holderNum;
-    parsed.holderNumChange = holder.changeNum;
-    parsed.holderNumRatio = holder.changeRatio;
-    parsed.holderDataDate = holder.endDate;
-    return parsed;
+    return stockEvalAuthority.backfillHolderOnParsed(parsed, holder);
   }
 
   /** 用权威股东户数覆盖 bundle.stocks[0] 字段 */
@@ -521,13 +495,7 @@ export class StockEvalService {
     bundle: StockAiBundle | null,
     holder?: StockHolderInfo | null,
   ): StockAiBundle | null {
-    if (!bundle?.stocks?.length || !holder) return bundle;
-    const stock = bundle.stocks[0];
-    stock.holderNum = holder.holderNum;
-    stock.holderNumChange = holder.changeNum;
-    stock.holderNumRatio = holder.changeRatio;
-    stock.holderDataDate = holder.endDate;
-    return bundle;
+    return stockEvalAuthority.backfillHolderOnBundle(bundle, holder);
   }
 
   /** 用权威融资数据覆盖 parsed 字段，空值则保留 null（防止 AI 编造融资数值） */
@@ -535,13 +503,7 @@ export class StockEvalService {
     parsed: StockEvalParsed | null,
     margin?: StockMarginInfo | null,
   ): StockEvalParsed | null {
-    if (!parsed || !margin) return parsed;
-    parsed.marginBalance = margin.marginBalance;
-    parsed.marginBalanceChangePct = margin.marginBalanceChangePct;
-    parsed.marginBuy = margin.marginBuy;
-    parsed.shortBalance = margin.shortBalance;
-    parsed.marginDataDate = margin.dataDate;
-    return parsed;
+    return stockEvalAuthority.backfillMarginOnParsed(parsed, margin);
   }
 
   /** 用权威融资数据覆盖 bundle.stocks[0] 字段 */
@@ -549,14 +511,7 @@ export class StockEvalService {
     bundle: StockAiBundle | null,
     margin?: StockMarginInfo | null,
   ): StockAiBundle | null {
-    if (!bundle?.stocks?.length || !margin) return bundle;
-    const stock = bundle.stocks[0];
-    stock.marginBalance = margin.marginBalance;
-    stock.marginBalanceChangePct = margin.marginBalanceChangePct;
-    stock.marginBuy = margin.marginBuy;
-    stock.shortBalance = margin.shortBalance;
-    stock.marginDataDate = margin.dataDate;
-    return bundle;
+    return stockEvalAuthority.backfillMarginOnBundle(bundle, margin);
   }
 
   private extractJsonObject(text: string): Record<string, any> | null {
@@ -1113,22 +1068,12 @@ export class StockEvalService {
     // 战法维度权威回写（AI 只写 analysis，signal/values 由服务端回写；与复盘口径一致）
     // 拉取失败/无 code/无启用战法时 strategyAnalysis 保持 null，不阻断 AI 主流程
     if (strategyBlock?.signals && parsedWithMargin && strategyMetas.length) {
-      const src = Array.isArray(parsedWithMargin.strategyAnalysis) ? parsedWithMargin.strategyAnalysis : [];
-      const analysisOf = (dim: string) => {
-        const it = (src as any[]).find((x) => x?.dimension === dim);
-        return it && typeof it.analysis === 'string' && it.analysis.trim() ? it.analysis : null;
-      };
-      const strategyAnalysis = strategyIndicatorService.buildStrategyAnalysis(
+      stockEvalAuthority.backfillStrategy(
+        parsedWithMargin,
+        bundleWithMargin,
         strategyMetas,
         strategyBlock.signals,
-        analysisOf,
       );
-      parsedWithMargin.strategyAnalysis = strategyAnalysis;
-      // bundle.stocks[0] 同步回写（保持 parsed 与 bundle 展示一致）
-      const firstStock = bundleWithMargin?.stocks?.[0];
-      if (firstStock && typeof firstStock === 'object') {
-        firstStock.strategyAnalysis = strategyAnalysis;
-      }
       // 战法方向落库（每股×每战法最新一条，供个股详情/首页多空模块复用；best-effort）
       await strategyIndicatorService.persistStrategyDirections(
         userId || 0,

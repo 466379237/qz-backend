@@ -5,7 +5,7 @@ import { sysConfigService } from '../../services/sysConfig.service.js';
 import { aiWorkflowRunService } from '../../services/aiWorkflowRun.service.js';
 import { logger } from '../../utils/logger.js';
 import { executeTool } from './handlers/tool.handler.js';
-import { getRuleHandler, RULE_HANDLERS } from './handlers/rule.handlers.js';
+import { getRuleHandler, RULE_HANDLERS, RULE_HANDLER_CONFIG_KEYS } from './handlers/rule.handlers.js';
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
 import { getRunController, registerRun, unregisterRun } from './runRegistry.js';
@@ -122,7 +122,57 @@ function normalizeError(error: any): WorkflowError {
   return new WorkflowError(ENGINE_ERRORS.INTERNAL.code, ENGINE_ERRORS.INTERNAL.errorCode, String(error?.message || '节点执行异常'));
 }
 
-/** 校验并规范化 definition：类型闭集、node_key 唯一、edges 指向已存在节点 */
+/**
+ * 配置里禁止出现的「实现类」字段：规则/校验节点只能声明参数，不能写表达式/脚本/模板。
+ * 这是 P0 的安全底线（配置只能选 handler_key），定义期即拒绝，不产生 run。
+ */
+const FORBIDDEN_NODE_CONFIG_KEYS = [
+  'expression', 'expr', 'code', 'script', 'eval', 'template', 'snippet', 'function', 'fn', 'body', 'python', 'sql',
+];
+
+/** 各节点类型允许的 config 顶层键（rule 走 handler 维度白名单，见 RULE_HANDLER_CONFIG_KEYS） */
+const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
+  start: [],
+  end: [],
+  llm: ['modeId', 'modelId', 'temperature', 'maxTokens', 'systemPrompt', 'input'],
+  tool: ['params'],
+  validate: ['requiredKeys', 'enums', 'expectArrayKey'],
+};
+
+function assertNodeConfigAllowed(node: WorkflowNodeDef): void {
+  const config = node.config;
+  if (config === undefined || config === null) return;
+  if (typeof config !== 'object' || Array.isArray(config)) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `节点 ${node.nodeKey} 的 config 必须是对象`);
+  }
+  for (const key of Object.keys(config as Record<string, unknown>)) {
+    if (FORBIDDEN_NODE_CONFIG_KEYS.includes(key.toLowerCase())) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        `节点 ${node.nodeKey} 的 config 含禁用字段 "${key}"：配置只能选 handler_key + 白名单参数，不能写表达式/脚本/模板实现`,
+      );
+    }
+    if (node.nodeType === 'rule') {
+      const allowed = RULE_HANDLER_CONFIG_KEYS[String(node.handlerKey ?? '').trim()];
+      if (allowed && !allowed.includes(key)) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          `节点 ${node.nodeKey} 的 config 字段 "${key}" 未在 handler ${node.handlerKey} 的白名单内（允许: ${allowed.join(', ') || '无'}）`,
+        );
+      }
+      continue;
+    }
+    const allowed = NODE_CONFIG_KEYS[node.nodeType];
+    if (allowed && !allowed.includes(key)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        `节点 ${node.nodeKey}（${node.nodeType}）的 config 字段 "${key}" 不在白名单内（允许: ${allowed.join(', ') || '无'}）`,
+      );
+    }
+  }
+}
+
+/** 校验并规范化 definition：类型闭集、node_key 唯一、edges 指向已存在节点、config 键白名单 */
 function normalizeDefinition(raw: unknown): WorkflowDefinition {
   const source = (raw ?? {}) as any;
   const nodes: WorkflowNodeDef[] = Array.isArray(source.nodes) ? source.nodes : [];
@@ -147,7 +197,10 @@ function normalizeDefinition(raw: unknown): WorkflowDefinition {
         `未知节点类型 ${nodeType}（node=${nodeKey}）；P0 仅支持 ${WORKFLOW_NODE_TYPES.join(' / ')}`,
       );
     }
-    return { ...node, nodeKey, nodeType };
+    const normalizedNode = { ...node, nodeKey, nodeType };
+    // 定义期拒绝「配置写实现」：非法 config 键不产生 run
+    assertNodeConfigAllowed(normalizedNode);
+    return normalizedNode;
   });
 
   for (const edge of edges) {
@@ -565,6 +618,33 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
     try {
       const result = await Promise.race([dispatchNode(node, ctx), abortRejection]);
       const durationMs = Date.now() - startMs;
+      // 业务阻断（如占位净化后仍不放行）：trace 记 FAILED 但保留处理后的 output_json，且不重试
+      if (result?.block) {
+        const blockError = new WorkflowError(
+          result.block.code ?? ENGINE_ERRORS.NODE_FAILED.code,
+          result.block.errorCode,
+          result.block.message,
+        );
+        lastError = blockError;
+        await aiWorkflowRunService.createStepRun({
+          runId: params.runId,
+          nodeKey: node.nodeKey,
+          nodeType: node.nodeType,
+          handlerKey: node.handlerKey ?? null,
+          seq: params.stepSeq,
+          status: 'FAILED',
+          attemptNo: attempt,
+          inputSummary: truncate(`${node.nodeType}:${node.nodeKey} ${safeJson(inputTrace)}`, TRACE_SUMMARY_LIMIT),
+          outputSummary: truncate(result.block.message, TRACE_SUMMARY_LIMIT),
+          inputJson: safeJson(inputTrace),
+          outputJson: safeJson(result.output),
+          errorMessage: truncate(`[${blockError.code}] ${blockError.errorCode}: ${blockError.message}`, 2000),
+          durationMs,
+          startedAt,
+          finishedAt: new Date(),
+        });
+        break;
+      }
       await aiWorkflowRunService.createStepRun({
         runId: params.runId,
         nodeKey: node.nodeKey,
@@ -615,6 +695,8 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         || workflowError.errorCode === ENGINE_ERRORS.UNKNOWN_NODE_TYPE.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.MISSING_HANDLER.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.INVALID_DEFINITION.errorCode
+        || workflowError.errorCode === ENGINE_ERRORS.OUTPUT_CONTRACT_INVALID.errorCode
+        || workflowError.errorCode === ENGINE_ERRORS.PLACEHOLDER_REMAINS.errorCode
       ) {
         break;
       }

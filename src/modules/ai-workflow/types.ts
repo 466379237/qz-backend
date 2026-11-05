@@ -30,6 +30,10 @@ export const ENGINE_ERRORS = {
   MAX_LLM_CALLS: { code: 2001, errorCode: 'MAX_LLM_CALLS_EXCEEDED' },
   NODE_TIMEOUT: { code: 2001, errorCode: 'NODE_TIMEOUT' },
   NODE_FAILED: { code: 2001, errorCode: 'NODE_FAILED' },
+  /** 输出契约校验不通过（字段级报错写进 message） */
+  OUTPUT_CONTRACT_INVALID: { code: 2001, errorCode: 'OUTPUT_CONTRACT_INVALID' },
+  /** 纠偏重做后仍存在占位内容：已净化置空但不放行 */
+  PLACEHOLDER_REMAINS: { code: 2001, errorCode: 'PLACEHOLDER_REMAINS' },
   CANCELLED: { code: 2001, errorCode: 'RUN_CANCELLED' },
   INTERNAL: { code: 5000, errorCode: 'INTERNAL_ERROR' },
 } as const;
@@ -90,9 +94,21 @@ export interface NodeMetrics {
   costYuan?: number;
 }
 
+/**
+ * 节点「业务阻断」信号：handler 判定结果不合规但需要保留处理后的 output 供排查时使用。
+ * 引擎会写一条 FAILED trace（output_json 保留处理后的结果），并直接终止 run（不再重试）。
+ */
+export interface NodeBlockSignal {
+  code?: number;
+  errorCode: string;
+  message: string;
+}
+
 export interface NodeExecutionResult {
   output?: any;
   metrics?: NodeMetrics;
+  /** 命中该字段即视为阻断：trace=FAILED、run 立即失败、不进入下游节点 */
+  block?: NodeBlockSignal;
 }
 
 /** 传给各节点 handler 的运行上下文 */

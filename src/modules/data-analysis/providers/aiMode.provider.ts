@@ -68,7 +68,7 @@ function isPlaceholderText(v: unknown): boolean {
 }
 
 /** 占位命中项：字段定位 + 当前占位值（供纠偏指令引用） */
-interface PlaceholderIssue {
+export interface PlaceholderIssue {
   target: string;
   value: string;
 }
@@ -85,7 +85,7 @@ const NARRATIVE_FIELDS = [
 ] as const;
 
 /** 扫描结果对象中的全部占位字段（stocks[] 叙述字段 + roleViews + 顶层 overallAnalysis/suggestions） */
-function collectPlaceholderIssues(parseResult: Record<string, any> | null): PlaceholderIssue[] {
+export function collectPlaceholderIssues(parseResult: Record<string, any> | null): PlaceholderIssue[] {
   const issues: PlaceholderIssue[] = [];
   if (!parseResult) return issues;
   const stocks = Array.isArray(parseResult.stocks) ? parseResult.stocks : [];
@@ -134,7 +134,7 @@ function buildPlaceholderCorrection(issues: PlaceholderIssue[]): string {
 }
 
 /** 净化兜底：重做后仍命中的占位字段置空（前端各块 v-if 自动隐藏，杜绝废话透出） */
-function sanitizePlaceholderFields(parseResult: Record<string, any> | null): number {
+export function sanitizePlaceholderFields(parseResult: Record<string, any> | null): number {
   if (!parseResult) return 0;
   let removed = 0;
   const stocks = Array.isArray(parseResult.stocks) ? parseResult.stocks : [];
