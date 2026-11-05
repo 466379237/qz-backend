@@ -1,5 +1,6 @@
 import { collectPlaceholderIssues, sanitizePlaceholderFields } from '../../data-analysis/providers/aiMode.provider.js';
 import * as stockEvalAuthority from '../../data-analysis/providers/business/stockEvalAuthority.js';
+import { normalizeStockEvalEnums } from '../../data-analysis/providers/business/stockEvalNormalize.js';
 import {
   ENGINE_ERRORS,
   WorkflowError,
@@ -55,6 +56,24 @@ interface OverwriteRecord {
 }
 
 /**
+ * 上下文构建节点（拆解 T22 分流配套）
+ *
+ * 权威快照与提示词由 `stockEvalService.query()` 预先构建（与 legacy 共用同一份取数与拼装逻辑），
+ * 本节点只做「透传 + 缺失即拒绝」，不在此处取数、不写 DB。
+ * 输出为裸字符串，`llm.handler` 会直接当作用户输入使用。
+ */
+export const stockEvalBuildContextHandler: NodeHandler = async (_node, ctx) => {
+  const prompt = typeof ctx.input?.prompt === 'string' ? ctx.input.prompt.trim() : '';
+  if (!prompt) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      'stockEvalBuildContext 缺少入参 prompt（应由 query() 预先构建上下文）',
+    );
+  }
+  return { output: prompt };
+};
+
+/**
  * 权威字段回写（行情 / 股东 / 融资 / 战法 signal+values）
  * 输入：上游模型输出（兼容 {parsed,bundle} / llm 节点 {data} / 裸 parseResult）
  * 输出：回写后的结果 + backfill 明细（appliedFields / overwritten / strategyDimensions）
@@ -76,6 +95,13 @@ export const stockEvalAuthorityBackfillHandler: NodeHandler = async (_node, ctx)
       ENGINE_ERRORS.INVALID_DEFINITION,
       'stockEvalAuthorityBackfill 需要上游输出包含 parsed 对象或 stocks[]（无法定位回写目标）',
     );
+  }
+
+  // 枚举字段先按 legacy normalizeParsed 同口径归一（suggest/volumeChange/sectorLinked/priceStabilized），
+  // 否则模型输出的整句（如 suggest=「关注下一期股东户数…」）会被 outputContractValidate 直接判失败。
+  if (parsed) normalizeStockEvalEnums(parsed);
+  if (bundle?.stocks?.length) {
+    for (const stock of bundle.stocks) normalizeStockEvalEnums(stock);
   }
 
   const authority = isPlainObject(ctx.input.authority) ? ctx.input.authority : {};

@@ -38,6 +38,7 @@ import {
 const ENGINE_DEFAULTS: EngineConfig = {
   enabled: false,
   rolloutUserIds: '',
+  stockEvalV1Enabled: false,
   nodeTimeoutMs: 60000,
   nodeMaxRetry: 1,
   maxSteps: 20,
@@ -91,6 +92,7 @@ export async function loadEngineConfig(): Promise<EngineConfig> {
   return {
     enabled: parseBool(map.get('ai_workflow_enabled'), ENGINE_DEFAULTS.enabled),
     rolloutUserIds: String(map.get('ai_workflow_rollout_user_ids') ?? '').trim(),
+    stockEvalV1Enabled: parseBool(map.get('ai_workflow_stock_eval_v1_enabled'), ENGINE_DEFAULTS.stockEvalV1Enabled),
     nodeTimeoutMs: parsePositiveInt(map.get('ai_workflow_node_timeout_ms'), ENGINE_DEFAULTS.nodeTimeoutMs, 'node_timeout_ms'),
     nodeMaxRetry: parsePositiveInt(map.get('ai_workflow_node_max_retry'), ENGINE_DEFAULTS.nodeMaxRetry, 'node_max_retry'),
     maxSteps: parsePositiveInt(map.get('ai_workflow_max_steps'), ENGINE_DEFAULTS.maxSteps, 'max_steps') || ENGINE_DEFAULTS.maxSteps,

@@ -1553,6 +1553,18 @@ async function runMigrations() {
       throw error;
     }
 
+    try {
+      // 167：股票测评工作流定义 seed（1 版本 + 7 节点）；编号 166 留给后续 B5 灰度补充，stock_eval_v1 从 167 起
+      const stockEvalWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '167SeedStockEvalWorkflow.sql'));
+      for (const stmt of stockEvalWorkflowStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('167SeedStockEvalWorkflow.sql 迁移完成（stock_eval_v1 定义 seed）');
+    } catch (error: any) {
+      logger.error('167 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

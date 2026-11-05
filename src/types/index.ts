@@ -902,6 +902,8 @@ export interface RunAiModeDto {
 
 /** 智能体调试运行结果 */
 export interface AiModeRunResult {
+  /** 本次运行真实发生的 LLM 调用次数（含网络重试 / JSON 修复 / 占位纠偏重做） */
+  llmCallCount?: number;
   /** 落库后的运行记录 */
   run: Record<string, any>;
   /** 拼装后的完整请求（URL/模型/messages 全文） */

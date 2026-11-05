@@ -164,6 +164,17 @@ export class AiWorkflowRunService {
     await db.update(aiWorkflowRuns).set(values as any).where(eq(aiWorkflowRuns.id, runId));
   }
 
+  /**
+   * 回落旧路径后补标记：只置 fallback_used=1，保留引擎写入的 status/error_code/error_message
+   * （拆解 T23 要求「run 记 fallback_used=1 且 error_code 保留原错误」）
+   */
+  async markFallbackUsed(runId: number): Promise<void> {
+    const db = getDb();
+    await db.update(aiWorkflowRuns)
+      .set({ fallbackUsed: true } as any)
+      .where(eq(aiWorkflowRuns.id, runId));
+  }
+
   /** 写一条节点 trace（重试时每次尝试一条，attempt_no 递增） */
   async createStepRun(input: StepRunInput): Promise<number> {
     const db = getDb();

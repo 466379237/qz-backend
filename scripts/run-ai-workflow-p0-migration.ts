@@ -29,6 +29,8 @@ const MIGRATION_FILES = [
   '163CreateAiWorkflowRunTables.sql',
   '164CreateAiTools.sql',
   '165SeedAiWorkflowConfigs.sql',
+  // B5 追加：stock_eval_v1 工作流定义 seed（编号从 167 起，166 留作灰度补充）
+  '167SeedStockEvalWorkflow.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */

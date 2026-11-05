@@ -1,5 +1,5 @@
 import type { NodeHandler } from '../types.js';
-import { placeholderSanitizeHandler, stockEvalAuthorityBackfillHandler } from './stockEval.handlers.js';
+import { placeholderSanitizeHandler, stockEvalAuthorityBackfillHandler, stockEvalBuildContextHandler } from './stockEval.handlers.js';
 import { outputContractValidateHandler } from './outputContract.handler.js';
 
 /**
@@ -41,6 +41,9 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
   /** 权威回写：行情 / 股东 / 融资 / 战法 signal+values 以服务端数据覆盖模型输出（实现见 stockEvalAuthority.ts） */
   stockEvalAuthorityBackfill: stockEvalAuthorityBackfillHandler,
 
+  /** 上下文构建：透传 query() 预先拼好的提示词给 llm 节点（不取数、不写库） */
+  stockEvalBuildContext: stockEvalBuildContextHandler,
+
   /** 防占位：检出 → 触发重做；重做用尽仍占位 → 净化置空但不放行 */
   placeholderSanitize: placeholderSanitizeHandler,
 
@@ -57,6 +60,7 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   echo: [],
   digest: [],
   stockEvalAuthorityBackfill: [],
+  stockEvalBuildContext: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

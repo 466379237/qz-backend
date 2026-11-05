@@ -82,12 +82,16 @@ export async function executeLlmNode(
     }
 
     const responseText = String(result?.responseLog ?? '');
+    // 按 provider 回传的真实次数计量：含网络重试 / JSON 修复重试 / 占位纠偏重做那一次，
+    // 避免引擎把「1 个节点」误当成「1 次模型调用」而少算成本与上限（B5 口径修正）
+    const actualCalls = Math.max(1, Number((result as any)?.llmCallCount ?? 1) || 1);
     const output = {
       aiModeRunId: runRow.id ?? null,
       modeId,
       modelId,
       temperature: temperature !== undefined && Number.isFinite(temperature) ? temperature : (runRow.temperature ?? null),
       parseStatus: result?.parseStatus ?? 'none',
+      llmCallCount: actualCalls,
       data: result?.parseResult ?? null,
       // 只留摘要，完整响应继续留在 ai_mode_runs.responseLog，避免 trace 二次放大
       contentDigest: responseText.length > 2000 ? `${responseText.slice(0, 2000)}...[TRUNCATED]` : responseText,
@@ -96,7 +100,7 @@ export async function executeLlmNode(
     return {
       output,
       metrics: {
-        llmCalls: 1,
+        llmCalls: actualCalls,
         promptTokens: Number(runRow.promptTokens ?? 0) || 0,
         completionTokens: Number(runRow.completionTokens ?? 0) || 0,
         costYuan: Number(runRow.costYuan ?? 0) || 0,

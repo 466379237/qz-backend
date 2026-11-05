@@ -496,9 +496,12 @@ export class AiModeService {
     let parseStatus: 'none' | 'success' | 'failed' = 'none';
     let parseResult: Record<string, any> | null = null;
     let runUsage: LlmUsage | undefined;
+    // 真实 LLM 调用次数（含网络重试 / 占位纠偏重做），供工作流引擎按实际口径计入 llm_calls
+    let llmCallCount = 0;
 
     try {
       const llm = await this.callLlmWithRetry(model, messages, timeout, { ...llmOptions, jsonMode: expectsJson });
+      llmCallCount += llm.attempts;
       responseLog = llm.content;
       runUsage = llm.usage;
       const parsed = this.extractJsonFromText(responseLog);
@@ -531,6 +534,7 @@ export class AiModeService {
             timeout,
             { ...llmOptions, jsonMode: expectsJson },
           );
+          llmCallCount += retry.attempts;
           const retryParsed = this.extractJsonFromText(retry.content);
           if (retryParsed.status === 'success' && retryParsed.result) {
             messages.push({ role: 'assistant', content: responseLog }, { role: 'user', content: correction });
@@ -554,7 +558,7 @@ export class AiModeService {
       null,
       2,
     );
-    return this.persistRun({
+    return this.withCallCount(await this.persistRun({
       modeId: mode.id,
       model,
       input: dto.input,
@@ -567,7 +571,7 @@ export class AiModeService {
       durationMs,
       usage: runUsage,
       runId: exec.runId,
-    });
+    }), llmCallCount);
   }
 
   /**
@@ -632,7 +636,7 @@ export class AiModeService {
 
       const stepStarted = Date.now();
       try {
-        const { content, usage, parsed } = await this.callLlmForJson(roleModel, messages, timeout, llmOptions);
+        const { content, usage, parsed, callCount } = await this.callLlmForJson(roleModel, messages, timeout, llmOptions);
         const ok = parsed.status === 'success' && !!parsed.result;
         const trace: AgentTrace = {
           role: role.key,
@@ -644,7 +648,7 @@ export class AiModeService {
           responseLog: content,
           usage,
         };
-        return { role, model: roleModel, trace, ok, requestStep };
+        return { role, model: roleModel, trace, ok, requestStep, callCount };
       } catch (error: any) {
         const trace: AgentTrace = {
           role: role.key,
@@ -656,18 +660,20 @@ export class AiModeService {
           responseLog: '',
           errorMessage: llmOptions.signal?.aborted ? '运行已取消' : this.classifyLlmError(error),
         };
-        return { role, model: roleModel, trace, ok: false, requestStep };
+        return { role, model: roleModel, trace, ok: false, requestStep, callCount: 0 };
       }
     });
 
     // traces / requestSteps 均按 roles 配置顺序排列
     const agentTraces: AgentTrace[] = roleResults.map((r) => r.trace);
     const requestSteps: any[] = roleResults.map((r) => r.requestStep);
+    // 真实调用次数：角色（含 JSON 修复重试）+ 汇总 + 汇总占位纠偏重跑
+    let llmCallCount = roleResults.reduce((sum, r) => sum + Number(r.callCount ?? 0), 0);
 
     // 用户在角色阶段点了取消：直接落 cancelled，不再走汇总
     if (llmOptions.signal?.aborted) {
       const requestLog = JSON.stringify({ runMode: 'multi_agent', steps: requestSteps }, null, 2);
-      return this.persistRun({
+      return this.withCallCount(await this.persistRun({
         modeId: mode.id,
         model,
         input: dto.input,
@@ -681,7 +687,7 @@ export class AiModeService {
         usage: this.sumUsage(agentTraces.map((t) => t.usage)),
         costYuan: this.sumCost(roleResults.map((r) => ({ model: r.model, usage: r.trace.usage }))),
         runId: exec.runId,
-      });
+      }), llmCallCount);
     }
 
     const okRoleResults = roleResults.filter((r) => r.ok);
@@ -692,7 +698,7 @@ export class AiModeService {
         `角色「${failedRole.role.name}」分析失败或未返回有效 JSON`;
       logger.warn(`多Agent角色阶段全部失败: modeId=${mode.id}, role=${failedRole.role.key}, error=${msg}`);
       const requestLog = JSON.stringify({ runMode: 'multi_agent', steps: requestSteps }, null, 2);
-      return this.persistRun({
+      return this.withCallCount(await this.persistRun({
         modeId: mode.id,
         model,
         input: dto.input,
@@ -706,7 +712,7 @@ export class AiModeService {
         usage: this.sumUsage(agentTraces.map((t) => t.usage)),
         costYuan: this.sumCost(roleResults.map((r) => ({ model: r.model, usage: r.trace.usage }))),
         runId: exec.runId,
-      });
+      }), llmCallCount);
     }
 
     if (okRoleResults.length < roleResults.length) {
@@ -758,10 +764,11 @@ export class AiModeService {
 
     const synthStarted = Date.now();
     try {
-      const { content, usage, parsed } = await this.callLlmForJson(synthModel, synthMessages, synthTimeout, {
+      const { content, usage, parsed, callCount } = await this.callLlmForJson(synthModel, synthMessages, synthTimeout, {
         ...llmOptions,
         maxTokens: synthMaxTokens,
       });
+      llmCallCount += callCount;
       responseLog = content;
       synthUsage = usage;
       parseStatus = parsed.status;
@@ -820,10 +827,11 @@ export class AiModeService {
         ];
         const retryStarted = Date.now();
         try {
-          const { content, usage, parsed } = await this.callLlmForJson(synthModel, retryMessages, synthTimeout, {
+          const { content, usage, parsed, callCount } = await this.callLlmForJson(synthModel, retryMessages, synthTimeout, {
             ...llmOptions,
             maxTokens: synthMaxTokens,
           });
+          llmCallCount += callCount;
           if (parsed.status === 'success' && parsed.result) {
             responseLog = content;
             synthUsage = this.sumUsage([synthUsage, usage]);
@@ -866,7 +874,7 @@ export class AiModeService {
     }
 
     const requestLog = JSON.stringify({ runMode: 'multi_agent', steps: requestSteps }, null, 2);
-    return this.persistRun({
+    return this.withCallCount(await this.persistRun({
       modeId: mode.id,
       model,
       input: dto.input,
@@ -883,7 +891,7 @@ export class AiModeService {
         { model: synthModel, usage: synthUsage },
       ]),
       runId: exec.runId,
-    });
+    }), llmCallCount);
   }
 
   /**
@@ -1061,10 +1069,11 @@ export class AiModeService {
     timeout: number,
     options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
     maxRetries = 2,
-  ): Promise<{ content: string; usage?: LlmUsage }> {
+  ): Promise<{ content: string; usage?: LlmUsage; attempts: number }> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.callLlm(model, messages, timeout, options);
+        const result = await this.callLlm(model, messages, timeout, options);
+        return { ...result, attempts: attempt + 1 };
       } catch (e: any) {
         if (options?.signal?.aborted) throw e;
         const status: number | undefined = e.response?.status;
@@ -1118,6 +1127,11 @@ export class AiModeService {
       }
     }
     return has ? Math.round(total * 1e6) / 1e6 : null;
+  }
+
+  /** 附上本次运行真实发生的 LLM 调用次数（工作流引擎按实际口径计入 llm_calls） */
+  private withCallCount<T extends AiModeRunResult>(result: T, llmCallCount: number): T {
+    return { ...result, llmCallCount } as T;
   }
 
   /**
@@ -1499,12 +1513,12 @@ export class AiModeService {
     messages: { role: string; content: string }[],
     timeout: number,
     options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
-  ): Promise<{ content: string; usage?: LlmUsage; parsed: { result: Record<string, any> | null; status: 'success' | 'failed' } }> {
+  ): Promise<{ content: string; usage?: LlmUsage; parsed: { result: Record<string, any> | null; status: 'success' | 'failed' }; callCount: number }> {
     const first = await this.callLlmWithRetry(model, messages, timeout, options);
     let content = first.content;
     let parsed = this.extractJsonFromText(content);
     if (parsed.status === 'success' && parsed.result) {
-      return { content, usage: first.usage, parsed };
+      return { content, usage: first.usage, parsed, callCount: first.attempts };
     }
 
     if (this.looksLikeToolCall(content) || parsed.status === 'failed') {
@@ -1520,10 +1534,10 @@ export class AiModeService {
       const second = await this.callLlmWithRetry(model, retryMessages, timeout, options);
       content = second.content;
       parsed = this.extractJsonFromText(content);
-      return { content, usage: second.usage, parsed };
+      return { content, usage: second.usage, parsed, callCount: first.attempts + second.attempts };
     }
 
-    return { content, usage: first.usage, parsed };
+    return { content, usage: first.usage, parsed, callCount: first.attempts };
   }
 
   /**

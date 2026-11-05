@@ -19,6 +19,7 @@
     "test:ai:tools": "tsx scripts/ai-tool-smoke.ts",
     "test:ai:workflow": "tsx scripts/ai-workflow-smoke.ts",
     "test:ai:contract": "tsx scripts/ai-workflow-contract-smoke.ts",
+    "test:ai:rollout": "tsx scripts/ai-workflow-rollout-smoke.ts",
     "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
     "lint": "tsc --noEmit",
     "fix:encoding": "node scripts/fix-encoding.mjs"

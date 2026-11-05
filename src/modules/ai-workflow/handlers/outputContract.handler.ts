@@ -3,7 +3,7 @@ import {
   STOCK_EVAL_STABILIZED_VALUES,
   STOCK_EVAL_SUGGEST_VALUES,
   STOCK_EVAL_VOLUME_CHANGE_VALUES,
-} from '../../data-analysis/providers/business/stockEval.provider.js';
+} from '../../../constants/stockEval.js';
 import {
   ENGINE_ERRORS,
   WorkflowError,
