@@ -61,6 +61,28 @@ export class WorkflowError extends Error {
   }
 }
 
+/**
+ * 节点失败策略（C-A 只落契约，引擎尚不消费，保持既有行为）：
+ *   inherit  = 继承全局 ai_workflow_fallback_policy（默认，等价于今天的行为）
+ *   fail     = 本节点失败即整条 run 失败
+ *   skip     = 跳过本节点、下游继续（不产出变量）
+ *   continue = 产出空占位、下游继续
+ *   fallback = 用 fallbackOutput 的静态默认值继续
+ */
+export type NodeOnErrorPolicy = 'inherit' | 'fail' | 'skip' | 'continue' | 'fallback';
+
+/**
+ * 流程级配额（C-A 只落契约，引擎默认仍读全局 sys_configs）。
+ * 全部为 null 表示「继承全局」，因此老定义行为零变化。
+ */
+export interface WorkflowLimits {
+  maxLlmCalls?: number | null;
+  maxSteps?: number | null;
+  maxCostYuan?: number | null;
+  maxConcurrency?: number | null;
+  batchMaxItems?: number | null;
+}
+
 /** 工作流节点定义（对应 ai_workflow_nodes 的摊平行） */
 export interface WorkflowNodeDef {
   nodeKey: string;
@@ -78,17 +100,49 @@ export interface WorkflowNodeDef {
   maxRetry?: number | null;
   /** 单出边冗余 */
   nextNodeKey?: string | null;
+
+  // —— v2 契约字段（纯加法：缺省即老行为，引擎本次不消费） ——
+  /** 本节点写入 run 级变量的名字；空表示不写变量 */
+  outputs?: string[];
+  /** 变量读取映射：本节点内别名 -> vars.xxx / input.xxx 路径 */
+  inputs?: Record<string, string>;
+  /** 失败策略，默认 inherit（继承全局） */
+  onError?: NodeOnErrorPolicy;
+  /** 节点最大尝试次数；null 表示继承全局 node_max_retry */
+  maxAttempts?: number | null;
+  /** onError=fallback 时的静态兜底输出 */
+  fallbackOutput?: any;
+  /** 是否有业务写副作用（影子执行时用于拦截；默认 false） */
+  writeEffect?: boolean;
+  /** 归属的批量容器 nodeKey；null 表示不在容器内 */
+  parentBatchKey?: string | null;
 }
 
 export interface WorkflowEdgeDef {
   from: string;
   to: string;
+
+  // —— v2 契约字段（纯加法：缺省即老行为） ——
+  /** 边的稳定标识，默认 `${from}->${to}` */
+  edgeKey?: string;
+  /** 分支边展示标签，默认空串 */
+  label?: string;
+  /** 同一源节点的出边优先级，升序判断；默认按声明顺序 */
+  priority?: number;
+  /** 分支条件 handler 标识；非分支边为 null */
+  conditionKey?: string | null;
+  /** 是否默认兜底边（分支节点必须恰有 1 条） */
+  isDefault?: boolean;
 }
 
 /** ai_workflow_versions.definition 的形态 */
 export interface WorkflowDefinition {
   nodes: WorkflowNodeDef[];
   edges: WorkflowEdgeDef[];
+  /** v2 契约版本号；老定义为空，规范化后补 2 */
+  schemaVersion?: number;
+  /** 流程级配额；缺省全部 null = 继承全局 */
+  limits?: WorkflowLimits;
 }
 
 /** 节点执行结果：output 进 output_json 并作为下游 prevOutput；metrics 汇总到 run 计数器 */

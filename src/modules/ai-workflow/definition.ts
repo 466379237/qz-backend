@@ -3,9 +3,50 @@ import {
   ENGINE_ERRORS,
   WORKFLOW_NODE_TYPES,
   WorkflowError,
+  type NodeOnErrorPolicy,
   type WorkflowDefinition,
+  type WorkflowEdgeDef,
+  type WorkflowLimits,
   type WorkflowNodeDef,
 } from './types.js';
+
+/**
+ * 定义契约版本：1 = P0 原始形态（无 v2 字段），2 = 本批（C-A）补全默认值后的形态。
+ * 老定义（schemaVersion 为空/1）读入后一律按 v2 补默认值，但补出来的是「继承/空值」，
+ * 引擎不消费这些字段，因此执行行为与 P0 完全一致。
+ */
+export const DEFINITION_SCHEMA_VERSION = 2;
+
+/** v2 节点字段默认值（纯加法；改这里等于改语义，需先改测试） */
+const NODE_V2_DEFAULTS = {
+  outputs: [] as string[],
+  inputs: {} as Record<string, string>,
+  onError: 'inherit' as NodeOnErrorPolicy,
+  maxAttempts: null as number | null,
+  fallbackOutput: null as any,
+  writeEffect: false,
+  parentBatchKey: null as string | null,
+};
+
+/** v2 limits 默认值：全部 null = 继承全局 sys_configs */
+const EMPTY_LIMITS: WorkflowLimits = {
+  maxLlmCalls: null,
+  maxSteps: null,
+  maxCostYuan: null,
+  maxConcurrency: null,
+  batchMaxItems: null,
+};
+
+const NODE_ON_ERROR_POLICIES: readonly NodeOnErrorPolicy[] = ['inherit', 'fail', 'skip', 'continue', 'fallback'];
+
+/** v2 limits 的键白名单 + 是否允许小数（成本允许小数，其余整数） */
+const LIMIT_KEYS: ReadonlyArray<{ key: keyof WorkflowLimits; integer: boolean }> = [
+  { key: 'maxLlmCalls', integer: true },
+  { key: 'maxSteps', integer: true },
+  { key: 'maxCostYuan', integer: false },
+  { key: 'maxConcurrency', integer: true },
+  { key: 'batchMaxItems', integer: true },
+];
 
 /**
  * 工作流定义期校验（E1 编辑器与引擎共用的唯一口径）
@@ -73,13 +114,178 @@ export function assertNodeConfigAllowed(node: WorkflowNodeDef): void {
   }
 }
 
-/** 校验并规范化 definition：类型闭集、node_key 唯一、edges 指向已存在节点、config 键白名单 */
+/** v2 节点字段名（规范化时补默认值；剥离时整体移除） */
+const NODE_V2_KEYS = ['outputs', 'inputs', 'onError', 'maxAttempts', 'fallbackOutput', 'writeEffect', 'parentBatchKey'] as const;
+/** v2 边字段名（同上） */
+const EDGE_V2_KEYS = ['edgeKey', 'label', 'priority', 'conditionKey', 'isDefault'] as const;
+
+/** 去掉对象上的指定键（用于「剥回 P0 形态」证据工具） */
+function omitKeys<T extends Record<string, any>>(source: T, keys: readonly string[]): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const key of Object.keys(source)) {
+    if (!keys.includes(key)) out[key] = source[key];
+  }
+  return out;
+}
+
+/** 规范化 outputs：只接受非空字符串数组，去空去重；缺省空数组 */
+function normalizeOutputs(raw: unknown, nodeKey: string): string[] {
+  if (raw === undefined || raw === null) return [...NODE_V2_DEFAULTS.outputs];
+  if (!Array.isArray(raw)) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + nodeKey + ' 的 outputs 必须是字符串数组');
+  }
+  const result: string[] = [];
+  for (const item of raw) {
+    const name = String(item ?? '').trim();
+    if (!name) continue;
+    if (!result.includes(name)) result.push(name);
+  }
+  return result;
+}
+
+/** 规范化 inputs：别名 -> 变量路径，值必须是非空字符串；缺省空对象 */
+function normalizeInputs(raw: unknown, nodeKey: string): Record<string, string> {
+  if (raw === undefined || raw === null) return { ...NODE_V2_DEFAULTS.inputs };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + nodeKey + ' 的 inputs 必须是对象');
+  }
+  const result: Record<string, string> = {};
+  for (const [alias, path] of Object.entries(raw as Record<string, unknown>)) {
+    const aliasName = String(alias ?? '').trim();
+    if (!aliasName) continue;
+    const pathText = String(path ?? '').trim();
+    if (!pathText) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + nodeKey + ' 的 inputs[' + aliasName + '] 不能为空');
+    }
+    result[aliasName] = pathText;
+  }
+  return result;
+}
+
+/** 规范化可空正整数：null/缺省保留 null，其余必须是 >= min 的整数 */
+function normalizeOptionalPositiveInt(raw: unknown, label: string, min: number): number | null {
+  if (raw === undefined || raw === null) return null;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, label + ' 必须是 >= ' + min + ' 的整数（当前 ' + String(raw) + '）');
+  }
+  return value;
+}
+
+/** 规范化流程级配额：未知键拒绝，null 表示继承全局 */
+function normalizeLimits(raw: unknown): WorkflowLimits {
+  const result: WorkflowLimits = { ...EMPTY_LIMITS };
+  if (raw === undefined || raw === null) return result;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, 'definition.limits 必须是对象');
+  }
+  const source = raw as Record<string, unknown>;
+  for (const key of Object.keys(source)) {
+    if (!LIMIT_KEYS.some((item) => item.key === key)) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, 'definition.limits 含未知字段: ' + key);
+    }
+  }
+  for (const item of LIMIT_KEYS) {
+    const value = source[item.key];
+    if (value === undefined || value === null) continue;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < 0 || (item.integer && !Number.isInteger(num))) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        'definition.limits.' + item.key + ' 必须是' + (item.integer ? '非负整数' : '非负数') + '（当前 ' + String(value) + '）',
+      );
+    }
+    result[item.key] = num;
+  }
+  return result;
+}
+
+/** 规范化边：from/to 原样（保持 P0 的严格口径），v2 字段补默认值 */
+function normalizeEdge(raw: any, index: number, seenEdgeKeys: Set<string>): WorkflowEdgeDef {
+  const from = String(raw?.from ?? '');
+  const to = String(raw?.to ?? '');
+  const edgeKeyProvided = raw?.edgeKey === undefined || raw?.edgeKey === null ? '' : String(raw.edgeKey).trim();
+  const edgeKey = edgeKeyProvided || from + '->' + to;
+  if (seenEdgeKeys.has(edgeKey)) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, 'edgeKey 重复: ' + edgeKey);
+  }
+  seenEdgeKeys.add(edgeKey);
+
+  const priority = normalizeOptionalPositiveInt(raw?.priority, '边 ' + edgeKey + ' 的 priority', 0);
+  const label = raw?.label === undefined || raw?.label === null ? '' : String(raw.label);
+  let conditionKey: string | null = null;
+  if (raw?.conditionKey !== undefined && raw?.conditionKey !== null && String(raw.conditionKey).trim()) {
+    conditionKey = String(raw.conditionKey).trim();
+  }
+  const isDefault = raw?.isDefault === undefined || raw?.isDefault === null ? false : Boolean(raw.isDefault);
+
+  return {
+    ...raw,
+    from,
+    to,
+    edgeKey,
+    // 声明顺序兜底：同源多出边时按声明先后判断，避免缺省 priority 全部为 0 无法排序
+    priority: priority === null ? index : priority,
+    label,
+    conditionKey,
+    isDefault,
+  };
+}
+
+/** 规范化节点的 v2 字段（纯加法：缺省即老行为） */
+function normalizeNodeV2(raw: any, nodeKey: string): Record<string, any> {
+  let onError: NodeOnErrorPolicy = NODE_V2_DEFAULTS.onError;
+  if (raw?.onError !== undefined && raw?.onError !== null && String(raw.onError).trim()) {
+    const text = String(raw.onError).trim() as NodeOnErrorPolicy;
+    if (!NODE_ON_ERROR_POLICIES.includes(text)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + nodeKey + ' 的 onError 必须是 ' + NODE_ON_ERROR_POLICIES.join(' / ') + '（当前 ' + text + '）',
+      );
+    }
+    onError = text;
+  }
+
+  let writeEffect = NODE_V2_DEFAULTS.writeEffect;
+  if (raw?.writeEffect !== undefined && raw?.writeEffect !== null) {
+    if (typeof raw.writeEffect !== 'boolean') {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + nodeKey + ' 的 writeEffect 必须是布尔值');
+    }
+    writeEffect = raw.writeEffect;
+  }
+
+  let parentBatchKey: string | null = null;
+  if (raw?.parentBatchKey !== undefined && raw?.parentBatchKey !== null && String(raw.parentBatchKey).trim()) {
+    parentBatchKey = String(raw.parentBatchKey).trim();
+  }
+
+  return {
+    ...raw,
+    nodeKey,
+    outputs: normalizeOutputs(raw?.outputs, nodeKey),
+    inputs: normalizeInputs(raw?.inputs, nodeKey),
+    onError,
+    maxAttempts: normalizeOptionalPositiveInt(raw?.maxAttempts, '节点 ' + nodeKey + ' 的 maxAttempts', 1),
+    fallbackOutput: raw?.fallbackOutput === undefined ? NODE_V2_DEFAULTS.fallbackOutput : raw.fallbackOutput,
+    writeEffect,
+    parentBatchKey,
+  };
+}
+
+/**
+ * 校验并规范化 definition：类型闭集、node_key 唯一、edges 指向已存在节点、config 键白名单，
+ * 并为 v2 字段补默认值（纯加法，不改变任何既有执行语义）。
+ *
+ * 兼容性契约：
+ *   - 老定义（无 schemaVersion / 无 v2 字段）读入后得到 schemaVersion=2 + 默认值；
+ *   - 默认值全部是「继承 / 空值」：onError='inherit'、limits 全 null、edge 的 isDefault=false、
+ *     node 的 writeEffect=false，引擎当前不消费，因此执行路径与 P0 完全一致；
+ *   - 用 stripDefinitionV2Defaults() 剥回 P0 形态后必须与原文逐字段相等（单测断言）。
+ */
 export function normalizeDefinition(raw: unknown): WorkflowDefinition {
   const source = (raw ?? {}) as any;
   const nodes: WorkflowNodeDef[] = Array.isArray(source.nodes) ? source.nodes : [];
-  const edges: Array<{ from: string; to: string }> = Array.isArray(source.edges)
-    ? source.edges.map((edge: any) => ({ from: String(edge?.from ?? ''), to: String(edge?.to ?? '') }))
-    : [];
+  const rawEdges: any[] = Array.isArray(source.edges) ? source.edges : [];
   if (!nodes.length) {
     throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '工作流定义缺少 nodes');
   }
@@ -98,21 +304,78 @@ export function normalizeDefinition(raw: unknown): WorkflowDefinition {
         '未知节点类型 ' + nodeType + ' (node=' + nodeKey + ')；P0 仅支持 ' + WORKFLOW_NODE_TYPES.join(' / '),
       );
     }
-    const normalizedNode = { ...node, nodeKey, nodeType };
+    const normalizedNode = normalizeNodeV2(node, nodeKey);
+    normalizedNode.nodeType = nodeType;
     // 定义期拒绝「配置写实现」：非法 config 键不产生 run
-    assertNodeConfigAllowed(normalizedNode);
-    return normalizedNode;
+    assertNodeConfigAllowed(normalizedNode as WorkflowNodeDef);
+    return normalizedNode as WorkflowNodeDef;
   });
 
-  for (const edge of edges) {
-    if (!seen.has(edge.from) || !seen.has(edge.to)) {
+  // 端点校验先于边字段规范化：与 P0 的报错优先级保持一致
+  for (const edge of rawEdges) {
+    const from = String(edge?.from ?? '');
+    const to = String(edge?.to ?? '');
+    if (!seen.has(from) || !seen.has(to)) {
       throw WorkflowError.from(
         ENGINE_ERRORS.INVALID_DEFINITION,
-        'edges 指向不存在的节点: ' + edge.from + ' -> ' + edge.to,
+        'edges 指向不存在的节点: ' + from + ' -> ' + to,
       );
     }
   }
-  return { nodes: normalizedNodes, edges };
+
+  const seenEdgeKeys = new Set<string>();
+  const normalizedEdges = rawEdges.map((edge, index) => normalizeEdge(edge, index, seenEdgeKeys));
+
+  return {
+    nodes: normalizedNodes,
+    edges: normalizedEdges,
+    schemaVersion: DEFINITION_SCHEMA_VERSION,
+    limits: normalizeLimits(source.limits),
+  };
+}
+
+/**
+ * 把规范化后的定义剥回 P0 形态（去掉所有 v2 字段与 schemaVersion/limits）。
+ * 用途：证明「v2 规范化是纯加法」——老定义 → normalize → strip 后必须与原文逐字段相等。
+ */
+export function stripDefinitionV2Defaults(def: WorkflowDefinition): { nodes: Record<string, any>[]; edges: Record<string, any>[] } {
+  return {
+    nodes: (def.nodes ?? []).map((node) => omitKeys(node as Record<string, any>, NODE_V2_KEYS)),
+    edges: (def.edges ?? []).map((edge) => omitKeys(edge as Record<string, any>, EDGE_V2_KEYS)),
+  };
+}
+
+/** 解析后的流程级配额：未被 definition 覆盖的键取调用方传入的全局值 */
+export interface ResolvedWorkflowLimits {
+  maxLlmCalls: number | null;
+  maxSteps: number | null;
+  maxCostYuan: number | null;
+  maxConcurrency: number | null;
+  batchMaxItems: number | null;
+}
+
+/**
+ * 合并 definition.limits 与全局 sys_configs。
+ * 本批（C-A）只提供函数，引擎尚未接入（C-D 才接），因此当前执行行为不变。
+ */
+export function resolveLimits(
+  def: WorkflowDefinition | null | undefined,
+  globalFallback: Partial<ResolvedWorkflowLimits> = {},
+): ResolvedWorkflowLimits {
+  const fromDef = def?.limits ?? {};
+  const pick = (key: keyof ResolvedWorkflowLimits): number | null => {
+    const local = fromDef[key as keyof WorkflowLimits];
+    if (typeof local === 'number') return local;
+    const global = globalFallback[key];
+    return typeof global === 'number' ? global : null;
+  };
+  return {
+    maxLlmCalls: pick('maxLlmCalls'),
+    maxSteps: pick('maxSteps'),
+    maxCostYuan: pick('maxCostYuan'),
+    maxConcurrency: pick('maxConcurrency'),
+    batchMaxItems: pick('batchMaxItems'),
+  };
 }
 
 /**

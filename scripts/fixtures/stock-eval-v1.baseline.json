@@ -1,0 +1,91 @@
+{
+  "workflowKey": "stock_eval_v1",
+  "schemaVersion": 2,
+  "seedDefinitionSha256": "9023f4594e882a0f5c5bf202ec88f21a63157ffbe9db474c334da509c55f1250",
+  "normalizedDefinitionHash": "1312069318b8978b070ee9e6e62648952b1a5e2853dd13aaf9163b9b123907f5",
+  "nodeCount": 7,
+  "edgeCount": 6,
+  "nodes": [
+    {
+      "nodeKey": "start",
+      "nodeType": "start",
+      "handlerKey": null,
+      "config": null
+    },
+    {
+      "nodeKey": "buildContext",
+      "nodeType": "rule",
+      "handlerKey": "stockEvalBuildContext",
+      "config": {}
+    },
+    {
+      "nodeKey": "evaluate",
+      "nodeType": "llm",
+      "handlerKey": null,
+      "config": {
+        "temperature": 0
+      }
+    },
+    {
+      "nodeKey": "backfill",
+      "nodeType": "rule",
+      "handlerKey": "stockEvalAuthorityBackfill",
+      "config": {}
+    },
+    {
+      "nodeKey": "placeholder",
+      "nodeType": "rule",
+      "handlerKey": "placeholderSanitize",
+      "config": {
+        "maxRedo": 1
+      }
+    },
+    {
+      "nodeKey": "contract",
+      "nodeType": "rule",
+      "handlerKey": "outputContractValidate",
+      "config": {}
+    },
+    {
+      "nodeKey": "end",
+      "nodeType": "end",
+      "handlerKey": null,
+      "config": null
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "buildContext"
+    },
+    {
+      "from": "buildContext",
+      "to": "evaluate"
+    },
+    {
+      "from": "evaluate",
+      "to": "backfill"
+    },
+    {
+      "from": "backfill",
+      "to": "placeholder"
+    },
+    {
+      "from": "placeholder",
+      "to": "contract"
+    },
+    {
+      "from": "contract",
+      "to": "end"
+    }
+  ],
+  "limits": {
+    "maxLlmCalls": null,
+    "maxSteps": null,
+    "maxCostYuan": null,
+    "maxConcurrency": null,
+    "batchMaxItems": null
+  },
+  "currentVersionId": 55,
+  "currentVersionIdSource": "用户口径（DB 离线，待复核）"
+}

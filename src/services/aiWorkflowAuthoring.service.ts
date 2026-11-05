@@ -1,13 +1,9 @@
-import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { aiTools, aiWorkflows, aiWorkflowNodes, aiWorkflowVersions } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
-import {
-  assertDefinitionForSave,
-  FORBIDDEN_NODE_CONFIG_KEYS,
-  NODE_CONFIG_KEYS,
-} from '../modules/ai-workflow/definition.js';
+import { assertDefinitionForSave, FORBIDDEN_NODE_CONFIG_KEYS, NODE_CONFIG_KEYS } from '../modules/ai-workflow/definition.js';
+import { hashDefinition } from '../modules/ai-workflow/hash.js';
 import { RULE_HANDLER_CONFIG_KEYS, RULE_HANDLERS } from '../modules/ai-workflow/handlers/rule.handlers.js';
 import { ENGINE_ERRORS, WORKFLOW_NODE_TYPES, WorkflowError, type WorkflowDefinition } from '../modules/ai-workflow/types.js';
 
@@ -75,20 +71,6 @@ export interface RollbackResult {
   /** 回滚前后版本总数应完全相同（证明没有复制新版本） */
   versionCount: number;
   enabled: boolean;
-}
-
-/** 递归按 key 排序，保证同样的图得到同样的 hash（判断「草稿是否有改动」用） */
-function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const keys = Object.keys(value as Record<string, unknown>).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify((value as any)[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(value ?? null);
-}
-
-function hashDefinition(definition: WorkflowDefinition): string {
-  return createHash('sha256').update(stableStringify(definition)).digest('hex');
 }
 
 /** 统一节点行形态：只落库已知字段，避免前端多余字段被当成定义的一部分 */

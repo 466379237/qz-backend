@@ -23,6 +23,7 @@
     "test:ai:stockeval-bundle": "tsx scripts/stock-eval-bundle-converge-smoke.ts",
     "test:ai:editor": "tsx scripts/ai-workflow-editor-smoke.ts",
     "test:ai:publish": "tsx scripts/ai-workflow-publish-smoke.ts",
+    "test:ai:definition": "tsx scripts/ai-workflow-definition-check.ts",
     "compare:stock-eval": "tsx scripts/compare-stock-eval.ts",
     "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
     "lint": "tsc --noEmit",

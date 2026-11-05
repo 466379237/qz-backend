@@ -195,16 +195,16 @@ class AiWorkflowRegistryService {
       edges = Array.isArray(definition?.edges) ? definition.edges : [];
 
       // 节点表是执行事实源；历史版本可能未落节点表，回退 definition.nodes
-      // 画布坐标只存在于 definition.nodes[].position（节点表无坐标列），因此从 definition 合并回投影
+      // 画布坐标与 v2 契约字段（outputs/inputs/onError/...）只存在于 definition.nodes，节点表无对应列，
+      // 因此按 nodeKey 从 definition 合并回投影，避免「读出来再保存」时丢掉 v2 字段。
       const defNodes: any[] = Array.isArray(definition?.nodes) ? definition.nodes : [];
-      const positionMap = new Map<string, { x: number; y: number }>();
+      const defNodeMap = new Map<string, Record<string, any>>();
       for (const item of defNodes) {
-        const position = item?.position;
-        if (!position) continue;
-        const x = Number(position.x);
-        const y = Number(position.y);
-        if (Number.isFinite(x) && Number.isFinite(y)) positionMap.set(String(item.nodeKey), { x, y });
+        if (!item) continue;
+        defNodeMap.set(String(item.nodeKey), item as Record<string, any>);
       }
+      /** v2 节点字段：只在 definition 中显式存在时才合并（不凭空补默认值，已发布版本读回保持原样） */
+      const NODE_V2_MERGE_KEYS = ['outputs', 'inputs', 'onError', 'maxAttempts', 'fallbackOutput', 'writeEffect', 'parentBatchKey'] as const;
       const nodeRows = await db
         .select({
           nodeKey: aiWorkflowNodes.nodeKey,
@@ -222,8 +222,19 @@ class AiWorkflowRegistryService {
         .orderBy(asc(aiWorkflowNodes.seq), asc(aiWorkflowNodes.id));
       nodes = nodeRows.length
         ? nodeRows.map((row) => {
-            const position = positionMap.get(String(row.nodeKey));
-            return position ? { ...row, position } : row;
+            const defNode = defNodeMap.get(String(row.nodeKey));
+            if (!defNode) return row;
+            const merged: Record<string, any> = { ...row };
+            const position = defNode.position;
+            if (position) {
+              const x = Number(position.x);
+              const y = Number(position.y);
+              if (Number.isFinite(x) && Number.isFinite(y)) merged.position = { x, y };
+            }
+            for (const key of NODE_V2_MERGE_KEYS) {
+              if (defNode[key] !== undefined) merged[key] = defNode[key];
+            }
+            return merged;
           })
         : defNodes;
       selectedVersion = { id: Number(selected.id), versionNo: Number(selected.versionNo), status: selected.status };
