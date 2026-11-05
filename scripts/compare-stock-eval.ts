@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { initDatabase, getDb } from '../src/config/database.js';
 import { aiModes, aiWorkflows, aiWorkflowRuns, aiWorkflowStepRuns, stockPool, stockPrices, sysConfigs } from '../src/db/schema.js';
 import { stockEvalService } from '../src/modules/data-analysis/providers/business/stockEval.provider.js';
+import { dataFetch } from '../src/modules/data-fetch/index.js';
 import { aiModeService, collectPlaceholderIssues } from '../src/modules/data-analysis/providers/aiMode.provider.js';
 import { resolveStockEvalRollout, updateWorkflowConfig } from '../src/modules/ai-workflow/rollout.service.js';
 import {
@@ -112,6 +113,36 @@ function instrumentLlmCost() {
     stat.completionTokens += Number(result?.run?.completionTokens ?? 0) || 0;
     stat.costYuan += Number(result?.run?.costYuan ?? 0) || 0;
     return result;
+  };
+}
+
+/**
+ * 冻结行情快照（对照口径要求「同一交易日、同一行情」）。
+ * 盘中逐笔跳动会让两条路径拿到的 price/changePct/volume 不同，提示词里的权威快照也跟着变，
+ * 此时 L1 差异与实现无关，纯粹是两次取数时刻不同。这里按 keyword 记住第一次取到的快照，
+ * 后续所有阶段复用（每次返回深拷贝，避免共享对象被就地改写），保证对照前提成立。
+ */
+function freezeMarketSnapshot() {
+  const cache = new Map<string, any>();
+  const original = stockEvalService.resolveMarketSnapshot.bind(stockEvalService);
+  (stockEvalService as any).resolveMarketSnapshot = async (keyword: string) => {
+    if (!cache.has(keyword)) cache.set(keyword, await original(keyword));
+    const cached = cache.get(keyword);
+    return cached && typeof cached === 'object' ? JSON.parse(JSON.stringify(cached)) : cached;
+  };
+}
+
+/**
+ * 冻结日 K 快照（同上，盘中最新收盘价会逐笔变化，战法权威快照的 values.close 随之变化）。
+ * legacy 与工作流都经 dataAnalysis.strategy.analyzeBlock 取日K，这里只冻结最底层行情源。
+ */
+function freezeKlines() {
+  const cache = new Map<string, any>();
+  const original = (dataFetch.kline as any).getDaily.bind(dataFetch.kline);
+  (dataFetch.kline as any).getDaily = async (params: any) => {
+    const key = String(params?.code ?? '');
+    if (!cache.has(key)) cache.set(key, await original(params));
+    return JSON.parse(JSON.stringify(cache.get(key)));
   };
 }
 
@@ -445,6 +476,8 @@ async function queryWithValidOutput(keyword: string, phase: string): Promise<any
 async function main() {
   await initDatabase();
   instrumentLlmCost();
+  freezeMarketSnapshot();
+  freezeKlines();
 
   const workflowId = await requireWorkflow();
   const mode = await stockEvalService.resolveStockEvalAiMode({ requireEnabled: true });

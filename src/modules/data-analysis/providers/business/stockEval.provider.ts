@@ -643,7 +643,12 @@ export class StockEvalService {
     return views;
   }
 
-  /** 从 parseResult / 文本中取出包络与单股 */
+  /**
+   * 从 parseResult / 文本中取出包络与单股
+   *
+   * 单股输入时的 stocks 收敛放在 stockEvalAuthority.convergeSingleStockBundle（与工作流回写节点共用同一实现），
+   * 此处只负责把包络解出来再交给它，避免两条路径各写一份收敛逻辑。
+   */
   extractBundleAndStock(raw: Record<string, any> | null, keyword = ''): {
     bundle: StockAiBundle | null;
     stockRaw: Record<string, any> | null;
@@ -651,32 +656,29 @@ export class StockEvalService {
     if (!raw || typeof raw !== 'object') {
       return { bundle: null, stockRaw: null };
     }
+    let bundle: StockAiBundle | null = null;
     if (Array.isArray(raw.stocks) && raw.stocks.length > 0) {
       const stocks = raw.stocks.filter((s) => s && typeof s === 'object');
-      const bundle: StockAiBundle = {
+      bundle = {
         summary: raw.summary && typeof raw.summary === 'object' ? raw.summary : null,
         stocks,
         overallAnalysis: raw.overallAnalysis != null ? String(raw.overallAnalysis) : '',
         suggestions: Array.isArray(raw.suggestions) ? raw.suggestions.map((x) => String(x)) : [],
       };
-      let stockRaw = stocks[0];
-      const kw = keyword.trim();
-      if (kw) {
-        const matched = stocks.find((s) =>
-          String(s.code || '') === kw || String(s.name || '').includes(kw),
-        );
-        if (matched) stockRaw = matched;
-      }
-      return { bundle, stockRaw };
+    } else if (raw.code || raw.name || raw.suggest) {
+      // 扁平单股
+      bundle = { summary: null, stocks: [raw], overallAnalysis: '', suggestions: [] };
     }
-    // 扁平单股
-    if (raw.code || raw.name || raw.suggest) {
-      return {
-        bundle: { summary: null, stocks: [raw], overallAnalysis: '', suggestions: [] },
-        stockRaw: raw,
-      };
+    if (!bundle) return { bundle: null, stockRaw: null };
+
+    const conv = stockEvalAuthority.convergeSingleStockBundle(bundle, keyword);
+    if (conv.reason === 'no_match' || conv.reason === 'ambiguous') {
+      // 明确兜底：单股意图但输出未唯一命中，记录告警后按「候选首条」继续，不静默、不丢失多股包络
+      logger.warn(
+        `[stock-eval] 单股输入未能唯一匹配：keyword=${keyword}, reason=${conv.reason}, 候选=${conv.matchedCount}`,
+      );
     }
-    return { bundle: null, stockRaw: null };
+    return { bundle: conv.bundle, stockRaw: conv.stockRaw };
   }
 
   /**

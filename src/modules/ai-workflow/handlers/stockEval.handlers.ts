@@ -1,6 +1,7 @@
 import { collectPlaceholderIssues, sanitizePlaceholderFields } from '../../data-analysis/providers/aiMode.provider.js';
 import * as stockEvalAuthority from '../../data-analysis/providers/business/stockEvalAuthority.js';
 import { normalizeStockEvalEnums } from '../../data-analysis/providers/business/stockEvalNormalize.js';
+import { logger } from '../../../utils/logger.js';
 import {
   ENGINE_ERRORS,
   WorkflowError,
@@ -83,12 +84,31 @@ export const stockEvalAuthorityBackfillHandler: NodeHandler = async (_node, ctx)
   const root: Record<string, any> = { ...prev };
   const data = isPlainObject(root.data) ? root.data : null;
 
-  const bundle = isPlainObject(root.bundle) && Array.isArray(root.bundle.stocks)
+  let bundle = isPlainObject(root.bundle) && Array.isArray(root.bundle.stocks)
     ? root.bundle
     : (Array.isArray(root.stocks) ? root : (data && Array.isArray(data.stocks) ? data : null));
-  const parsed = isPlainObject(root.parsed)
+
+  // 单股输入确定性收敛（与 legacy extractBundleAndStock 共用同一份纯函数）：
+  // 模型偶尔对单股请求返回多只，若不收敛，下游契约/响应会把整包多股带出去，
+  // 导致 L2 stocksLen 与 L4 稳定性永远无法稳定（B6 已定性为模型噪声）。
+  const keyword = String((ctx.input as any)?.keyword ?? '');
+  let convergedParsed: Record<string, any> | null = null;
+  if (bundle) {
+    const conv = stockEvalAuthority.convergeSingleStockBundle(bundle as any, keyword);
+    bundle = conv.bundle as any;
+    if (conv.reason === 'no_match' || conv.reason === 'ambiguous') {
+      logger.warn(
+        `[ai-workflow] stockEvalAuthorityBackfill 单股输入未能唯一匹配：keyword=${keyword}, reason=${conv.reason}, 候选=${conv.matchedCount}`,
+      );
+    }
+    // 收敛生效时，模型自带的 parsed 很可能指向它多输出的第一只，改用命中那只，避免下游取错股票
+    if (conv.converged) convergedParsed = conv.stockRaw;
+  }
+
+  const parsed = isPlainObject(root.parsed) && !convergedParsed
     ? root.parsed
-    : (bundle?.stocks?.[0] && isPlainObject(bundle.stocks[0]) ? bundle.stocks[0] : null);
+    : (convergedParsed
+      ?? (bundle?.stocks?.[0] && isPlainObject(bundle.stocks[0]) ? bundle.stocks[0] : null));
 
   if (!parsed && !bundle) {
     throw WorkflowError.from(

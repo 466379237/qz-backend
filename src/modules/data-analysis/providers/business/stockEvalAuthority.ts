@@ -116,6 +116,93 @@ export function backfillMarginOnBundle(
 }
 
 /**
+ * 单股/多股输入判定：
+ *   - 命中 ≥2 个 6 位代码，或含对比连接词（和/与/、/对比…）→ 视为多股输入，保留原有多股包络语义；
+ *   - 其余视为单股输入。
+ * 多股输入不做收敛，避免顺手破坏「对比茅台和五粮液」这类既有场景。
+ */
+const MULTI_STOCK_HINT = /(对比|比较|区别|差异|vs|VS|、|，|,|；|;|和|与|及)/;
+
+export function isSingleStockKeyword(keyword: string): boolean {
+  const kw = keyword.trim();
+  if (!kw) return false;
+  const codes = kw.match(/\d{6}/g) ?? [];
+  if (codes.length >= 2) return false;
+  return !MULTI_STOCK_HINT.test(kw);
+}
+
+export type BundleConvergeReason =
+  | 'no_stocks'
+  | 'no_keyword'
+  | 'already_single'
+  | 'multi_stock_input'
+  | 'unique_match'
+  | 'no_match'
+  | 'ambiguous';
+
+export interface BundleConvergeResult {
+  bundle: StockAiBundle | null;
+  stockRaw: Record<string, any> | null;
+  /** 是否真的把 stocks 收敛成了单条 */
+  converged: boolean;
+  reason: BundleConvergeReason;
+  /** 命中的候选条数（0=未命中，>1=同名/同码多条，属歧义） */
+  matchedCount: number;
+}
+
+/**
+ * 单股输入下把 bundle.stocks 确定性收敛为「keyword 命中的那一只」。
+ *
+ * 背景（B6 结论）：同一份请求文本下模型会随机返回 1 只或多只股票，legacy 与工作流同等复现，
+ * 导致 L2 stocksLen / L4 稳定性永远无法稳定 100%。收敛放在新旧两条路径共用的纯函数里，
+ * 行为只由 keyword 与模型输出决定，与执行载体无关。
+ *
+ * 兜底口径（不静默取第一条）：
+ *   - no_match（单股意图但输出里没有命中）→ 保留原 stocks，stockRaw 回退首条，由调用方 warn；
+ *   - ambiguous（同名/同码多条）→ 不收敛，stockRaw 取「候选中的第一条」，由调用方 warn；
+ *   - multi_stock_input → 完全沿用既有语义（不收敛、stockRaw 取首条）。
+ */
+export function convergeSingleStockBundle(
+  bundle: StockAiBundle | null,
+  keyword: string,
+): BundleConvergeResult {
+  const stocks = Array.isArray(bundle?.stocks) ? bundle!.stocks : [];
+  if (!bundle || !stocks.length) {
+    return { bundle, stockRaw: null, converged: false, reason: 'no_stocks', matchedCount: 0 };
+  }
+  const kw = String(keyword ?? '').trim();
+  if (!kw) {
+    return { bundle, stockRaw: stocks[0], converged: false, reason: 'no_keyword', matchedCount: 0 };
+  }
+  if (!isSingleStockKeyword(kw)) {
+    return { bundle, stockRaw: stocks[0], converged: false, reason: 'multi_stock_input', matchedCount: 0 };
+  }
+
+  // 先精确匹配（代码全等 / 名称全等），没有再做名称包含匹配（兼容「茅台」这类简称输入）
+  const exact = stocks.filter((s) => String(s?.code ?? '') === kw || String(s?.name ?? '').trim() === kw);
+  const candidates = exact.length
+    ? exact
+    : stocks.filter((s) => String(s?.name ?? '').includes(kw));
+
+  if (candidates.length === 0) {
+    return { bundle, stockRaw: stocks[0], converged: false, reason: 'no_match', matchedCount: 0 };
+  }
+  if (candidates.length > 1) {
+    return { bundle, stockRaw: candidates[0], converged: false, reason: 'ambiguous', matchedCount: candidates.length };
+  }
+  if (stocks.length === 1) {
+    return { bundle, stockRaw: candidates[0], converged: false, reason: 'already_single', matchedCount: 1 };
+  }
+  return {
+    bundle: { ...bundle, stocks: [candidates[0]] },
+    stockRaw: candidates[0],
+    converged: true,
+    reason: 'unique_match',
+    matchedCount: 1,
+  };
+}
+
+/**
  * 战法维度权威回写：AI 只写 analysis，signal/values/direction 由服务端按统一信号契约回算。
  * 返回值同时写入 parsed.strategyAnalysis 与 bundle.stocks[0].strategyAnalysis（保持两处展示一致）。
  */
