@@ -10,10 +10,11 @@ import {
   validateGraphShape,
 } from '../src/modules/ai-workflow/definition.js';
 import { hashDefinition, stableStringify } from '../src/modules/ai-workflow/hash.js';
+import { selectBranchEdge } from '../src/modules/ai-workflow/handlers/branch.handlers.js';
 import type { WorkflowDefinition } from '../src/modules/ai-workflow/types.js';
 
 /**
- * C-A 定义契约检查（不依赖 DB / API，可离线执行）
+ * C-A / C-B 定义契约检查（不依赖 DB / API，可离线执行）
  *
  * 覆盖三件事：
  *   1) v2 规范化是纯加法：stock_eval_v1 老定义 → normalize → 剥回 P0 形态必须逐字段相等；
@@ -35,16 +36,37 @@ const EXPECTED_CURRENT_VERSION_ID = 55;
 
 let passed = 0;
 let failed = 0;
+/** 异步断言（branch 选边）完成后统一计数，避免 PASS 先于断言结果打印 */
+const pendingChecks: Promise<void>[] = [];
 
-function check(name: string, fn: () => void): void {
+function check(name: string, fn: () => void | Promise<void>): void {
   try {
-    fn();
+    const result = fn();
+    if (result && typeof (result as Promise<void>).then === 'function') {
+      pendingChecks.push(
+        (result as Promise<void>)
+          .then(() => {
+            passed += 1;
+            console.log('  PASS ' + name);
+          })
+          .catch((error) => {
+            failed += 1;
+            console.log('  FAIL ' + name + ' :: ' + (error instanceof Error ? error.message : String(error)));
+          }),
+      );
+      return;
+    }
     passed += 1;
     console.log('  PASS ' + name);
   } catch (error) {
     failed += 1;
     console.log('  FAIL ' + name + ' :: ' + (error instanceof Error ? error.message : String(error)));
   }
+}
+
+/** 规范化 + 图校验（与保存草稿走同一条路径） */
+function normalizeAndValidate(raw: unknown): WorkflowDefinition {
+  return assertDefinitionForSave(raw);
 }
 
 function assertEqual(actual: unknown, expected: unknown, label: string): void {
@@ -107,7 +129,7 @@ function buildBaseline(rawText: string, def: WorkflowDefinition) {
   };
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const updateBaseline = process.argv.includes('--update-baseline');
   const rawText = readFileSync(FIXTURE_PATH, 'utf8');
   const migrationSql = readFileSync(MIGRATION_PATH, 'utf8');
@@ -235,11 +257,132 @@ function main(): void {
     expectInvalid(() => normalizeDefinition({ nodes, edges: [] }), '禁用字段');
   });
   check('未知节点类型仍然被拒绝（回归）', () => {
-    const nodes = [{ nodeKey: 'x', nodeType: 'branch' }];
+    const nodes = [{ nodeKey: 'x', nodeType: 'approval' }];
     expectInvalid(() => normalizeDefinition({ nodes, edges: [] }), '未知节点类型');
   });
 
-  // ⑦ 基线快照
+  // ⑦ branch（C-B）：校验边界 + 短路选择
+  const branchRaw = () => ({
+    nodes: [
+      { nodeKey: 'start', nodeType: 'start', nodeName: '开始' },
+      { nodeKey: 'decide', nodeType: 'branch', nodeName: '是否有数据' },
+      { nodeKey: 'withItems', nodeType: 'rule', nodeName: '有数据', handlerKey: 'noop' },
+      { nodeKey: 'emptyPath', nodeType: 'rule', nodeName: '无数据', handlerKey: 'noop' },
+      { nodeKey: 'fallbackPath', nodeType: 'rule', nodeName: '兜底', handlerKey: 'noop' },
+      { nodeKey: 'end', nodeType: 'end', nodeName: '结束' },
+    ],
+    edges: [
+      { from: 'start', to: 'decide' },
+      { from: 'decide', to: 'withItems', label: '有内容', conditionKey: 'output.hasContent', priority: 0 },
+      { from: 'decide', to: 'emptyPath', label: '无内容', conditionKey: 'output.noContent', priority: 1 },
+      { from: 'decide', to: 'fallbackPath', label: '默认', isDefault: true, priority: 2 },
+      { from: 'withItems', to: 'end' },
+      { from: 'emptyPath', to: 'end' },
+      { from: 'fallbackPath', to: 'end' },
+    ],
+  });
+
+  check('branch 图通过校验（≥2 出边 / 恰 1 default / 条件与标签齐全）', () => {
+    validateGraphShape(normalizeDefinition(branchRaw()));
+  });
+
+  check('非 branch 节点多出边仍被拒（报错含节点与出边列表）', () => {
+    const raw = branchRaw();
+    raw.nodes[1].nodeType = 'rule'; // decide 改成 rule
+    raw.nodes[1].handlerKey = 'noop';
+    expectInvalid(() => normalizeAndValidate(raw), '单出边');
+  });
+
+  check('branch 只有 1 条出边被拒', () => {
+    const raw = branchRaw();
+    // 只留下 withItems 一条出边（并让它成为默认，避免先撞到 default 校验）
+    raw.edges = raw.edges.filter((e) => !(e.from === 'decide' && e.to !== 'withItems'));
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' ? { from: e.from, to: e.to, isDefault: true, label: '默认', priority: 0 } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '至少需要 2 条出边');
+  });
+
+  check('branch 没有 default 边被拒', () => {
+    const raw = branchRaw();
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' && e.isDefault ? { ...e, isDefault: false, conditionKey: 'output.arrayEmpty' } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '恰有 1 条 isDefault');
+  });
+
+  check('branch 有 2 条 default 边被拒', () => {
+    const raw = branchRaw();
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' ? { ...e, isDefault: true, conditionKey: null } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '恰有 1 条 isDefault');
+  });
+
+  check('branch 非默认边缺 conditionKey 被拒', () => {
+    const raw = branchRaw();
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' && e.to === 'withItems' ? { ...e, conditionKey: null } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '缺少 conditionKey');
+  });
+
+  check('branch 未注册 conditionKey 被拒', () => {
+    const raw = branchRaw();
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' && e.to === 'withItems' ? { ...e, conditionKey: 'expression:1+1' } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '未注册');
+  });
+
+  check('branch 非默认边缺 label 被拒', () => {
+    const raw = branchRaw();
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' && e.to === 'emptyPath' ? { ...e, label: '' } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '缺少 label');
+  });
+
+  check('branch 出边 priority 重复被拒', () => {
+    const raw = branchRaw();
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' && e.to === 'emptyPath' ? { ...e, priority: 0 } : e));
+    expectInvalid(() => normalizeAndValidate(raw), 'priority 必须唯一');
+  });
+
+  check('branch 默认边不允许配置 conditionKey', () => {
+    const raw = branchRaw();
+    raw.edges = raw.edges.map((e) => (e.from === 'decide' && e.isDefault ? { ...e, conditionKey: 'output.noContent' } : e));
+    expectInvalid(() => normalizeAndValidate(raw), '不能配置 conditionKey');
+  });
+
+  const branchNode = normalizeDefinition(branchRaw()).nodes.find((n) => n.nodeKey === 'decide') as any;
+  const branchEdges = normalizeDefinition(branchRaw()).edges.filter((e) => e.from === 'decide');
+
+  check('branch 短路：第一条命中即停，其余未求值', async () => {
+    const decision = await selectBranchEdge(branchNode, branchEdges, { prevOutput: { stocks: [{ code: '600000' }] }, input: {} } as any);
+    assertEqual(decision.evaluated.length, 1, 'evaluated.length');
+    assertEqual(decision.evaluated[0].matched, true, 'evaluated[0].matched');
+    assertEqual(decision.nextNodeKey, 'withItems', 'nextNodeKey');
+    assertEqual(decision.notEvaluated, ['decide->emptyPath'], 'notEvaluated');
+    assertEqual(decision.defaulted, false, 'defaulted');
+  });
+
+  check('branch 短路：第二条命中走第二条', async () => {
+    const decision = await selectBranchEdge(branchNode, branchEdges, { prevOutput: { stocks: [] }, input: {} } as any);
+    assertEqual(decision.evaluated.length, 2, 'evaluated.length');
+    assertEqual(decision.evaluated.map((e: any) => e.matched), [false, true], 'matched');
+    assertEqual(decision.nextNodeKey, 'emptyPath', 'nextNodeKey');
+    assertEqual(decision.notEvaluated, [], 'notEvaluated');
+  });
+
+  check('branch 全不命中走 default（default 边不参与求值）', async () => {
+    // hasContent / noContent 是互补条件，全不命中要用非互补条件（arrayNotEmpty + hasContent）
+    const nonComplementary = branchEdges.map((edge) => {
+      if (edge.isDefault) return edge;
+      return { ...edge, conditionKey: edge.to === 'withItems' ? 'output.arrayNotEmpty' : 'output.hasContent' };
+    });
+    const decision = await selectBranchEdge(branchNode, nonComplementary, { prevOutput: {}, input: {} } as any);
+    assertEqual(decision.evaluated.map((e: any) => e.matched), [false, false], 'matched list');
+    assertEqual(decision.defaulted, true, 'defaulted');
+    assertEqual(decision.nextNodeKey, 'fallbackPath', 'nextNodeKey');
+    assertEqual(decision.matchedEdgeKey, 'decide->fallbackPath', 'matchedEdgeKey');
+    assertEqual(decision.notEvaluated, [], 'notEvaluated');
+  });
+
+  check('branch 空数组判定为「无内容」', async () => {
+    const decision = await selectBranchEdge(branchNode, branchEdges, { prevOutput: [], input: {} } as any);
+    assertEqual(decision.nextNodeKey, 'emptyPath', 'nextNodeKey');
+  });
+
+  // ⑧ 基线快照
   const baseline = buildBaseline(rawText, normalized);
   if (updateBaseline) {
     mkdirSync(dirname(BASELINE_PATH), { recursive: true });
@@ -252,6 +395,7 @@ function main(): void {
     });
   }
 
+  await Promise.all(pendingChecks);
   console.log('');
   console.log('基线读数：');
   console.log('  seedDefinitionSha256     = ' + baseline.seedDefinitionSha256);
@@ -264,4 +408,7 @@ function main(): void {
   if (failed > 0) process.exitCode = 1;
 }
 
-main();
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

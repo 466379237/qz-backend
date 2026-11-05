@@ -1,4 +1,5 @@
 import { RULE_HANDLER_CONFIG_KEYS } from './handlers/rule.handlers.js';
+import { BRANCH_NODE_CONFIG_KEYS, getBranchConditionHandler } from './handlers/branch.handlers.js';
 import {
   ENGINE_ERRORS,
   WORKFLOW_NODE_TYPES,
@@ -73,6 +74,8 @@ export const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
   llm: ['modeId', 'modelId', 'temperature', 'maxTokens', 'systemPrompt', 'input'],
   tool: ['params'],
   validate: ['requiredKeys', 'enums', 'expectArrayKey'],
+  // C-B：branch 的条件参数登记在边条件 handler 上（当前全部无条件），节点 config 只允许空对象
+  branch: BRANCH_NODE_CONFIG_KEYS,
 };
 
 function allowedText(allowed: readonly string[] | undefined): string {
@@ -301,7 +304,7 @@ export function normalizeDefinition(raw: unknown): WorkflowDefinition {
     if (!(WORKFLOW_NODE_TYPES as readonly string[]).includes(nodeType)) {
       throw WorkflowError.from(
         ENGINE_ERRORS.UNKNOWN_NODE_TYPE,
-        '未知节点类型 ' + nodeType + ' (node=' + nodeKey + ')；P0 仅支持 ' + WORKFLOW_NODE_TYPES.join(' / '),
+        '未知节点类型 ' + nodeType + ' (node=' + nodeKey + ')；仅支持 ' + WORKFLOW_NODE_TYPES.join(' / '),
       );
     }
     const normalizedNode = normalizeNodeV2(node, nodeKey);
@@ -379,10 +382,81 @@ export function resolveLimits(
 }
 
 /**
+ * branch 节点的边约束（唯一允许同源多出边的节点类型）
+ *
+ * 为什么要这么严：branch 的执行语义是「按 priority 升序求值、第一条命中即短路、都没命中走 default」，
+ * 少任何一条约束都会退化成「随机走一条」：
+ *   - 少于 2 条出边 → 分支没有意义，说明用户其实想要顺序节点；
+ *   - default 不是恰好 1 条 → 条件全不命中时无路可走，run 会在中途断掉；
+ *   - 非默认边没有 conditionKey / handler 未注册 → 存得进但跑不动（定义期就拒绝）；
+ *   - 没有 label → trace 里只有 nodeKey，运营无法定位是哪条分支；
+ *   - priority 重复 → 求值顺序不确定，同一输入可能走不同分支。
+ */
+function assertBranchShape(node: WorkflowNodeDef, edges: WorkflowEdgeDef[]): void {
+  if (edges.length < 2) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      'branch 节点 ' + node.nodeKey + ' 至少需要 2 条出边（实际 ' + edges.length + ' 条）',
+    );
+  }
+
+  const defaultEdges = edges.filter((edge) => edge.isDefault === true);
+  if (defaultEdges.length !== 1) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      'branch 节点 ' + node.nodeKey + ' 必须恰有 1 条 isDefault=true 的出边（实际 ' + defaultEdges.length + ' 条）',
+    );
+  }
+
+  const seenPriority = new Set<number>();
+  for (const edge of edges) {
+    const edgeKey = edge.edgeKey || edge.from + '->' + edge.to;
+    const priority = Number(edge.priority ?? 0);
+    if (seenPriority.has(priority)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        'branch 节点 ' + node.nodeKey + ' 的出边 priority 必须唯一（' + priority + ' 重复，边 ' + edgeKey + '）',
+      );
+    }
+    seenPriority.add(priority);
+
+    const conditionKey = String(edge.conditionKey ?? '').trim();
+    if (edge.isDefault) {
+      if (conditionKey) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          'branch 节点 ' + node.nodeKey + ' 的默认边 ' + edgeKey + ' 不能配置 conditionKey',
+        );
+      }
+      continue;
+    }
+    if (!conditionKey) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        'branch 节点 ' + node.nodeKey + ' 的分支边 ' + edgeKey + ' 缺少 conditionKey（非默认边必须指定边条件 handler）',
+      );
+    }
+    if (!getBranchConditionHandler(conditionKey)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        'branch 节点 ' + node.nodeKey + ' 的分支边 ' + edgeKey + ' 的 conditionKey 未注册: ' + conditionKey,
+      );
+    }
+    if (!String(edge.label ?? '').trim()) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        'branch 节点 ' + node.nodeKey + ' 的分支边 ' + edgeKey + ' 缺少 label（画布与 trace 需要它定位分支）',
+      );
+    }
+  }
+}
+
+/**
  * 图结构约束（编辑器保存草稿前必过，引擎执行时同样成立）：
  *   1) 有且仅有一个 start、一个 end；
  *   2) start 无入边、end 无出边；
- *   3) 每个节点最多一条出边（P0 顺序执行器只认单出边，多出边等于静默丢弃分支）；
+ *   3) 除 branch 外，每个节点最多一条出边（顺序执行器只认单出边，多出边等于静默丢弃分支）；
+ *      branch 反而要求 ≥2 条出边，且必须恰有 1 条 default、每条非默认边有可定位的 conditionKey + label；
  *   4) 边不重复；
  *   5) 从 start 可达全部节点（孤立节点不会被任何路径执行）；
  *   6) 无环（否则只能在 max_steps 处被截断，错误现场离真正原因太远）。
@@ -419,11 +493,18 @@ export function validateGraphShape(def: WorkflowDefinition): void {
     throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, 'end 节点不能有出边: ' + endKey);
   }
   for (const node of def.nodes) {
+    const nodeEdges = def.edges.filter((edge) => edge.from === node.nodeKey);
     const targets = outgoing.get(node.nodeKey) ?? [];
+
+    if (node.nodeType === 'branch') {
+      assertBranchShape(node, nodeEdges);
+      continue;
+    }
+    // 非 branch 节点：单出边是硬约束（多出边会被顺序执行器静默丢弃，必须在保存期拦住）
     if (targets.length > 1) {
       throw WorkflowError.from(
         ENGINE_ERRORS.INVALID_DEFINITION,
-        '节点 ' + node.nodeKey + ' 有 ' + targets.length + ' 条出边 (' + targets.join(', ') + ')；P0 顺序执行器只允许单出边',
+        '节点 ' + node.nodeKey + ' (' + node.nodeType + ') 有 ' + targets.length + ' 条出边 (' + targets.join(', ') + ')；顺序执行器只允许单出边（多出边请改用 branch 节点）',
       );
     }
     if (node.nodeType !== 'end' && targets.length === 0) {

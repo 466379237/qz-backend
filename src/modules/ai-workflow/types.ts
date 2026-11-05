@@ -7,8 +7,13 @@
  *   3) 没有任何 retrieve 节点（知识库 P2 才上，口径 A4）。
  */
 
-/** 节点类型闭集（P0） */
-export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'end'] as const;
+/**
+ * 节点类型闭集
+ *
+ * P0：start / llm / rule / tool / validate / end（单出边顺序执行）
+ * C-B：新增 branch —— 按边 priority 顺序求值、第一条命中即短路，未命中走 default 边
+ */
+export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'end'] as const;
 export type WorkflowNodeType = (typeof WORKFLOW_NODE_TYPES)[number];
 
 /** run 状态机：PENDING → RUNNING → SUCCESS / FAILED / CANCELLED；重启兜底置 INTERRUPTED */
@@ -189,6 +194,11 @@ export interface NodeContext {
   attemptNo: number;
   /** 取消信号：节点实现可用它提前退出（拿不到信号的实现由引擎侧 race 兜住） */
   signal: AbortSignal;
+  /**
+   * 本节点的出边（只有 branch 会用到；其他类型为单出边，由引擎直接取第一条）。
+   * 引擎传入的是规范化后的边（priority 已补默认值），branch 内部再按 priority 排序求值。
+   */
+  outgoingEdges?: WorkflowEdgeDef[];
 }
 
 export type NodeHandler = (node: WorkflowNodeDef, ctx: NodeContext) => Promise<NodeExecutionResult>;

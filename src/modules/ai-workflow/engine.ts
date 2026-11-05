@@ -6,6 +6,7 @@ import { aiWorkflowRunService } from '../../services/aiWorkflowRun.service.js';
 import { logger } from '../../utils/logger.js';
 import { executeTool } from './handlers/tool.handler.js';
 import { getRuleHandler, RULE_HANDLERS } from './handlers/rule.handlers.js';
+import { selectBranchEdge } from './handlers/branch.handlers.js';
 import { normalizeDefinition } from './definition.js';
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
@@ -19,6 +20,7 @@ import {
   type NodeMetrics,
   type RunStatus,
   type WorkflowDefinition,
+  type WorkflowEdgeDef,
   type WorkflowNodeDef,
   type WorkflowRunOutcome,
 } from './types.js';
@@ -196,12 +198,27 @@ async function loadWorkflowByIds(workflowId: number, versionId: number, workflow
   };
 }
 
+/**
+ * branch 节点执行（C-B）
+ *
+ * 选边逻辑放在 branch.handlers.selectBranchEdge（纯函数，可离线单测）；
+ * 这里只负责把决策包装成节点输出，写进 step trace 的 output_json。
+ * 输出形如 { branch: { evaluated, matchedEdgeKey, nextNodeKey, defaulted, notEvaluated } }，
+ * 可直接回答「求值了哪几条、哪条命中、其余未执行」。
+ */
+async function executeBranchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeExecutionResult> {
+  const decision = await selectBranchEdge(node, ctx.outgoingEdges ?? [], ctx);
+  return { output: { branch: decision } };
+}
+
 /** 派发单个节点：未知类型/未注册 handler 一律 2001，不静默跳过 */
 async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeExecutionResult> {
   switch (node.nodeType) {
     case 'start':
     case 'end':
       return { output: ctx.prevOutput !== undefined ? ctx.prevOutput : null };
+    case 'branch':
+      return executeBranchNode(node, ctx);
     case 'llm':
       return executeLlmNode(node, ctx);
     case 'validate':
@@ -265,10 +282,13 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
   const { definition, workflowId, workflowKey, versionId } = loaded;
   const nodeMap = new Map<string, WorkflowNodeDef>();
   const nextMap = new Map<string, string>();
+  /** 出边明细：branch 需要按 priority 逐条求值；非 branch 只用第一条（与 P0 行为一致） */
+  const outEdgesMap = new Map<string, WorkflowEdgeDef[]>();
   const incoming = new Set<string>();
   for (const node of definition.nodes) nodeMap.set(node.nodeKey, node);
   for (const edge of definition.edges) {
     if (!nextMap.has(edge.from)) nextMap.set(edge.from, edge.to);
+    outEdgesMap.set(edge.from, [...(outEdgesMap.get(edge.from) ?? []), edge]);
     incoming.add(edge.to);
   }
 
@@ -347,13 +367,17 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
           config,
           counters,
           stepSeq,
+          outgoingEdges: outEdgesMap.get(node.nodeKey) ?? [],
         });
         visited.add(node.nodeKey);
         applyMetrics(counters, result.metrics);
 
         const output = result.output !== undefined ? result.output : prevOutput;
-        prevOutput = output;
-        currentOutputs(resumeOutputs, node.nodeKey, output);
+        const isBranch = node.nodeType === 'branch';
+        if (!isBranch) {
+          prevOutput = output;
+          currentOutputs(resumeOutputs, node.nodeKey, output);
+        }
 
         await aiWorkflowRunService.updateProgress(runId, snapshotProgress(counters, node.nodeKey));
 
@@ -361,6 +385,17 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
           finalOutput = output;
           currentNodeKey = null;
           cursor = null;
+        } else if (isBranch) {
+          // branch 的输出只是选择决策（记录在 trace），不覆盖 prevOutput，下游仍拿上游业务输出
+          const target = String((result.output as any)?.branch?.nextNodeKey ?? '').trim();
+          if (!target) {
+            throw WorkflowError.from(
+              ENGINE_ERRORS.INVALID_DEFINITION,
+              `branch 节点 ${node.nodeKey} 未产出下一节点（trace 见 output_json.branch）`,
+            );
+          }
+          cursor = target;
+          currentNodeKey = target;
         } else {
           cursor = nextNodeKey(node, nextMap);
           currentNodeKey = cursor;
@@ -448,6 +483,8 @@ interface NodeAttemptParams {
   config: EngineConfig;
   counters: Counters;
   stepSeq: number;
+  /** 本节点出边（branch 求值用；其他类型用不到） */
+  outgoingEdges: WorkflowEdgeDef[];
 }
 
 /**
@@ -534,6 +571,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
       outputs: params.outputs,
       attemptNo: attempt,
       signal: attemptController.signal,
+      outgoingEdges: params.outgoingEdges,
     };
     const inputTrace = {
       nodeKey: node.nodeKey,
