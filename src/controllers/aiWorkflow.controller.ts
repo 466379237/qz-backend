@@ -8,9 +8,19 @@ import {
 } from '../modules/ai-workflow/rollout.service.js';
 import { aiWorkflowRegistryService } from '../services/aiWorkflowRegistry.service.js';
 import { aiWorkflowRunService } from '../services/aiWorkflowRun.service.js';
+import { aiWorkflowAuthoringService } from '../services/aiWorkflowAuthoring.service.js';
+import { WorkflowError } from '../modules/ai-workflow/types.js';
 
 /** 列表 pageSize 上限，避免前端一次拉全表 */
 const MAX_PAGE_SIZE = 100;
+
+/** 引擎错误 → 统一响应：把 errorCode 放进 message，前端/验收脚本能直接看到 INVALID_DEFINITION */
+function failFromWorkflowError(error: unknown) {
+  if (error instanceof WorkflowError) {
+    return fail(error.code, `[${error.errorCode}] ${error.message}`);
+  }
+  return null;
+}
 
 /**
  * AI 工作流灰度/执行参数配置控制器（拆解 T24）
@@ -135,6 +145,98 @@ export const aiWorkflowController = {
       return c.json(success(detail));
     } catch (error: any) {
       logger.error('查询 AI 工作流节点详情失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  // ------------------------------------------------------------- 编辑器（E1：画布 + 草稿）
+
+  /** GET /api/v1/ai-workflows/meta —— 节点类型 / config 键白名单 / rule handler / 可用 tool_key */
+  async getEditorMeta(c: Context) {
+    try {
+      return c.json(success(await aiWorkflowAuthoringService.getEditorMeta()));
+    } catch (error: any) {
+      logger.error('查询 AI 工作流编辑元数据失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** POST /api/v1/ai-workflows/workflows —— 新建工作流（同时落 v1 草稿，不设 currentVersionId） */
+  async createWorkflow(c: Context) {
+    let body: any;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(fail(1001, '请求体必须是 JSON'));
+    }
+    const user = c.get('user');
+    try {
+      const result = await aiWorkflowAuthoringService.createWorkflow(
+        {
+          workflowKey: body?.workflowKey,
+          workflowName: body?.workflowName,
+          description: body?.description,
+          bizScene: body?.bizScene,
+          definition: body?.definition,
+        },
+        Number(user?.id ?? 0),
+      );
+      logger.info(`[ai-workflow] 新建工作流: key=${result.workflowKey}, versionId=${result.versionId}, by=${user?.id}`);
+      return c.json(success(result));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('新建 AI 工作流失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** GET /api/v1/ai-workflows/workflows/:idOrKey/draft —— 当前草稿（无草稿返回 draft=null） */
+  async getDraft(c: Context) {
+    try {
+      const idOrKey = String(c.req.param('idOrKey') ?? '').trim();
+      if (!idOrKey) return c.json(fail(1001, '工作流标识不能为空'));
+      const result = await aiWorkflowAuthoringService.getDraft(idOrKey);
+      return c.json(success(result));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('查询 AI 工作流草稿失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** PUT /api/v1/ai-workflows/workflows/:idOrKey/draft —— 保存草稿（只写 DRAFT 版本，不动 currentVersionId） */
+  async saveDraft(c: Context) {
+    const idOrKey = String(c.req.param('idOrKey') ?? '').trim();
+    if (!idOrKey) return c.json(fail(1001, '工作流标识不能为空'));
+
+    let body: any;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(fail(1001, '请求体必须是 JSON'));
+    }
+    if (!body || typeof body !== 'object' || body.definition === undefined) {
+      return c.json(fail(1001, '缺少 definition'));
+    }
+
+    const user = c.get('user');
+    try {
+      const result = await aiWorkflowAuthoringService.saveDraft(
+        idOrKey,
+        { definition: body.definition, remark: body.remark },
+        Number(user?.id ?? 0),
+      );
+      logger.info(
+        `[ai-workflow] 草稿保存: key=${result.workflowKey}, versionNo=${result.versionNo}, ` +
+        `nodes=${result.nodeCount}, edges=${result.edgeCount}, by=${user?.id}`,
+      );
+      return c.json(success(result));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('保存 AI 工作流草稿失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

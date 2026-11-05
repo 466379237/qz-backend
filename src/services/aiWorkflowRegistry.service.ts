@@ -21,6 +21,9 @@ export interface WorkflowListItem {
   currentVersionId: number | null;
   currentVersionNo: number | null;
   nodeCount: number;
+  /** E1：未发布的草稿版本（有则前端显示「待发布」），不影响引擎执行 */
+  draftVersionId: number | null;
+  draftVersionNo: number | null;
   updatedAt: Date;
 }
 
@@ -47,8 +50,36 @@ class AiWorkflowRegistryService {
     const versionIds = rows
       .map((r) => (r.currentVersionId == null ? null : Number(r.currentVersionId)))
       .filter((v): v is number => v != null);
+
+    // 草稿版本单独查一次（不参与 nodeCount，避免把草稿节点算成线上规模）
+    const draftRows = await db
+      .select({
+        workflowId: aiWorkflowVersions.workflowId,
+        id: aiWorkflowVersions.id,
+        versionNo: aiWorkflowVersions.versionNo,
+      })
+      .from(aiWorkflowVersions)
+      .where(and(
+        inArray(aiWorkflowVersions.workflowId, rows.map((r) => Number(r.id))),
+        eq(aiWorkflowVersions.status, 'DRAFT'),
+        isNull(aiWorkflowVersions.deletedAt),
+      ))
+      .orderBy(asc(aiWorkflowVersions.versionNo));
+    const draftMap = new Map<number, { id: number; versionNo: number }>();
+    for (const row of draftRows) {
+      draftMap.set(Number(row.workflowId), { id: Number(row.id), versionNo: Number(row.versionNo) });
+    }
+
+    const draftFields = (id: number) => {
+      const draft = draftMap.get(id);
+      return {
+        draftVersionId: draft?.id ?? null,
+        draftVersionNo: draft?.versionNo ?? null,
+      };
+    };
+
     if (!versionIds.length) {
-      return rows.map((r) => ({ ...r, currentVersionNo: null, nodeCount: 0 }));
+      return rows.map((r) => ({ ...r, currentVersionNo: null, nodeCount: 0, ...draftFields(Number(r.id)) }));
     }
 
     const versionRows = await db
@@ -70,6 +101,7 @@ class AiWorkflowRegistryService {
         ...r,
         currentVersionNo: vid == null ? null : (versionNoMap.get(vid) ?? null),
         nodeCount: vid == null ? 0 : (nodeCountMap.get(vid) ?? 0),
+        ...draftFields(Number(r.id)),
       };
     });
   }
@@ -146,6 +178,9 @@ class AiWorkflowRegistryService {
       selectedVersion = { id: Number(selected.id), versionNo: Number(selected.versionNo), status: selected.status };
     }
 
+    // 草稿版本（versions 已按 versionNo 倒序，取第一条 DRAFT）；E1 编辑器据此判断能否继续编辑
+    const draftVersion = versions.find((v) => v.status === 'DRAFT') ?? null;
+
     return {
       workflow: {
         id: Number(workflow.id),
@@ -158,6 +193,9 @@ class AiWorkflowRegistryService {
         currentVersionId: workflow.currentVersionId == null ? null : Number(workflow.currentVersionId),
         updatedAt: workflow.updatedAt,
       },
+      draftVersion: draftVersion
+        ? { id: Number(draftVersion.id), versionNo: Number(draftVersion.versionNo), status: draftVersion.status }
+        : null,
       versions,
       selectedVersion,
       nodes,

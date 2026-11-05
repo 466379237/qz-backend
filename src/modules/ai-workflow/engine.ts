@@ -5,13 +5,13 @@ import { sysConfigService } from '../../services/sysConfig.service.js';
 import { aiWorkflowRunService } from '../../services/aiWorkflowRun.service.js';
 import { logger } from '../../utils/logger.js';
 import { executeTool } from './handlers/tool.handler.js';
-import { getRuleHandler, RULE_HANDLERS, RULE_HANDLER_CONFIG_KEYS } from './handlers/rule.handlers.js';
+import { getRuleHandler, RULE_HANDLERS } from './handlers/rule.handlers.js';
+import { normalizeDefinition } from './definition.js';
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
 import { getRunController, registerRun, unregisterRun } from './runRegistry.js';
 import {
   ENGINE_ERRORS,
-  WORKFLOW_NODE_TYPES,
   WorkflowError,
   type EngineConfig,
   type NodeContext,
@@ -122,95 +122,6 @@ function normalizeError(error: any): WorkflowError {
     return new WorkflowError(code, String(error?.errorCode || 'NODE_FAILED'), String(error?.message || '节点执行失败'));
   }
   return new WorkflowError(ENGINE_ERRORS.INTERNAL.code, ENGINE_ERRORS.INTERNAL.errorCode, String(error?.message || '节点执行异常'));
-}
-
-/**
- * 配置里禁止出现的「实现类」字段：规则/校验节点只能声明参数，不能写表达式/脚本/模板。
- * 这是 P0 的安全底线（配置只能选 handler_key），定义期即拒绝，不产生 run。
- */
-const FORBIDDEN_NODE_CONFIG_KEYS = [
-  'expression', 'expr', 'code', 'script', 'eval', 'template', 'snippet', 'function', 'fn', 'body', 'python', 'sql',
-];
-
-/** 各节点类型允许的 config 顶层键（rule 走 handler 维度白名单，见 RULE_HANDLER_CONFIG_KEYS） */
-const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
-  start: [],
-  end: [],
-  llm: ['modeId', 'modelId', 'temperature', 'maxTokens', 'systemPrompt', 'input'],
-  tool: ['params'],
-  validate: ['requiredKeys', 'enums', 'expectArrayKey'],
-};
-
-function assertNodeConfigAllowed(node: WorkflowNodeDef): void {
-  const config = node.config;
-  if (config === undefined || config === null) return;
-  if (typeof config !== 'object' || Array.isArray(config)) {
-    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `节点 ${node.nodeKey} 的 config 必须是对象`);
-  }
-  for (const key of Object.keys(config as Record<string, unknown>)) {
-    if (FORBIDDEN_NODE_CONFIG_KEYS.includes(key.toLowerCase())) {
-      throw WorkflowError.from(
-        ENGINE_ERRORS.INVALID_DEFINITION,
-        `节点 ${node.nodeKey} 的 config 含禁用字段 "${key}"：配置只能选 handler_key + 白名单参数，不能写表达式/脚本/模板实现`,
-      );
-    }
-    if (node.nodeType === 'rule') {
-      const allowed = RULE_HANDLER_CONFIG_KEYS[String(node.handlerKey ?? '').trim()];
-      if (allowed && !allowed.includes(key)) {
-        throw WorkflowError.from(
-          ENGINE_ERRORS.INVALID_DEFINITION,
-          `节点 ${node.nodeKey} 的 config 字段 "${key}" 未在 handler ${node.handlerKey} 的白名单内（允许: ${allowed.join(', ') || '无'}）`,
-        );
-      }
-      continue;
-    }
-    const allowed = NODE_CONFIG_KEYS[node.nodeType];
-    if (allowed && !allowed.includes(key)) {
-      throw WorkflowError.from(
-        ENGINE_ERRORS.INVALID_DEFINITION,
-        `节点 ${node.nodeKey}（${node.nodeType}）的 config 字段 "${key}" 不在白名单内（允许: ${allowed.join(', ') || '无'}）`,
-      );
-    }
-  }
-}
-
-/** 校验并规范化 definition：类型闭集、node_key 唯一、edges 指向已存在节点、config 键白名单 */
-function normalizeDefinition(raw: unknown): WorkflowDefinition {
-  const source = (raw ?? {}) as any;
-  const nodes: WorkflowNodeDef[] = Array.isArray(source.nodes) ? source.nodes : [];
-  const edges: Array<{ from: string; to: string }> = Array.isArray(source.edges)
-    ? source.edges.map((edge: any) => ({ from: String(edge?.from ?? ''), to: String(edge?.to ?? '') }))
-    : [];
-  if (!nodes.length) {
-    throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '工作流定义缺少 nodes');
-  }
-
-  const seen = new Set<string>();
-  const normalizedNodes = nodes.map((node) => {
-    const nodeKey = String(node.nodeKey ?? '').trim();
-    if (!nodeKey) throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '存在 nodeKey 为空的节点');
-    if (seen.has(nodeKey)) throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `nodeKey 重复: ${nodeKey}`);
-    seen.add(nodeKey);
-
-    const nodeType = String(node.nodeType ?? '').trim();
-    if (!(WORKFLOW_NODE_TYPES as readonly string[]).includes(nodeType)) {
-      throw WorkflowError.from(
-        ENGINE_ERRORS.UNKNOWN_NODE_TYPE,
-        `未知节点类型 ${nodeType}（node=${nodeKey}）；P0 仅支持 ${WORKFLOW_NODE_TYPES.join(' / ')}`,
-      );
-    }
-    const normalizedNode = { ...node, nodeKey, nodeType };
-    // 定义期拒绝「配置写实现」：非法 config 键不产生 run
-    assertNodeConfigAllowed(normalizedNode);
-    return normalizedNode;
-  });
-
-  for (const edge of edges) {
-    if (!seen.has(edge.from) || !seen.has(edge.to)) {
-      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `edges 指向不存在的节点: ${edge.from} → ${edge.to}`);
-    }
-  }
-  return { nodes: normalizedNodes, edges };
 }
 
 /** 单出边：取第一条出边的目标；走到多出边说明不是 P0 定义 */
