@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { aiWorkflowRuns, aiWorkflowStepRuns } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
@@ -278,6 +278,91 @@ export class AiWorkflowRunService {
       logger.warn(`[ai-workflow] resume 解析初始入参失败，按空入参处理: runId=${runId}`);
       return {};
     }
+  }
+
+  /**
+   * run 列表（瘦投影，拆解 T27）：不 select input/output 大字段，排序走索引列
+   * （idx_ai_wf_run_wf_started / idx_ai_wf_run_status_started）。
+   */
+  async listRunsLean(params: {
+    page: number;
+    pageSize: number;
+    workflowId?: number;
+    status?: string;
+    bizKey?: string;
+  }): Promise<{ list: Record<string, any>[]; total: number }> {
+    const db = getDb();
+    const conds: any[] = [];
+    if (params.workflowId) conds.push(eq(aiWorkflowRuns.workflowId, params.workflowId));
+    if (params.status) conds.push(eq(aiWorkflowRuns.status, params.status));
+    if (params.bizKey) conds.push(eq(aiWorkflowRuns.bizKey, params.bizKey));
+    const where = conds.length ? and(...conds) : undefined;
+    const offset = (Math.max(1, params.page) - 1) * params.pageSize;
+
+    const projection = {
+      id: aiWorkflowRuns.id,
+      workflowId: aiWorkflowRuns.workflowId,
+      versionId: aiWorkflowRuns.versionId,
+      runNo: aiWorkflowRuns.runNo,
+      triggerType: aiWorkflowRuns.triggerType,
+      triggerUserId: aiWorkflowRuns.triggerUserId,
+      bizKey: aiWorkflowRuns.bizKey,
+      status: aiWorkflowRuns.status,
+      currentNodeKey: aiWorkflowRuns.currentNodeKey,
+      totalSteps: aiWorkflowRuns.totalSteps,
+      llmCalls: aiWorkflowRuns.llmCalls,
+      toolCalls: aiWorkflowRuns.toolCalls,
+      costYuan: aiWorkflowRuns.costYuan,
+      durationMs: aiWorkflowRuns.durationMs,
+      errorCode: aiWorkflowRuns.errorCode,
+      errorMessage: aiWorkflowRuns.errorMessage,
+      fallbackUsed: aiWorkflowRuns.fallbackUsed,
+      startedAt: aiWorkflowRuns.startedAt,
+      finishedAt: aiWorkflowRuns.finishedAt,
+    };
+
+    const base: any = db.select(projection).from(aiWorkflowRuns);
+    const listQuery = (where ? base.where(where) : base)
+      .orderBy(desc(aiWorkflowRuns.startedAt), desc(aiWorkflowRuns.id))
+      .limit(params.pageSize)
+      .offset(offset);
+    const list = await listQuery;
+
+    const countBase: any = db.select({ total: sql<number>`count(*)` }).from(aiWorkflowRuns);
+    const countQuery = where ? countBase.where(where) : countBase;
+    const [countRow] = await countQuery;
+    return { list, total: Number(countRow?.total ?? 0) };
+  }
+
+  /**
+   * 单条 step 详情（唯一读取 input_json / output_json 的入口，拆解 T29）。
+   * 每个 JSON 最多返回 32KB，超长截断并显式置 truncated 标记。
+   */
+  async getStepDetail(stepId: number) {
+    const db = getDb();
+    const [row] = await db
+      .select()
+      .from(aiWorkflowStepRuns)
+      .where(eq(aiWorkflowStepRuns.id, stepId))
+      .limit(1);
+    if (!row) return null;
+    const LIMIT = 32 * 1024;
+    const clip = (value: string | null) => {
+      if (value == null) return { value: null as string | null, truncated: false };
+      const text = String(value);
+      return text.length > LIMIT
+        ? { value: text.slice(0, LIMIT), truncated: true }
+        : { value: text, truncated: false };
+    };
+    const input = clip(row.inputJson);
+    const output = clip(row.outputJson);
+    return {
+      ...row,
+      inputJson: input.value,
+      outputJson: output.value,
+      inputJsonTruncated: input.truncated,
+      outputJsonTruncated: output.truncated,
+    };
   }
 
   /**
