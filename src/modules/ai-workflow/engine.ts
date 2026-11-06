@@ -815,7 +815,8 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     await aiWorkflowRunService.markRunning(runId, currentNodeKey);
 
     // 开跑前配额预检：不够就一次 LLM 都不发（0 消耗），用独立错误码失败且不回落 legacy。
-    // resume 跳过：此时 counters.llmAttempts 重新从 0 计，再预检会把已花掉的调用漏算。
+    // resume 跳过：上一进程已消耗的调用数未持久化到本次计数器，续跑只跑剩余项，
+    // 用整批 N 再预检既不能反映剩余预算，也可能误拦本可完成的续跑；续跑仍受运行时闸门约束。
     if (!isResume) {
       const preflight = preflightLlmQuota({
         definition,
