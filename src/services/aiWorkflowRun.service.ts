@@ -54,6 +54,10 @@ export interface StepRunInput {
   shadowBlocked?: boolean;
   /** 影子模式 propose 的写入描述 */
   wouldWriteJson?: string | null;
+  /** C-F：本次节点引用的提示词资产与版本（未引用为 null） */
+  promptAssetKey?: string | null;
+  promptAssetVersionId?: number | null;
+  promptAssetVersionNo?: number | null;
   durationMs: number;
   startedAt: Date;
   finishedAt?: Date | null;
@@ -93,6 +97,10 @@ export interface StepRunLean {
   startedAt: Date;
   finishedAt: Date | null;
   createdAt: Date;
+  /** C-F：该步引用的提示词资产版本（未引用为 null），run 详情可直接回答「用了哪版提示词」 */
+  promptAssetKey?: string | null;
+  promptAssetVersionId?: number | null;
+  promptAssetVersionNo?: number | null;
 }
 
 /** C-C5 迭代步骤投影：用于按项续跑（只取判定所需列） */
@@ -250,6 +258,9 @@ export class AiWorkflowRunService {
       writeEffect: Boolean(input.writeEffect),
       shadowBlocked: input.shadowBlocked ? 1 : 0,
       wouldWriteJson: input.wouldWriteJson ?? null,
+      promptAssetKey: input.promptAssetKey ? input.promptAssetKey.slice(0, 64) : null,
+      promptAssetVersionId: input.promptAssetVersionId ?? null,
+      promptAssetVersionNo: input.promptAssetVersionNo ?? null,
       durationMs: Math.max(0, Math.round(input.durationMs)),
       startedAt: input.startedAt,
       finishedAt: input.finishedAt ?? null,
@@ -366,6 +377,9 @@ export class AiWorkflowRunService {
         startedAt: aiWorkflowStepRuns.startedAt,
         finishedAt: aiWorkflowStepRuns.finishedAt,
         createdAt: aiWorkflowStepRuns.createdAt,
+        promptAssetKey: aiWorkflowStepRuns.promptAssetKey,
+        promptAssetVersionId: aiWorkflowStepRuns.promptAssetVersionId,
+        promptAssetVersionNo: aiWorkflowStepRuns.promptAssetVersionNo,
       })
       .from(aiWorkflowStepRuns)
       .where(eq(aiWorkflowStepRuns.runId, runId))

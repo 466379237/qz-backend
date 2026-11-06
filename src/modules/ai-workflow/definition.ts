@@ -73,14 +73,34 @@ export const FORBIDDEN_NODE_CONFIG_KEYS = [
 export const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
   start: [],
   end: [],
-  llm: ['modeId', 'modelId', 'modeFromInput', 'modelFromInput', 'directModel', 'systemPromptFromInput', 'temperature', 'maxTokens', 'systemPrompt', 'input'],
+  // C-F：llm 可通过 promptAssetKey 引用提示词资产（promptAssetVersionId 可选钉版本，promptTarget 指定注入位置）
+  llm: [
+    'modeId', 'modelId', 'modeFromInput', 'modelFromInput', 'directModel', 'systemPromptFromInput',
+    'temperature', 'maxTokens', 'systemPrompt', 'input',
+    // M2 热点风向：逐股分析需要与 legacy 一致地跳过快照富化、且不挂模式技能
+    'skipSnapshotEnrich', 'skillIds',
+    'promptAssetKey', 'promptAssetVersionId', 'promptTarget',
+  ],
   tool: ['params'],
   validate: ['requiredKeys', 'enums', 'expectArrayKey'],
   // C-B：branch 的条件参数登记在边条件 handler 上（当前全部无条件），节点 config 只允许空对象
   branch: BRANCH_NODE_CONFIG_KEYS,
   // C-C：批量容器配置（sourceVar / itemVar / concurrency / onItemError / aggregate / maxItems）
   batch: BATCH_NODE_CONFIG_KEYS,
+  // C-F：人工确认闸门配置
+  approval: ['approverUserIds', 'approverRoles', 'timeoutSeconds', 'onTimeout', 'prompt', 'summarySource'],
 };
+
+/** approval 节点的确认人角色范围（与 users.role 取值一致） */
+export const APPROVAL_APPROVER_ROLES = ['SUPER_ADMIN', 'ADMIN'] as const;
+/** 超时策略：reject=按拒绝结束 run；continue=超时后继续执行 */
+export const APPROVAL_ON_TIMEOUT_POLICIES = ['reject', 'continue'] as const;
+export const APPROVAL_SUMMARY_SOURCES = ['upstream', 'would_write'] as const;
+export const APPROVAL_DEFAULT_TIMEOUT_SECONDS = 3600;
+export const APPROVAL_MAX_TIMEOUT_SECONDS = 604800;
+/** llm 节点提示词注入位置 */
+export const PROMPT_TARGETS = ['input', 'system_prompt'] as const;
+export type PromptTarget = (typeof PROMPT_TARGETS)[number];
 
 function allowedText(allowed: readonly string[] | undefined): string {
   return allowed && allowed.length ? allowed.join(', ') : '无';
@@ -122,6 +142,184 @@ export function assertNodeConfigAllowed(node: WorkflowNodeDef): void {
         '节点 ' + node.nodeKey + ' (' + node.nodeType + ') 的 config 字段 [' + key + '] 不在白名单内（允许: ' + allowedText(allowed) + '）',
       );
     }
+  }
+}
+
+/**
+ * approval 节点配置的规范化 + 定义期校验（纯函数，不碰 DB）
+ *
+ * 权限口径（见 approval.service 的判定）：确认人必须命中 approverUserIds 或 approverRoles，
+ * 且不能是 run 触发人（发起人一律不能自批，超管也不例外）。
+ */
+export interface ApprovalNodeConfig {
+  approverUserIds: number[];
+  approverRoles: string[];
+  timeoutSeconds: number;
+  onTimeout: 'reject' | 'continue';
+  prompt: string | null;
+  summarySource: string;
+}
+
+export function normalizeApprovalConfig(node: WorkflowNodeDef): ApprovalNodeConfig {
+  const config = (node.config ?? {}) as Record<string, any>;
+  const nodeKey = node.nodeKey;
+
+  const approverUserIds: number[] = [];
+  const rawIds = config.approverUserIds;
+  if (rawIds !== undefined && rawIds !== null) {
+    const list = Array.isArray(rawIds) ? rawIds : [rawIds];
+    for (const item of list) {
+      const id = Number(item);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '节点 ' + nodeKey + ' 的 approverUserIds 必须是正整数数组（当前含 ' + String(item) + '）',
+        );
+      }
+      if (!approverUserIds.includes(id)) approverUserIds.push(id);
+    }
+  }
+
+  const approverRoles: string[] = [];
+  const rawRoles = config.approverRoles;
+  if (rawRoles !== undefined && rawRoles !== null) {
+    const list = Array.isArray(rawRoles) ? rawRoles : [rawRoles];
+    for (const item of list) {
+      const role = String(item ?? '').trim();
+      if (!role) continue;
+      if (!(APPROVAL_APPROVER_ROLES as readonly string[]).includes(role)) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '节点 ' + nodeKey + ' 的 approverRoles 含未知角色 [' + role + ']（允许: ' + APPROVAL_APPROVER_ROLES.join(' / ') + '）',
+        );
+      }
+      if (!approverRoles.includes(role)) approverRoles.push(role);
+    }
+  }
+
+  if (!approverUserIds.length && !approverRoles.length) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      '节点 ' + nodeKey + ' (approval) 必须声明确认人范围：approverUserIds 或 approverRoles 至少一项',
+    );
+  }
+
+  let timeoutSeconds = APPROVAL_DEFAULT_TIMEOUT_SECONDS;
+  if (config.timeoutSeconds !== undefined && config.timeoutSeconds !== null) {
+    const value = Number(config.timeoutSeconds);
+    if (!Number.isInteger(value) || value < 1 || value > APPROVAL_MAX_TIMEOUT_SECONDS) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + nodeKey + ' 的 timeoutSeconds 必须是 1..' + APPROVAL_MAX_TIMEOUT_SECONDS + ' 的整数',
+      );
+    }
+    timeoutSeconds = value;
+  }
+
+  let onTimeout: 'reject' | 'continue' = 'reject';
+  if (config.onTimeout !== undefined && config.onTimeout !== null && String(config.onTimeout).trim()) {
+    const text = String(config.onTimeout).trim();
+    if (!(APPROVAL_ON_TIMEOUT_POLICIES as readonly string[]).includes(text)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + nodeKey + ' 的 onTimeout 必须是 ' + APPROVAL_ON_TIMEOUT_POLICIES.join(' / ') + '（当前 ' + text + '）',
+      );
+    }
+    onTimeout = text as 'reject' | 'continue';
+  }
+
+  let prompt: string | null = null;
+  if (config.prompt !== undefined && config.prompt !== null) {
+    if (typeof config.prompt !== 'string') {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + nodeKey + ' 的 prompt 必须是字符串');
+    }
+    const text = config.prompt.trim();
+    if (text.length > 500) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + nodeKey + ' 的 prompt 不能超过 500 字');
+    }
+    prompt = text || null;
+  }
+
+  let summarySource = 'upstream';
+  if (config.summarySource !== undefined && config.summarySource !== null && String(config.summarySource).trim()) {
+    const text = String(config.summarySource).trim();
+    const isPath = /^(vars|input|resolved)\.[A-Za-z0-9_.]+$/.test(text);
+    if (!(APPROVAL_SUMMARY_SOURCES as readonly string[]).includes(text) && !isPath) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + nodeKey + ' 的 summarySource 只能是 ' + APPROVAL_SUMMARY_SOURCES.join(' / ') + ' 或 vars./input./resolved. 变量路径',
+      );
+    }
+    summarySource = text;
+  }
+
+  return { approverUserIds, approverRoles, timeoutSeconds, onTimeout, prompt, summarySource };
+}
+
+/** llm 节点 promptAssetKey 的规范化 + 定义期校验（内容是否存在在运行期查库） */
+export interface LlmPromptAssetConfig {
+  assetKey: string;
+  versionId: number | null;
+  target: PromptTarget;
+}
+
+export function normalizeLlmPromptConfig(node: WorkflowNodeDef): LlmPromptAssetConfig | null {
+  const config = (node.config ?? {}) as Record<string, any>;
+  const nodeKey = node.nodeKey;
+  if (config.promptAssetKey === undefined || config.promptAssetKey === null || !String(config.promptAssetKey).trim()) {
+    return null;
+  }
+  const assetKey = String(config.promptAssetKey).trim();
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(assetKey)) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      '节点 ' + nodeKey + ' 的 promptAssetKey 只能包含字母/数字/下划线/点/短横，长度 1..64',
+    );
+  }
+  if (config.input !== undefined && config.input !== null) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      '节点 ' + nodeKey + ' 同时配置了 promptAssetKey 与 input：请二选一（资产内容会作为用户输入）',
+    );
+  }
+
+  let versionId: number | null = null;
+  if (config.promptAssetVersionId !== undefined && config.promptAssetVersionId !== null) {
+    const value = Number(config.promptAssetVersionId);
+    if (!Number.isInteger(value) || value <= 0) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + nodeKey + ' 的 promptAssetVersionId 必须是正整数');
+    }
+    versionId = value;
+  }
+
+  let target: PromptTarget = 'input';
+  if (config.promptTarget !== undefined && config.promptTarget !== null && String(config.promptTarget).trim()) {
+    const text = String(config.promptTarget).trim();
+    if (!(PROMPT_TARGETS as readonly string[]).includes(text)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + nodeKey + ' 的 promptTarget 必须是 ' + PROMPT_TARGETS.join(' / ') + '（当前 ' + text + '）',
+      );
+    }
+    target = text as PromptTarget;
+  }
+  if (target === 'system_prompt' && config.systemPrompt !== undefined && config.systemPrompt !== null) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      '节点 ' + nodeKey + ' 的 promptTarget=system_prompt 时不能再配置 systemPrompt（二选一）',
+    );
+  }
+  return { assetKey, versionId, target };
+}
+
+/** 节点语义校验（定义期，纯函数）：approval 必须可解析出确认人范围，llm 资产引用不得自相矛盾 */
+export function assertNodeSemantics(node: WorkflowNodeDef): void {
+  if (node.nodeType === 'approval') {
+    normalizeApprovalConfig(node);
+    return;
+  }
+  if (node.nodeType === 'llm') {
+    normalizeLlmPromptConfig(node);
   }
 }
 
@@ -335,6 +533,8 @@ export function normalizeDefinition(raw: unknown): WorkflowDefinition {
     normalizedNode.nodeType = nodeType;
     // 定义期拒绝「配置写实现」：非法 config 键不产生 run
     assertNodeConfigAllowed(normalizedNode as WorkflowNodeDef);
+    // C-F：approval 必须可解析出确认人范围；llm 资产引用不得自相矛盾
+    assertNodeSemantics(normalizedNode as WorkflowNodeDef);
     return normalizedNode as WorkflowNodeDef;
   });
 
@@ -565,6 +765,13 @@ export function validateBatchContainers(def: WorkflowDefinition): void {
       throw WorkflowError.from(
         ENGINE_ERRORS.INVALID_DEFINITION,
         '批量容器 ' + node.nodeKey + ' 不能归属另一个容器（暂不支持嵌套容器）',
+      );
+    }
+    // C-F：approval 会挂起整条 run，放进入迭代容器会出现「一项等人确认、其余项已执行」的半状态，本轮不支持
+    if (node.nodeType === 'approval') {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' (approval) 不能归属批量容器（人工确认必须在容器外的串行链路上）',
       );
     }
   }

@@ -2155,6 +2155,10 @@ export const aiWorkflowStepRuns = mysqlTable('ai_workflow_step_runs', {
   shadowBlocked: int('shadow_blocked').default(0).notNull(),
   /** C-D5：影子执行 propose 的「本来会写什么」 */
   wouldWriteJson: mediumtext('would_write_json'),
+  /** C-F：本次节点实际引用的提示词资产与版本（未引用为 NULL），用于回答「run 用了哪版提示词」 */
+  promptAssetKey: varchar('prompt_asset_key', { length: 64 }),
+  promptAssetVersionId: bigint('prompt_asset_version_id', { mode: 'number' }),
+  promptAssetVersionNo: int('prompt_asset_version_no'),
   durationMs: int('duration_ms').default(0).notNull(),
   startedAt: datetime('started_at').notNull(),
   finishedAt: datetime('finished_at'),
@@ -2236,6 +2240,95 @@ export const aiWorkflowWriteLedger = mysqlTable('ai_workflow_write_ledger', {
   ukAiWfWriteRow: unique('uk_ai_wf_write_row').on(table.runId, table.nodeKey, table.writeKey),
   idxAiWfWriteRun: index('idx_ai_wf_write_run').on(table.runId),
   idxAiWfWriteTable: index('idx_ai_wf_write_table').on(table.targetTable),
+}));
+
+/**
+ * 人工确认待办 ai_workflow_approvals（C-F approval）
+ *
+ * 一条 run + 一个 approval 节点只允许一条待办；approval 节点执行时创建，
+ * 批准/拒绝/超时全部写回本表，是「谁在什么时候批/拒了什么」的审计事实源。
+ */
+export const aiWorkflowApprovals = mysqlTable('ai_workflow_approvals', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  runId: bigint('run_id', { mode: 'number' }).notNull(),
+  workflowId: bigint('workflow_id', { mode: 'number' }).notNull(),
+  workflowKey: varchar('workflow_key', { length: 64 }).notNull(),
+  versionId: bigint('version_id', { mode: 'number' }).notNull(),
+  nodeKey: varchar('node_key', { length: 64 }).notNull(),
+  /** PENDING / APPROVED / REJECTED / EXPIRED */
+  status: varchar('status', { length: 16 }).default('PENDING').notNull(),
+  /** 显式确认人 id 列表（JSON 数组） */
+  approverUserIds: varchar('approver_user_ids', { length: 500 }),
+  /** 角色范围（JSON 数组） */
+  approverRoles: varchar('approver_roles', { length: 255 }),
+  /** run 触发人；发起人不允许自批 */
+  requestedBy: bigint('requested_by', { mode: 'number' }).notNull(),
+  promptText: varchar('prompt_text', { length: 500 }),
+  /** 展示给确认人的上游摘要 / would_write（截断后 JSON） */
+  summaryJson: mediumtext('summary_json'),
+  summaryPreview: varchar('summary_preview', { length: 500 }),
+  timeoutSeconds: int('timeout_seconds').default(3600).notNull(),
+  /** reject=按拒绝结束 / continue=超时继续 */
+  onTimeout: varchar('on_timeout', { length: 16 }).default('reject').notNull(),
+  expiresAt: datetime('expires_at').notNull(),
+  decidedBy: bigint('decided_by', { mode: 'number' }),
+  decidedAt: datetime('decided_at'),
+  decisionComment: varchar('decision_comment', { length: 500 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfApprovalUuid: unique('uk_ai_wf_approval_uuid').on(table.uuid),
+  ukAiWfApprovalRunNode: unique('uk_ai_wf_approval_run_node').on(table.runId, table.nodeKey),
+  idxAiWfApprovalStatusExpires: index('idx_ai_wf_approval_status_expires').on(table.status, table.expiresAt),
+  idxAiWfApprovalRun: index('idx_ai_wf_approval_run').on(table.runId),
+  idxAiWfApprovalDecided: index('idx_ai_wf_approval_decided').on(table.decidedBy, table.decidedAt),
+}));
+
+/**
+ * 提示词资产 ai_prompt_assets（C-F prompt）
+ *
+ * asset_key 唯一；改内容只生成新版本（ai_prompt_asset_versions 不可变），
+ * current_version_id 指向当前生效版本；启停只改 status，不删版本。
+ */
+export const aiPromptAssets = mysqlTable('ai_prompt_assets', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  assetKey: varchar('asset_key', { length: 64 }).notNull(),
+  assetName: varchar('asset_name', { length: 128 }).notNull(),
+  description: varchar('description', { length: 500 }),
+  /** ACTIVE / DISABLED */
+  status: varchar('status', { length: 16 }).default('ACTIVE').notNull(),
+  currentVersionId: bigint('current_version_id', { mode: 'number' }),
+  currentVersionNo: int('current_version_no'),
+  /** 当前版本的变量声明快照（JSON 数组） */
+  variablesJson: text('variables_json'),
+  createdBy: bigint('created_by', { mode: 'number' }).default(0).notNull(),
+  updatedBy: bigint('updated_by', { mode: 'number' }).default(0).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  ukAiPromptAssetUuid: unique('uk_ai_prompt_asset_uuid').on(table.uuid),
+  ukAiPromptAssetKey: unique('uk_ai_prompt_asset_key').on(table.assetKey),
+  idxAiPromptAssetStatus: index('idx_ai_prompt_asset_status').on(table.status),
+}));
+
+/** 提示词资产版本 ai_prompt_asset_versions：同资产内 version_no 唯一，内容不可变 */
+export const aiPromptAssetVersions = mysqlTable('ai_prompt_asset_versions', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  promptAssetId: bigint('prompt_asset_id', { mode: 'number' }).notNull(),
+  versionNo: int('version_no').notNull(),
+  content: mediumtext('content').notNull(),
+  variablesJson: text('variables_json').notNull(),
+  remark: varchar('remark', { length: 255 }),
+  createdBy: bigint('created_by', { mode: 'number' }).default(0).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiPromptVerUuid: unique('uk_ai_prompt_ver_uuid').on(table.uuid),
+  ukAiPromptVerAssetNo: unique('uk_ai_prompt_ver_asset_no').on(table.promptAssetId, table.versionNo),
+  idxAiPromptVerAsset: index('idx_ai_prompt_ver_asset').on(table.promptAssetId),
 }));
 
 /**

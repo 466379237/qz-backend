@@ -13,8 +13,9 @@
  * P0：start / llm / rule / tool / validate / end（单出边顺序执行）
  * C-B：新增 branch —— 按边 priority 顺序求值、第一条命中即短路，未命中走 default 边
  * C-C：新增 batch —— 数组驱动容器，按 parentBatchKey 归子图，逐项执行后聚合
+ * C-F：新增 approval —— 人工确认闸门，执行到此处 run 挂起为 WAITING_APPROVAL
  */
-export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'batch', 'end'] as const;
+export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'batch', 'approval', 'end'] as const;
 export type WorkflowNodeType = (typeof WORKFLOW_NODE_TYPES)[number];
 
 /**
@@ -28,7 +29,7 @@ export const RUN_STATUSES = [
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
 /** step 状态：正常路径只有 SUCCESS / FAILED；RUNNING 保留给未来「先落 running 再补终态」的写法 */
-export const STEP_STATUSES = ['RUNNING', 'SUCCESS', 'FAILED', 'SKIPPED'] as const;
+export const STEP_STATUSES = ['RUNNING', 'SUCCESS', 'FAILED', 'SKIPPED', 'WAITING'] as const;
 export type StepStatus = (typeof STEP_STATUSES)[number];
 
 /** 引擎内部错误语义（对外的 code 沿用项目错误码，不新造码） */
@@ -69,6 +70,28 @@ export const ENGINE_ERRORS = {
   BATCH_MAX_ITEMS_EXCEEDED: { code: 2001, errorCode: 'BATCH_MAX_ITEMS_EXCEEDED' },
   /** onItemError=fail 时单项失败终止整批 */
   BATCH_ITEM_FAILED: { code: 2001, errorCode: 'BATCH_ITEM_FAILED' },
+  // —— C-F 人工确认（approval） ——
+  /** 待办不存在（已清理 / 非本流程） */
+  APPROVAL_NOT_FOUND: { code: 1005, errorCode: 'APPROVAL_NOT_FOUND' },
+  /** 无权确认：不在确认人范围，或确认人 == 发起人（禁止自批） */
+  APPROVAL_FORBIDDEN: { code: 1004, errorCode: 'APPROVAL_FORBIDDEN' },
+  /** 待办已被批准/拒绝/过期（并发或重复提交只生效一次） */
+  APPROVAL_ALREADY_DECIDED: { code: 2001, errorCode: 'APPROVAL_ALREADY_DECIDED' },
+  /** 待办已超时，不能再手动批准 */
+  APPROVAL_EXPIRED: { code: 2001, errorCode: 'APPROVAL_EXPIRED' },
+  /** 确认人被明确拒绝：run 以 FAILED 结束 */
+  APPROVAL_REJECTED: { code: 2001, errorCode: 'APPROVAL_REJECTED' },
+  /** 超时且策略为 reject：run 以 FAILED 结束 */
+  APPROVAL_TIMEOUT: { code: 2001, errorCode: 'APPROVAL_TIMEOUT' },
+  // —— C-F 提示词资产（prompt） ——
+  /** llm 节点引用的 promptAssetKey 不存在（已删除也算） */
+  PROMPT_ASSET_NOT_FOUND: { code: 1005, errorCode: 'PROMPT_ASSET_NOT_FOUND' },
+  /** 资产已停用：不允许新的执行引用（历史 run 的版本记录仍可查） */
+  PROMPT_ASSET_DISABLED: { code: 2001, errorCode: 'PROMPT_ASSET_DISABLED' },
+  /** 指定/当前版本不存在 */
+  PROMPT_VERSION_NOT_FOUND: { code: 1005, errorCode: 'PROMPT_VERSION_NOT_FOUND' },
+  /** 模板占位变量取不到值（拒绝静默拼空串） */
+  PROMPT_VAR_MISSING: { code: 2001, errorCode: 'PROMPT_VAR_MISSING' },
   INTERNAL: { code: 5000, errorCode: 'INTERNAL_ERROR' },
 } as const;
 
@@ -247,6 +270,23 @@ export interface NodeContext {
   writeGuarded?: boolean;
   /** 写守卫来源：shadow_mode / write_switch_off（可能同时命中），用于提案溯源 */
   writeBlockReasons?: string[];
+  /**
+   * C-F：本次节点引用了哪一版提示词资产（llm handler 写入，引擎落 step trace）。
+   * 失败路径同样保留，保证「这次 run 用了哪版提示词」可回答。
+   */
+  promptUsage?: PromptAssetUsage | null;
+}
+
+/** 一次提示词资产引用的事实记录（落 ai_workflow_step_runs.prompt_asset_*） */
+export interface PromptAssetUsage {
+  assetKey: string;
+  assetId: number;
+  versionId: number;
+  versionNo: number;
+  /** input = 渲染结果作为用户输入；system_prompt = 作为系统提示词 */
+  target: 'input' | 'system_prompt';
+  /** 本次实际注入的变量名（审计用） */
+  variableNames: string[];
 }
 
 /** 节点在执行前给出的「将要写什么」描述（影子模式只落 would_write_json，不执行） */

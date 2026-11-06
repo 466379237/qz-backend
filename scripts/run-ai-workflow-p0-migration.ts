@@ -43,6 +43,10 @@ const MIGRATION_FILES = [
   '173AddAiWorkflowWriteLedger.sql',
   // M2 缺口 1：stock_pool 有效行唯一约束（软删感知），跨 run 并发写兜底
   '174AddStockPoolActiveUnique.sql',
+  // C-F：人工确认待办（approval）
+  '175CreateAiWorkflowApprovals.sql',
+  // C-F：提示词资产库 + step trace 提示词版本列（prompt）
+  '176CreateAiPromptAssets.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -69,7 +73,8 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
     'uuid', 'id', 'run_id', 'node_key', 'node_type', 'handler_key', 'seq', 'status', 'attempt_no',
     'input_summary', 'output_summary', 'input_json', 'output_json', 'error_message',
     'iteration_no', 'iteration_key', 'parent_step_id', 'edge_key', 'write_effect', 'shadow_blocked',
-    'would_write_json', 'duration_ms', 'started_at', 'finished_at', 'created_at',
+    'would_write_json', 'prompt_asset_key', 'prompt_asset_version_id', 'prompt_asset_version_no',
+    'duration_ms', 'started_at', 'finished_at', 'created_at',
   ],
   ai_workflow_run_vars: [
     'uuid', 'id', 'run_id', 'var_name', 'value_json', 'source_node_key', 'created_at', 'updated_at',
@@ -84,6 +89,24 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
   ],
   // 174（M2 缺口 1）：stock_pool 有效行唯一键（软删感知生成列）
   stock_pool: ['active_uniq_key'],
+  // 175（C-F approval）：人工确认待办与审计
+  ai_workflow_approvals: [
+    'uuid', 'id', 'run_id', 'workflow_id', 'workflow_key', 'version_id', 'node_key', 'status',
+    'approver_user_ids', 'approver_roles', 'requested_by', 'prompt_text', 'summary_json',
+    'summary_preview', 'timeout_seconds', 'on_timeout', 'expires_at', 'decided_by', 'decided_at',
+    'decision_comment', 'created_at', 'updated_at',
+  ],
+  // 176（C-F prompt）：提示词资产主表
+  ai_prompt_assets: [
+    'uuid', 'id', 'asset_key', 'asset_name', 'description', 'status', 'current_version_id',
+    'current_version_no', 'variables_json', 'created_by', 'updated_by', 'created_at', 'updated_at',
+    'deleted_at',
+  ],
+  // 176（C-F prompt）：提示词资产版本（内容不可变）
+  ai_prompt_asset_versions: [
+    'uuid', 'id', 'prompt_asset_id', 'version_no', 'content', 'variables_json', 'remark',
+    'created_by', 'created_at',
+  ],
   ai_tools: [
     'uuid', 'id', 'tool_key', 'tool_name', 'tool_group', 'risk_level', 'status', 'ai_enabled',
     'read_only', 'audit_visible', 'owner_module', 'capability_brief', 'input_schema',
@@ -125,6 +148,18 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   // M2 缺口 1：写节点并发兜底用的有效行唯一约束
   stock_pool: [
     'PRIMARY', 'idx_stock_pool_uuid', 'uk_stock_pool_active_user_code',
+  ],
+  // C-F approval：待办审计查询索引
+  ai_workflow_approvals: [
+    'PRIMARY', 'uk_ai_wf_approval_uuid', 'uk_ai_wf_approval_run_node',
+    'idx_ai_wf_approval_status_expires', 'idx_ai_wf_approval_run', 'idx_ai_wf_approval_decided',
+  ],
+  // C-F prompt：资产 key 唯一 + 版本 (asset, version_no) 唯一
+  ai_prompt_assets: [
+    'PRIMARY', 'uk_ai_prompt_asset_uuid', 'uk_ai_prompt_asset_key', 'idx_ai_prompt_asset_status',
+  ],
+  ai_prompt_asset_versions: [
+    'PRIMARY', 'uk_ai_prompt_ver_uuid', 'uk_ai_prompt_ver_asset_no', 'idx_ai_prompt_ver_asset',
   ],
   ai_tools: [
     'PRIMARY', 'uk_ai_tool_uuid', 'uk_ai_tool_key',

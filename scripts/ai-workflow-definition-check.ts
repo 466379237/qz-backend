@@ -272,7 +272,8 @@ async function main(): Promise<void> {
     expectInvalid(() => normalizeDefinition({ nodes, edges: [] }), '禁用字段');
   });
   check('未知节点类型仍然被拒绝（回归）', () => {
-    const nodes = [{ nodeKey: 'x', nodeType: 'approval' }];
+    // approval 已是合法节点类型（C-F），这里用一个真正不在闭集里的类型做回归
+    const nodes = [{ nodeKey: 'x', nodeType: 'webhook' }];
     expectInvalid(() => normalizeDefinition({ nodes, edges: [] }), '未知节点类型');
   });
 

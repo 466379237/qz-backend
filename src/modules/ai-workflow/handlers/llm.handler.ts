@@ -1,6 +1,8 @@
 import { aiModeService } from '../../data-analysis/providers/aiMode.provider.js';
 import { aiModelService } from '../../data-analysis/providers/aiModel.provider.js';
 import { stockEvalService } from '../../data-analysis/providers/business/stockEval.provider.js';
+import { aiPromptAssetService } from '../../../services/aiPromptAsset.service.js';
+import { normalizeLlmPromptConfig } from '../definition.js';
 import {
   ENGINE_ERRORS,
   WorkflowError,
@@ -54,6 +56,31 @@ export async function executeLlmNode(
   const config = (node.config || {}) as Record<string, any>;
 
   /**
+   * C-F：提示词资产引用。
+   * 不配 promptAssetKey 时这里完全不变（legacy 走 config.input / prevOutput）；
+   * 配了则按 asset_key（可选钉版本）取当前生效版本，变量从 resolvedInputs → vars → input 解析，
+   * 缺失直接 PROMPT_VAR_MISSING，绝不静默拼空串。
+   * 解析结果（versionId/versionNo）写入 ctx.promptUsage，由引擎落 step trace。
+   */
+  let promptContent: string | null = null;
+  let promptTarget: 'input' | 'system_prompt' = 'input';
+  const promptConfig = normalizeLlmPromptConfig(node);
+  if (promptConfig) {
+    const resolved = await aiPromptAssetService.resolveForRun({
+      assetKey: promptConfig.assetKey,
+      versionId: promptConfig.versionId,
+      scopes: [ctx.resolvedInputs, ctx.vars, ctx.input as Record<string, any>],
+    });
+    promptContent = resolved.content;
+    promptTarget = promptConfig.target;
+    ctx.promptUsage = { ...resolved.usage, target: promptTarget };
+  }
+  const resolveInput = (): string =>
+    promptContent !== null && promptTarget === 'input' ? promptContent : buildInput(config, ctx);
+  const resolveSystemPrompt = (fallback: string | undefined): string | undefined =>
+    promptContent !== null && promptTarget === 'system_prompt' ? promptContent : fallback;
+
+  /**
    * 直连模型模式：不经过 ai_modes，直接用 ai_models 行调用。
    * 为什么需要：定时盯盘等链路的老实现是「模型 + 每条规则自己的模板」，库里没有对应智能体，
    * 若强行走 mode 会引入模式侧的 temperature/工具配置，属于实现分叉。
@@ -72,11 +99,12 @@ export async function executeLlmNode(
     if (!model) {
       throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `llm 节点 ${node.nodeKey} 直连模型不存在或已删除: ${modelId}`);
     }
-    const systemPrompt =
+    const systemPrompt = resolveSystemPrompt(
       config.systemPrompt != null
         ? String(config.systemPrompt)
-        : readFromInput(config, 'systemPromptFromInput', ctx) ?? '';
-    const input = buildInput(config, ctx);
+        : readFromInput(config, 'systemPromptFromInput', ctx) ?? '',
+    ) ?? '';
+    const input = resolveInput();
     try {
       const direct = await aiModeService.runDirectLlmJson(model, systemPrompt, input, {
         ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
@@ -131,8 +159,14 @@ export async function executeLlmNode(
     throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `llm 节点 ${node.nodeKey} 未解析到可用的模式或模型`);
   }
 
-  const input = buildInput(config, ctx);
-  const systemPrompt = config.systemPrompt != null ? String(config.systemPrompt) : undefined;
+  const input = resolveInput();
+  const systemPrompt = resolveSystemPrompt(config.systemPrompt != null ? String(config.systemPrompt) : undefined);
+  // M2 热点风向逐股分析：legacy 明确 skipSnapshotEnrich 且不挂技能，
+  // 工作流里必须能把这两个开关透传下去，否则逐股提示词会被再注入一份热点快照。
+  const skipSnapshotEnrich = config.skipSnapshotEnrich === true || String(config.skipSnapshotEnrich ?? '') === 'true';
+  const skillIds = Array.isArray(config.skillIds)
+    ? config.skillIds.map((id: any) => Number(id)).filter((id: number) => Number.isFinite(id) && id > 0)
+    : undefined;
 
   try {
     const result = await aiModeService.run(modeId, {
@@ -141,6 +175,8 @@ export async function executeLlmNode(
       systemPrompt,
       ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
       ...(maxTokens ? { maxTokens } : {}),
+      ...(skipSnapshotEnrich ? { skipSnapshotEnrich: true } : {}),
+      ...(skillIds ? { skillIds } : {}),
     } as any);
 
     const runRow = (result?.run ?? {}) as Record<string, any>;

@@ -9,7 +9,8 @@ import { getRuleHandler, RULE_HANDLERS } from './handlers/rule.handlers.js';
 import { executeWriteNode } from './handlers/write.handlers.js';
 import { getWriteHandler } from './writeRegistry.js';
 import { selectBranchEdge } from './handlers/branch.handlers.js';
-import { normalizeDefinition, resolveBatchContainer, type BatchContainerInfo } from './definition.js';
+import { assertNodeSemantics, normalizeDefinition, resolveBatchContainer, type BatchContainerInfo } from './definition.js';
+import { buildApprovalOutput, prepareApprovalGate, throwApprovalFailure } from './approval.js';
 import {
   aggregateBatchResults,
   batchFailureItem,
@@ -612,6 +613,12 @@ async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<No
       return { output: ctx.prevOutput !== undefined ? ctx.prevOutput : null };
     case 'branch':
       return executeBranchNode(node, ctx);
+    case 'approval':
+      // approval 由主循环的闸门逻辑处理（会挂起 run），走到 handler 说明定义/容器使用有误
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        `节点 ${node.nodeKey} (approval) 不能作为普通 handler 执行（不支持放在批量容器内）`,
+      );
     case 'llm':
       return executeLlmNode(node, ctx);
     case 'validate':
@@ -691,6 +698,16 @@ const NON_DEGRADABLE_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.BATCH_SOURCE_INVALID.errorCode,
   ENGINE_ERRORS.BATCH_MAX_ITEMS_EXCEEDED.errorCode,
   ENGINE_ERRORS.BATCH_ITEM_FAILED.errorCode,
+  // C-F：人工确认结论与提示词配置错误不允许被 onError 降级吞掉
+  ENGINE_ERRORS.APPROVAL_REJECTED.errorCode,
+  ENGINE_ERRORS.APPROVAL_TIMEOUT.errorCode,
+  ENGINE_ERRORS.APPROVAL_FORBIDDEN.errorCode,
+  ENGINE_ERRORS.APPROVAL_ALREADY_DECIDED.errorCode,
+  ENGINE_ERRORS.APPROVAL_EXPIRED.errorCode,
+  ENGINE_ERRORS.PROMPT_ASSET_NOT_FOUND.errorCode,
+  ENGINE_ERRORS.PROMPT_ASSET_DISABLED.errorCode,
+  ENGINE_ERRORS.PROMPT_VERSION_NOT_FOUND.errorCode,
+  ENGINE_ERRORS.PROMPT_VAR_MISSING.errorCode,
 ]);
 
 /**
@@ -820,6 +837,113 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
       counters.totalSteps += 1;
       const stepSeq = stepCursor + 1;
       stepCursor += 1;
+
+      /**
+       * C-F：approval 是「闸门」而不是 handler。
+       * 首次进入 → 落待办并把 run 挂成 WAITING_APPROVAL；
+       * 批准后 resume → 读到 APPROVED，记 SUCCESS trace 后继续（上游成功节点不重跑）；
+       * 拒绝/超时 → 记 FAILED trace 并以明确 errorCode 结束 run。
+       */
+      if (node.nodeType === 'approval') {
+        const approvalStartedAt = new Date();
+        const gate = await prepareApprovalGate(node, {
+          runId,
+          workflowId,
+          versionId,
+          workflowKey,
+          userId,
+          bizKey,
+          input,
+          prevOutput,
+          outputs: resumeOutputs,
+          attemptNo: 1,
+          signal: controller.signal,
+          vars,
+          resolvedInputs: resolveNodeInputs(node, { vars, input, iteration: {} }),
+          iteration: {},
+          shadowMode,
+        });
+
+        if (gate.kind === 'pending') {
+          await aiWorkflowRunService.createStepRun({
+            runId,
+            nodeKey: node.nodeKey,
+            nodeType: 'approval',
+            handlerKey: null,
+            seq: stepSeq,
+            status: 'WAITING',
+            attemptNo: 1,
+            inputSummary: '等待人工确认',
+            outputSummary: gate.approval.summaryPreview ?? null,
+            outputJson: safeJson({
+              approvalId: gate.approval.id,
+              status: 'PENDING',
+              prompt: gate.approval.promptText,
+              summaryPreview: gate.approval.summaryPreview,
+              approverUserIds: gate.approval.approverUserIds,
+              approverRoles: gate.approval.approverRoles,
+              expiresAt: gate.approval.expiresAt,
+              onTimeout: gate.approval.onTimeout,
+            }),
+            durationMs: Date.now() - approvalStartedAt.getTime(),
+            startedAt: approvalStartedAt,
+            finishedAt: new Date(),
+          });
+          await aiWorkflowRunService.updateProgress(runId, snapshotProgress(counters, node.nodeKey));
+          logger.info(`[ai-workflow] run ${runNo} 等待人工确认: node=${node.nodeKey} approvalId=${gate.approval.id}`);
+          return await finishOutcome({
+            runId, runNo, loaded, counters, runStartedAt, status: 'WAITING_APPROVAL',
+            currentNodeKey: node.nodeKey, output: prevOutput, error: null, config: effectiveConfig,
+            cycleDetected, notes: partialNotes, shadowBlocked,
+          });
+        }
+
+        if (gate.kind === 'rejected' || gate.kind === 'timeout') {
+          const reason = gate.kind === 'rejected'
+            ? `人工确认被拒绝（approvalId=${gate.approval.id} decidedBy=${gate.approval.decidedBy ?? '-'}${gate.approval.decisionComment ? `：${gate.approval.decisionComment}` : ''}）`
+            : `人工确认超时（approvalId=${gate.approval.id} timeout=${gate.approval.timeoutSeconds}s onTimeout=${gate.approval.onTimeout}）`;
+          await aiWorkflowRunService.createStepRun({
+            runId,
+            nodeKey: node.nodeKey,
+            nodeType: 'approval',
+            handlerKey: null,
+            seq: stepSeq,
+            status: 'FAILED',
+            attemptNo: 1,
+            inputSummary: '人工确认',
+            outputSummary: reason,
+            outputJson: safeJson({ approvalId: gate.approval.id, status: gate.approval.status, onTimeout: gate.approval.onTimeout }),
+            errorMessage: truncate(reason, 500),
+            durationMs: Date.now() - approvalStartedAt.getTime(),
+            startedAt: approvalStartedAt,
+            finishedAt: new Date(),
+          });
+          throwApprovalFailure(gate, node.nodeKey);
+        }
+
+        const approvalOutput = buildApprovalOutput(gate, node.nodeKey);
+        await aiWorkflowRunService.createStepRun({
+          runId,
+          nodeKey: node.nodeKey,
+          nodeType: 'approval',
+          handlerKey: null,
+          seq: stepSeq,
+          status: 'SUCCESS',
+          attemptNo: 1,
+          inputSummary: '人工确认',
+          outputSummary: `decision=${approvalOutput.decision}`,
+          outputJson: safeJson(approvalOutput),
+          durationMs: Date.now() - approvalStartedAt.getTime(),
+          startedAt: approvalStartedAt,
+          finishedAt: new Date(),
+        });
+        visited.add(node.nodeKey);
+        await aiWorkflowRunService.updateProgress(runId, snapshotProgress(counters, node.nodeKey));
+        // 透明节点：决策记录在 trace，不覆盖 prevOutput，下游仍拿上游业务输出
+        cursor = nextNodeKey(node, nextMap);
+        currentNodeKey = cursor;
+        continue;
+      }
 
       let result: NodeExecutionResult = { output: undefined };
       let degradedPolicy: string | null = null;
@@ -1086,6 +1210,23 @@ function traceFlags(node: WorkflowNodeDef, output: any, shadowMode: boolean): {
 }
 
 /**
+ * C-F：把「本次用了哪版提示词」落到 step trace。
+ * 成功/业务阻断/失败三条路径都要带上，否则失败 run 就回答不了用了哪版资产。
+ */
+function promptTraceFields(usage: NodeContext['promptUsage']): {
+  promptAssetKey?: string;
+  promptAssetVersionId?: number;
+  promptAssetVersionNo?: number;
+} {
+  if (!usage) return {};
+  return {
+    promptAssetKey: usage.assetKey,
+    promptAssetVersionId: usage.versionId,
+    promptAssetVersionNo: usage.versionNo,
+  };
+}
+
+/**
  * 单节点执行 + 超时 + 重试
  * 每次尝试都写一条 trace（attempt_no 递增），run 以最后一次结果判定。
  */
@@ -1223,6 +1364,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           outputJson: safeJson(result.output),
           errorMessage: truncate(`[${blockError.code}] ${blockError.errorCode}: ${blockError.message}`, 2000),
           ...traceFlags(node, result.output, params.shadowMode),
+          ...promptTraceFields(ctx.promptUsage),
           durationMs,
           startedAt,
           finishedAt: new Date(),
@@ -1245,6 +1387,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         inputJson: safeJson(inputTrace),
         outputJson: safeJson(result?.output),
         ...traceFlags(node, result?.output, params.shadowMode),
+        ...promptTraceFields(ctx.promptUsage),
         durationMs,
         startedAt,
         finishedAt: new Date(),
@@ -1273,6 +1416,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         outputJson: null,
         errorMessage: truncate(`[${workflowError.code}] ${workflowError.errorCode}: ${workflowError.message}`, 2000),
         ...traceFlags(node, null, params.shadowMode),
+        ...promptTraceFields(ctx.promptUsage),
         durationMs,
         startedAt,
         finishedAt: new Date(),
@@ -1516,6 +1660,8 @@ function assertHandlers(definition: WorkflowDefinition): void {
     if (node.nodeType === 'tool' && !String(node.handlerKey ?? '').trim()) {
       throw WorkflowError.from(ENGINE_ERRORS.MISSING_HANDLER, `tool 节点缺少 handler_key: ${node.nodeKey}`);
     }
+    // C-F：approval 的确认人范围 / llm 的资产引用在加载期再校验一次（防止历史脏定义直接跑）
+    assertNodeSemantics(node);
   }
 }
 

@@ -1672,6 +1672,42 @@ async function runMigrations() {
       throw error;
     }
 
+    // 175：人工确认待办 ai_workflow_approvals（C-F approval）
+    try {
+      const approvalStatements = parseSqlFile(join(__dirname, '..', 'migrations', '175CreateAiWorkflowApprovals.sql'));
+      for (const stmt of approvalStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 1060=列已存在，1061=索引已存在 → 幂等重跑直接跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('175CreateAiWorkflowApprovals.sql 迁移完成（人工确认待办 + 审计）');
+    } catch (error: any) {
+      logger.error('175 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 176：提示词资产库 + step trace 的提示词版本列（C-F prompt）
+    try {
+      const promptAssetStatements = parseSqlFile(join(__dirname, '..', 'migrations', '176CreateAiPromptAssets.sql'));
+      for (const stmt of promptAssetStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 1060=列已存在，1061=索引已存在 → 幂等重跑直接跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('176CreateAiPromptAssets.sql 迁移完成（提示词资产/版本 + run 版本记录列）');
+    } catch (error: any) {
+      logger.error('176 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

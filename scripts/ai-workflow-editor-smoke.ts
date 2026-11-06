@@ -130,8 +130,8 @@ async function main() {
   const metaRes = await app.request('/api/v1/ai-workflows/meta', { headers: adminToken() });
   const meta: any = await metaRes.json();
   check(metaRes.status === 200 && meta.code === 0, 'GET /meta 200 + code=0');
-  // C-C 新增 batch 节点类型后闭集扩为 8 种，断言需与 WORKFLOW_NODE_TYPES 保持同步
-  check(JSON.stringify(meta?.data?.nodeTypes) === JSON.stringify(['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'batch', 'end']), `节点闭集 8 种（${meta?.data?.nodeTypes?.join(',')}）`);
+  // C-C 新增 batch、C-F 新增 approval 后闭集扩为 9 种，断言需与 WORKFLOW_NODE_TYPES 保持同步
+  check(JSON.stringify(meta?.data?.nodeTypes) === JSON.stringify(['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'batch', 'approval', 'end']), `节点闭集 9 种（${meta?.data?.nodeTypes?.join(',')}）`);
   check(JSON.stringify(meta?.data?.configKeys?.batch) === JSON.stringify(['sourceVar', 'itemVar', 'concurrency', 'onItemError', 'aggregate', 'maxItems']), `batch 节点 config 白名单（${meta?.data?.configKeys?.batch?.join(',')}）`);
   check((meta?.data?.forbiddenConfigKeys ?? []).includes('expression'), '禁用字段含 expression');
   check((meta?.data?.ruleHandlers ?? []).length > 0, `rule handler ${meta?.data?.ruleHandlers?.length} 个`);

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { aiWorkflowController } from '../controllers/aiWorkflow.controller.js';
+import { aiWorkflowApprovalController } from '../controllers/aiWorkflowApproval.controller.js';
 import { superAdminMiddleware } from '../middleware/auth.middleware.js';
 
 /**
@@ -42,6 +43,12 @@ export function registerAiWorkflowRoutes(app: Hono) {
   // C-D4 续跑：路由不强制超管，控制器按「超管或触发人本人」判定
   router.post('/runs/:runId/resume', (c) => aiWorkflowController.resumeRun(c));
   router.get('/steps/:stepId', (c) => aiWorkflowController.getStepDetail(c));
+
+  // C-F 人工确认：读（列表/详情）登录可见；批准/拒绝的权限口径由服务层判定（发起人不能自批 + 确认人范围）
+  router.get('/approvals', (c) => aiWorkflowApprovalController.list(c));
+  router.get('/approvals/:id', (c) => aiWorkflowApprovalController.detail(c));
+  router.post('/approvals/:id/approve', (c) => aiWorkflowApprovalController.approve(c));
+  router.post('/approvals/:id/reject', (c) => aiWorkflowApprovalController.reject(c));
 
   app.route('/api/v1/ai-workflows', router);
 }

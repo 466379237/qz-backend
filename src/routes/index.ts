@@ -100,6 +100,8 @@ import { registerWeeklyReviewRoutes } from './weeklyReview.routes.js';
 import { registerAiToolRoutes } from './aiTool.routes.js';
 // 导入 AI 工作流灰度配置路由注册函数
 import { registerAiWorkflowRoutes } from './aiWorkflow.routes.js';
+// 导入提示词资产库路由注册函数（C-F）
+import { registerAiPromptRoutes } from './aiPrompt.routes.js';
 // 导入 AI 聊天路由注册函数
 import { registerChatRoutes } from './chat.routes.js';
 import { registerAnalyticsRoutes } from './analytics.routes.js';
@@ -217,6 +219,9 @@ export function registerRoutes(app: Hono) {
 
   // AI 工作流灰度/执行参数配置（/api/v1/ai-workflows/configs）
   registerAiWorkflowRoutes(app);
+
+  // 提示词资产库（/api/v1/ai-prompts）
+  registerAiPromptRoutes(app);
 
   // AI 聊天窗口
   registerChatRoutes(app);

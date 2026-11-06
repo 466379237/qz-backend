@@ -24,6 +24,8 @@
     "test:ai:editor": "tsx scripts/ai-workflow-editor-smoke.ts",
     "test:ai:publish": "tsx scripts/ai-workflow-publish-smoke.ts",
     "test:ai:definition": "tsx scripts/ai-workflow-definition-check.ts",
+    "test:ai:approval": "tsx scripts/ai-workflow-approval-smoke.ts",
+    "test:ai:prompt": "tsx scripts/ai-prompt-asset-smoke.ts",
     "compare:stock-eval": "tsx scripts/compare-stock-eval.ts",
     "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
     "lint": "tsc --noEmit",
