@@ -1609,6 +1609,27 @@ async function runMigrations() {
       throw error;
     }
 
+    try {
+      // 171：scheduled_ai_runs 同日唯一约束（软删感知生成列 + 唯一索引），修复并发 check-then-act 双写
+      // 逐条执行，1060/1061 视为「已存在」跳过，保证可重跑
+      const scheduledAiRunsUniqueStatements = parseSqlFile(join(__dirname, '..', 'migrations', '171AddScheduledAiRunsActiveUnique.sql'));
+      for (const stmt of scheduledAiRunsUniqueStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) {
+            logger.warn(`171 跳过已存在的列/索引: ${error.message}`);
+            continue;
+          }
+          throw error;
+        }
+      }
+      logger.info('171AddScheduledAiRunsActiveUnique.sql 迁移完成（active_uniq_key 生成列 + 唯一索引）');
+    } catch (error: any) {
+      logger.error('171 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

@@ -22,6 +22,19 @@ import type { HotspotPeriod } from './hotspot.service.js';
 export type ScheduledPlanRow = typeof scheduledPlans.$inferSelect;
 
 /**
+ * 判断是否 MySQL 唯一键冲突（1062）
+ * Drizzle 会把驱动异常包成 DrizzleQueryError，errno/code 在 cause 上，需逐层取。
+ */
+export function isDuplicateKeyError(e: any): boolean {
+  let cur: any = e;
+  for (let i = 0; i < 4 && cur; i++) {
+    if (cur.errno === 1062 || cur.code === 'ER_DUP_ENTRY') return true;
+    cur = cur.cause;
+  }
+  return false;
+}
+
+/**
  * 格式化本地日期为 YYYY-MM-DD
  */
 function formatDate(date: Date): string {
@@ -397,7 +410,7 @@ export class ScheduledPlanExecutorService {
       }
       if (outcome.ok && outcome.data) {
         const data = outcome.data;
-        await this.insertAiRun(
+        const written = await this.insertAiRun(
           userId,
           rule,
           data.direction,
@@ -407,12 +420,15 @@ export class ScheduledPlanExecutorService {
           data.status,
           data.status === 'ERROR' ? 'AI 返回为空' : null,
         );
+        // 并发下另一路已写入同日有效行：本次结果作废，按「今日已分析」跳过
+        if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
         return { status: data.status, parseResult: data.parseResult };
       }
       const msg = outcome.errorMessage || '工作流执行失败';
       logger.warn(`[scheduledPlanExecutor] AI 盯盘工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
       if (rollout.fallbackPolicy === 'fail_fast') {
-        await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+        const written = await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+        if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
         return { status: 'ERROR', errorMessage: msg };
       }
       // legacy_on_error：继续走下面的老路径（与投资事件链路口径一致）
@@ -439,7 +455,7 @@ export class ScheduledPlanExecutorService {
       const direction = (parsed && typeof parsed === 'object' && parsed.direction)
         ? String(parsed.direction)
         : rule.name;
-      await this.insertAiRun(
+      const written = await this.insertAiRun(
         userId,
         rule,
         direction,
@@ -449,10 +465,12 @@ export class ScheduledPlanExecutorService {
         status,
         status === 'ERROR' ? 'AI 返回为空' : null,
       );
+      if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
       return { status, parseResult: parsed || null };
     } catch (e: any) {
       const msg = e?.message || String(e);
-      await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+      const written = await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+      if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
       return { status: 'ERROR', errorMessage: msg };
     }
   }
@@ -549,7 +567,12 @@ export class ScheduledPlanExecutorService {
     }
   }
 
-  /** 写入 AI 盯盘分析结果 */
+  /**
+   * 写入 AI 盯盘分析结果
+   * 同日唯一性由 DB 生成列 active_uniq_key + 唯一索引兜底（见迁移 171）：
+   * service 的前置判重是 check-then-act，并发触发时两路都会通过；此处撞唯一键即视为
+   * 「另一路已写今日有效行」，返回 inserted=false 由调用方按 SKIP 处理，绝不补写第二行。
+   */
   private async insertAiRun(
     userId: number,
     rule: ScheduledPlanRow,
@@ -559,25 +582,34 @@ export class ScheduledPlanExecutorService {
     parseResult: Record<string, any> | null,
     status: string,
     errorMessage: string | null,
-  ) {
+  ): Promise<{ inserted: boolean }> {
     const db = getDb();
     const todayStr = formatDate(new Date());
-    await db.insert(scheduledAiRuns).values({
-      uuid: generateUuid(),
-      userId,
-      ruleId: rule.id,
-      planDate: todayStr as any,
-      runTime: (rule as { runTime?: string | null }).runTime || null,
-      name: rule.name,
-      direction,
-      template: (rule as { aiTemplate?: string | null }).aiTemplate || null,
-      input: input || null,
-      result: result || null,
-      parseResult: parseResult || null,
-      status,
-      errorMessage: errorMessage || null,
-    } as any);
+    try {
+      await db.insert(scheduledAiRuns).values({
+        uuid: generateUuid(),
+        userId,
+        ruleId: rule.id,
+        planDate: todayStr as any,
+        runTime: (rule as { runTime?: string | null }).runTime || null,
+        name: rule.name,
+        direction,
+        template: (rule as { aiTemplate?: string | null }).aiTemplate || null,
+        input: input || null,
+        result: result || null,
+        parseResult: parseResult || null,
+        status,
+        errorMessage: errorMessage || null,
+      } as any);
+    } catch (e: any) {
+      if (isDuplicateKeyError(e)) {
+        logger.warn(`AI盯盘分析并发去重命中唯一键，跳过写入: ruleId=${rule.id}, date=${todayStr}`);
+        return { inserted: false };
+      }
+      throw e;
+    }
     logger.info(`AI盯盘分析已落库: ruleId=${rule.id}, status=${status}, direction=${direction}, date=${todayStr}`);
+    return { inserted: true };
   }
 }
 
