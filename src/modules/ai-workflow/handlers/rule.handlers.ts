@@ -25,6 +25,10 @@ import {
   watchlistPurchaseAggregateHandler,
   watchlistPurchasePromptHandler,
 } from './watchlistPurchase.handlers.js';
+import {
+  channelHoldingAggregateHandler,
+  channelHoldingPromptHandler,
+} from './channelHolding.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -115,6 +119,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M2 关注股购入检查：按下标对齐逐项结果并汇总失败项（不写库） */
   watchlistPurchaseAggregate: watchlistPurchaseAggregateHandler,
+
+  /** M2 渠道商持仓检查：逐项提示词透传（batch 容器内，不取数） */
+  channelHoldingPrompt: channelHoldingPromptHandler,
+
+  /** M2 渠道商持仓检查：按下标对齐逐项结果，并给出结构化失败类别（不写库） */
+  channelHoldingAggregate: channelHoldingAggregateHandler,
 };
 
 /**
@@ -141,6 +151,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   hotspotQueryFinalize: [],
   watchlistPurchasePrompt: [],
   watchlistPurchaseAggregate: [],
+  channelHoldingPrompt: [],
+  channelHoldingAggregate: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

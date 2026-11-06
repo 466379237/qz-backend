@@ -19,7 +19,8 @@ import {
  *   - 多 Agent 管线、防占位①②、重试主体全部留在 aiMode.provider.ts，本节点零改动地复用；
  *   - 模式/模型优先取节点 config（`modeId` / `modelId`）；也可用 `modeFromInput` /
  *     `modelFromInput` 指定「从本次执行入参的哪个字段读 id」（供非 stockEval 链路复用，
- *     例如投资事件解读由 service 按自己的 sys_config 解析后传入）；都没有才回落
+ *     例如投资事件解读由 service 按自己的 sys_config 解析后传入）；批量容器内还可用
+ *     `modelFromItem` 按当前项覆盖模型（如 items[i].modelId）；都没有才回落
  *     `stock_eval_ai_mode_id` / `stock_eval_ai_model_id`；
  *   - 温度优先取节点 config.temperature，其次由模式自身的 temperature 生效。
  */
@@ -47,6 +48,21 @@ function readFromInput(config: Record<string, any>, configKey: string, ctx: Node
   if (!field) return undefined;
   const value = (ctx.input as Record<string, any>)?.[field];
   return value == null ? undefined : String(value);
+}
+
+/**
+ * batch 容器内按「当前项」字段覆盖模型 id（如 items[i].modelId）。
+ *
+ * 为什么需要：`modelFromInput` 读的是 run 级入参，同一批只能共用一个模型；
+ * 逐项链路在测试/灰度时需要「某一只指定另一个模型」，这里只读 iteration.item，
+ * 非批量场景返回 undefined，不改变既有取数顺序（config.modelId → item → input → 默认）。
+ */
+function readFromItem(config: Record<string, any>, configKey: string, ctx: NodeContext): number | null {
+  const field = typeof config[configKey] === 'string' ? String(config[configKey]).trim() : '';
+  if (!field) return null;
+  const item = (ctx as any).iteration?.item;
+  if (!item || typeof item !== 'object') return null;
+  return positiveInt((item as Record<string, any>)[field]);
 }
 
 export async function executeLlmNode(
@@ -87,7 +103,9 @@ export async function executeLlmNode(
    */
   const directModel = config.directModel === true || String(config.directModel ?? '') === 'true';
 
-  let modelId = positiveInt(config.modelId) ?? positiveInt(readFromInput(config, 'modelFromInput', ctx));
+  let modelId = positiveInt(config.modelId)
+    ?? readFromItem(config, 'modelFromItem', ctx)
+    ?? positiveInt(readFromInput(config, 'modelFromInput', ctx));
   const temperature = config.temperature != null ? Number(config.temperature) : undefined;
   const maxTokens = config.maxTokens != null ? positiveInt(config.maxTokens) : null;
 

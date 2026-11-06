@@ -52,6 +52,8 @@ import { runWorkflow } from '../../../ai-workflow/engine.js';
 import {
   resolveWatchlistPurchaseRollout,
   WATCHLIST_PURCHASE_WORKFLOW_KEY,
+  resolveChannelHoldingRollout,
+  CHANNEL_HOLDING_WORKFLOW_KEY,
 } from '../../../ai-workflow/rollout.service.js';
 import { aiWorkflowRunService } from '../../../../services/aiWorkflowRun.service.js';
 import type { WorkflowRunOutcome } from '../../../ai-workflow/types.js';
@@ -126,6 +128,29 @@ type AiReviewProgress = {
   message?: string;
 };
 
+/**
+ * 渠道商持仓检查单项失败类别（结构化语义，前端不依赖 aiReason 文案推断成败）
+ *   DATA_FETCH         前置取数失败（行情/股东/融资融券/战法快照）
+ *   LLM_CALL           AI 调用失败（模型不可达 / 超时 / 返回失败）
+ *   QUOTA_BLOCKED      被配额拦截（含开跑前预检不足，0 消耗）
+ *   INVALID_DEFINITION 定义/参数错误（提示词缺失、handler 未注册、输出契约不合法等）
+ */
+export type ChannelHoldingFailureCategory =
+  | 'DATA_FETCH'
+  | 'LLM_CALL'
+  | 'QUOTA_BLOCKED'
+  | 'INVALID_DEFINITION';
+
+/** 单项 AI 结果标识：成功项也显式标记，避免用「有没有 aiReason」推断成败 */
+export type ChannelHoldingAiOutcome =
+  | { status: 'SUCCESS' }
+  | {
+      status: 'FAILED';
+      category: ChannelHoldingFailureCategory;
+      errorCode: string | null;
+      message: string;
+    };
+
 /** 关注股购入检查状态 */
 export type WatchlistPurchaseCheckStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'CONFIRMED';
 
@@ -184,6 +209,8 @@ export type ChannelHoldingCheckItem = {
   aiSuggest?: ChannelHoldingSuggest | '' | null;
   aiReason?: string | null;
   aiAssessment?: Record<string, any> | null;
+  /** 结构化 AI 结果标识（纯新增字段，老字段 aiSuggest/aiReason/aiAssessment 保持不变） */
+  aiOutcome?: ChannelHoldingAiOutcome | null;
   manualDecision?: '继续持有' | '不再持有' | '' | null;
   manualNote?: string | null;
 };
@@ -3420,6 +3447,8 @@ export class ReviewService {
         aiSuggest: '',
         aiReason: '',
         aiAssessment: null,
+        // 未分析态：null 表示「尚未跑 AI」，与 SUCCESS/FAILED 显式区分
+        aiOutcome: null,
         manualDecision: '',
         manualNote: '',
       };
@@ -3537,6 +3566,8 @@ export class ReviewService {
         aiSuggest: prev.aiSuggest ?? '',
         aiReason: prev.aiReason ?? '',
         aiAssessment: prev.aiAssessment ?? null,
+        // 新增字段独立透传：老缓存无此字段时为 null（前端按「未分析」处理，老字段语义不变）
+        aiOutcome: prev.aiOutcome ?? null,
         manualDecision: prev.manualDecision ?? '',
         manualNote: prev.manualNote ?? '',
       };
@@ -3625,7 +3656,61 @@ export class ReviewService {
     return this.asChannelHoldingCheck(rows[0]?.channelHoldingCheck ?? null);
   }
 
-  /** 后台执行：对渠道商股票串行跑 AI 持仓建议（边跑边写库，供前端轮询进度） */
+  /** 单项 AI 结果映射（串行与工作流两条路径共用，避免字段口径分叉） */
+  private applyChannelHoldingEval(
+    items: ChannelHoldingCheckItem[],
+    index: number,
+    parsed: any,
+  ) {
+    const item = items[index];
+    const aiSuggest = stockEvalService.normalizeChannelHoldingSuggest(String(parsed?.suggest || ''));
+    items[index] = {
+      ...item,
+      // 用 AI 回填名称时先过滤乱码，异常则保留原库表名称（防止新浪 GBK 乱码覆盖）
+      stockName: parsed?.name && !isLikelyGarbledName(parsed.name) ? parsed.name : item.stockName,
+      price: parsed?.price ?? null,
+      changePct: parsed?.changePct ?? null,
+      dataDate: parsed?.dataDate || null,
+      aiSuggest: aiSuggest || '',
+      // 二次兜底：即便模型复刻了提示词示例的占位文案，也不得透出到展示层
+      aiReason: stockEvalService.cleanPlaceholderText(parsed?.reason || parsed?.advice || ''),
+      aiAssessment: parsed ? { ...parsed } : null,
+      // 成功项也显式标记，前端不用「有没有 aiReason」推断成败
+      aiOutcome: { status: 'SUCCESS' },
+      // 保留已有人工决策
+      manualDecision: item.manualDecision || '',
+      manualNote: item.manualNote || '',
+    };
+  }
+
+  /**
+   * 单项失败映射：错误类别 + 机器可读错误码 + 人类文案
+   * 老字段（aiSuggest/aiReason/aiAssessment）保持原语义，仅新增 aiOutcome，不破坏老前端。
+   */
+  private markChannelHoldingItemFailed(
+    items: ChannelHoldingCheckItem[],
+    index: number,
+    failure: { category: ChannelHoldingFailureCategory; errorCode?: string | null; message?: string },
+  ) {
+    const message = failure.message || 'AI 分析失败';
+    items[index] = {
+      ...items[index],
+      price: null,
+      changePct: null,
+      dataDate: null,
+      aiSuggest: '',
+      aiReason: message,
+      aiAssessment: null,
+      aiOutcome: {
+        status: 'FAILED',
+        category: failure.category,
+        errorCode: failure.errorCode ?? null,
+        message,
+      },
+    };
+  }
+
+  /** 后台执行：命中灰度走工作流批量扇出，否则走原串行循环（边跑边写库，供前端轮询进度） */
   private async executeChannelHoldingAiTask(
     reviewId: number,
     taskKey: string,
@@ -3658,48 +3743,31 @@ export class ReviewService {
       });
     };
     try {
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        try {
-          const evalResult = await stockEvalService.queryChannelHolding(item.stockCode, item.channelName, userId);
-          const parsed = evalResult.parsed;
-          const aiSuggest = stockEvalService.normalizeChannelHoldingSuggest(
-            String(parsed?.suggest || ''),
-          );
-          const updated: ChannelHoldingCheckItem = {
-            ...item,
-            // 用 AI 回填名称时先过滤乱码，异常则保留原库表名称（防止新浪 GBK 乱码覆盖）
-            stockName: parsed?.name && !isLikelyGarbledName(parsed.name) ? parsed.name : item.stockName,
-            price: parsed?.price ?? null,
-            changePct: parsed?.changePct ?? null,
-            dataDate: parsed?.dataDate || null,
-            aiSuggest: aiSuggest || '',
-            // 二次兜底：即便模型复刻了提示词示例的占位文案，也不得透出到展示层
-            aiReason: stockEvalService.cleanPlaceholderText(
-              parsed?.reason || parsed?.advice || '',
-            ),
-            aiAssessment: parsed ? { ...parsed } : null,
-            // 保留已有人工决策
-            manualDecision: item.manualDecision || '',
-            manualNote: item.manualNote || '',
-          };
-          resultsByStockId.set(Number(item.stockId), updated);
-        } catch (err: any) {
-          logger.warn(
-            `渠道商持仓检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
-          );
-          resultsByStockId.set(Number(item.stockId), {
-            ...item,
-            price: null,
-            changePct: null,
-            dataDate: null,
-            aiSuggest: '',
-            aiReason: err?.message || 'AI 分析失败',
-            aiAssessment: null,
-          });
-        }
-        // 边跑边写，便于前端轮询进度（以 DB 为成员基准合并，防止复活已移除股票）
+      const usedWorkflow = await this.runChannelHoldingViaWorkflow(reviewId, items, userId, resultsByStockId);
+      if (usedWorkflow) {
+        // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
         await persistProgress('AI_RUNNING');
+      } else {
+        // 原串行路径（灰度关闭 / 普通失败回落）
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          try {
+            const evalResult = await stockEvalService.queryChannelHolding(item.stockCode, item.channelName, userId);
+            this.applyChannelHoldingEval(items, i, evalResult.parsed);
+          } catch (err: any) {
+            logger.warn(
+              `渠道商持仓检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
+            );
+            this.markChannelHoldingItemFailed(items, i, {
+              category: 'LLM_CALL',
+              errorCode: err?.errorCode != null ? String(err.errorCode) : 'AI_CALL_FAILED',
+              message: err?.message || 'AI 分析失败',
+            });
+          }
+          resultsByStockId.set(Number(item.stockId), items[i]);
+          // 边跑边写，便于前端轮询进度（以 DB 为成员基准合并，防止复活已移除股票）
+          await persistProgress('AI_RUNNING');
+        }
       }
 
       await persistProgress('AI_DONE');
@@ -3709,6 +3777,168 @@ export class ReviewService {
     } finally {
       this.runningAiTasks.delete(taskKey);
     }
+  }
+
+  /**
+   * 工作流路径执行渠道商持仓检查
+   *
+   * @returns true=已处理（成功/部分成功/配额硬失败，含 0 消耗预检拦截）；
+   *          false=未命中灰度或普通失败需回落 legacy 串行路径
+   */
+  private async runChannelHoldingViaWorkflow(
+    reviewId: number,
+    items: ChannelHoldingCheckItem[],
+    userId: number,
+    resultsByStockId: Map<number, ChannelHoldingCheckItem>,
+  ): Promise<boolean> {
+    const rollout = await resolveChannelHoldingRollout(userId);
+    if (!rollout.useWorkflow) return false;
+
+    const mode = await stockEvalService.resolveChannelHoldingAiMode({ requireEnabled: true });
+    const model = await stockEvalService.resolveChannelHoldingAiModel();
+
+    // 逐项只读取数 + 拼装（与 legacy 同一函数）；prepared 留在本地用于结果还原与战法落库
+    // 单只取数失败不终止整批：记为 DATA_FETCH 失败项，其余项继续扇出
+    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareChannelHoldingWorkflowItem>> | null> = [];
+    const runnableIndexes: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      try {
+        preparedList.push(
+          await stockEvalService.prepareChannelHoldingWorkflowItem(
+            items[i].stockCode,
+            items[i].channelName,
+            userId,
+            mode,
+          ),
+        );
+        runnableIndexes.push(i);
+      } catch (error: any) {
+        preparedList.push(null);
+        logger.warn(
+          `[ai-workflow] 渠道商持仓检查单只取数失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
+        );
+        this.markChannelHoldingItemFailed(items, i, {
+          category: 'DATA_FETCH',
+          errorCode: 'PREFETCH_FAILED',
+          message: error?.message || '取数失败',
+        });
+        resultsByStockId.set(Number(items[i].stockId), items[i]);
+      }
+    }
+    // 全部取数失败：无可扇出项，已按失败项落库，直接返回已处理（不回落，避免重复取数）
+    if (runnableIndexes.length === 0) return true;
+
+    let outcome: WorkflowRunOutcome | null = null;
+    let thrown: any = null;
+    try {
+      outcome = await runWorkflow({
+        workflowKey: CHANNEL_HOLDING_WORKFLOW_KEY,
+        userId,
+        input: {
+          modeId: mode.id,
+          modelId: model.id,
+          items: runnableIndexes.map((i) => ({
+            channelId: items[i].channelId,
+            channelName: items[i].channelName,
+            stockId: items[i].stockId,
+            stockCode: items[i].stockCode,
+            stockName: items[i].stockName,
+            keyword: items[i].stockCode,
+            prompt: preparedList[i]!.prompt,
+            // 按项传模型 id：llm 节点 modelFromItem 读取；默认与 run 级一致
+            modelId: model.id,
+          })),
+        },
+        bizKey: `channel_holding:${reviewId}`,
+        triggerType: 'SCHEDULED',
+        // 预检取数：本批次实际可扇出项数（扣除取数失败项）；不足则 0 次 LLM 直接失败
+        expectedLlmCalls: runnableIndexes.length,
+      });
+    } catch (error: any) {
+      thrown = error;
+      logger.warn(
+        `[ai-workflow] 渠道商持仓检查执行异常: reviewId=${reviewId}, error=${error?.message || error}`,
+      );
+    }
+
+    if (outcome && (outcome.status === 'SUCCESS' || outcome.status === 'PARTIAL')) {
+      const output = outcome.output && typeof outcome.output === 'object'
+        ? (outcome.output as any)
+        : {};
+      const outItems = Array.isArray(output.items) ? output.items : [];
+      for (let pos = 0; pos < runnableIndexes.length; pos++) {
+        const i = runnableIndexes[pos];
+        const prepared = preparedList[i]!;
+        const outItem = outItems[pos];
+        if (!outItem || outItem.ok === false) {
+          const err = outItem?.error ?? {};
+          this.markChannelHoldingItemFailed(items, i, {
+            category: (err.category as ChannelHoldingFailureCategory) || 'LLM_CALL',
+            errorCode: err.errorCode != null ? String(err.errorCode) : null,
+            message: String(err.message || 'AI 分析失败'),
+          });
+          resultsByStockId.set(Number(items[i].stockId), items[i]);
+          continue;
+        }
+        try {
+          // 回读 llm 节点记录的同一行 ai_mode_runs：parseResult/responseLog 与 legacy 兜底解析同源
+          const runRaw = await stockEvalService.loadChannelHoldingRunRaw(outItem.aiModeRunId);
+          const evalResult = await stockEvalService.buildChannelHoldingEvalFromRun(
+            items[i].stockCode,
+            prepared.prepared,
+            runRaw.parseResult ?? outItem.data ?? null,
+            runRaw.responseLog,
+          );
+          this.applyChannelHoldingEval(items, i, evalResult.parsed);
+          await stockEvalService.persistChannelHoldingSideEffects(userId, prepared.prepared);
+        } catch (error: any) {
+          logger.warn(
+            `渠道商持仓检查 AI 结果还原失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
+          );
+          this.markChannelHoldingItemFailed(items, i, {
+            category: 'LLM_CALL',
+            errorCode: 'RESULT_RESTORE_FAILED',
+            message: error?.message || 'AI 分析失败',
+          });
+        }
+        resultsByStockId.set(Number(items[i].stockId), items[i]);
+      }
+      return true;
+    }
+
+    const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
+    const quotaBlocked = Boolean(outcome?.fallbackBlocked)
+      || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
+
+    // 配额类（含开跑前预检不足）：0 消耗直接失败，绝不回落 legacy，否则会再花一整轮
+    if (rollout.fallbackPolicy === 'fail_fast' || quotaBlocked) {
+      const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
+      // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
+      for (const i of runnableIndexes) {
+        this.markChannelHoldingItemFailed(items, i, {
+          category: 'QUOTA_BLOCKED',
+          errorCode: quotaBlocked
+            ? 'QUOTA_PREFLIGHT_EXCEEDED'
+            : (outcome?.errorCode != null ? String(outcome.errorCode) : null),
+          message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
+        });
+        resultsByStockId.set(Number(items[i].stockId), items[i]);
+      }
+      logger.warn(
+        `[ai-workflow] 渠道商持仓检查不回落(${reason}): reviewId=${reviewId}, error=${errorMessage}`,
+      );
+      return true;
+    }
+
+    // 普通失败（模型不可达/节点超时/handler 抛错）：标记 fallback_used 后回落串行路径
+    if (outcome) {
+      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
+        logger.warn(
+          `[ai-workflow] 标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`,
+        );
+      });
+    }
+    return false;
   }
 
   /**

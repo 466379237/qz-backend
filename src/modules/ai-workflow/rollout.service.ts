@@ -31,6 +31,9 @@ export const HOTSPOT_QUERY_WORKFLOW_KEY = 'hotspot_query_v1';
 /** 关注股购入检查工作流的稳定业务键（M2 第 2 条链路） */
 export const WATCHLIST_PURCHASE_WORKFLOW_KEY = 'watchlist_purchase_v1';
 
+/** 渠道商持仓检查工作流的稳定业务键（M2 第 3 条链路） */
+export const CHANNEL_HOLDING_WORKFLOW_KEY = 'channel_holding_v1';
+
 /** 灰度配置项元数据（GET 接口回显 + PUT 白名单校验共用同一份事实源） */
 export interface WorkflowConfigDef {
   key: string;
@@ -97,6 +100,13 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     type: 'bool',
     configName: '关注股购入检查工作流开关（watchlist_purchase_v1）',
     description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时关注股购入检查走原 service 路径',
+  },
+  {
+    key: 'ai_workflow_channel_holding_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '渠道商持仓检查工作流开关（channel_holding_v1）',
+    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时渠道商持仓检查走原 service 路径',
   },
   // ---- M2 缺口 4：写开关（第三层，默认关） ----
   // 三层关系：总开关 → 链路开关 → 写开关，任一为关都不许真写业务表。
@@ -199,6 +209,7 @@ export type RolloutReason =
   | 'weekly_review_disabled'
   | 'hotspot_query_disabled'
   | 'watchlist_purchase_disabled'
+  | 'channel_holding_disabled'
   | 'enabled';
 
 export interface RolloutDecision {
@@ -290,6 +301,14 @@ export async function resolveWatchlistPurchaseRollout(userId: number): Promise<R
   const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
   const enabled = text === 'true' || text === '1';
   return resolveRollout(userId, () => enabled, 'watchlist_purchase_disabled');
+}
+
+/** 渠道商持仓检查链路灰度判定（M2 第 3 条，与 hotspot_query 同一读法） */
+export async function resolveChannelHoldingRollout(userId: number): Promise<RolloutDecision> {
+  const row: any = await sysConfigService.getByKey('ai_workflow_channel_holding_enabled');
+  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
+  const enabled = text === 'true' || text === '1';
+  return resolveRollout(userId, () => enabled, 'channel_holding_disabled');
 }
 
 /**

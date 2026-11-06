@@ -1762,6 +1762,24 @@ async function runMigrations() {
       throw error;
     }
 
+    // 183：渠道商持仓检查工作流 channel_holding_v1 + 单流程开关（M2 第 3 条）
+    try {
+      const channelHoldingStatements = parseSqlFile(join(__dirname, '..', 'migrations', '183SeedChannelHoldingWorkflow.sql'));
+      for (const stmt of channelHoldingStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 可能返回已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('183SeedChannelHoldingWorkflow.sql 迁移完成（channel_holding_v1 定义 seed + 单流程开关）');
+    } catch (error: any) {
+      logger.error('183 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
