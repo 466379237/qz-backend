@@ -22,6 +22,7 @@ import {
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
 import { preflightLlmQuota } from './preflight.js';
+import { preflightDailyQuota } from './dailyQuota.js';
 import { resolveDefinitionLlmCallFactors } from './llmCallFactor.js';
 import {
   applyVariableWrites,
@@ -730,6 +731,7 @@ const QUOTA_BLOCKED_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.MAX_LLM_CALLS.errorCode,
   ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED.errorCode,
   ENGINE_ERRORS.QUOTA_PREFLIGHT_EXCEEDED.errorCode,
+  ENGINE_ERRORS.QUOTA_DAILY_EXCEEDED.errorCode,
 ]);
 
 /**
@@ -819,6 +821,15 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     // resume 跳过：上一进程已消耗的调用数未持久化到本次计数器，续跑只跑剩余项，
     // 用整批 N 再预检既不能反映剩余预算，也可能误拦本可完成的续跑；续跑仍受运行时闸门约束。
     if (!isResume) {
+      // 日级闸门先判（自然日累计，默认不配置＝不限，关闭时零查询）：
+      // 触顶直接 0 消耗失败，并归入配额类错误 → fallbackBlocked=true，调用方不得回落 legacy。
+      const daily = await preflightDailyQuota({ expectedLlmCalls: params.expectedLlmCalls ?? null });
+      if (daily.exceeded) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.QUOTA_DAILY_EXCEEDED,
+          `日级配额触顶（${daily.reason}）：${daily.detail}；已拒绝启动，本次 LLM 调用 0 次`,
+        );
+      }
       // 调用方已给真实次数时不再查库；兜底推算需要每个 llm 节点的真实调用系数 K（多角色 >1）
       const hasCallerExpected = typeof params.expectedLlmCalls === 'number'
         && Number.isFinite(params.expectedLlmCalls);
@@ -1524,7 +1535,11 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
   // 预检不足与跑一半超限分开标记，审计时能区分「0 消耗没启动」与「花钱后才停」。
   const quotaBlocked: 'quota_exceeded' | 'quota_preflight' | null = failed && params.error
     && QUOTA_BLOCKED_ERROR_CODES.has(params.error.errorCode)
+    // 日级闸门也是「一次调用都没发」，与单 run 预检同归 quota_preflight；
+    // 具体错误码（QUOTA_DAILY_EXCEEDED / QUOTA_PREFLIGHT_EXCEEDED）落在 run.error_message 前缀里：
+    // run.error_code 列是所有引擎错误共用的粗粒度数值码（2001），不能承载细分码。
     ? (params.error.errorCode === ENGINE_ERRORS.QUOTA_PREFLIGHT_EXCEEDED.errorCode
+      || params.error.errorCode === ENGINE_ERRORS.QUOTA_DAILY_EXCEEDED.errorCode
       ? 'quota_preflight'
       : 'quota_exceeded')
     : null;

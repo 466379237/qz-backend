@@ -58,6 +58,10 @@ const MIGRATION_FILES = [
   '184SeedReviewOverviewWorkflow.sql',
   // M3 第 2 条：复盘逐股工作流 seed + 单流程开关
   '185SeedReviewStockWorkflow.sql',
+  // U3 后端：工作流操作审计表
+  '186CreateAiWorkflowAuditLogs.sql',
+  // 日级配额闸门配置项（默认空 = 不限）
+  '187SeedDailyQuotaConfigs.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -123,6 +127,12 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
     'uuid', 'id', 'batch_key', 'node_key', 'write_key', 'target_table', 'run_id', 'action',
     'row_id', 'created_at', 'updated_at',
   ],
+  // 186（U3）：工作流操作审计（只存摘要 + 版本 id）
+  ai_workflow_audit_logs: [
+    'uuid', 'id', 'target_type', 'target_id', 'target_key', 'action', 'version_id', 'version_no',
+    'from_version_id', 'from_version_no', 'definition_hash', 'operator_id', 'operator_name',
+    'summary', 'created_at',
+  ],
   ai_tools: [
     'uuid', 'id', 'tool_key', 'tool_name', 'tool_group', 'risk_level', 'status', 'ai_enabled',
     'read_only', 'audit_visible', 'owner_module', 'capability_brief', 'input_schema',
@@ -182,6 +192,11 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
     'PRIMARY', 'uk_ai_wf_claim_uuid', 'uk_ai_wf_claim_batch_row', 'idx_ai_wf_claim_run',
     'idx_ai_wf_claim_created',
   ],
+  // 186：审计三种查询形态各一条 + 全局时间范围
+  ai_workflow_audit_logs: [
+    'PRIMARY', 'uk_ai_wf_audit_uuid', 'idx_ai_wf_audit_target_time',
+    'idx_ai_wf_audit_operator_time', 'idx_ai_wf_audit_action_time', 'idx_ai_wf_audit_created',
+  ],
   ai_tools: [
     'PRIMARY', 'uk_ai_tool_uuid', 'uk_ai_tool_key',
     'idx_ai_tool_group_enabled', 'idx_ai_tool_status',
@@ -207,6 +222,9 @@ const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   { key: 'ai_workflow_fallback_policy', defaultValue: 'legacy_on_error' },
   // 181（M2 缺口 1）：写批次占位保留天数
   { key: 'ai_workflow_write_claims_retention_days', defaultValue: '30' },
+  // 187：日级配额闸门（空串 = 不限，默认关）
+  { key: 'ai_workflow_daily_max_llm_calls', defaultValue: '' },
+  { key: 'ai_workflow_daily_max_cost_yuan', defaultValue: '' },
 ];
 
 /** 按分号拆分 SQL 文件，移除整行 `--` 注释（与 migrate.ts 的解析口径一致） */

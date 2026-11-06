@@ -3,7 +3,7 @@
 -- 说明：
 --   1) 链路：start → roBuildContext(rule) → roLlm(llm) → roNormalize(rule) → end；
 --      这条不是 1+N：全链路只有 1 个「聚合式」llm 节点，N 只是提示词里的持仓行数，
---      没有逐项 LLM，因此不引入 batch；maxLlmCalls 按实测 1 配。
+--      没有逐项 LLM，因此不引入 batch；maxLlmCalls 按「多角色真实调用」实测配置（见第 5 条）。
 --   2) 切换边界只包住「总览这一步 LLM」：
 --      - 持仓行、行情摘要、板块排名、事件上下文等前置取数与提示词拼装
 --        全部留在 review.provider（与 legacy 同一函数），rule 只做契约校验与透传；
@@ -15,8 +15,12 @@
 --      配额类失败不回落（避免 legacy 再花一整轮）。
 --   4) 灰度三键为「与」关系：总开关 AND 白名单 AND 本链路开关（ai_workflow_review_overview_enabled），
 --      默认 false；关闭时走原 review.provider 路径。
---   5) 配额：limits.maxLlmCalls=5（多角色模式真实 5 次：4 角色 + 1 汇总）/ maxCostYuan=0.5 / maxSteps=8；
---      调用方按模式真实次数传 expectedLlmCalls，预检不足时 0 次调用直接 QUOTA_PREFLIGHT_EXCEEDED。
+--   5) 配额：limits.maxLlmCalls=6（多角色模式 4 角色 + 1 汇总 + 1 汇总占位纠偏重跑）
+--      / maxCostYuan=0.5 / maxSteps=8；调用方按模式真实次数传 expectedLlmCalls，
+--      预检不足时 0 次调用直接 QUOTA_PREFLIGHT_EXCEEDED。
+--      2026-11-06 复核：模式 4 的 668 次成功 run 里有 9 次（1.35%）为 6 次真实调用，
+--      第 6 次是 aiMode.provider 的「汇总占位纠偏重跑」（role=synth-retry，只重跑汇总不重跑角色），
+--      不是节点数导致的；原配额 5 会在第 6 次被运行时闸门拦下且前 5 次已花钱，故抬到 6。
 --   6) 幂等：全部 INSERT ... ON DUPLICATE KEY UPDATE；sys_configs 冲突时不覆盖运营已改的 config_value。
 -- ============================================================
 
@@ -44,14 +48,14 @@ ON DUPLICATE KEY UPDATE
 
 INSERT INTO ai_workflow_versions (uuid, workflow_id, version_no, definition, definition_hash, status, published_at, published_by, remark)
 SELECT UUID(), w.id, 1,
-       '{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":5,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}',
-       SHA2('{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":5,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}', 256),
+       '{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":6,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}',
+       SHA2('{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":6,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}', 256),
        'PUBLISHED', NOW(), NULL, 'M3 seed review_overview_v1'
 FROM ai_workflows w
 WHERE w.workflow_key = 'review_overview_v1' AND w.deleted_at IS NULL
 ON DUPLICATE KEY UPDATE
-  definition = '{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":5,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}',
-  definition_hash = SHA2('{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":5,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}', 256),
+  definition = '{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":6,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}',
+  definition_hash = SHA2('{"schemaVersion":2,"nodes":[{"nodeKey":"start","nodeType":"start","nodeName":"开始","seq":1},{"nodeKey":"roBuildContext","nodeType":"rule","nodeName":"总览上下文校验","handlerKey":"reviewOverviewBuildContext","seq":2,"config":{}},{"nodeKey":"roLlm","nodeType":"llm","nodeName":"复盘总览","seq":3,"config":{"modeFromInput":"modeId","modelFromInput":"modelId","skipSnapshotEnrich":true,"skillIds":[]}},{"nodeKey":"roNormalize","nodeType":"rule","nodeName":"总览结果归一化","handlerKey":"reviewOverviewNormalize","seq":4,"config":{}},{"nodeKey":"end","nodeType":"end","nodeName":"结束","seq":5}],"edges":[{"from":"start","to":"roBuildContext"},{"from":"roBuildContext","to":"roLlm"},{"from":"roLlm","to":"roNormalize"},{"from":"roNormalize","to":"end"}],"limits":{"maxSteps":8,"maxLlmCalls":6,"maxCostYuan":0.5,"maxConcurrency":1,"batchMaxItems":1}}', 256),
   status = 'PUBLISHED',
   published_at = NOW(),
   deleted_at = NULL;

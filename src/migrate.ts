@@ -1816,6 +1816,41 @@ async function runMigrations() {
       throw error;
     }
 
+    // 186：工作流操作审计表（U3 后端留痕）
+    try {
+      const auditLogStatements = parseSqlFile(join(__dirname, '..', 'migrations', '186CreateAiWorkflowAuditLogs.sql'));
+      for (const stmt of auditLogStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 可能返回已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('186CreateAiWorkflowAuditLogs.sql 迁移完成（ai_workflow_audit_logs）');
+    } catch (error: any) {
+      logger.error('186 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 187：日级配额闸门配置项（默认空 = 不限）
+    try {
+      const dailyQuotaStatements = parseSqlFile(join(__dirname, '..', 'migrations', '187SeedDailyQuotaConfigs.sql'));
+      for (const stmt of dailyQuotaStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('187SeedDailyQuotaConfigs.sql 迁移完成（日级调用/成本上限，默认关）');
+    } catch (error: any) {
+      logger.error('187 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

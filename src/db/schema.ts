@@ -2286,6 +2286,41 @@ export const aiWorkflowApprovals = mysqlTable('ai_workflow_approvals', {
 }));
 
 /**
+ * 工作流操作审计 ai_workflow_audit_logs（U3）
+ *
+ * 只增不改、持续增长：不存完整定义/提示词正文，只存摘要 + 版本 id 引用。
+ * 写入失败不得阻断主流程（服务层 try/catch 后 logger.error），因此本表不是强一致事实源。
+ */
+export const aiWorkflowAuditLogs = mysqlTable('ai_workflow_audit_logs', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** WORKFLOW / PROMPT_ASSET */
+  targetType: varchar('target_type', { length: 16 }).notNull(),
+  targetId: bigint('target_id', { mode: 'number' }),
+  /** workflow_key / asset_key 冗余快照，按业务键查询不必回 join */
+  targetKey: varchar('target_key', { length: 64 }),
+  /** CREATE_WORKFLOW / SAVE_DRAFT / PUBLISH / ROLLBACK / PROMPT_* */
+  action: varchar('action', { length: 32 }).notNull(),
+  versionId: bigint('version_id', { mode: 'number' }),
+  versionNo: int('version_no'),
+  fromVersionId: bigint('from_version_id', { mode: 'number' }),
+  fromVersionNo: int('from_version_no'),
+  /** 草稿定义指纹（定长 64），用于比对「这次保存是否真的改了定义」 */
+  definitionHash: varchar('definition_hash', { length: 64 }),
+  operatorId: bigint('operator_id', { mode: 'number' }).default(0).notNull(),
+  /** 操作人姓名快照：用户改名不影响历史可读性 */
+  operatorName: varchar('operator_name', { length: 64 }),
+  summary: varchar('summary', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfAuditUuid: unique('uk_ai_wf_audit_uuid').on(table.uuid),
+  idxAiWfAuditTargetTime: index('idx_ai_wf_audit_target_time').on(table.targetType, table.targetKey, table.createdAt),
+  idxAiWfAuditOperatorTime: index('idx_ai_wf_audit_operator_time').on(table.operatorId, table.createdAt),
+  idxAiWfAuditActionTime: index('idx_ai_wf_audit_action_time').on(table.action, table.createdAt),
+  idxAiWfAuditCreated: index('idx_ai_wf_audit_created').on(table.createdAt),
+}));
+
+/**
  * 提示词资产 ai_prompt_assets（C-F prompt）
  *
  * asset_key 唯一；改内容只生成新版本（ai_prompt_asset_versions 不可变），

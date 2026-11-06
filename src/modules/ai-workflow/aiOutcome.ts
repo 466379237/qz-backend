@@ -34,6 +34,8 @@ export const QUOTA_ERROR_CODES = new Set<string>([
   'MAX_LLM_CALLS_EXCEEDED',
   'MAX_COST_YUAN_EXCEEDED',
   'QUOTA_PREFLIGHT_EXCEEDED',
+  // 日级闸门同为 0 消耗预检，归 QUOTA_BLOCKED 而不是 LLM_CALL
+  'QUOTA_DAILY_EXCEEDED',
 ]);
 
 /**

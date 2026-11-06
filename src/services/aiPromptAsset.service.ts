@@ -5,6 +5,7 @@ import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { ENGINE_ERRORS, WorkflowError } from '../modules/ai-workflow/types.js';
 import type { PromptAssetUsage } from '../modules/ai-workflow/types.js';
+import { aiWorkflowAuditService } from './aiWorkflowAudit.service.js';
 
 /**
  * 提示词资产库（C-F prompt）
@@ -306,6 +307,17 @@ export const aiPromptAssetService = {
 
     logger.info(`[prompt-asset] created key=${assetKey} id=${assetId} v1=${versionId} by=${userId}`);
     const detail = await this.getAsset(assetId);
+    // 提示词资产变更同样留痕：发布时无法回看「那一刻生效的是哪版提示词」就是审计盲区
+    await aiWorkflowAuditService.record({
+      targetType: 'PROMPT_ASSET',
+      targetId: assetId,
+      targetKey: assetKey,
+      action: 'PROMPT_ASSET_CREATE',
+      versionId,
+      versionNo: 1,
+      operatorId: userId,
+      summary: `新建提示词资产 ${assetKey}（v1）`,
+    });
     return detail as PromptAssetDetail;
   },
 
@@ -346,6 +358,18 @@ export const aiPromptAssetService = {
 
     logger.info(`[prompt-asset] new version key=${asset.assetKey} v${nextNo}=${versionId} activate=${activate} by=${userId}`);
     const detail = await this.getAsset(asset.id);
+    await aiWorkflowAuditService.record({
+      targetType: 'PROMPT_ASSET',
+      targetId: Number(asset.id),
+      targetKey: String(asset.assetKey),
+      action: 'PROMPT_VERSION_CREATE',
+      versionId,
+      versionNo: nextNo,
+      fromVersionId: asset.currentVersionId == null ? null : Number(asset.currentVersionId),
+      fromVersionNo: asset.currentVersionNo == null ? null : Number(asset.currentVersionNo),
+      operatorId: userId,
+      summary: `新增提示词版本 ${asset.assetKey} v${nextNo}（${activate ? '设为当前生效' : '仅存档不生效'}）`,
+    });
     return detail as PromptAssetDetail;
   },
 
@@ -363,6 +387,16 @@ export const aiPromptAssetService = {
       .where(eq(aiPromptAssets.id, Number(asset.id)));
     logger.info(`[prompt-asset] status key=${asset.assetKey} -> ${nextStatus} by=${userId}`);
     const refreshed = await this.lookupAsset(asset.id);
+    await aiWorkflowAuditService.record({
+      targetType: 'PROMPT_ASSET',
+      targetId: Number(asset.id),
+      targetKey: String(asset.assetKey),
+      action: 'PROMPT_STATUS',
+      versionId: asset.currentVersionId == null ? null : Number(asset.currentVersionId),
+      versionNo: asset.currentVersionNo == null ? null : Number(asset.currentVersionNo),
+      operatorId: userId,
+      summary: `提示词资产 ${asset.assetKey} 状态 ${asset.status} → ${nextStatus}`,
+    });
     return this.toSummary(refreshed as any);
   },
 

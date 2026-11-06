@@ -14,6 +14,9 @@ import { superAdminMiddleware } from '../middleware/auth.middleware.js';
  *   - GET /runs               run 列表（瘦投影 + 分页）
  *   - GET /runs/:runId        run 详情 + step trace 瘦投影
  *   - GET /steps/:stepId      单节点详情（唯一读取 input/output JSON，32KB 截断）
+ *   - GET /audit-logs         操作审计列表（按工作流/时间/操作人/动作过滤）
+ *   - GET /audit-logs/:id     审计单条详情
+ *   - GET /workflows/:idOrKey/audit-logs  按工作流查审计
  * 写：仅 SUPER_ADMIN
  *   - PUT /configs/:key
  *   - POST /workflows                新建工作流（落 v1 草稿）
@@ -49,6 +52,11 @@ export function registerAiWorkflowRoutes(app: Hono) {
   router.get('/approvals/:id', (c) => aiWorkflowApprovalController.detail(c));
   router.post('/approvals/:id/approve', (c) => aiWorkflowApprovalController.approve(c));
   router.post('/approvals/:id/reject', (c) => aiWorkflowApprovalController.reject(c));
+
+  // U3 审计留痕：只读，登录可见（与其它读接口同口径；写动作本身已限 SUPER_ADMIN）
+  router.get('/audit-logs', (c) => aiWorkflowController.listAuditLogs(c));
+  router.get('/audit-logs/:id', (c) => aiWorkflowController.getAuditLog(c));
+  router.get('/workflows/:idOrKey/audit-logs', (c) => aiWorkflowController.getWorkflowAuditLogs(c));
 
   app.route('/api/v1/ai-workflows', router);
 }

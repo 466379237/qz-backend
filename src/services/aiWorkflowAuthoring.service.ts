@@ -4,6 +4,7 @@ import { aiTools, aiWorkflows, aiWorkflowNodes, aiWorkflowVersions } from '../db
 import { generateUuid } from '../utils/uuid.js';
 import { assertDefinitionForSave, FORBIDDEN_NODE_CONFIG_KEYS, NODE_CONFIG_KEYS } from '../modules/ai-workflow/definition.js';
 import { hashDefinition } from '../modules/ai-workflow/hash.js';
+import { aiWorkflowAuditService } from './aiWorkflowAudit.service.js';
 import { RULE_HANDLER_CONFIG_KEYS, RULE_HANDLERS } from '../modules/ai-workflow/handlers/rule.handlers.js';
 import { ENGINE_ERRORS, WORKFLOW_NODE_TYPES, WorkflowError, type WorkflowDefinition } from '../modules/ai-workflow/types.js';
 
@@ -141,7 +142,7 @@ class AiWorkflowAuthoringService {
     await this.assertToolNodesRegistered(definition);
     const definitionHash = hashDefinition(definition);
 
-    return db.transaction(async (tx) => {
+    const created = await db.transaction(async (tx) => {
       const [duplicated] = await tx
         .select({ id: aiWorkflows.id })
         .from(aiWorkflows)
@@ -194,6 +195,20 @@ class AiWorkflowAuthoringService {
         definitionHash,
       };
     });
+
+    // 事务提交后再写审计：审计失败不影响已落库的工作流（record 内部吞异常并记 error 日志）
+    await aiWorkflowAuditService.record({
+      targetType: 'WORKFLOW',
+      targetId: created.workflowId,
+      targetKey: created.workflowKey,
+      action: 'CREATE_WORKFLOW',
+      versionId: created.versionId,
+      versionNo: created.versionNo,
+      definitionHash: created.definitionHash,
+      operatorId: userId,
+      summary: `新建工作流 ${created.workflowKey}（节点 ${created.nodeCount} / 边 ${created.edgeCount}）`,
+    });
+    return created;
   }
 
   /**
@@ -215,7 +230,7 @@ class AiWorkflowAuthoringService {
     await this.assertToolNodesRegistered(definition);
     const definitionHash = hashDefinition(definition);
 
-    return db.transaction(async (tx) => {
+    const saved = await db.transaction(async (tx) => {
       let draft: { id: number; versionNo: number; status: string } | undefined;
 
       if (input.versionId != null) {
@@ -333,6 +348,20 @@ class AiWorkflowAuthoringService {
         definitionHash,
       };
     });
+
+    await aiWorkflowAuditService.record({
+      targetType: 'WORKFLOW',
+      targetId: saved.workflowId,
+      targetKey: saved.workflowKey,
+      action: 'SAVE_DRAFT',
+      versionId: saved.versionId,
+      versionNo: saved.versionNo,
+      definitionHash: saved.definitionHash,
+      operatorId: userId,
+      summary: `${saved.action === 'created' ? '新建草稿版本' : '更新草稿版本'} v${saved.versionNo}`
+        + `（节点 ${saved.nodeCount} / 边 ${saved.edgeCount}，未上线）`,
+    });
+    return saved;
   }
 
   /**
@@ -373,7 +402,7 @@ class AiWorkflowAuthoringService {
     const draftVersionId = Number(draftRow.id);
     const draftVersionNo = Number(draftRow.versionNo);
 
-    return db.transaction(async (tx) => {
+    const published = await db.transaction(async (tx) => {
       // 事务内重查：并发删除/发布后不允许半发布
       const [inside] = await tx
         .select({ id: aiWorkflowVersions.id, versionNo: aiWorkflowVersions.versionNo, status: aiWorkflowVersions.status })
@@ -455,6 +484,21 @@ class AiWorkflowAuthoringService {
         enabled: Boolean(wfRow?.enabled),
       };
     });
+
+    await aiWorkflowAuditService.record({
+      targetType: 'WORKFLOW',
+      targetId: published.workflowId,
+      targetKey: published.workflowKey,
+      action: 'PUBLISH',
+      versionId: published.publishedVersionId,
+      versionNo: published.publishedVersionNo,
+      fromVersionId: published.archivedVersionId,
+      fromVersionNo: published.archivedVersionNo,
+      operatorId: userId,
+      summary: `发布 v${published.publishedVersionNo}`
+        + (published.archivedVersionNo != null ? `（替换 v${published.archivedVersionNo}）` : '（首次发布）'),
+    });
+    return published;
   }
 
   /**
@@ -507,7 +551,7 @@ class AiWorkflowAuthoringService {
     const targetId = Number(target.id);
     const targetVersionNo = Number(target.versionNo);
 
-    return db.transaction(async (tx) => {
+    const rolledBack = await db.transaction(async (tx) => {
       const [inside] = await tx
         .select({ status: aiWorkflowVersions.status, publishedAt: aiWorkflowVersions.publishedAt })
         .from(aiWorkflowVersions)
@@ -581,6 +625,20 @@ class AiWorkflowAuthoringService {
         enabled: Boolean(wfRow?.enabled),
       };
     });
+
+    await aiWorkflowAuditService.record({
+      targetType: 'WORKFLOW',
+      targetId: rolledBack.workflowId,
+      targetKey: rolledBack.workflowKey,
+      action: 'ROLLBACK',
+      versionId: rolledBack.currentVersionId,
+      versionNo: rolledBack.currentVersionNo,
+      fromVersionId: rolledBack.fromVersionId,
+      fromVersionNo: rolledBack.fromVersionNo,
+      operatorId: userId,
+      summary: `回滚线上版本 v${rolledBack.fromVersionNo ?? '-'} → v${rolledBack.currentVersionNo}（不复制版本）`,
+    });
+    return rolledBack;
   }
 
   /** 草稿版本摘要（编辑器打开时优先加载它，没有草稿才回退当前生效版本） */

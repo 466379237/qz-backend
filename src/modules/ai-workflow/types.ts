@@ -47,6 +47,11 @@ export const ENGINE_ERRORS = {
    * 「钱不够所以没启动」和「跑到一半才超限」。
    */
   QUOTA_PREFLIGHT_EXCEEDED: { code: 2001, errorCode: 'QUOTA_PREFLIGHT_EXCEEDED' },
+  /**
+   * 自然日累计配额触顶：当日已消耗（调用数/成本）+ 本次预计超过 sys_configs 阈值。
+   * 同样在第一次调用前拒绝，0 消耗；与单 run 预检区分开，便于审计「是当天的总账超了」。
+   */
+  QUOTA_DAILY_EXCEEDED: { code: 2001, errorCode: 'QUOTA_DAILY_EXCEEDED' },
   NODE_TIMEOUT: { code: 2001, errorCode: 'NODE_TIMEOUT' },
   NODE_FAILED: { code: 2001, errorCode: 'NODE_FAILED' },
   /** 输出契约校验不通过（字段级报错写进 message） */

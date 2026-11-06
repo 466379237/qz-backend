@@ -9,6 +9,7 @@ import {
 import { aiWorkflowRegistryService } from '../services/aiWorkflowRegistry.service.js';
 import { aiWorkflowRunService } from '../services/aiWorkflowRun.service.js';
 import { aiWorkflowAuthoringService } from '../services/aiWorkflowAuthoring.service.js';
+import { aiWorkflowAuditService } from '../services/aiWorkflowAudit.service.js';
 import { WorkflowError } from '../modules/ai-workflow/types.js';
 import { resumeWorkflowRun } from '../modules/ai-workflow/engine.js';
 
@@ -326,6 +327,79 @@ export const aiWorkflowController = {
       const mapped = failFromWorkflowError(error);
       if (mapped) return c.json(mapped);
       logger.error('回滚 AI 工作流失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  // ------------------------------------------------------------- 审计（U3 后端留痕）
+
+  /**
+   * GET /api/v1/ai-workflows/audit-logs —— 审计分页列表
+   * 过滤：workflowKey（等价 targetType=WORKFLOW）/ targetType / action / operatorId / startTime / endTime
+   */
+  async listAuditLogs(c: Context) {
+    try {
+      const page = parseInt(c.req.query('page') || '1', 10) || 1;
+      const rawPageSize = parseInt(c.req.query('pageSize') || '20', 10) || 20;
+      const pageSize = Math.min(Math.max(1, rawPageSize), MAX_PAGE_SIZE);
+      const operatorIdRaw = c.req.query('operatorId');
+      const operatorId = operatorIdRaw ? Number(operatorIdRaw) : undefined;
+      if (operatorIdRaw && !Number.isFinite(operatorId)) return c.json(fail(1001, 'operatorId 必须是数字'));
+
+      const result = await aiWorkflowAuditService.list({
+        page,
+        pageSize,
+        workflowKey: c.req.query('workflowKey') || undefined,
+        targetType: c.req.query('targetType') || undefined,
+        action: c.req.query('action') || undefined,
+        operatorId,
+        startTime: c.req.query('startTime') || undefined,
+        endTime: c.req.query('endTime') || undefined,
+      });
+      return c.json(paginated(result.items, result.total, result.page, result.pageSize));
+    } catch (error: any) {
+      logger.error('查询 AI 工作流审计失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** GET /api/v1/ai-workflows/audit-logs/:id —— 单条审计详情 */
+  async getAuditLog(c: Context) {
+    const id = Number(c.req.param('id'));
+    if (!Number.isFinite(id) || id <= 0) return c.json(fail(1001, '审计 id 不合法'));
+    try {
+      const row = await aiWorkflowAuditService.getById(id);
+      if (!row) return c.json(fail(1005, '审计记录不存在'));
+      return c.json(success(row));
+    } catch (error: any) {
+      logger.error('查询 AI 工作流审计详情失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** GET /api/v1/ai-workflows/workflows/:idOrKey/audit-logs —— 按工作流查审计（业务键口径） */
+  async getWorkflowAuditLogs(c: Context) {
+    const idOrKey = String(c.req.param('idOrKey') ?? '').trim();
+    if (!idOrKey) return c.json(fail(1001, '工作流标识不能为空'));
+    try {
+      const workflow = await aiWorkflowAuthoringService.resolveWorkflow(idOrKey);
+      const page = parseInt(c.req.query('page') || '1', 10) || 1;
+      const rawPageSize = parseInt(c.req.query('pageSize') || '20', 10) || 20;
+      const pageSize = Math.min(Math.max(1, rawPageSize), MAX_PAGE_SIZE);
+      const result = await aiWorkflowAuditService.list({
+        page,
+        pageSize,
+        workflowKey: workflow.workflowKey,
+        action: c.req.query('action') || undefined,
+        operatorId: c.req.query('operatorId') ? Number(c.req.query('operatorId')) : undefined,
+        startTime: c.req.query('startTime') || undefined,
+        endTime: c.req.query('endTime') || undefined,
+      });
+      return c.json(paginated(result.items, result.total, result.page, result.pageSize));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('按工作流查询审计失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
