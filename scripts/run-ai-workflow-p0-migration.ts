@@ -39,6 +39,7 @@ const MIGRATION_FILES = [
   '170SeedScheduledAiWatchWorkflow.sql',
   // 缺口修复：scheduled_ai_runs 同日唯一约束（软删感知），并发 check-then-act 双写兜底
   '171AddScheduledAiRunsActiveUnique.sql',
+  '172SeedHotspotWeeklyReviewWorkflow.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */

@@ -9,6 +9,10 @@ import {
   scheduledAiWatchBuildContextHandler,
   scheduledAiWatchNormalizeHandler,
 } from './scheduledAiWatch.handlers.js';
+import {
+  weeklyReviewBuildContextHandler,
+  weeklyReviewNormalizeHandler,
+} from './weeklyReview.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -69,6 +73,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M1 定时 AI 盯盘：把 LLM 结果整理成 scheduled_ai_runs 落库字段（不写库） */
   scheduledAiWatchNormalize: scheduledAiWatchNormalizeHandler,
+
+  /** M1 热点周度复盘：校验 service 预先组装的提示词与 mode/model id（不取数、不写库） */
+  weeklyReviewBuildContext: weeklyReviewBuildContextHandler,
+
+  /** M1 热点周度复盘：回读 ai_mode_runs 还原 AiModeRunResult（不写库） */
+  weeklyReviewNormalize: weeklyReviewNormalizeHandler,
 };
 
 /**
@@ -85,6 +95,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   investmentEventNormalize: [],
   scheduledAiWatchBuildContext: [],
   scheduledAiWatchNormalize: [],
+  weeklyReviewBuildContext: [],
+  weeklyReviewNormalize: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

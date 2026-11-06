@@ -4,7 +4,7 @@ import { scheduledPlans, weeklyPlans, scheduledAiRuns, weeklyAnalysisRuns } from
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
-import { hotspotService } from './hotspot.service.js';
+import { hotspotService, WeeklyReviewReplayError } from './hotspot.service.js';
 import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { marketBreadthService } from '../modules/data-fetch/providers/marketBreadth.provider.js';
@@ -550,7 +550,12 @@ export class ScheduledPlanExecutorService {
     }
 
     try {
-      const out = await hotspotService.queryWeeklyAnalysis(userId, {});
+      // idemKey 只在定时路径传：防止同一交易日多进程/多路扫描重复调 LLM（手动路径不受影响）
+      const out = await hotspotService.queryWeeklyAnalysis(
+        userId,
+        {},
+        { idemKey: `weekly_review:${userId}:${todayStr}`, triggerType: 'SCHEDULED' },
+      );
       await hotspotService.saveWeeklyAnalysisRun(userId, out, {
         source: 'SCHEDULE',
         ruleId: rule.id,
@@ -558,6 +563,11 @@ export class ScheduledPlanExecutorService {
       });
       return { status: out.result?.parseResult ? 'DONE' : 'ERROR', dataFetchedAt: out.dataFetchedAt };
     } catch (e: any) {
+      // 工作流幂等命中：当日已由另一路生成，不落 ERROR 行
+      if (e instanceof WeeklyReviewReplayError) {
+        logger.info(`[scheduledPlanExecutor] 周度复盘工作流幂等命中，跳过 ruleId=${rule.id}, date=${todayStr}`);
+        return { status: 'SKIP', reason: '工作流幂等命中' };
+      }
       const msg = e?.message || String(e);
       logger.error(`周分析定时生成失败 ruleId=${rule.id}: ${msg}`);
       await hotspotService

@@ -15,6 +15,11 @@ import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotS
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { hotspotPoolSyncService, type HotspotPoolSyncResult } from './hotspotPoolSync.service.js';
 import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
+import { runWorkflow } from '../modules/ai-workflow/engine.js';
+import {
+  HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
+  resolveWeeklyReviewRollout,
+} from '../modules/ai-workflow/rollout.service.js';
 import { logger } from '../utils/logger.js';
 import type { AiModeRunResult } from '../types/index.js';
 
@@ -23,6 +28,17 @@ const LEGACY_HOTSPOT_MODE_NAME = '热点风向查询';
 
 /** 配置为空时按名称回退的周分析模式名 */
 const LEGACY_WEEKLY_ANALYSIS_MODE_NAME = '周分析';
+
+/**
+ * 周度复盘工作流幂等命中（同一 idemKey 已有 run）
+ * 用异常而不是返回值传递，是为了让 queryWeeklyAnalysis 的返回结构保持不变（手动接口零契约变更）。
+ */
+export class WeeklyReviewReplayError extends Error {
+  constructor(message = '周度复盘工作流幂等命中，本次跳过') {
+    super(message);
+    this.name = 'WeeklyReviewReplayError';
+  }
+}
 
 /**
  * 周分析固定输出 JSON 结构（前端按此模板渲染，字段缺失显示「暂无法确认」）
@@ -261,8 +277,21 @@ export class HotspotService {
     );
   }
 
-  /** 执行周分析 AI 查询（刷新周度数据 → 注入权威块 → 调周分析模式） */
-  async queryWeeklyAnalysis(userId: number, dto: HotspotAiQueryDto) {
+  /**
+   * 执行周分析 AI 查询（刷新周度数据 → 注入权威块 → 调周分析模式）
+   *
+   * M1 第 3 条：LLM 调用可切到 hotspot_weekly_review_v1 工作流。
+   * 切换边界只包住「调 LLM」这一步：
+   *   - 数据刷新（会写 hotspots/*.json）、提示词组装的 enrich、结果落库仍在本 service；
+   *   - 工作流内只有 rule(纯计算) + llm，无写副作用，影子执行不会写业务表。
+   * @param options.idemKey 仅定时路径传：同日重复触发时命中引擎幂等直接跳过，避免二次计费
+   * @param options.triggerType 运行记录归属（定时/手动）
+   */
+  async queryWeeklyAnalysis(
+    userId: number,
+    dto: HotspotAiQueryDto,
+    options?: { idemKey?: string; triggerType?: 'MANUAL' | 'API' | 'SCHEDULED' },
+  ) {
     const mode = await this.resolveWeeklyAnalysisAiMode({ requireEnabled: true });
     const model = await this.resolveWeeklyAnalysisAiModel();
 
@@ -271,10 +300,36 @@ export class HotspotService {
       dataSource: refresh.dataSource,
       liveError: refresh.liveError,
     });
-    const result = await aiModeService.run(mode.id, {
-      modelId: model.id,
-      input,
-    });
+
+    let result: AiModeRunResult | null = null;
+
+    const rollout = await resolveWeeklyReviewRollout(userId);
+    if (rollout.useWorkflow) {
+      const outcome = await this.runWeeklyAnalysisWorkflow(
+        userId,
+        { modeId: mode.id, modelId: model.id, input },
+        options,
+      );
+      if (outcome.replay) {
+        // 同 (workflow, idemKey) 已有 run：本次不再调 LLM，调用方按 SKIP 处理
+        throw new WeeklyReviewReplayError();
+      }
+      if (outcome.ok && outcome.data) {
+        result = outcome.data;
+      } else {
+        const msg = outcome.errorMessage || '周度复盘工作流执行失败';
+        logger.warn(`[hotspot] 周度复盘工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
+        if (rollout.fallbackPolicy === 'fail_fast') throw new Error(msg);
+        // legacy_on_error：落到下面的老路径，行为与迁移前一致
+      }
+    }
+
+    if (!result) {
+      result = await aiModeService.run(mode.id, {
+        modelId: model.id,
+        input,
+      });
+    }
 
     return {
       period: 'week',
@@ -285,6 +340,36 @@ export class HotspotService {
       usedAiModel: { id: model.id, modelName: model.modelName },
       result,
     };
+  }
+
+  /** 调 hotspot_weekly_review_v1（rule → llm → rule），返回归一化后的 AiModeRunResult */
+  private async runWeeklyAnalysisWorkflow(
+    userId: number,
+    input: { modeId: number; modelId: number; input: string },
+    options?: { idemKey?: string; triggerType?: 'MANUAL' | 'API' | 'SCHEDULED' },
+  ): Promise<{ ok: boolean; replay: boolean; data?: AiModeRunResult; errorMessage?: string }> {
+    try {
+      const outcome = await runWorkflow({
+        workflowKey: HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
+        userId,
+        triggerType: options?.triggerType ?? 'API',
+        input,
+        idemKey: options?.idemKey ?? null,
+        bizKey: options?.idemKey ?? null,
+      });
+      if (outcome.idempotentReplay) return { ok: false, replay: true };
+      if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
+        return { ok: false, replay: false, errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}` };
+      }
+      const output = (outcome.output ?? null) as Record<string, any> | null;
+      const result = output?.result;
+      if (!result || typeof result !== 'object') {
+        return { ok: false, replay: false, errorMessage: '工作流未返回归一化结果' };
+      }
+      return { ok: true, replay: false, data: result as AiModeRunResult };
+    } catch (e: any) {
+      return { ok: false, replay: false, errorMessage: e?.message || String(e) };
+    }
   }
 
   /** 构造用户提问（附带权威快照，保证条数与涨跌幅与落盘数据一致） */

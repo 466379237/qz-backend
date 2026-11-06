@@ -22,6 +22,9 @@ export const INVESTMENT_EVENT_WORKFLOW_KEY = 'investment_event_v1';
 /** 定时 AI 盯盘工作流的稳定业务键（M1 第 2 条链路） */
 export const SCHEDULED_AI_WATCH_WORKFLOW_KEY = 'scheduled_ai_watch_v1';
 
+/** 热点周度复盘工作流的稳定业务键（M1 第 3 条链路） */
+export const HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY = 'hotspot_weekly_review_v1';
+
 /** 灰度配置项元数据（GET 接口回显 + PUT 白名单校验共用同一份事实源） */
 export interface WorkflowConfigDef {
   key: string;
@@ -67,6 +70,13 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     type: 'bool',
     configName: '定时AI盯盘工作流开关（scheduled_ai_watch_v1）',
     description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时定时任务走原 service 路径',
+  },
+  {
+    key: 'ai_workflow_weekly_review_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '热点周度复盘工作流开关（hotspot_weekly_review_v1）',
+    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时周报走原 service 路径',
   },
   {
     key: 'ai_workflow_node_timeout_ms',
@@ -128,6 +138,7 @@ export type RolloutReason =
   | 'stock_eval_v1_disabled'
   | 'investment_event_disabled'
   | 'scheduled_ai_watch_disabled'
+  | 'weekly_review_disabled'
   | 'enabled';
 
 export interface RolloutDecision {
@@ -192,6 +203,11 @@ export async function resolveInvestmentEventRollout(userId: number): Promise<Rol
 /** 定时 AI 盯盘链路灰度判定（M1 第 2 条） */
 export async function resolveScheduledAiWatchRollout(userId: number): Promise<RolloutDecision> {
   return resolveRollout(userId, (config) => config.scheduledAiWatchEnabled, 'scheduled_ai_watch_disabled');
+}
+
+/** 热点周度复盘链路灰度判定（M1 第 3 条） */
+export async function resolveWeeklyReviewRollout(userId: number): Promise<RolloutDecision> {
+  return resolveRollout(userId, (config) => config.weeklyReviewEnabled, 'weekly_review_disabled');
 }
 
 /**

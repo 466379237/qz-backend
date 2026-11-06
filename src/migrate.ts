@@ -1630,6 +1630,18 @@ async function runMigrations() {
       throw error;
     }
 
+    try {
+      // 172：热点周度复盘工作流定义 seed + 单流程开关（M1 第 3 条）
+      const weeklyReviewWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '172SeedHotspotWeeklyReviewWorkflow.sql'));
+      for (const stmt of weeklyReviewWorkflowStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('172SeedHotspotWeeklyReviewWorkflow.sql 迁移完成（hotspot_weekly_review_v1 定义 seed + 单流程开关）');
+    } catch (error: any) {
+      logger.error('172 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

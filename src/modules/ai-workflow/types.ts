@@ -273,6 +273,8 @@ export interface EngineConfig {
   investmentEventEnabled: boolean;
   /** 单流程开关（scheduled_ai_watch_v1 定时 AI 盯盘）；同上 */
   scheduledAiWatchEnabled: boolean;
+  /** 单流程开关（hotspot_weekly_review_v1 热点周度复盘）；同上 */
+  weeklyReviewEnabled: boolean;
   nodeTimeoutMs: number;
   nodeMaxRetry: number;
   maxSteps: number;
