@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { getDb } from '../../../config/database.js';
 import { aiWorkflowWriteLedger, stockPool } from '../../../db/schema.js';
 import { generateUuid } from '../../../utils/uuid.js';
@@ -351,10 +351,14 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
           }
           rowId = existing.id;
         } else {
+          // 本行由本次语句生成的 uuid，用于事后判定「插入」还是「命中既有行」：
+          // ODKU 的 affectedRows 在本项目的连接参数下不可靠——实测 1=插入、1=命中但无变更、2=命中且有变更，
+          // 光看 1/2 会把「并发退化更新」误记成 CREATED（影子提案与账本都会失真）。
+          const insertUuid = generateUuid();
           const inserted = await tx
             .insert(stockPool)
             .values({
-              uuid: generateUuid(),
+              uuid: insertUuid,
               userId: ctx.userId,
               stockCode: item.code,
               stockName: item.name,
@@ -363,11 +367,51 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
               note,
               industry: item.industry,
             } as any)
-            .$returningId();
-          action = 'CREATED';
-          createdRows += 1;
-          rowId = inserted[0]?.id ?? null;
-          detail = planRow(item, note);
+            // 缺口 1：利用库级唯一约束（user_id, stock_code, 仅未软删）兜住跨 run 并发。
+            // 预读没读到行、但唯一键已被并发事务占用时，退化成本行的 UPDATE：
+            //   - 只补空字段 / 纠正 ETF 类型，语义与 buildPatch 一致，不覆盖用户风控字段；
+            //   - id = LAST_INSERT_ID(id) 让并发分支也能拿到 rowId。
+            .onDuplicateKeyUpdate({
+              set: {
+                id: sql`LAST_INSERT_ID(id)`,
+                stockName: sql`VALUES(stock_name)`,
+                stockSource: sql`IF(stock_source IS NULL OR stock_source = '', VALUES(stock_source), stock_source)`,
+                note: sql`IF(note IS NULL OR note = '', VALUES(note), note)`,
+                securityType: sql`IF(VALUES(security_type) = 'ETF' AND security_type <> 'ETF', 'ETF', security_type)`,
+                industry: sql`IF(industry IS NULL OR industry = '', VALUES(industry), industry)`,
+                updatedAt: new Date(),
+              },
+            });
+          const header: any = Array.isArray(inserted) ? inserted[0] : inserted;
+          const affected = Number(header?.affectedRows ?? 0);
+          rowId = Number(header?.insertId ?? 0) || null;
+
+          // 反查 uuid：命中既有行时 ODKU 不会改 uuid，因此 uuid 相同 = 本次插入
+          let createdByThisStatement = false;
+          if (rowId) {
+            const [owned] = await tx
+              .select({ uuid: stockPool.uuid })
+              .from(stockPool)
+              .where(eq(stockPool.id, rowId))
+              .limit(1);
+            createdByThisStatement = !!owned && owned.uuid === insertUuid;
+          }
+
+          if (createdByThisStatement) {
+            action = 'CREATED';
+            createdRows += 1;
+            detail = planRow(item, note);
+          } else if (affected === 2) {
+            // 并发窗口：另一个 run 抢先插入，本次落成更新且确实改动了字段
+            action = 'UPDATED';
+            updatedRows += 1;
+            detail = { stockCode: item.code, reason: '并发插入退化为更新' };
+          } else {
+            // 命中既有行且字段无变化（并发写入内容一致），按幂等命中处理
+            action = 'SKIPPED';
+            skippedRows += 1;
+            detail = { stockCode: item.code, reason: '并发命中既有行，字段无需变更' };
+          }
         }
 
         // 3) 账本落位（与业务写入同一事务；失败则整笔回滚）

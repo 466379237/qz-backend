@@ -129,6 +129,13 @@ export async function loadEngineConfig(): Promise<EngineConfig> {
     logger.warn(`[ai-workflow] 回落策略非法（${policyRaw}），按 legacy_on_error 处理`);
   }
 
+  const writeSwitches: Record<string, string> = {};
+  for (const [key, value] of map.entries()) {
+    if (key.startsWith('ai_workflow_') && key.endsWith('_write_enabled')) {
+      writeSwitches[key] = value;
+    }
+  }
+
   return {
     enabled: parseBool(map.get('ai_workflow_enabled'), ENGINE_DEFAULTS.enabled),
     rolloutUserIds: String(map.get('ai_workflow_rollout_user_ids') ?? '').trim(),
@@ -143,7 +150,17 @@ export async function loadEngineConfig(): Promise<EngineConfig> {
     // 该键非必配（165 未 seed）：不配置 = 不限，保证老流程数值与今天完全相同
     maxCostYuan: parseOptionalNumber(map.get('ai_workflow_max_cost_yuan'), 'max_cost_yuan'),
     fallbackPolicy,
+    writeSwitches,
   };
+}
+
+/**
+ * 写开关判定（M2）：ai_workflow_<workflowKey>_write_enabled，缺省=关。
+ * 与「总开关 → 链路开关」是「与」关系：本函数只管第三层，前两层由 rollout 层在调用前判定。
+ */
+export function isWriteSwitchEnabled(config: EngineConfig, workflowKey: string): boolean {
+  const raw = String(config.writeSwitches?.[`ai_workflow_${workflowKey}_write_enabled`] ?? '').trim().toLowerCase();
+  return raw === 'true' || raw === '1';
 }
 
 function truncate(text: string, limit: number, marker = '...[TRUNCATED]'): string {
@@ -190,6 +207,9 @@ interface BatchNodeParams {
   vars: Record<string, any>;
   signal: AbortSignal;
   shadowMode: boolean;
+  /** 写守卫是否生效（影子 run 或写开关关闭）；容器子节点必须继承 */
+  writeGuarded?: boolean;
+  writeBlockReasons?: string[];
   isResume: boolean;
   /** 主循环已为该 batch 节点分配的步序号（容器步骤行直接复用，避免序号空洞） */
   stepSeq: number;
@@ -319,6 +339,8 @@ async function executeBatchNode(params: BatchNodeParams): Promise<NodeExecutionR
           iterationKey: iteration.key,
           parentStepId,
           shadowMode: params.shadowMode,
+          writeGuarded: params.writeGuarded,
+          writeBlockReasons: params.writeBlockReasons,
         });
       } catch (error) {
         const workflowError = normalizeError(error);
@@ -576,10 +598,13 @@ async function proposeNodeWrite(node: WorkflowNodeDef, ctx: NodeContext): Promis
 
 /** 派发单个节点：未知类型/未注册 handler 一律 2001，不静默跳过 */
 async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeExecutionResult> {
-  // C-D5 写守卫：影子 run 下 writeEffect 节点只 propose，不执行真实 handler
-  if (isWriteGuarded(node, Boolean(ctx.shadowMode))) {
+  // 写守卫：影子 run 或写开关关闭时，writeEffect 节点只 propose，不执行真实 handler
+  const guardReasons: string[] = ctx.writeBlockReasons?.length
+    ? [...ctx.writeBlockReasons]
+    : (ctx.shadowMode ? ['shadow_mode'] : []);
+  if (isWriteGuarded(node, ctx.writeGuarded === true || guardReasons.length > 0)) {
     const proposal = await proposeNodeWrite(node, ctx);
-    return { output: { shadowBlocked: true, wouldWrite: proposal } };
+    return { output: { shadowBlocked: true, writeBlockReasons: guardReasons, wouldWrite: proposal } };
   }
   switch (node.nodeType) {
     case 'start':
@@ -705,6 +730,13 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     maxCostYuan: limits.maxCostYuan,
   };
 
+  // M2 写守卫：影子 run 或写开关关闭时，writeEffect 节点只产提案、不落业务表。
+  // 两者同时命中时都记录，便于审计「到底是谁挡的」。
+  const writeBlockReasons: string[] = [];
+  if (shadowMode) writeBlockReasons.push('shadow_mode');
+  if (!isWriteSwitchEnabled(effectiveConfig, workflowKey)) writeBlockReasons.push('write_switch_off');
+  const writeGuarded = writeBlockReasons.length > 0;
+
   const controller = registerRun(runId);
   // resume 时把已执行步数带进计数器：既保证 seq 连续，也让步数上限对跨进程续跑同样有效
   const priorSteps = isResume ? await countExecutedSteps(runId) : 0;
@@ -810,6 +842,8 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
             vars,
             signal: controller.signal,
             shadowMode,
+            writeGuarded,
+            writeBlockReasons,
             isResume,
             stepSeq,
             allocStepSeq: () => {
@@ -836,6 +870,8 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
             vars,
             iteration: {},
             shadowMode,
+            writeGuarded,
+            writeBlockReasons,
           });
         }
       } catch (error) {
@@ -1019,6 +1055,9 @@ interface NodeAttemptParams {
   parentStepId?: number | null;
   /** C-D5 影子执行 */
   shadowMode: boolean;
+  /** M2 写守卫（影子 或 写开关关闭） */
+  writeGuarded?: boolean;
+  writeBlockReasons?: string[];
 }
 
 /**
@@ -1031,7 +1070,9 @@ function traceFlags(node: WorkflowNodeDef, output: any, shadowMode: boolean): {
   wouldWriteJson: string | null;
   edgeKey: string | null;
 } {
-  const shadowBlocked = Boolean(shadowMode && node.writeEffect === true
+  // 影子模式与写开关关闭都会让 writeEffect 节点走 propose 分支，
+  // 因此只看 output.shadowBlocked，不再依赖 shadowMode 入参（保留入参兼容旧调用）。
+  const shadowBlocked = Boolean(node.writeEffect === true
     && output && typeof output === 'object' && (output as any).shadowBlocked);
   const matchedEdgeKey = node.nodeType === 'branch'
     ? String((output as any)?.branch?.matchedEdgeKey ?? '').trim()
@@ -1135,6 +1176,8 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
       vars: params.vars,
       iteration: params.iteration,
       shadowMode: params.shadowMode,
+      writeGuarded: params.writeGuarded,
+      writeBlockReasons: params.writeBlockReasons,
     };
     const inputTrace = {
       nodeKey: node.nodeKey,

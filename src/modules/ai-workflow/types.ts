@@ -245,6 +245,8 @@ export interface NodeContext {
   shadowMode?: boolean;
   /** 本节点这次是否被影子写守卫拦截 */
   writeGuarded?: boolean;
+  /** 写守卫来源：shadow_mode / write_switch_off（可能同时命中），用于提案溯源 */
+  writeBlockReasons?: string[];
 }
 
 /** 节点在执行前给出的「将要写什么」描述（影子模式只落 would_write_json，不执行） */
@@ -295,6 +297,11 @@ export interface EngineConfig {
   /** 全局成本上限（元）；未配置为 null = 不限。流程 limits.maxCostYuan 可覆盖 */
   maxCostYuan: number | null;
   fallbackPolicy: 'legacy_on_error' | 'fail_fast';
+  /**
+   * 写开关原始值：ai_workflow_<workflowKey>_write_enabled。
+   * 缺省视为关：未显式配置的链路一律只产提案，不落业务表。
+   */
+  writeSwitches?: Record<string, string>;
 }
 
 /** 一次执行的对外结果 */

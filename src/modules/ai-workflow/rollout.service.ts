@@ -78,6 +78,37 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     configName: '热点周度复盘工作流开关（hotspot_weekly_review_v1）',
     description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时周报走原 service 路径',
   },
+  // ---- M2 缺口 4：写开关（第三层，默认关） ----
+  // 三层关系：总开关 → 链路开关 → 写开关，任一为关都不许真写业务表。
+  // 写开关关闭时链路照常执行，但 writeEffect 节点只产 would_write 提案。
+  {
+    key: 'ai_workflow_stock_eval_v1_write_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '股票测评写开关（stock_eval_v1）',
+    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+  },
+  {
+    key: 'ai_workflow_investment_event_v1_write_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '投资事件解读写开关（investment_event_v1）',
+    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+  },
+  {
+    key: 'ai_workflow_scheduled_ai_watch_v1_write_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '定时AI盯盘写开关（scheduled_ai_watch_v1）',
+    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+  },
+  {
+    key: 'ai_workflow_hotspot_weekly_review_v1_write_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '热点周度复盘写开关（hotspot_weekly_review_v1）',
+    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+  },
   {
     key: 'ai_workflow_node_timeout_ms',
     defaultValue: '60000',
@@ -243,7 +274,7 @@ export async function getWorkflowConfigs(): Promise<WorkflowConfigItem[]> {
 
 /** 校验并写入单个灰度配置；写后读回（AC-12 要求「必须有手动刷新手段」） */
 export async function updateWorkflowConfig(key: string, value: unknown): Promise<WorkflowConfigItem> {
-  const def = AI_WORKFLOW_CONFIG_DEFS.find((item) => item.key === key);
+  const def = AI_WORKFLOW_CONFIG_DEFS.find((item) => item.key === key) ?? dynamicWriteSwitchDef(key);
   if (!def) {
     throw new WorkflowConfigError(`未知配置项: ${key}（仅接受 ai_workflow_* 白名单 key）`);
   }
@@ -264,8 +295,30 @@ export async function updateWorkflowConfig(key: string, value: unknown): Promise
 
   const rows = await getWorkflowConfigs();
   const written = rows.find((item) => item.key === def.key);
-  if (!written) throw new WorkflowConfigError(`配置写入后回显失败: ${key}`);
+  // 动态写开关（非四个固定链路）不在 defs 回显列表里，直接回显本次写入值
+  if (!written) return { key: def.key, value: text, defaultValue: def.defaultValue, description: def.description };
   return written;
+}
+
+/**
+ * 写开关配置键（三层中的第三层）：ai_workflow_<workflowKey>_write_enabled
+ * 只允许写开关这一命名空间，不接受任意 ai_workflow_* key。
+ */
+export function writeSwitchKeyFor(workflowKey: string): string {
+  return `ai_workflow_${workflowKey}_write_enabled`;
+}
+
+/** 动态工作流（非四个固定链路）的写开关定义；非写开关命名空间一律拒绝 */
+function dynamicWriteSwitchDef(key: string): WorkflowConfigDef | null {
+  if (!/^ai_workflow_[A-Za-z0-9_]+_write_enabled$/.test(key)) return null;
+  const workflowKey = key.slice('ai_workflow_'.length, key.length - '_write_enabled'.length);
+  return {
+    key,
+    defaultValue: 'false',
+    type: 'bool',
+    configName: `写开关（${workflowKey}）`,
+    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+  };
 }
 
 /** 按类型校验并归一化配置值（非法直接拒绝，不做静默纠正） */

@@ -41,6 +41,8 @@ const MIGRATION_FILES = [
   '171AddScheduledAiRunsActiveUnique.sql',
   '172SeedHotspotWeeklyReviewWorkflow.sql',
   '173AddAiWorkflowWriteLedger.sql',
+  // M2 缺口 1：stock_pool 有效行唯一约束（软删感知），跨 run 并发写兜底
+  '174AddStockPoolActiveUnique.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -80,6 +82,8 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
     'uuid', 'id', 'run_id', 'node_key', 'write_key', 'target_table', 'operation', 'action',
     'row_id', 'affected_rows', 'detail_json', 'created_at', 'updated_at',
   ],
+  // 174（M2 缺口 1）：stock_pool 有效行唯一键（软删感知生成列）
+  stock_pool: ['active_uniq_key'],
   ai_tools: [
     'uuid', 'id', 'tool_key', 'tool_name', 'tool_group', 'risk_level', 'status', 'ai_enabled',
     'read_only', 'audit_visible', 'owner_module', 'capability_brief', 'input_schema',
@@ -117,6 +121,10 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   ],
   ai_workflow_write_ledger: [
     'PRIMARY', 'uk_ai_wf_write_uuid', 'uk_ai_wf_write_row', 'idx_ai_wf_write_run', 'idx_ai_wf_write_table',
+  ],
+  // M2 缺口 1：写节点并发兜底用的有效行唯一约束
+  stock_pool: [
+    'PRIMARY', 'idx_stock_pool_uuid', 'uk_stock_pool_active_user_code',
   ],
   ai_tools: [
     'PRIMARY', 'uk_ai_tool_uuid', 'uk_ai_tool_key',
@@ -165,10 +173,20 @@ async function getIndexes(connection: mysql.Connection, table: string): Promise<
   return (rows as any[]).map((row) => String(row.INDEX_NAME));
 }
 
+/**
+ * 存量业务表：只校验本批「新增列是否落地」，不校验列清单是否完全一致。
+ * 这类表由各自业务迁移演进，列集合不归本脚本维护，否则每次加列都会误判为「多列」。
+ */
+const COLUMN_PRESENCE_ONLY_TABLES = new Set(['stock_pool']);
+
 function assertColumns(table: string, actual: string[], expected: string[]): void {
   const missing = expected.filter((col) => !actual.includes(col));
-  const extra = actual.filter((col) => !expected.includes(col));
   if (missing.length > 0) throw new Error(`${table} 缺列：${missing.join(', ')}`);
+  if (COLUMN_PRESENCE_ONLY_TABLES.has(table)) {
+    console.log(`  ✔ ${table}：存量表，本批新增列 ${expected.length} 个均已落地（表共 ${actual.length} 列）`);
+    return;
+  }
+  const extra = actual.filter((col) => !expected.includes(col));
   if (extra.length > 0) throw new Error(`${table} 多列（与文档不一致）：${extra.join(', ')}`);
   console.log(`  ✔ ${table}：${actual.length} 列，与字段清单一致`);
 }
