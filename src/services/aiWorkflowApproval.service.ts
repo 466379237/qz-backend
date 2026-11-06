@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, lte, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { aiWorkflowApprovals, aiWorkflowRuns } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
@@ -134,6 +134,9 @@ export const aiWorkflowApprovalService = {
     const db = getDb();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + Math.max(1, input.timeoutSeconds) * 1000);
+    // expires_at 列是秒级 DATETIME，MySQL 写入时会对毫秒四舍五入；
+    // 这里先向下取整，避免「1s 超时」被悄悄延后到 2s，也让到点判定稳定可复现。
+    expiresAt.setMilliseconds(0);
     try {
       const inserted = await db.insert(aiWorkflowApprovals).values({
         uuid: generateUuid(),
@@ -182,6 +185,8 @@ export const aiWorkflowApprovalService = {
   /**
    * 惰性超时物化：读取/决策/续跑时发现已过 expires_at，就把 PENDING 收敛成 EXPIRED。
    * 条件更新保证并发下只成功一次。
+   * 用 <= 而不是 <：expires_at 是到点时刻，且 DATETIME 为秒级精度，
+   * 若用 < 则「同一秒内到达」不会被判超时，审批会掠过截止时间。
    */
   async materializeExpiry(id: number): Promise<AiWorkflowApprovalRow | null> {
     const db = getDb();
@@ -190,7 +195,7 @@ export const aiWorkflowApprovalService = {
       .where(and(
         eq(aiWorkflowApprovals.id, Number(id)),
         eq(aiWorkflowApprovals.status, 'PENDING'),
-        lt(aiWorkflowApprovals.expiresAt, new Date()),
+        lte(aiWorkflowApprovals.expiresAt, new Date()),
       ));
     return this.getById(id);
   },
@@ -201,7 +206,7 @@ export const aiWorkflowApprovalService = {
     const rows = await db
       .select({ id: aiWorkflowApprovals.id })
       .from(aiWorkflowApprovals)
-      .where(and(eq(aiWorkflowApprovals.status, 'PENDING'), lt(aiWorkflowApprovals.expiresAt, new Date())))
+      .where(and(eq(aiWorkflowApprovals.status, 'PENDING'), lte(aiWorkflowApprovals.expiresAt, new Date())))
       .limit(limit);
     if (!rows.length) return 0;
     const ids = rows.map((row) => Number(row.id));
