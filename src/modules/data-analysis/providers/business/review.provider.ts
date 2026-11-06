@@ -48,6 +48,13 @@ import { investmentEventService } from '../../../../services/investmentEvent.ser
 import { watchlistService } from '../../../../services/watchlist.service.js';
 import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from '../strategyIndicator.provider.js';
 import { boardMa38ScoreService } from './boardMa38Score.provider.js';
+import { runWorkflow } from '../../../ai-workflow/engine.js';
+import {
+  resolveWatchlistPurchaseRollout,
+  WATCHLIST_PURCHASE_WORKFLOW_KEY,
+} from '../../../ai-workflow/rollout.service.js';
+import { aiWorkflowRunService } from '../../../../services/aiWorkflowRun.service.js';
+import type { WorkflowRunOutcome } from '../../../ai-workflow/types.js';
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {
@@ -2944,7 +2951,7 @@ export class ReviewService {
     return { ...check, todayClearedReminders };
   }
 
-  /** 后台执行：对候选股串行跑 AI 购入建议（边跑边写库，供前端轮询进度） */
+  /** 后台执行：命中灰度走工作流批量扇出，否则走原串行循环（边跑边写库，供前端轮询进度） */
   private async executeWatchlistPurchaseAiTask(
     reviewId: number,
     taskKey: string,
@@ -2952,51 +2959,34 @@ export class ReviewService {
     userId: number,
   ) {
     try {
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        try {
-          const evalResult = await stockEvalService.queryWatchlistPurchase(item.stockCode, userId);
-          const parsed = evalResult.parsed;
-          const aiSuggest = stockEvalService.normalizePurchaseSuggest(
-            String(parsed?.suggest || ''),
-          );
-          items[i] = {
-            ...item,
-            // 用 AI 回填名称时先过滤乱码，异常则保留原库表名称（防止新浪 GBK 乱码覆盖）
-            stockName: parsed?.name && !isLikelyGarbledName(parsed.name) ? parsed.name : item.stockName,
-            price: parsed?.price ?? null,
-            changePct: parsed?.changePct ?? null,
-            dataDate: parsed?.dataDate || null,
-            aiSuggest: aiSuggest || '',
-            // 二次兜底（与渠道商分支对齐）：模型复刻提示词示例占位文案时不得透出到展示层
-            aiReason: stockEvalService.cleanPlaceholderText(
-              parsed?.reason || parsed?.advice || '',
-            ),
-            aiAssessment: parsed ? { ...parsed } : null,
-            // 保留已有人工决策
-            manualDecision: item.manualDecision || '',
-            manualNote: item.manualNote || '',
-          };
-        } catch (err: any) {
-          logger.warn(
-            `关注股购入检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
-          );
-          items[i] = {
-            ...item,
-            price: null,
-            changePct: null,
-            dataDate: null,
-            aiSuggest: '',
-            aiReason: err?.message || 'AI 分析失败',
-            aiAssessment: null,
-          };
-        }
-        // 边跑边写，便于前端轮询进度
+      const usedWorkflow = await this.runWatchlistPurchaseViaWorkflow(reviewId, items, userId);
+      if (usedWorkflow) {
+        // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
         await this.saveWatchlistPurchaseCheck(reviewId, {
           status: 'AI_RUNNING',
           updatedAt: this.nowIso(),
           items: [...items],
         });
+      } else {
+        // 原串行路径（灰度关闭 / 普通失败回落）
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          try {
+            const evalResult = await stockEvalService.queryWatchlistPurchase(item.stockCode, userId);
+            this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
+          } catch (err: any) {
+            logger.warn(
+              `关注股购入检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
+            );
+            this.markWatchlistPurchaseItemFailed(items, i, err?.message || 'AI 分析失败');
+          }
+          // 边跑边写，便于前端轮询进度
+          await this.saveWatchlistPurchaseCheck(reviewId, {
+            status: 'AI_RUNNING',
+            updatedAt: this.nowIso(),
+            items: [...items],
+          });
+        }
       }
 
       // AI 全部完成：自动确认（CONFIRMED）并按 AI 建议计分，放行后续环节
@@ -3007,6 +2997,161 @@ export class ReviewService {
     } finally {
       this.runningAiTasks.delete(taskKey);
     }
+  }
+
+  /** 单项 AI 结果映射（串行与工作流两条路径共用，避免字段口径分叉） */
+  private applyWatchlistPurchaseEval(items: WatchlistPurchaseCheckItem[], index: number, parsed: any) {
+    const item = items[index];
+    const aiSuggest = stockEvalService.normalizePurchaseSuggest(String(parsed?.suggest || ''));
+    items[index] = {
+      ...item,
+      // 用 AI 回填名称时先过滤乱码，异常则保留原库表名称（防止新浪 GBK 乱码覆盖）
+      stockName: parsed?.name && !isLikelyGarbledName(parsed.name) ? parsed.name : item.stockName,
+      price: parsed?.price ?? null,
+      changePct: parsed?.changePct ?? null,
+      dataDate: parsed?.dataDate || null,
+      aiSuggest: aiSuggest || '',
+      // 二次兜底（与渠道商分支对齐）：模型复刻提示词示例占位文案时不得透出到展示层
+      aiReason: stockEvalService.cleanPlaceholderText(parsed?.reason || parsed?.advice || ''),
+      aiAssessment: parsed ? { ...parsed } : null,
+      // 保留已有人工决策
+      manualDecision: item.manualDecision || '',
+      manualNote: item.manualNote || '',
+    };
+  }
+
+  /** 单项失败映射（与 legacy catch 分支同构） */
+  private markWatchlistPurchaseItemFailed(
+    items: WatchlistPurchaseCheckItem[],
+    index: number,
+    message: string,
+  ) {
+    items[index] = {
+      ...items[index],
+      price: null,
+      changePct: null,
+      dataDate: null,
+      aiSuggest: '',
+      aiReason: message || 'AI 分析失败',
+      aiAssessment: null,
+    };
+  }
+
+  /**
+   * 工作流路径执行关注股购入检查
+   *
+   * @returns true=已处理（成功/部分成功/配额硬失败，含 0 消耗预检拦截）；
+   *          false=未命中灰度或普通失败需回落 legacy 串行路径
+   */
+  private async runWatchlistPurchaseViaWorkflow(
+    reviewId: number,
+    items: WatchlistPurchaseCheckItem[],
+    userId: number,
+  ): Promise<boolean> {
+    const rollout = await resolveWatchlistPurchaseRollout(userId);
+    if (!rollout.useWorkflow) return false;
+
+    const mode = await stockEvalService.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
+    const model = await stockEvalService.resolveWatchlistPurchaseAiModel();
+
+    // 逐项只读取数 + 拼装（与 legacy 同一函数）；prepared 留在本地用于结果还原与战法落库
+    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareWatchlistPurchaseWorkflowItem>>> = [];
+    for (const item of items) {
+      preparedList.push(
+        await stockEvalService.prepareWatchlistPurchaseWorkflowItem(item.stockCode, userId, mode),
+      );
+    }
+
+    let outcome: WorkflowRunOutcome | null = null;
+    let thrown: any = null;
+    try {
+      outcome = await runWorkflow({
+        workflowKey: WATCHLIST_PURCHASE_WORKFLOW_KEY,
+        userId,
+        input: {
+          modeId: mode.id,
+          modelId: model.id,
+          items: items.map((item, i) => ({
+            watchlistId: item.watchlistId,
+            stockCode: item.stockCode,
+            stockName: item.stockName,
+            keyword: item.stockCode,
+            prompt: preparedList[i].prompt,
+          })),
+        },
+        bizKey: `watchlist_purchase:${reviewId}`,
+        triggerType: 'SCHEDULED',
+        // 预检取数：本批次实际候选 N；不足则 0 次 LLM 直接失败
+        expectedLlmCalls: items.length,
+      });
+    } catch (error: any) {
+      thrown = error;
+      logger.warn(
+        `[ai-workflow] 关注股购入检查执行异常: reviewId=${reviewId}, error=${error?.message || error}`,
+      );
+    }
+
+    if (outcome && (outcome.status === 'SUCCESS' || outcome.status === 'PARTIAL')) {
+      const output = outcome.output && typeof outcome.output === 'object'
+        ? (outcome.output as any)
+        : {};
+      const outItems = Array.isArray(output.items) ? output.items : [];
+      for (let i = 0; i < items.length; i++) {
+        const outItem = outItems[i];
+        if (!outItem || outItem.ok === false) {
+          this.markWatchlistPurchaseItemFailed(
+            items,
+            i,
+            String(outItem?.error?.message || 'AI 分析失败'),
+          );
+          continue;
+        }
+        try {
+          // 回读 llm 节点记录的同一行 ai_mode_runs：parseResult/responseLog 与 legacy 兜底解析同源
+          const runRaw = await stockEvalService.loadWatchlistPurchaseRunRaw(outItem.aiModeRunId);
+          const evalResult = await stockEvalService.buildWatchlistPurchaseEvalFromRun(
+            items[i].stockCode,
+            preparedList[i].prepared,
+            runRaw.parseResult ?? outItem.data ?? null,
+            runRaw.responseLog,
+          );
+          this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
+          await stockEvalService.persistWatchlistPurchaseSideEffects(userId, preparedList[i].prepared);
+        } catch (error: any) {
+          logger.warn(
+            `关注股购入检查 AI 结果还原失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
+          );
+          this.markWatchlistPurchaseItemFailed(items, i, error?.message || 'AI 分析失败');
+        }
+      }
+      return true;
+    }
+
+    const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
+    const quotaBlocked = Boolean(outcome?.fallbackBlocked)
+      || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
+
+    // 配额类（含开跑前预检不足）：0 消耗直接失败，绝不回落 legacy，否则会再花一整轮
+    if (rollout.fallbackPolicy === 'fail_fast' || quotaBlocked) {
+      const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
+      for (let i = 0; i < items.length; i++) {
+        this.markWatchlistPurchaseItemFailed(items, i, `[${reason}] ${errorMessage || 'AI 分析失败'}`);
+      }
+      logger.warn(
+        `[ai-workflow] 关注股购入检查不回落(${reason}): reviewId=${reviewId}, error=${errorMessage}`,
+      );
+      return true;
+    }
+
+    // 普通失败（模型不可达/节点超时/handler 抛错）：标记 fallback_used 后回落串行路径
+    if (outcome) {
+      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
+        logger.warn(
+          `[ai-workflow] 标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`,
+        );
+      });
+    }
+    return false;
   }
 
   /**

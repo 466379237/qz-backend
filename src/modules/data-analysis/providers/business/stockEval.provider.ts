@@ -1047,11 +1047,7 @@ export class StockEvalService {
     }
     const mode = await this.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
     const model = await this.resolveWatchlistPurchaseAiModel();
-    const extraLines: string[] = [
-      '【任务】评估该关注股当前是否有购入必要。',
-      'suggest 只能是：建议购入 / 观望 / 不购入（不要输出「关注/不建议」）。',
-      '最终是否购入由用户确认，你只给 suggest 与 reason。',
-    ];
+    const extraLines = this.watchlistPurchaseExtraLines();
     // 仅当所选模式为关注股「多维智库」时注入增强三维度数据（量能/战法/板块热度），与渠道商持仓检查同构；原模式行为保持不变
     if (mode?.modeName === ENHANCED_WATCHLIST_PURCHASE_AI_MODE_NAME) {
       const enhanced = await this.buildEnhancedThreeDimContext(kw, 'watchlist-purchase');
@@ -1067,6 +1063,101 @@ export class StockEvalService {
       result.parsed.suggest = mapped || result.parsed.suggest;
     }
     return result;
+  }
+
+  /** 关注股购入检查的固定任务提示词（legacy 与工作流逐项入参共用一份，避免口径漂移） */
+  private watchlistPurchaseExtraLines(): string[] {
+    return [
+      '【任务】评估该关注股当前是否有购入必要。',
+      'suggest 只能是：建议购入 / 观望 / 不购入（不要输出「关注/不建议」）。',
+      '最终是否购入由用户确认，你只给 suggest 与 reason。',
+    ];
+  }
+
+  /**
+   * 关注股购入检查（工作流逐项入参）：与 queryWatchlistPurchase 同口径的取数与提示词拼装
+   *
+   * 只读快照、不写库；batch 容器内只负责把 prompt 透传给 llm 节点。
+   * 返回的 prepared 由 service 持有，用于结果还原与战法副作用落库。
+   */
+  async prepareWatchlistPurchaseWorkflowItem(
+    keyword: string,
+    userId: number,
+    mode?: { id: number; modeName: string } | null,
+  ) {
+    const prepared = await this.buildWorkflowInput(keyword, userId);
+    const extraLines = this.watchlistPurchaseExtraLines();
+    if (mode?.modeName === ENHANCED_WATCHLIST_PURCHASE_AI_MODE_NAME) {
+      extraLines.push(...(await this.buildEnhancedThreeDimContext(keyword, 'watchlist-purchase')));
+    }
+    const prompt = extraLines.length ? `${prepared.prompt}\n${extraLines.join('\n')}` : prepared.prompt;
+    return { prompt, prepared };
+  }
+
+  /**
+   * 工作流路径结果还原：复用 legacy runEval 尾部的同一套 normalize + 权威回写
+   *
+   * 图里 llm 节点只产出模型原始解析结果，展示骨架与快照回写必须在这里补齐，
+   * 否则 parsed 字段集合/取值会与 legacy 分叉。
+   */
+  async buildWatchlistPurchaseEvalFromRun(
+    keyword: string,
+    prepared: Awaited<ReturnType<StockEvalService['buildWorkflowInput']>>,
+    parseResult: unknown,
+    responseLog: string | null,
+  ) {
+    const fromParse = parseResult && typeof parseResult === 'object'
+      ? (parseResult as Record<string, any>)
+      : null;
+    const fromText = this.extractJsonObject(responseLog || '');
+    const rawRoot = (fromParse && Array.isArray(fromParse.stocks)) ? fromParse : (fromText || fromParse);
+    const { bundle: rawBundle, stockRaw } = this.extractBundleAndStock(rawRoot, keyword);
+    const { parsed: rawParsed, parseOk, parseMessage } = this.normalizeParsed(
+      stockRaw,
+      prepared.market?.identity?.code || keyword,
+    );
+    const parsed = this.applyQuoteToParsed(rawParsed, prepared.market?.quote ?? null, prepared.market?.identity);
+    const bundle = this.applyQuoteToBundle(rawBundle, prepared.market?.quote ?? null, prepared.market?.identity);
+    const parsedWithHolder = this.applyHolderToParsed(parsed, prepared.holder);
+    const bundleWithHolder = this.applyHolderToBundle(bundle, prepared.holder);
+    const parsedWithMargin = this.applyMarginToParsed(parsedWithHolder, prepared.margin);
+    const bundleWithMargin = this.applyMarginToBundle(bundleWithHolder, prepared.margin);
+
+    if (prepared.strategyBlock?.signals && parsedWithMargin && prepared.strategyMetas.length) {
+      stockEvalAuthority.backfillStrategy(
+        parsedWithMargin,
+        bundleWithMargin,
+        prepared.strategyMetas,
+        prepared.strategyBlock.signals,
+      );
+    }
+    if (parsedWithMargin) {
+      const mapped = this.normalizePurchaseSuggest(
+        String(parsedWithMargin.suggest || parsedWithMargin.advice || ''),
+      );
+      parsedWithMargin.suggest = mapped || parsedWithMargin.suggest;
+    }
+
+    return { parsed: parsedWithMargin, bundle: bundleWithMargin, parseOk, parseMessage };
+  }
+
+  /** 工作流路径战法副作用落库（best-effort；与 legacy 同口径） */
+  async persistWatchlistPurchaseSideEffects(
+    userId: number,
+    prepared: Awaited<ReturnType<StockEvalService['buildWorkflowInput']>>,
+  ): Promise<void> {
+    await this.persistStrategySideEffects(userId, prepared);
+  }
+
+  /** 工作流路径回读 ai_mode_runs 原始解析结果（parseResult 已 JSON.parse，查不到返回空） */
+  async loadWatchlistPurchaseRunRaw(
+    aiModeRunId: unknown,
+  ): Promise<{ parseResult: any; responseLog: string | null }> {
+    const result = await this.loadWorkflowAiModeResult(aiModeRunId);
+    return {
+      parseResult: result?.parseResult ?? null,
+      responseLog: result?.responseLog ?? null,
+    };
   }
 
   /**
