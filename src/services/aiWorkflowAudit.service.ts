@@ -1,6 +1,6 @@
-import { and, desc, eq, gte, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, lt, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { aiWorkflowAuditLogs, users } from '../db/schema.js';
+import { aiWorkflowAuditLogs, sysConfigs, users } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 
@@ -177,3 +177,112 @@ class AiWorkflowAuditService {
 }
 
 export const aiWorkflowAuditService = new AiWorkflowAuditService();
+
+// ---------------------------------------------------------------- 归档 / TTL
+
+export const AUDIT_RETENTION_CONFIG_KEY = 'ai_workflow_audit_retention_days';
+/**
+ * 默认保留 365 天。
+ * 依据：审计留痕的用途是「谁在什么时候改了哪个版本」，内部追溯通常按年度；
+ * 本表每次草稿/发布/回滚/提示词变更才写 1 行，按日常几十行的量级一年不到十万行，
+ * 365 天既能覆盖年度追溯，也不会让表无限膨胀。运营可在 sys_configs 覆盖。
+ */
+export const DEFAULT_AUDIT_RETENTION_DAYS = 365;
+/** 单批删除条数：避免一次删太多行长时间锁表 */
+const AUDIT_DELETE_BATCH_SIZE = 5000;
+/** 单轮最多跑多少批（5000 × 20 = 单轮上限 10 万行），跑不完下一轮继续 */
+const AUDIT_DELETE_MAX_BATCHES = 20;
+
+export interface PurgeAuditLogsResult {
+  retentionDays: number;
+  /** 清理前总行数 */
+  before: number;
+  /** 本轮删除行数 */
+  deleted: number;
+  /** 清理后总行数 */
+  after: number;
+  /** 保留边界（早于该时间的行会被删） */
+  cutoff: string;
+  /** 每批删除条数与耗时，用于排查慢批 */
+  batches: Array<{ size: number; durationMs: number }>;
+  /** 本轮总耗时 */
+  durationMs: number;
+}
+
+/** 把 db.execute 的两种返回形态（[rows, fields] / rows）统一成数组 */
+function normalizeRows(raw: any): any[] {
+  if (Array.isArray(raw) && Array.isArray(raw[0])) return raw[0];
+  return Array.isArray(raw) ? raw : [];
+}
+
+async function countAuditRows(): Promise<number> {
+  const rows = normalizeRows(await getDb().execute(sql`select count(*) as c from ai_workflow_audit_logs`));
+  return Number(rows[0]?.c ?? 0);
+}
+
+/** 读取保留天数：配置缺失/非法时回落默认值，避免清理任务因脏配置停摆 */
+export async function resolveAuditRetentionDays(): Promise<number> {
+  try {
+    const [row] = await getDb()
+      .select({ configValue: sysConfigs.configValue })
+      .from(sysConfigs)
+      .where(and(
+        eq(sysConfigs.configKey, AUDIT_RETENTION_CONFIG_KEY),
+        eq(sysConfigs.enabled, true),
+        isNull(sysConfigs.deletedAt),
+      ))
+      .limit(1);
+    const parsed = Number(row?.configValue);
+    if (Number.isFinite(parsed) && parsed >= 1) return Math.floor(parsed);
+  } catch {
+    // 配置表不可用时按默认值执行，不阻断清理
+  }
+  return DEFAULT_AUDIT_RETENTION_DAYS;
+}
+
+/**
+ * 删除超过保留期的审计行。
+ *
+ * 分批删除的原因：审计表只增不改，长期运行后可能积累百万行；
+ * 一次性 DELETE 会长时间持锁、撑大 undo/redo。每批默认 5000 行、单轮最多 20 批，
+ * 跑不完由下一轮（6 小时一次）继续，最终一致。
+ *
+ * @param options 仅测试用：显式指定保留天数 / 批大小 / 批数上限
+ */
+export async function purgeExpiredAuditLogs(options?: {
+  retentionDays?: number;
+  batchSize?: number;
+  maxBatches?: number;
+}): Promise<PurgeAuditLogsResult> {
+  const retentionDays = options?.retentionDays ?? await resolveAuditRetentionDays();
+  const batchSize = Math.max(1, Math.floor(options?.batchSize ?? AUDIT_DELETE_BATCH_SIZE));
+  const maxBatches = Math.max(1, Math.floor(options?.maxBatches ?? AUDIT_DELETE_MAX_BATCHES));
+  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
+  const startedAt = Date.now();
+
+  const before = await countAuditRows();
+  let deleted = 0;
+  const batches: Array<{ size: number; durationMs: number }> = [];
+  for (let i = 0; i < maxBatches; i++) {
+    const batchStart = Date.now();
+    const rows = normalizeRows(await getDb().execute(sql`
+      delete from ai_workflow_audit_logs
+      where created_at < ${cutoff}
+      limit ${batchSize}
+    `));
+    const affected = Number(rows[0]?.affectedRows ?? rows[0]?.affected_rows ?? 0);
+    deleted += affected;
+    batches.push({ size: affected, durationMs: Date.now() - batchStart });
+    if (affected < batchSize) break;
+  }
+  const after = await countAuditRows();
+  return {
+    retentionDays,
+    before,
+    deleted,
+    after,
+    cutoff: cutoff.toISOString(),
+    batches,
+    durationMs: Date.now() - startedAt,
+  };
+}

@@ -62,6 +62,8 @@ const MIGRATION_FILES = [
   '186CreateAiWorkflowAuditLogs.sql',
   // 日级配额闸门配置项（默认空 = 不限）
   '187SeedDailyQuotaConfigs.sql',
+  // 审计表 TTL 配置（默认保留 365 天）
+  '188SeedAiWorkflowAuditRetention.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -225,6 +227,8 @@ const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   // 187：日级配额闸门（空串 = 不限，默认关）
   { key: 'ai_workflow_daily_max_llm_calls', defaultValue: '' },
   { key: 'ai_workflow_daily_max_cost_yuan', defaultValue: '' },
+  // 188：审计表 TTL（默认 365 天）
+  { key: 'ai_workflow_audit_retention_days', defaultValue: '365' },
 ];
 
 /** 按分号拆分 SQL 文件，移除整行 `--` 注释（与 migrate.ts 的解析口径一致） */

@@ -1851,6 +1851,23 @@ async function runMigrations() {
       throw error;
     }
 
+    // 188：审计表保留期配置（TTL，默认 365 天）
+    try {
+      const auditRetentionStatements = parseSqlFile(join(__dirname, '..', 'migrations', '188SeedAiWorkflowAuditRetention.sql'));
+      for (const stmt of auditRetentionStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('188SeedAiWorkflowAuditRetention.sql 迁移完成（审计保留天数，默认 365）');
+    } catch (error: any) {
+      logger.error('188 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
