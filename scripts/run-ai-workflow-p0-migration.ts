@@ -64,6 +64,10 @@ const MIGRATION_FILES = [
   '187SeedDailyQuotaConfigs.sql',
   // 审计表 TTL 配置（默认保留 365 天）
   '188SeedAiWorkflowAuditRetention.sql',
+  // 日级配额建议值（1000 次 / 15 元，仅填空值）
+  '189SeedDailyQuotaValues.sql',
+  // 周计划模板去掉目标价占位片段
+  '190CleanWeeklyPlanTemplateTargetPrice.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -224,9 +228,9 @@ const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   { key: 'ai_workflow_fallback_policy', defaultValue: 'legacy_on_error' },
   // 181（M2 缺口 1）：写批次占位保留天数
   { key: 'ai_workflow_write_claims_retention_days', defaultValue: '30' },
-  // 187：日级配额闸门（空串 = 不限，默认关）
-  { key: 'ai_workflow_daily_max_llm_calls', defaultValue: '' },
-  { key: 'ai_workflow_daily_max_cost_yuan', defaultValue: '' },
+  // 187：日级配额闸门（187 默认空 = 不限；189 起采纳压测建议值）
+  { key: 'ai_workflow_daily_max_llm_calls', defaultValue: '1000' },
+  { key: 'ai_workflow_daily_max_cost_yuan', defaultValue: '15' },
   // 188：审计表 TTL（默认 365 天）
   { key: 'ai_workflow_audit_retention_days', defaultValue: '365' },
 ];

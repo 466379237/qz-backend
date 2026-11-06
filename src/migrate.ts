@@ -1868,6 +1868,40 @@ async function runMigrations() {
       throw error;
     }
 
+    // 189：日级配额建议值（1000 次 / 15 元，仅填空值）
+    try {
+      const dailyQuotaStatements = parseSqlFile(join(__dirname, '..', 'migrations', '189SeedDailyQuotaValues.sql'));
+      for (const stmt of dailyQuotaStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('189SeedDailyQuotaValues.sql 迁移完成（日级上限 1000 次 / 15 元）');
+    } catch (error: any) {
+      logger.error('189 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 190：周计划模板去掉目标价占位片段
+    try {
+      const planTemplateStatements = parseSqlFile(join(__dirname, '..', 'migrations', '190CleanWeeklyPlanTemplateTargetPrice.sql'));
+      for (const stmt of planTemplateStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('190CleanWeeklyPlanTemplateTargetPrice.sql 迁移完成（周计划模板去目标价占位）');
+    } catch (error: any) {
+      logger.error('190 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
