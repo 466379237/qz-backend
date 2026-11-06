@@ -1,4 +1,11 @@
 import type { NodeHandler } from '../types.js';
+import {
+  buildFailureOutcome,
+  buildSuccessOutcome,
+  classifyFailureCategory,
+  type AiFailureCategory,
+  type AiOutcome,
+} from '../aiOutcome.js';
 
 /**
  * M2 渠道商持仓检查（channel_holding_v1）rule handler
@@ -14,38 +21,16 @@ function isPlainObject(value: unknown): value is Record<string, any> {
 }
 
 /**
- * 失败类别（对前端可稳定消费的枚举）
+ * 失败类别（与 aiOutcome.ts 共用同一枚举，避免两条链路各自维护一套）
  *   DATA_FETCH        前置取数失败（service 层，聚合里不会出现，由 review.provider 直接标注）
  *   LLM_CALL          AI 调用失败（模型不可达 / 超时 / 返回失败）
  *   QUOTA_BLOCKED     被配额拦截（含开跑前预检不足）
  *   INVALID_DEFINITION 定义/参数错误（handler 未注册、提示词缺失、输出契约不合法等）
  */
-export type ChannelHoldingFailureCategory =
-  | 'DATA_FETCH'
-  | 'LLM_CALL'
-  | 'QUOTA_BLOCKED'
-  | 'INVALID_DEFINITION';
+export type ChannelHoldingFailureCategory = AiFailureCategory;
 
-/** 与 engine.ts 内 QUOTA_BLOCKED_ERROR_CODES 同口径（该常量未导出，这里按 errorCode 字面量判定） */
-const QUOTA_ERROR_CODES = new Set<string>([
-  'MAX_STEPS_EXCEEDED',
-  'MAX_LLM_CALLS_EXCEEDED',
-  'MAX_COST_YUAN_EXCEEDED',
-  'QUOTA_PREFLIGHT_EXCEEDED',
-]);
-
-/**
- * 把批内失败归到稳定类别：
- *   - 配额类错误码 → QUOTA_BLOCKED（与引擎回落判定同一集合）；
- *   - llm 子节点失败 → LLM_CALL；
- *   - prompt/rule 子节点失败 → INVALID_DEFINITION（缺 prompt、handler 抛错等定义/参数问题）；
- *   - 其余未知节点 → INVALID_DEFINITION（引擎层面的定义错误）。
- */
-function classifyFailure(nodeKey: string, errorCode: string | null): ChannelHoldingFailureCategory {
-  if (errorCode && QUOTA_ERROR_CODES.has(errorCode)) return 'QUOTA_BLOCKED';
-  if (nodeKey === 'chLlm') return 'LLM_CALL';
-  return 'INVALID_DEFINITION';
-}
+/** 单项 AI 结果标识（成功/失败都显式标记） */
+export type ChannelHoldingAiOutcome = AiOutcome;
 
 /** 逐项提示词：service 已在 item.prompt 里拼好与 legacy 完全一致的输入 */
 export const channelHoldingPromptHandler: NodeHandler = async (_node, ctx) => {
@@ -98,7 +83,7 @@ export const channelHoldingAggregateHandler: NodeHandler = async (_node, ctx) =>
       const err = isPlainObject((batchItem as any)?._error) ? (batchItem as any)._error : {};
       const nodeKey = String(err.nodeKey ?? '');
       const errorCode = err.errorCode != null ? String(err.errorCode) : null;
-      const category = classifyFailure(nodeKey, errorCode);
+      const category = classifyFailureCategory(nodeKey, errorCode);
       const message = String(err.message || errorCode || '该股票 AI 分析失败');
       failedIndexes.push(i);
       failures.push({
@@ -119,6 +104,8 @@ export const channelHoldingAggregateHandler: NodeHandler = async (_node, ctx) =>
           iterationNo: Number(err.iterationNo ?? i),
           nodeKey: nodeKey || null,
         },
+        // 与 service 侧同一构造入口：前端不用 error 是否存在推断成败
+        aiOutcome: buildFailureOutcome({ category, errorCode, message }),
       });
       continue;
     }
@@ -130,6 +117,7 @@ export const channelHoldingAggregateHandler: NodeHandler = async (_node, ctx) =>
       data: (batchItem as any).data ?? null,
       llmCallCount: Math.max(1, Number((batchItem as any).llmCallCount ?? 1) || 1),
       parseStatus: String((batchItem as any).parseStatus ?? 'none'),
+      aiOutcome: buildSuccessOutcome(),
     });
   }
 

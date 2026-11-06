@@ -1780,6 +1780,24 @@ async function runMigrations() {
       throw error;
     }
 
+    // 184：复盘总览工作流 review_overview_v1 + 单流程开关（M3 第 1 条）
+    try {
+      const reviewOverviewStatements = parseSqlFile(join(__dirname, '..', 'migrations', '184SeedReviewOverviewWorkflow.sql'));
+      for (const stmt of reviewOverviewStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 可能返回已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('184SeedReviewOverviewWorkflow.sql 迁移完成（review_overview_v1 定义 seed + 单流程开关）');
+    } catch (error: any) {
+      logger.error('184 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

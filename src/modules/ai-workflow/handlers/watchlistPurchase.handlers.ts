@@ -1,4 +1,9 @@
 import type { NodeHandler } from '../types.js';
+import {
+  buildFailureOutcome,
+  buildSuccessOutcome,
+  classifyFailureCategory,
+} from '../aiOutcome.js';
 
 /**
  * M2 关注股购入检查（watchlist_purchase_v1）rule handler
@@ -37,7 +42,7 @@ export const watchlistPurchaseAggregateHandler: NodeHandler = async (_node, ctx)
 
   const items: any[] = [];
   const failedIndexes: number[] = [];
-  const failedCodes: Array<{ index: number; stockCode: string; errorCode: string | null; message: string }> = [];
+  const failedCodes: Array<{ index: number; stockCode: string; category: string; errorCode: string | null; message: string }> = [];
 
   for (let i = 0; i < inputItems.length; i++) {
     const src = isPlainObject(inputItems[i]) ? inputItems[i] : {};
@@ -51,11 +56,19 @@ export const watchlistPurchaseAggregateHandler: NodeHandler = async (_node, ctx)
 
     if (!isPlainObject(batchItem) || isPlainObject((batchItem as any)._error)) {
       const err = isPlainObject((batchItem as any)?._error) ? (batchItem as any)._error : {};
+      const nodeKey = String(err.nodeKey ?? '');
       const message = String(err.message || err.errorCode || '该股票 AI 分析失败');
       const errorCode = err.errorCode != null ? String(err.errorCode) : null;
+      const category = classifyFailureCategory(nodeKey, errorCode);
       failedIndexes.push(i);
-      failedCodes.push({ index: i, stockCode: base.stockCode, errorCode, message });
-      items.push({ ...base, ok: false, error: { errorCode, message, iterationNo: Number(err.iterationNo ?? i) } });
+      failedCodes.push({ index: i, stockCode: base.stockCode, category, errorCode, message });
+      items.push({
+        ...base,
+        ok: false,
+        error: { category, errorCode, message, iterationNo: Number(err.iterationNo ?? i), nodeKey: nodeKey || null },
+        // 与渠道商链路共用同一构造入口：成功/失败都显式标记
+        aiOutcome: buildFailureOutcome({ category, errorCode, message }),
+      });
       continue;
     }
 
@@ -66,6 +79,7 @@ export const watchlistPurchaseAggregateHandler: NodeHandler = async (_node, ctx)
       data: (batchItem as any).data ?? null,
       llmCallCount: Math.max(1, Number((batchItem as any).llmCallCount ?? 1) || 1),
       parseStatus: String((batchItem as any).parseStatus ?? 'none'),
+      aiOutcome: buildSuccessOutcome(),
     });
   }
 

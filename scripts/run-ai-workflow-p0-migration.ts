@@ -54,6 +54,8 @@ const MIGRATION_FILES = [
   '182SeedWatchlistPurchaseWorkflow.sql',
   // M2 第 3 条：渠道商持仓检查工作流 seed + 单流程开关
   '183SeedChannelHoldingWorkflow.sql',
+  // M3 第 1 条：复盘总览工作流 seed + 单流程开关
+  '184SeedReviewOverviewWorkflow.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -194,6 +196,7 @@ const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   { key: 'ai_workflow_hotspot_query_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_watchlist_purchase_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_channel_holding_enabled', defaultValue: 'false' },
+  { key: 'ai_workflow_review_overview_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_hotspot_query_v1_write_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_node_timeout_ms', defaultValue: '60000' },
   { key: 'ai_workflow_node_max_retry', defaultValue: '1' },

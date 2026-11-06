@@ -37,6 +37,7 @@ import {
 import { stockPoolService } from '../../../../services/stockPool.service.js';
 import {
   stockEvalService,
+  UnknownSecurityError,
   WATCHLIST_PURCHASE_SUGGEST_VALUES,
   CHANNEL_HOLDING_SUGGEST_VALUES,
   type WatchlistPurchaseSuggest,
@@ -54,9 +55,17 @@ import {
   WATCHLIST_PURCHASE_WORKFLOW_KEY,
   resolveChannelHoldingRollout,
   CHANNEL_HOLDING_WORKFLOW_KEY,
+  resolveReviewOverviewRollout,
+  REVIEW_OVERVIEW_WORKFLOW_KEY,
 } from '../../../ai-workflow/rollout.service.js';
 import { aiWorkflowRunService } from '../../../../services/aiWorkflowRun.service.js';
 import type { WorkflowRunOutcome } from '../../../ai-workflow/types.js';
+import {
+  buildFailureOutcome,
+  buildSuccessOutcome,
+  type AiFailureCategory,
+  type AiOutcome,
+} from '../../../ai-workflow/aiOutcome.js';
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {
@@ -154,6 +163,9 @@ export type ChannelHoldingAiOutcome =
 /** 关注股购入检查状态 */
 export type WatchlistPurchaseCheckStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'CONFIRMED';
 
+/** 关注股购入检查单项 AI 结果标识（与渠道商链路共用同一 AiOutcome 构造，纯新增字段） */
+export type WatchlistPurchaseAiOutcome = AiOutcome;
+
 /** 关注股购入检查单条 */
 export type WatchlistPurchaseCheckItem = {
   watchlistId: number;
@@ -167,6 +179,8 @@ export type WatchlistPurchaseCheckItem = {
   aiSuggest?: WatchlistPurchaseSuggest | '' | null;
   aiReason?: string | null;
   aiAssessment?: Record<string, any> | null;
+  /** 结构化 AI 结果标识（纯新增字段：SUCCESS / FAILED{category,errorCode,message}，老字段保持不变） */
+  aiOutcome?: WatchlistPurchaseAiOutcome | null;
   manualDecision?: WatchlistPurchaseSuggest | '' | null;
   manualNote?: string | null;
   /** 关注股当前累计积分（用于卡片展示当前级别/积分，仅提示用） */
@@ -1902,6 +1916,74 @@ export class ReviewService {
   }
 
   /**
+   * 复盘总览单步执行（M3 第 1 条）
+   *
+   * 灰度命中：走 review_overview_v1（rule 校验 → llm → rule 归一化）；
+   * 未命中或非配额失败：回落原 aiModeService.run，行为与迁移前一致。
+   * 配额类失败（含预检不足）不回落，否则 legacy 会再花一整轮。
+   *
+   * 失败类别（结构化）：QUOTA_BLOCKED / INVALID_DEFINITION / LLM_CALL，
+   * 挂在抛出错误的 category 上，避免前端依赖文案；总览不是 1+N，没有 items 数组。
+   */
+  private async runOverviewAiStep(
+    userId: number,
+    reviewId: number,
+    mode: { id: number; modeName: string },
+    model: { id: number; modelName: string },
+    prompt: string,
+  ) {
+    const rollout = await resolveReviewOverviewRollout(userId);
+    if (!rollout.useWorkflow) {
+      return aiModeService.run(mode.id, { modelId: model.id, input: prompt });
+    }
+
+    let outcome: WorkflowRunOutcome | null = null;
+    let thrown: any = null;
+    try {
+      outcome = await runWorkflow({
+        workflowKey: REVIEW_OVERVIEW_WORKFLOW_KEY,
+        userId,
+        triggerType: 'API',
+        input: { modeId: mode.id, modelId: model.id, input: prompt },
+        // 总览只有 1 个聚合 llm 节点，按实测 1 次配预检
+        expectedLlmCalls: 1,
+        bizKey: `review_overview:${reviewId}`,
+      });
+    } catch (error: any) {
+      thrown = error;
+      logger.warn(`[ai-workflow] 复盘总览工作流异常: reviewId=${reviewId}, error=${error?.message || error}`);
+    }
+
+    const result = (outcome?.output as Record<string, any> | null)?.result;
+    if ((outcome?.status === 'SUCCESS' || outcome?.status === 'PARTIAL') && result && typeof result === 'object') {
+      return result;
+    }
+
+    const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '复盘总览工作流执行失败');
+    const blocked = Boolean(outcome?.fallbackBlocked)
+      || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
+    if (rollout.fallbackPolicy === 'fail_fast' || blocked) {
+      const error: any = thrown || new Error(`[${outcome?.fallbackBlocked || 'workflow'}] ${errorMessage}`);
+      const rawCode = String((thrown as any)?.errorCode || '');
+      error.category = blocked
+        ? 'QUOTA_BLOCKED'
+        : (rawCode.includes('INVALID_DEFINITION') || rawCode.includes('HANDLER_NOT_REGISTERED')
+          ? 'INVALID_DEFINITION'
+          : 'LLM_CALL');
+      throw error;
+    }
+
+    // legacy_on_error：标记 fallback_used 后走原路径（与其余链路同口径）
+    if (outcome) {
+      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
+        logger.warn(`[ai-workflow] 复盘总览标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`);
+      });
+    }
+    logger.warn(`[ai-workflow] 复盘总览工作流失败，回落 legacy: reviewId=${reviewId}, error=${errorMessage}`);
+    return aiModeService.run(mode.id, { modelId: model.id, input: prompt });
+  }
+
+  /**
    * 单步带重试（最多 AI_STEP_MAX_ATTEMPTS 次，含首次）
    */
   private async runAiStepWithRetry<T>(
@@ -1913,6 +1995,8 @@ export class ReviewService {
       try {
         return await onAttempt(attempt);
       } catch (error: any) {
+        // 配额拦截不重试：重试只会反复建 run/重复预检，且永远不会成功
+        if (error?.category === 'QUOTA_BLOCKED') throw error;
         lastError = error?.message || String(error);
         logger.warn(
           `AI复盘步骤失败将重试: ${label}, attempt=${attempt}/${AI_STEP_MAX_ATTEMPTS}, error=${lastError}`,
@@ -2040,7 +2124,8 @@ export class ReviewService {
             followingEventsContext,
           ].filter(Boolean).join('\n');
 
-          const result = await aiModeService.run(mode.id, { modelId: model.id, input });
+          // M3 第 1 条：总览是单次聚合调用（非 1+N），灰度命中走工作流，否则原路径
+          const result = await this.runOverviewAiStep(userId, reviewId, mode, model, input);
           if (result.parseStatus !== 'success' || !result.parseResult) {
             throw new Error(result.errorMessage || '总览解析失败');
           }
@@ -2805,6 +2890,8 @@ export class ReviewService {
         aiSuggest: '',
         aiReason: '',
         aiAssessment: null,
+        // 未分析态：null 表示「尚未跑 AI」，与 SUCCESS/FAILED 显式区分
+        aiOutcome: null,
         manualDecision: '',
         manualNote: '',
         watchScore: row.watchScore,
@@ -3005,7 +3092,12 @@ export class ReviewService {
             logger.warn(
               `关注股购入检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
             );
-            this.markWatchlistPurchaseItemFailed(items, i, err?.message || 'AI 分析失败');
+            // legacy 串行路径：未知代码属于参数错误，其余按 AI 调用失败归类
+            this.markWatchlistPurchaseItemFailed(items, i, {
+              category: err instanceof UnknownSecurityError ? 'INVALID_DEFINITION' : 'LLM_CALL',
+              errorCode: err?.errorCode ?? null,
+              message: err?.message || 'AI 分析失败',
+            });
           }
           // 边跑边写，便于前端轮询进度
           await this.saveWatchlistPurchaseCheck(reviewId, {
@@ -3041,26 +3133,37 @@ export class ReviewService {
       // 二次兜底（与渠道商分支对齐）：模型复刻提示词示例占位文案时不得透出到展示层
       aiReason: stockEvalService.cleanPlaceholderText(parsed?.reason || parsed?.advice || ''),
       aiAssessment: parsed ? { ...parsed } : null,
+      // 成功项也显式标记（前端不靠 aiReason 是否为空推断成败）
+      aiOutcome: buildSuccessOutcome(),
       // 保留已有人工决策
       manualDecision: item.manualDecision || '',
       manualNote: item.manualNote || '',
     };
   }
 
-  /** 单项失败映射（与 legacy catch 分支同构） */
+  /**
+   * 单项失败映射（与 legacy catch 分支同构）
+   * 失败类别与渠道商链路共用同一枚举：DATA_FETCH / LLM_CALL / QUOTA_BLOCKED / INVALID_DEFINITION。
+   */
   private markWatchlistPurchaseItemFailed(
     items: WatchlistPurchaseCheckItem[],
     index: number,
-    message: string,
+    failure: { category: AiFailureCategory; errorCode?: string | number | null; message?: string | null },
   ) {
+    const message = failure.message || 'AI 分析失败';
     items[index] = {
       ...items[index],
       price: null,
       changePct: null,
       dataDate: null,
       aiSuggest: '',
-      aiReason: message || 'AI 分析失败',
+      aiReason: message,
       aiAssessment: null,
+      aiOutcome: buildFailureOutcome({
+        category: failure.category,
+        errorCode: failure.errorCode ?? null,
+        message,
+      }),
     };
   }
 
@@ -3096,7 +3199,11 @@ export class ReviewService {
         logger.warn(
           `[ai-workflow] 关注股购入检查单只取数失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
         );
-        this.markWatchlistPurchaseItemFailed(items, i, error?.message || '取数失败');
+        this.markWatchlistPurchaseItemFailed(items, i, {
+          category: 'DATA_FETCH',
+          errorCode: error?.errorCode ?? null,
+          message: error?.message || '取数失败',
+        });
       }
     }
     // 全部取数失败：无可扇出项，已按失败项落库，直接返回已处理（不回落，避免重复取数）
@@ -3141,11 +3248,12 @@ export class ReviewService {
         const prepared = preparedList[i]!;
         const outItem = outItems[pos];
         if (!outItem || outItem.ok === false) {
-          this.markWatchlistPurchaseItemFailed(
-            items,
-            i,
-            String(outItem?.error?.message || 'AI 分析失败'),
-          );
+          // 聚合节点已给出稳定类别（LLM_CALL / QUOTA_BLOCKED / INVALID_DEFINITION），直接沿用
+          this.markWatchlistPurchaseItemFailed(items, i, {
+            category: (outItem?.error?.category as AiFailureCategory) || 'LLM_CALL',
+            errorCode: outItem?.error?.errorCode ?? null,
+            message: outItem?.error?.message || 'AI 分析失败',
+          });
           continue;
         }
         try {
@@ -3163,7 +3271,11 @@ export class ReviewService {
           logger.warn(
             `关注股购入检查 AI 结果还原失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
           );
-          this.markWatchlistPurchaseItemFailed(items, i, error?.message || 'AI 分析失败');
+          this.markWatchlistPurchaseItemFailed(items, i, {
+            category: 'LLM_CALL',
+            errorCode: error?.errorCode ?? null,
+            message: error?.message || 'AI 分析失败',
+          });
         }
       }
       return true;
@@ -3178,7 +3290,11 @@ export class ReviewService {
       const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
       // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
       for (const i of runnableIndexes) {
-        this.markWatchlistPurchaseItemFailed(items, i, `[${reason}] ${errorMessage || 'AI 分析失败'}`);
+        this.markWatchlistPurchaseItemFailed(items, i, {
+          category: quotaBlocked ? 'QUOTA_BLOCKED' : 'LLM_CALL',
+          errorCode: outcome?.fallbackBlocked ?? (quotaBlocked ? 'QUOTA_PREFLIGHT_EXCEEDED' : null),
+          message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
+        });
       }
       logger.warn(
         `[ai-workflow] 关注股购入检查不回落(${reason}): reviewId=${reviewId}, error=${errorMessage}`,
@@ -3676,7 +3792,7 @@ export class ReviewService {
       aiReason: stockEvalService.cleanPlaceholderText(parsed?.reason || parsed?.advice || ''),
       aiAssessment: parsed ? { ...parsed } : null,
       // 成功项也显式标记，前端不用「有没有 aiReason」推断成败
-      aiOutcome: { status: 'SUCCESS' },
+      aiOutcome: buildSuccessOutcome(),
       // 保留已有人工决策
       manualDecision: item.manualDecision || '',
       manualNote: item.manualNote || '',
@@ -3701,12 +3817,11 @@ export class ReviewService {
       aiSuggest: '',
       aiReason: message,
       aiAssessment: null,
-      aiOutcome: {
-        status: 'FAILED',
+      aiOutcome: buildFailureOutcome({
         category: failure.category,
         errorCode: failure.errorCode ?? null,
         message,
-      },
+      }),
     };
   }
 

@@ -29,6 +29,10 @@ import {
   channelHoldingAggregateHandler,
   channelHoldingPromptHandler,
 } from './channelHolding.handlers.js';
+import {
+  reviewOverviewBuildContextHandler,
+  reviewOverviewNormalizeHandler,
+} from './reviewOverview.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -125,6 +129,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M2 渠道商持仓检查：按下标对齐逐项结果，并给出结构化失败类别（不写库） */
   channelHoldingAggregate: channelHoldingAggregateHandler,
+
+  /** M3 复盘总览：校验 service 预先组装的提示词与 mode/model id（不取数、不写库） */
+  reviewOverviewBuildContext: reviewOverviewBuildContextHandler,
+
+  /** M3 复盘总览：回读 ai_mode_runs 还原 AiModeRunResult + 结构化成功标识（不写库） */
+  reviewOverviewNormalize: reviewOverviewNormalizeHandler,
 };
 
 /**
@@ -153,6 +163,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   watchlistPurchaseAggregate: [],
   channelHoldingPrompt: [],
   channelHoldingAggregate: [],
+  reviewOverviewBuildContext: [],
+  reviewOverviewNormalize: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

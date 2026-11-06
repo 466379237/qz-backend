@@ -152,6 +152,23 @@ export interface StockEvalAiQueryDto {
 }
 
 /**
+ * 未知证券代码（M3 硬前置 2）：prepare 阶段拒绝，不建 run、0 次 LLM 调用。
+ * category/errorCode 与 M2 第 3 条的失败类别口径一致（INVALID_DEFINITION = 参数/定义错误）。
+ */
+export class UnknownSecurityError extends Error {
+  readonly category = 'INVALID_DEFINITION' as const;
+  readonly errorCode = 'UNKNOWN_SECURITY_CODE';
+  /** 原始输入关键词（用于定位具体那只票/名称） */
+  readonly stockKeyword: string;
+
+  constructor(stockKeyword: string, reason: string) {
+    super(`无法识别的证券代码或名称「${stockKeyword}」：${reason}；已在 prepare 阶段拒绝，未进入 AI`);
+    this.name = 'UnknownSecurityError';
+    this.stockKeyword = stockKeyword;
+  }
+}
+
+/**
  * 股票测评 AI 查询服务
  * 优先使用复盘/测评共用模式，规范化 stocks[0] + bundle
  */
@@ -340,6 +357,87 @@ export class StockEvalService {
   private extractStockCode(keyword: string): string | null {
     const m = String(keyword || '').match(/(?<!\d)(\d{6})(?!\d)/);
     return m?.[1] || null;
+  }
+
+  /**
+   * 未知证券代码前置拒绝（M3 硬前置 2）
+   *
+   * 判定口径（双条件取「或」，避免误伤）：
+   *   A. 基础表存在性：stock_prices 或 stock_pool（未删除）中存在该 6 位代码；
+   *   B. 行情探测：实时行情能返回有效价格。
+   * 两者任一命中即放行；只有两者都「确定性未命中」才拒绝。
+   *
+   * 为什么不按代码段位白名单拒绝：北交所（4/8/92 开头）、ETF（51/159）、可转债（11/12）
+   * 与新上市股票都可能不在基础表中，按段位拒绝会误伤；本口径只认「实际存在」。
+   *
+   * 误判风险（已评估）：
+   *   - 误拒（合法股被拒）：新上市且基础表尚未入库，同时行情源返回空/解析失败。
+   *     缓解：只有行情错误文案属于「无效/无法解析/不存在」才判 not_found；
+   *     网络超时、限流等不确定错误一律放行（宁可多花一次调用，不误伤真股票）。
+   *   - 漏放（非法码进入引擎）：基础表缓存里残留已退市代码，或行情源对非法码返回了价格。
+   *     基础表本身是权威快照，残留概率低，且此时仍由后续行情/LLM 兜底。
+   *   - 停牌股：行情可能无有效价，但基础表存在 → A 命中放行，不会误拒。
+   *
+   * 失败语义：抛 UnknownSecurityError（category=INVALID_DEFINITION，
+   * errorCode=UNKNOWN_SECURITY_CODE，stockKeyword=原始输入），
+   * 在 prepare 阶段抛出，因此不建 run、0 次 LLM 调用。
+   */
+  async assertResolvableSecurity(keyword: string): Promise<void> {
+    const kw = String(keyword || '').trim();
+    const code = this.extractStockCode(kw);
+    if (!code) {
+      // 无 6 位代码：按名称解析（stock_prices → stock_pool），解析不出才拒绝
+      const identity = await this.resolveStockIdentity(kw);
+      if (!identity?.code) throw new UnknownSecurityError(kw, '名称未在基础表中找到');
+      return;
+    }
+
+    if (await this.securityExistsInBaseTable(code)) return;
+
+    const probe = await this.probeSecurityQuote(code);
+    if (probe === 'ok') return;
+    if (probe === 'unavailable') {
+      // 行情源不可用属于不确定状态：放行，避免把真股票误判为不存在
+      logger.warn(`[security-guard] 行情源不可用，跳过未知代码拒绝: keyword=${kw}, code=${code}`);
+      return;
+    }
+    throw new UnknownSecurityError(kw, '基础表与行情探测均未命中');
+  }
+
+  /** 基础表存在性：stock_prices（行情快照缓存）或 stock_pool（股池，未删除） */
+  private async securityExistsInBaseTable(code: string): Promise<boolean> {
+    const db = getDb();
+    const [priceRow] = await db
+      .select({ stockCode: stockPrices.stockCode })
+      .from(stockPrices)
+      .where(eq(stockPrices.stockCode, code))
+      .limit(1);
+    if (priceRow) return true;
+    const [poolRow] = await db
+      .select({ stockCode: stockPool.stockCode })
+      .from(stockPool)
+      .where(and(eq(stockPool.stockCode, code), isNull(stockPool.deletedAt)))
+      .limit(1);
+    return Boolean(poolRow);
+  }
+
+  /**
+   * 行情探测三态：
+   *   ok         有有效价格 → 存在
+   *   not_found  确定性未命中（返回空价/解析失败/无效代码）→ 可拒绝
+   *   unavailable 网络/限流/超时等不确定错误 → 不可据此拒绝
+   */
+  private async probeSecurityQuote(code: string): Promise<'ok' | 'not_found' | 'unavailable'> {
+    try {
+      const quote = await stockPriceService.getRealtimeQuote(code);
+      const price = Number(quote?.price);
+      if (Number.isFinite(price) && price > 0) return 'ok';
+      return 'not_found';
+    } catch (error: any) {
+      const message = String(error?.message || '');
+      if (/无法解析|无效|不存在|no such|empty|not found/i.test(message)) return 'not_found';
+      return 'unavailable';
+    }
   }
 
   /** 解析代码/名称：关键词代码 → stock_prices 名称匹配 */
@@ -888,6 +986,8 @@ export class StockEvalService {
    * 只读快照，不写库；副作用统一放在 query() 外层与 persistStrategySideEffects。
    */
   private async buildWorkflowInput(keyword: string, userId: number) {
+    // 硬前置 2：未知代码在取数与建 run 之前拒绝，避免白花一次 LLM 调用
+    await this.assertResolvableSecurity(keyword);
     const market = await this.resolveMarketSnapshot(keyword);
     let holderTrend: StockHolderTrend | null = null;
     let margin: StockMarginInfo | null = null;
@@ -1427,6 +1527,8 @@ export class StockEvalService {
     options?: { extraLines?: string[] },
     userId?: number,
   ) {
+    // 硬前置 2：legacy 与工作流共用同一道校验，未知代码在此拒绝（0 次 LLM、不建 run）
+    await this.assertResolvableSecurity(keyword);
     const market = await this.resolveMarketSnapshot(keyword);
     // 并行拉取筹码概览趋势（多期股东户数，季度披露）与融资融券（交易日更新），失败/缺失时为空，不阻断分析
     let holderTrend: StockHolderTrend | null = null;

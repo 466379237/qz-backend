@@ -97,6 +97,11 @@ export interface StepRunLean {
   startedAt: Date;
   finishedAt: Date | null;
   createdAt: Date;
+  /** C-C 迭代作用域：容器子步骤才有值，主链步骤为 null（前端据此判断是否展示批次面板） */
+  iterationNo: number | null;
+  iterationKey: string | null;
+  /** 容器父步骤 id：子步骤指向所属 batch 容器；主链/容器步骤为 null */
+  parentStepId: number | null;
   /** C-F：该步引用的提示词资产版本（未引用为 null），run 详情可直接回答「用了哪版提示词」 */
   promptAssetKey?: string | null;
   promptAssetVersionId?: number | null;
@@ -377,6 +382,10 @@ export class AiWorkflowRunService {
         startedAt: aiWorkflowStepRuns.startedAt,
         finishedAt: aiWorkflowStepRuns.finishedAt,
         createdAt: aiWorkflowStepRuns.createdAt,
+        // C-C 迭代作用域（瘦字段，不含 input_json/output_json，避免首屏过大）
+        iterationNo: aiWorkflowStepRuns.iterationNo,
+        iterationKey: aiWorkflowStepRuns.iterationKey,
+        parentStepId: aiWorkflowStepRuns.parentStepId,
         promptAssetKey: aiWorkflowStepRuns.promptAssetKey,
         promptAssetVersionId: aiWorkflowStepRuns.promptAssetVersionId,
         promptAssetVersionNo: aiWorkflowStepRuns.promptAssetVersionNo,
