@@ -5,6 +5,10 @@ import {
   investmentEventBuildContextHandler,
   investmentEventNormalizeHandler,
 } from './investmentEvent.handlers.js';
+import {
+  scheduledAiWatchBuildContextHandler,
+  scheduledAiWatchNormalizeHandler,
+} from './scheduledAiWatch.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -59,6 +63,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M1 投资事件解读：解析归一化 + 权威行情补齐（不写库，落库留在 service） */
   investmentEventNormalize: investmentEventNormalizeHandler,
+
+  /** M1 定时 AI 盯盘：校验 service 预先组装的 userInput 与模板（不取数、不写库） */
+  scheduledAiWatchBuildContext: scheduledAiWatchBuildContextHandler,
+
+  /** M1 定时 AI 盯盘：把 LLM 结果整理成 scheduled_ai_runs 落库字段（不写库） */
+  scheduledAiWatchNormalize: scheduledAiWatchNormalizeHandler,
 };
 
 /**
@@ -73,6 +83,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   stockEvalBuildContext: [],
   investmentEventBuildContext: [],
   investmentEventNormalize: [],
+  scheduledAiWatchBuildContext: [],
+  scheduledAiWatchNormalize: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

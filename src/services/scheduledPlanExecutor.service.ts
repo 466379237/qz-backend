@@ -9,6 +9,11 @@ import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotS
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { marketBreadthService } from '../modules/data-fetch/providers/marketBreadth.provider.js';
 import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
+import { runWorkflow } from '../modules/ai-workflow/engine.js';
+import {
+  SCHEDULED_AI_WATCH_WORKFLOW_KEY,
+  resolveScheduledAiWatchRollout,
+} from '../modules/ai-workflow/rollout.service.js';
 import { isTradingDay } from '../utils/tradingDays.js';
 import type { ScheduledRecurType, ScheduledTaskType } from '../types/index.js';
 import type { HotspotPeriod } from './hotspot.service.js';
@@ -372,6 +377,61 @@ export class ScheduledPlanExecutorService {
 
     const userInput = hotspotSnapshotService.enrichUserInput(question, 'today');
 
+    // ── M1 第 2 条：定时 AI 盯盘迁入工作流 ────────────────────────────────
+    // 触发（60s 扫描）与前置刷新/后置落库仍留在本条链路：
+    //   Job → executeAiAnalysis → [工作流：buildContext→llm→normalize] → insertAiRun
+    // 工作流内无写副作用节点，影子执行不写 scheduled_ai_runs / 不写业务表。
+    const rollout = await resolveScheduledAiWatchRollout(userId);
+    if (rollout.useWorkflow) {
+      const outcome = await this.runAiWatchWorkflow(userId, rule, {
+        userInput,
+        template: aiTemplate,
+        modelId: Number(model.id),
+        ruleName: rule.name,
+        planDate: todayStr,
+      });
+      if (outcome.replay) {
+        // 同一 (workflow, idemKey) 已有 run：说明本窗口已执行过，直接跳过，避免重复落库
+        logger.info(`[scheduledPlanExecutor] AI 盯盘工作流幂等命中，跳过落库 ruleId=${rule.id}, date=${todayStr}`);
+        return { status: 'SKIP', reason: '工作流幂等命中' };
+      }
+      if (outcome.ok && outcome.data) {
+        const data = outcome.data;
+        await this.insertAiRun(
+          userId,
+          rule,
+          data.direction,
+          userInput,
+          data.resultText,
+          data.parseResult,
+          data.status,
+          data.status === 'ERROR' ? 'AI 返回为空' : null,
+        );
+        return { status: data.status, parseResult: data.parseResult };
+      }
+      const msg = outcome.errorMessage || '工作流执行失败';
+      logger.warn(`[scheduledPlanExecutor] AI 盯盘工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
+      if (rollout.fallbackPolicy === 'fail_fast') {
+        await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+        return { status: 'ERROR', errorMessage: msg };
+      }
+      // legacy_on_error：继续走下面的老路径（与投资事件链路口径一致）
+    }
+
+    return this.runAiWatchLegacy(userId, rule, aiTemplate, userInput, model);
+  }
+
+  /**
+   * 定时 AI 盯盘老路径（工作流关闭、或工作流失败且策略为 legacy_on_error 时执行）
+   * 行为与迁移前逐字段一致：一次直连 LLM + 一条 scheduled_ai_runs 记录。
+   */
+  private async runAiWatchLegacy(
+    userId: number,
+    rule: ScheduledPlanRow,
+    aiTemplate: string,
+    userInput: string,
+    model: any,
+  ) {
     try {
       const { content, parsed } = await aiModeService.runDirectLlmJson(model, aiTemplate, userInput);
       const text = String(content || '').trim();
@@ -394,6 +454,50 @@ export class ScheduledPlanExecutorService {
       const msg = e?.message || String(e);
       await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
       return { status: 'ERROR', errorMessage: msg };
+    }
+  }
+
+  /**
+   * 执行 scheduled_ai_watch_v1，并把节点输出收敛成落库所需字段
+   * idemKey 用「用户+规则+日期」：同一时间窗重复触发只有第一次真正建 run 并调用 LLM
+   */
+  private async runAiWatchWorkflow(
+    userId: number,
+    rule: ScheduledPlanRow,
+    params: Record<string, any>,
+  ): Promise<{ ok: boolean; replay: boolean; data?: any; errorMessage?: string }> {
+    const idemKey = `scheduled_ai_watch:${userId}:${rule.id}:${params.planDate}`;
+    try {
+      const outcome = await runWorkflow({
+        workflowKey: SCHEDULED_AI_WATCH_WORKFLOW_KEY,
+        userId,
+        triggerType: 'SCHEDULED',
+        input: params,
+        bizKey: idemKey,
+        idemKey,
+      });
+      if (outcome.idempotentReplay) {
+        return { ok: false, replay: true };
+      }
+      if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
+        return { ok: false, replay: false, errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}` };
+      }
+      const output = (outcome.output ?? null) as Record<string, any> | null;
+      if (!output || typeof output !== 'object') {
+        return { ok: false, replay: false, errorMessage: '工作流未返回归一化结果' };
+      }
+      return {
+        ok: true,
+        replay: false,
+        data: {
+          direction: String(output.direction ?? rule.name),
+          resultText: String(output.resultText ?? ''),
+          parseResult: output.parseResult ?? null,
+          status: String(output.status ?? 'ERROR'),
+        },
+      };
+    } catch (e: any) {
+      return { ok: false, replay: false, errorMessage: e?.message || String(e) };
     }
   }
 

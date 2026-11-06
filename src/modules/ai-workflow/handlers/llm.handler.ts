@@ -1,4 +1,5 @@
 import { aiModeService } from '../../data-analysis/providers/aiMode.provider.js';
+import { aiModelService } from '../../data-analysis/providers/aiModel.provider.js';
 import { stockEvalService } from '../../data-analysis/providers/business/stockEval.provider.js';
 import {
   ENGINE_ERRORS,
@@ -38,11 +39,79 @@ function buildInput(config: Record<string, any>, ctx: NodeContext): string {
   }
 }
 
+/** 从本次执行入参的指定字段取字符串（字段名由 config 指定，config 本身只带标量 key） */
+function readFromInput(config: Record<string, any>, configKey: string, ctx: NodeContext): string | undefined {
+  const field = typeof config[configKey] === 'string' ? String(config[configKey]).trim() : '';
+  if (!field) return undefined;
+  const value = (ctx.input as Record<string, any>)?.[field];
+  return value == null ? undefined : String(value);
+}
+
 export async function executeLlmNode(
   node: WorkflowNodeDef,
   ctx: NodeContext,
 ): Promise<NodeExecutionResult> {
   const config = (node.config || {}) as Record<string, any>;
+
+  /**
+   * 直连模型模式：不经过 ai_modes，直接用 ai_models 行调用。
+   * 为什么需要：定时盯盘等链路的老实现是「模型 + 每条规则自己的模板」，库里没有对应智能体，
+   * 若强行走 mode 会引入模式侧的 temperature/工具配置，属于实现分叉。
+   */
+  const directModel = config.directModel === true || String(config.directModel ?? '') === 'true';
+
+  let modelId = positiveInt(config.modelId) ?? positiveInt(readFromInput(config, 'modelFromInput', ctx));
+  const temperature = config.temperature != null ? Number(config.temperature) : undefined;
+  const maxTokens = config.maxTokens != null ? positiveInt(config.maxTokens) : null;
+
+  if (directModel) {
+    if (!modelId) {
+      throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `llm 节点 ${node.nodeKey} 直连模式缺少 modelId/modelFromInput`);
+    }
+    const model = await aiModelService.getById(modelId);
+    if (!model) {
+      throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `llm 节点 ${node.nodeKey} 直连模型不存在或已删除: ${modelId}`);
+    }
+    const systemPrompt =
+      config.systemPrompt != null
+        ? String(config.systemPrompt)
+        : readFromInput(config, 'systemPromptFromInput', ctx) ?? '';
+    const input = buildInput(config, ctx);
+    try {
+      const direct = await aiModeService.runDirectLlmJson(model, systemPrompt, input, {
+        ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
+        ...(maxTokens ? { maxTokens } : {}),
+      });
+      const text = String(direct.content ?? '');
+      return {
+        output: {
+          // 直连模式没有 ai_mode_runs 行（与 legacy runDirectLlmJson 一致），故 runId 为 null
+          aiModeRunId: null,
+          modeId: null,
+          modelId,
+          temperature: temperature !== undefined && Number.isFinite(temperature) ? temperature : null,
+          parseStatus: direct.parsed ? 'success' : 'failed',
+          llmCallCount: direct.llmCallCount,
+          data: direct.parsed,
+          // 完整原文必须回传：定时盯盘要把整段文本写入 scheduled_ai_runs.result，截断会破坏逐字段一致
+          content: text,
+          contentDigest: text.length > 2000 ? `${text.slice(0, 2000)}...[TRUNCATED]` : text,
+        },
+        metrics: {
+          llmCalls: direct.llmCallCount,
+          promptTokens: Number(direct.usage?.promptTokens ?? 0) || 0,
+          completionTokens: Number(direct.usage?.completionTokens ?? 0) || 0,
+          costYuan: Number(direct.costYuan ?? 0) || 0,
+        },
+      };
+    } catch (error: any) {
+      if (error instanceof WorkflowError) throw error;
+      throw WorkflowError.from(
+        ENGINE_ERRORS.NODE_FAILED,
+        `llm 节点 ${node.nodeKey} 直连调用异常: ${error?.message || error}`,
+      );
+    }
+  }
 
   let modeId = positiveInt(config.modeId);
   if (!modeId && typeof config.modeFromInput === 'string' && config.modeFromInput.trim()) {
@@ -53,10 +122,6 @@ export async function executeLlmNode(
     modeId = Number(mode.id);
   }
 
-  let modelId = positiveInt(config.modelId);
-  if (!modelId && typeof config.modelFromInput === 'string' && config.modelFromInput.trim()) {
-    modelId = positiveInt((ctx.input as Record<string, any>)?.[config.modelFromInput.trim()]);
-  }
   if (!modelId) {
     const model = await stockEvalService.resolveStockEvalAiModel();
     modelId = Number(model.id);
@@ -67,8 +132,6 @@ export async function executeLlmNode(
   }
 
   const input = buildInput(config, ctx);
-  const temperature = config.temperature != null ? Number(config.temperature) : undefined;
-  const maxTokens = config.maxTokens != null ? positiveInt(config.maxTokens) : null;
   const systemPrompt = config.systemPrompt != null ? String(config.systemPrompt) : undefined;
 
   try {

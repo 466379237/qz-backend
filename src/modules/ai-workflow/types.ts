@@ -271,6 +271,8 @@ export interface EngineConfig {
   stockEvalV1Enabled: boolean;
   /** 单流程开关（investment_event_v1 投资事件解读）；同上 */
   investmentEventEnabled: boolean;
+  /** 单流程开关（scheduled_ai_watch_v1 定时 AI 盯盘）；同上 */
+  scheduledAiWatchEnabled: boolean;
   nodeTimeoutMs: number;
   nodeMaxRetry: number;
   maxSteps: number;

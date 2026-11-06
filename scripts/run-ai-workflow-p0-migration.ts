@@ -35,6 +35,8 @@ const MIGRATION_FILES = [
   '168AddAiWorkflowRuntimeColumns.sql',
   // M1 追加：投资事件解读工作流定义 seed + 单流程开关
   '169SeedInvestmentEventWorkflow.sql',
+  // M1 追加：定时 AI 盯盘工作流定义 seed + 单流程开关
+  '170SeedScheduledAiWatchWorkflow.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -116,6 +118,7 @@ const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   { key: 'ai_workflow_rollout_user_ids', defaultValue: '' },
   { key: 'ai_workflow_stock_eval_v1_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_investment_event_enabled', defaultValue: 'false' },
+  { key: 'ai_workflow_scheduled_ai_watch_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_node_timeout_ms', defaultValue: '60000' },
   { key: 'ai_workflow_node_max_retry', defaultValue: '1' },
   { key: 'ai_workflow_max_steps', defaultValue: '20' },

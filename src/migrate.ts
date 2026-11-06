@@ -1597,6 +1597,18 @@ async function runMigrations() {
       throw error;
     }
 
+    try {
+      // 170：M1 第 2 条业务链路——定时 AI 盯盘工作流定义 seed + 单流程开关；全部 ON DUPLICATE KEY UPDATE，可重跑
+      const scheduledAiWatchWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '170SeedScheduledAiWatchWorkflow.sql'));
+      for (const stmt of scheduledAiWatchWorkflowStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('170SeedScheduledAiWatchWorkflow.sql 迁移完成（scheduled_ai_watch_v1 定义 seed + 单流程开关）');
+    } catch (error: any) {
+      logger.error('170 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {
