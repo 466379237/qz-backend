@@ -17,6 +17,7 @@ import { hotspotService } from '../src/services/hotspot.service.js';
 import { initToolHandlerRegistry } from '../src/modules/ai-workflow/handlers/tool.handler.js';
 import { RULE_HANDLERS } from '../src/modules/ai-workflow/handlers/rule.handlers.js';
 import { loadEngineConfig, runWorkflow, resumeWorkflowRun, cancelWorkflowRun } from '../src/modules/ai-workflow/engine.js';
+import { resolveModeLlmCallFactor } from '../src/modules/ai-workflow/llmCallFactor.js';
 import { interruptStaleRuns } from '../src/modules/ai-workflow/runRegistry.js';
 import type { WorkflowDefinition } from '../src/modules/ai-workflow/types.js';
 
@@ -471,10 +472,20 @@ async function main() {
       ],
     });
     created.push(llmLimitWf);
-    // 配额预检：图里有 2 个主链 llm 节点，上限 1 → 开跑前就拒绝，0 次调用（缺口 1 新行为）
+    // 配额预检口径：max_llm_calls 与预检都按「真实模型调用次数」算，不按节点数。
+    // 本用例的 modeId=1 在库里不存在（ai_modes 从 3 起），K 不可解析 → 引擎按最大 9 次保守估计，
+    // 2 个主链 llm 节点 = 18 次。下面用同一个解析函数取 K，避免把口径写死在测试里。
+    const llmNodeFactor = (await resolveModeLlmCallFactor(1)).factor;
+    const llmExpectedCalls = 2 * llmNodeFactor;
+    // 配额预检：上限 1 远低于真实需求 → 开跑前就拒绝，0 次调用（缺口 1 新行为）
     const preflightRun = await runWorkflow({ workflowKey: llmLimitWf.workflowKey, userId: 1 });
     check(preflightRun.status === 'FAILED', `预检不足 run=FAILED（实际 ${preflightRun.status}）`);
     check(String(preflightRun.errorMessage || '').includes('QUOTA_PREFLIGHT_EXCEEDED'), 'error_message 含 QUOTA_PREFLIGHT_EXCEEDED', preflightRun.errorMessage);
+    check(
+      String(preflightRun.errorMessage || '').includes(`引擎推算 ${llmExpectedCalls} 次`),
+      `预检按真实次数推算（期望 ${llmExpectedCalls} 次 = 2 节点 × K=${llmNodeFactor}）`,
+      preflightRun.errorMessage,
+    );
     check(preflightRun.llmCalls === 0 && state.runCalls.length === 0, `预检不足 0 次调用（实际 llm_calls=${preflightRun.llmCalls}, calls=${state.runCalls.length}）`);
     check(preflightRun.fallbackBlocked === 'quota_preflight', `fallbackBlocked=quota_preflight（实际 ${preflightRun.fallbackBlocked}）`);
     const preflightSteps = await fetchSteps(preflightRun.runId);
@@ -495,9 +506,11 @@ async function main() {
     check(state.runCalls[0]?.dto?.temperature === 0.3, '温度从节点配置注入（0.3）', state.runCalls[0]?.dto);
     check(state.runCalls[0]?.dto?.modelId === 1 && state.runCalls[0]?.modeId === 1, '模式/模型从节点配置读取');
 
-    await db.update(sysConfigs).set({ configValue: '4' } as any).where(eq(sysConfigs.configKey, 'ai_workflow_max_llm_calls'));
+    // 配额恢复成真实需求（2 节点 × K）后同一工作流应当跑通；旧用例写的 4 是「节点数」口径，
+    // 在新口径下等于把真实 18 次配额成 4 次，预检会正确拒绝。
+    await db.update(sysConfigs).set({ configValue: String(llmExpectedCalls) } as any).where(eq(sysConfigs.configKey, 'ai_workflow_max_llm_calls'));
     const llmHappyRun = await runWorkflow({ workflowKey: llmLimitWf.workflowKey, userId: 1 });
-    check(llmHappyRun.status === 'SUCCESS', `上限恢复 4 后同一工作流跑通（实际 ${llmHappyRun.status}）`);
+    check(llmHappyRun.status === 'SUCCESS', `配额恢复 ${llmExpectedCalls} 后同一工作流跑通（实际 ${llmHappyRun.status}）`);
     check(llmHappyRun.llmCalls === 2, `llm_calls=2（实际 ${llmHappyRun.llmCalls}）`);
     const llmHappySteps = await fetchSteps(llmHappyRun.runId);
     const llm1Step = llmHappySteps.find((step) => step.nodeKey === 'llm1');

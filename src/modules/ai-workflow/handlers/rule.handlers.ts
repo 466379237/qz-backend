@@ -33,6 +33,10 @@ import {
   reviewOverviewBuildContextHandler,
   reviewOverviewNormalizeHandler,
 } from './reviewOverview.handlers.js';
+import {
+  reviewStockAggregateHandler,
+  reviewStockPromptHandler,
+} from './reviewStock.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -135,6 +139,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M3 复盘总览：回读 ai_mode_runs 还原 AiModeRunResult + 结构化成功标识（不写库） */
   reviewOverviewNormalize: reviewOverviewNormalizeHandler,
+
+  /** M3 复盘逐股：逐项提示词透传（batch 容器内，不取数） */
+  reviewStockPrompt: reviewStockPromptHandler,
+
+  /** M3 复盘逐股：按下标对齐逐项结果 + 结构化失败标识（不写库） */
+  reviewStockAggregate: reviewStockAggregateHandler,
 };
 
 /**
@@ -165,6 +175,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   channelHoldingAggregate: [],
   reviewOverviewBuildContext: [],
   reviewOverviewNormalize: [],
+  reviewStockPrompt: [],
+  reviewStockAggregate: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

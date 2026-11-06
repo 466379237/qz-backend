@@ -161,16 +161,21 @@ async function main(): Promise<void> {
   const original = JSON.parse(rawText);
   const normalized = normalizeDefinition(original);
 
+  // 配额口径修正后 seed 显式声明了 limits；「v2 纯加法」与「全继承全局」两类断言改用去掉 limits 的 P0 形态
+  const p0Original = { nodes: original.nodes, edges: original.edges };
+  const normalizedInherit = normalizeDefinition(p0Original);
+
   // ② 老定义进 → 新定义出
   check('老定义读入后节点/边数量不变（7 节点 / 6 边）', () => {
     assertEqual(normalized.nodes.length, 7, 'nodeCount');
     assertEqual(normalized.edges.length, 6, 'edgeCount');
   });
 
-  check('规范化后 schemaVersion=2 且 limits 全部为 null（继承全局）', () => {
+  // 配额口径修正后 stock_eval_v1 在 seed 里显式声明了执行闸门，其余三项仍继承全局
+  check('规范化后 schemaVersion=2 且 limits 仅声明 maxLlmCalls/maxCostYuan', () => {
     assertEqual(normalized.schemaVersion, 2, 'schemaVersion');
     assertEqual(normalized.limits, {
-      maxLlmCalls: null, maxSteps: null, maxCostYuan: null, maxConcurrency: null, batchMaxItems: null,
+      maxLlmCalls: 6, maxSteps: null, maxCostYuan: 0.5, maxConcurrency: null, batchMaxItems: null,
     }, 'limits');
   });
 
@@ -198,12 +203,12 @@ async function main(): Promise<void> {
 
   // ③ 剥回 P0 形态后必须与原文逐字段相等（纯加法证据）
   check('剥离 v2 默认值后与 P0 原文逐字段相等', () => {
-    assertEqual(stripDefinitionV2Defaults(normalized), original, 'stripped vs original');
+    assertEqual(stripDefinitionV2Defaults(normalized), p0Original, 'stripped vs original');
   });
 
   check('两版同一 stableStringify（hash 只差 v2 字段，剥回后 hash 恒等）', () => {
     const stripped = { nodes: stripDefinitionV2Defaults(normalized).nodes, edges: stripDefinitionV2Defaults(normalized).edges };
-    assertEqual(stableStringify(stripped), stableStringify(original), 'stableStringify');
+    assertEqual(stableStringify(stripped), stableStringify(p0Original), 'stableStringify');
   });
 
   check('引擎实际读取的字段投影完全一致（执行路径不变）', () => {
@@ -222,7 +227,7 @@ async function main(): Promise<void> {
 
   // ⑤ limits 合并：definition 缺省时回落全局，显式值时覆盖
   check('resolveLimits：全 null 时回落全局 maxSteps/maxLlmCalls', () => {
-    assertEqual(resolveLimits(normalized, { maxSteps: 20, maxLlmCalls: 4 }), {
+    assertEqual(resolveLimits(normalizedInherit, { maxSteps: 20, maxLlmCalls: 4 }), {
       maxLlmCalls: 4, maxSteps: 20, maxCostYuan: null, maxConcurrency: null, batchMaxItems: null,
     }, 'resolved');
   });
@@ -591,7 +596,7 @@ async function main(): Promise<void> {
   // ⑫ C-D2 limits 优先级
   check('limits 优先级：definition null → 全局 → 默认，老流程数值与今天完全相同', () => {
     const global = { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: null };
-    assertEqual(resolveEffectiveLimits(normalized, global),
+    assertEqual(resolveEffectiveLimits(normalizedInherit, global),
       { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: null, maxConcurrency: null, batchMaxItems: null }, 'all inherit');
     const def = normalizeDefinition({
       nodes: original.nodes, edges: original.edges,
@@ -600,7 +605,7 @@ async function main(): Promise<void> {
     assertEqual(resolveEffectiveLimits(def, global),
       { maxSteps: 8, maxLlmCalls: 6, maxCostYuan: 0.5, maxConcurrency: 6, batchMaxItems: 50 }, 'definition wins');
     assertEqual(
-      resolveEffectiveLimits(normalized, { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2 }),
+      resolveEffectiveLimits(normalizedInherit, { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2 }),
       { maxSteps: 20, maxLlmCalls: 4, maxCostYuan: 1.2, maxConcurrency: null, batchMaxItems: null },
       'global cost applies',
     );
@@ -851,7 +856,7 @@ async function main(): Promise<void> {
   console.log('  seedDefinitionSha256     = ' + baseline.seedDefinitionSha256);
   console.log('  normalizedDefinitionHash = ' + baseline.normalizedDefinitionHash);
   console.log('  nodes / edges            = ' + baseline.nodeCount + ' / ' + baseline.edgeCount);
-  console.log('  schemaVersion / limits   = ' + baseline.schemaVersion + ' / 全 null');
+  console.log('  schemaVersion / limits   = ' + baseline.schemaVersion + ' / ' + JSON.stringify(baseline.limits));
   console.log('  current_version_id       = ' + baseline.currentVersionId + '（' + baseline.currentVersionIdSource + '）');
   console.log('');
   console.log('结果：PASS ' + passed + ' / FAIL ' + failed);

@@ -37,6 +37,9 @@ export const CHANNEL_HOLDING_WORKFLOW_KEY = 'channel_holding_v1';
 /** 复盘总览工作流的稳定业务键（M3 第 1 条链路） */
 export const REVIEW_OVERVIEW_WORKFLOW_KEY = 'review_overview_v1';
 
+/** 复盘逐股工作流的稳定业务键（M3 第 2 条链路） */
+export const REVIEW_STOCK_WORKFLOW_KEY = 'review_stock_v1';
+
 /** 灰度配置项元数据（GET 接口回显 + PUT 白名单校验共用同一份事实源） */
 export interface WorkflowConfigDef {
   key: string;
@@ -117,6 +120,13 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     type: 'bool',
     configName: '复盘总览工作流开关（review_overview_v1）',
     description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时复盘总览走原 review.provider 路径',
+  },
+  {
+    key: 'ai_workflow_review_stock_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '复盘逐股工作流开关（review_stock_v1）',
+    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时逐股复盘走原 review.provider 串行路径',
   },
   // ---- M2 缺口 4：写开关（第三层，默认关） ----
   // 三层关系：总开关 → 链路开关 → 写开关，任一为关都不许真写业务表。
@@ -221,6 +231,7 @@ export type RolloutReason =
   | 'watchlist_purchase_disabled'
   | 'channel_holding_disabled'
   | 'review_overview_disabled'
+  | 'review_stock_disabled'
   | 'enabled';
 
 export interface RolloutDecision {
@@ -328,6 +339,14 @@ export async function resolveReviewOverviewRollout(userId: number): Promise<Roll
   const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
   const enabled = text === 'true' || text === '1';
   return resolveRollout(userId, () => enabled, 'review_overview_disabled');
+}
+
+/** 复盘逐股链路灰度判定（M3 第 2 条，与 hotspot_query 同一读法） */
+export async function resolveReviewStockRollout(userId: number): Promise<RolloutDecision> {
+  const row: any = await sysConfigService.getByKey('ai_workflow_review_stock_enabled');
+  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
+  const enabled = text === 'true' || text === '1';
+  return resolveRollout(userId, () => enabled, 'review_stock_disabled');
 }
 
 /**

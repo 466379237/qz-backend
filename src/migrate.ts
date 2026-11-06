@@ -1798,6 +1798,24 @@ async function runMigrations() {
       throw error;
     }
 
+    // 185：复盘逐股工作流 review_stock_v1 + 单流程开关（M3 第 2 条）
+    try {
+      const reviewStockStatements = parseSqlFile(join(__dirname, '..', 'migrations', '185SeedReviewStockWorkflow.sql'));
+      for (const stmt of reviewStockStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 可能返回已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('185SeedReviewStockWorkflow.sql 迁移完成（review_stock_v1 定义 seed + 单流程开关）');
+    } catch (error: any) {
+      logger.error('185 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

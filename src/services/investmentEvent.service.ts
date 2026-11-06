@@ -5,6 +5,7 @@ import { investmentEvents, investmentEventStocks, aiModes, aiModels, aiModeRuns 
 import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
 import { aiModelService } from '../modules/data-analysis/providers/aiModel.provider.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
+import { resolveModeLlmCallFactor } from '../modules/ai-workflow/llmCallFactor.js';
 import {
   INVESTMENT_EVENT_WORKFLOW_KEY,
   resolveInvestmentEventRollout,
@@ -541,6 +542,8 @@ export class InvestmentEventService {
 
     let fallbackBlocked: 'quota_exceeded' | 'quota_preflight' | null = null;
     try {
+      // 1 个 llm 节点按模式真实调用次数（多角色 = 角色数+1）预检
+      const modeFactor = await resolveModeLlmCallFactor(params.modeId);
       const outcome = await runWorkflow({
         workflowKey: INVESTMENT_EVENT_WORKFLOW_KEY,
         userId: params.userId,
@@ -553,6 +556,7 @@ export class InvestmentEventService {
         },
         bizKey: `investment_event:${params.eventId}`,
         triggerType: 'API',
+        expectedLlmCalls: modeFactor.factor,
       });
       fallbackBlocked = outcome.fallbackBlocked ?? null;
 

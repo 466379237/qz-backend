@@ -1,0 +1,118 @@
+import { and, eq, isNull } from 'drizzle-orm';
+import { getDb } from '../../config/database.js';
+import { aiModes } from '../../db/schema.js';
+import { logger } from '../../utils/logger.js';
+import type { WorkflowDefinition } from './types.js';
+
+/**
+ * 一个 llm 节点实际会打几次模型（K）
+ *
+ * 为什么需要：多角色模式的 1 个 llm 节点 = 角色数 + 1 次汇总调用，
+ * 引擎的 maxLlmCalls 与预检若按「节点数」算会低估 5 倍（复盘总览实测 1 节点打 5 次）。
+ *
+ * K 的来源选择：读 ai_modes 的 run_mode / agent_config.roles，而不是在定义里声明常数。
+ *   1) 角色数是模式侧配置，运维改角色时定义不会跟着改；写在定义里必然漂移；
+ *   2) 七条已有链路的定义 hash 不允许动，读模式配置不产生定义变更；
+ *   3) 角色数只有运行时那一份真实来源，预检读它才能和实际调用对齐。
+ * 拿不到模式或角色数不可解析时，按最大角色数（8）+ 1 汇总 = 9 保守估计：
+ * 配额宽一次只是多拦一次预检，窄一次则会跑到一半把钱花掉。
+ */
+
+/** 与 aiMode.provider 的多角色上限保持一致 */
+export const MAX_AGENT_ROLES = 8;
+
+export interface LlmCallFactor {
+  /** 单次节点调用对应的真实模型调用次数 */
+  factor: number;
+  /** mode_config=模式配置实测；single=单角色；estimate_max=不可解析时的保守上界 */
+  source: 'mode_config' | 'single' | 'direct_model' | 'estimate_max';
+  detail: string;
+}
+
+const CONSERVATIVE: LlmCallFactor = {
+  factor: MAX_AGENT_ROLES + 1,
+  source: 'estimate_max',
+  detail: `模式/角色数不可解析，按最大 ${MAX_AGENT_ROLES} 角色 + 1 次汇总保守估计`,
+};
+
+/** 纯函数：由 ai_modes 行推算 K（供调用方与预检共用，避免两处口径漂移） */
+export function llmCallFactorFromModeRow(
+  mode: { runMode?: string | null; agentConfig?: string | null } | null | undefined,
+): LlmCallFactor {
+  if (!mode) return CONSERVATIVE;
+  if (String(mode.runMode ?? 'single') !== 'multi_agent') {
+    return { factor: 1, source: 'single', detail: 'single 模式 1 次' };
+  }
+  try {
+    const config = mode.agentConfig ? JSON.parse(String(mode.agentConfig)) : null;
+    const roles = Array.isArray(config?.roles) ? config.roles.length : 0;
+    if (roles >= 2 && roles <= MAX_AGENT_ROLES) {
+      return {
+        factor: roles + 1,
+        source: 'mode_config',
+        detail: `multi_agent ${roles} 角色 + 1 次汇总`,
+      };
+    }
+  } catch (error: any) {
+    logger.warn(`[ai-workflow] 模式 agent_config 解析失败，按保守上界估计: ${error?.message || error}`);
+  }
+  return CONSERVATIVE;
+}
+
+/** 按模式 id 查库拿 K；查不到/非法 id 返回保守上界，绝不低于真实次数 */
+export async function resolveModeLlmCallFactor(modeId: number | null | undefined): Promise<LlmCallFactor> {
+  const id = Number(modeId);
+  if (!Number.isFinite(id) || id <= 0) return CONSERVATIVE;
+  const db = getDb();
+  const rows = await db
+    .select({ runMode: aiModes.runMode, agentConfig: aiModes.agentConfig })
+    .from(aiModes)
+    .where(and(eq(aiModes.id, id), isNull(aiModes.deletedAt)))
+    .limit(1);
+  return llmCallFactorFromModeRow(rows[0] ?? null);
+}
+
+/**
+ * 为定义里的每个 llm 节点解出 K。
+ *
+ * 取数顺序与 llm.handler 保持一致：directModel → config.modeId → config.modeFromInput → 未知。
+ * 最后一种（stock_eval_v1 由 handler 内按证券类型选模式）在预检阶段无法确定，
+ * 直接给保守上界，而不是假装 1 次。
+ */
+export async function resolveDefinitionLlmCallFactors(
+  definition: WorkflowDefinition,
+  input: Record<string, any>,
+): Promise<Map<string, LlmCallFactor>> {
+  const result = new Map<string, LlmCallFactor>();
+  const cache = new Map<number, LlmCallFactor>();
+  const nodes = definition.nodes ?? [];
+
+  for (const node of nodes) {
+    if (node.nodeType !== 'llm') continue;
+    const config = (node.config || {}) as Record<string, any>;
+
+    if (config.directModel === true || String(config.directModel ?? '') === 'true') {
+      result.set(node.nodeKey, { factor: 1, source: 'direct_model', detail: '直连模型 1 次' });
+      continue;
+    }
+
+    let modeId = Number(config.modeId);
+    if (!Number.isFinite(modeId) || modeId <= 0) {
+      const field = typeof config.modeFromInput === 'string' ? config.modeFromInput.trim() : '';
+      if (field) modeId = Number(input?.[field]);
+    }
+    if (!Number.isFinite(modeId) || modeId <= 0) {
+      result.set(node.nodeKey, CONSERVATIVE);
+      continue;
+    }
+
+    let factor = cache.get(modeId);
+    if (!factor) {
+      factor = await resolveModeLlmCallFactor(modeId);
+      cache.set(modeId, factor);
+    }
+    result.set(node.nodeKey, factor);
+  }
+
+  return result;
+}

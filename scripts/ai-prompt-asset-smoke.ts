@@ -245,13 +245,18 @@ async function main() {
     });
     check(undeclared.json?.code !== 0 && String(undeclared.json?.message).includes('未声明'), `正文变量未声明被拒（code=${undeclared.json?.code}）`, undeclared.json);
 
+    // 配额口径：maxLlmCalls 与预检按「真实模型调用次数」算。本脚本的定义用 modeId=1（库里不存在），
+    // 引擎静态兜底会按最大 9 次保守估计；而这里用桩替换了 aiModeService.run，真实就是 1 次，
+    // 调用方显式声明，避免被保守上界误拦。
+    const ONE_CALL = { expectedLlmCalls: 1 };
+
     // ---------- 2. 工作流引用 v1 跑通 ----------
     section('2. 工作流用 promptAssetKey 引用 → 跑通并记录版本');
     const wf = await createPublishedWorkflow(WORKFLOW_KEY, definition(ASSET_KEY));
     workflowIds.push(wf.workflowId);
 
     const run1Input = { stockCode: '600519', tag: 'alpha' };
-    const run1 = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run1Input });
+    const run1 = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run1Input, ...ONE_CALL });
     createdRunIds.push(run1.runId);
     check(run1.status === 'SUCCESS', `run1=SUCCESS（实际 ${run1.status}）`, run1.errorMessage);
     check(calls.length === 1, `run1 只调用 1 次 LLM（实际 ${calls.length}）`);
@@ -287,7 +292,7 @@ async function main() {
     section('4. 再跑一次：使用 v2');
     calls.length = 0;
     const run2Input = { stockCode: '000001', tag: 'beta' };
-    const run2 = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run2Input });
+    const run2 = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run2Input, ...ONE_CALL });
     createdRunIds.push(run2.runId);
     check(run2.status === 'SUCCESS', `run2=SUCCESS（实际 ${run2.status}）`, run2.errorMessage);
     check(
@@ -309,7 +314,7 @@ async function main() {
     // ---------- 6. 变量缺失 ----------
     section('6. 变量缺失：明确报错，不静默拼空串');
     calls.length = 0;
-    const missingRun = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: { stockCode: '600519' } });
+    const missingRun = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: { stockCode: '600519' }, ...ONE_CALL });
     createdRunIds.push(missingRun.runId);
     check(missingRun.status === 'FAILED', `变量缺失 run=FAILED（实际 ${missingRun.status}）`, missingRun);
     check(String(missingRun.errorMessage ?? '').includes('PROMPT_VAR_MISSING'), `错误含 PROMPT_VAR_MISSING（${missingRun.errorMessage}）`);
@@ -322,7 +327,7 @@ async function main() {
     const disabled = await postJson(`/api/v1/ai-prompts/${ASSET_KEY}/status`, { status: 'DISABLED' });
     check(disabled.json?.code === 0 && disabled.json?.data?.status === 'DISABLED', `资产已停用（code=${disabled.json?.code}）`);
     calls.length = 0;
-    const disabledRun = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run2Input });
+    const disabledRun = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run2Input, ...ONE_CALL });
     createdRunIds.push(disabledRun.runId);
     check(disabledRun.status === 'FAILED', `停用后 run=FAILED（实际 ${disabledRun.status}）`);
     check(String(disabledRun.errorMessage ?? '').includes('PROMPT_ASSET_DISABLED'), `错误含 PROMPT_ASSET_DISABLED（${disabledRun.errorMessage}）`);
@@ -330,7 +335,7 @@ async function main() {
 
     const enabled = await postJson(`/api/v1/ai-prompts/${ASSET_KEY}/status`, { status: 'ACTIVE' });
     check(enabled.json?.code === 0 && enabled.json?.data?.status === 'ACTIVE', '资产重新启用成功');
-    const rerun = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run2Input });
+    const rerun = await runWorkflow({ workflowKey: WORKFLOW_KEY, userId: USER_ID, input: run2Input, ...ONE_CALL });
     createdRunIds.push(rerun.runId);
     check(rerun.status === 'SUCCESS', `启用后同一入参可再次跑通（实际 ${rerun.status}）`);
 
@@ -364,6 +369,7 @@ async function main() {
       workflowKey: LEGACY_WORKFLOW_KEY,
       userId: USER_ID,
       input: { stockCode: 'IGNORED' },
+      ...ONE_CALL,
     });
     createdRunIds.push(legacyRun.runId);
     check(legacyRun.status === 'SUCCESS', `legacy run=SUCCESS（实际 ${legacyRun.status}）`, legacyRun.errorMessage);

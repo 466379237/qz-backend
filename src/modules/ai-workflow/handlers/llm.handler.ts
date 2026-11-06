@@ -159,10 +159,9 @@ export async function executeLlmNode(
     }
   }
 
-  let modeId = positiveInt(config.modeId);
-  if (!modeId && typeof config.modeFromInput === 'string' && config.modeFromInput.trim()) {
-    modeId = positiveInt((ctx.input as Record<string, any>)?.[config.modeFromInput.trim()]);
-  }
+  let modeId = positiveInt(config.modeId)
+    ?? readFromItem(config, 'modeFromItem', ctx)
+    ?? positiveInt(readFromInput(config, 'modeFromInput', ctx));
   if (!modeId) {
     const mode = await stockEvalService.resolveStockEvalAiMode({ requireEnabled: true });
     modeId = Number(mode.id);

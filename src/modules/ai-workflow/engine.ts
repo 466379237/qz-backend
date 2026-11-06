@@ -22,6 +22,7 @@ import {
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
 import { preflightLlmQuota } from './preflight.js';
+import { resolveDefinitionLlmCallFactors } from './llmCallFactor.js';
 import {
   applyVariableWrites,
   collectVariableWrites,
@@ -818,12 +819,19 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     // resume 跳过：上一进程已消耗的调用数未持久化到本次计数器，续跑只跑剩余项，
     // 用整批 N 再预检既不能反映剩余预算，也可能误拦本可完成的续跑；续跑仍受运行时闸门约束。
     if (!isResume) {
+      // 调用方已给真实次数时不再查库；兜底推算需要每个 llm 节点的真实调用系数 K（多角色 >1）
+      const hasCallerExpected = typeof params.expectedLlmCalls === 'number'
+        && Number.isFinite(params.expectedLlmCalls);
+      const llmCallFactors = hasCallerExpected
+        ? undefined
+        : await resolveDefinitionLlmCallFactors(definition, input);
       const preflight = preflightLlmQuota({
         definition,
         input,
         expectedLlmCalls: params.expectedLlmCalls,
         maxLlmCalls: effectiveConfig.maxLlmCalls,
         batchMaxItems: limits.batchMaxItems,
+        llmCallFactors,
       });
       if (preflight.exceeded) {
         throw WorkflowError.from(

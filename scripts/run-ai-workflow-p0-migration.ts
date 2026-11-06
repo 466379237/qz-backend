@@ -56,6 +56,8 @@ const MIGRATION_FILES = [
   '183SeedChannelHoldingWorkflow.sql',
   // M3 第 1 条：复盘总览工作流 seed + 单流程开关
   '184SeedReviewOverviewWorkflow.sql',
+  // M3 第 2 条：复盘逐股工作流 seed + 单流程开关
+  '185SeedReviewStockWorkflow.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */

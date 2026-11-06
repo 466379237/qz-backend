@@ -19,6 +19,7 @@ import { roundPriceByType } from '../../../../utils/securityType.js';
 import { logger } from '../../../../utils/logger.js';
 // B5 灰度分流：开关只读 sys_configs，工作流入口复用 P0 引擎（不在业务分支里硬编码开关）
 import { runWorkflow } from '../../../ai-workflow/engine.js';
+import { resolveModeLlmCallFactor } from '../../../ai-workflow/llmCallFactor.js';
 import { resolveStockEvalRollout, STOCK_EVAL_WORKFLOW_KEY } from '../../../ai-workflow/rollout.service.js';
 import { aiWorkflowRunService } from '../../../../services/aiWorkflowRun.service.js';
 import type { WorkflowRunOutcome } from '../../../ai-workflow/types.js';
@@ -929,12 +930,16 @@ export class StockEvalService {
     let outcome: WorkflowRunOutcome | null = null;
     let thrown: any = null;
     try {
+      // 个股/ETF/转债可能走多角色模式：1 个 llm 节点 = 角色数+1 次，
+      // 预检按真实次数传，避免按节点数低估后被运行时闸门拦在半路
+      const modeFactor = await resolveModeLlmCallFactor(mode.id);
       outcome = await runWorkflow({
         workflowKey: STOCK_EVAL_WORKFLOW_KEY,
         userId,
         input,
         bizKey: keyword,
         triggerType: 'API',
+        expectedLlmCalls: modeFactor.factor,
       });
     } catch (error: any) {
       // 定义缺失 / handler 未注册等「建 run 之前」的失败也按同一回落策略处理

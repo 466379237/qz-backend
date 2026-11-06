@@ -75,7 +75,7 @@ export const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
   end: [],
   // C-F：llm 可通过 promptAssetKey 引用提示词资产（promptAssetVersionId 可选钉版本，promptTarget 指定注入位置）
   llm: [
-    'modeId', 'modelId', 'modeFromInput', 'modelFromInput', 'modelFromItem', 'directModel', 'systemPromptFromInput',
+    'modeId', 'modelId', 'modeFromInput', 'modelFromInput', 'modeFromItem', 'modelFromItem', 'directModel', 'systemPromptFromInput',
     'temperature', 'maxTokens', 'systemPrompt', 'input',
     // M2 热点风向：逐股分析需要与 legacy 一致地跳过快照富化、且不挂模式技能
     'skipSnapshotEnrich', 'skillIds',

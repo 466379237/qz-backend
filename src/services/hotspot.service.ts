@@ -17,6 +17,7 @@ import { hotspotPoolSyncService, type HotspotPoolSyncResult } from './hotspotPoo
 import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
 import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
+import { resolveModeLlmCallFactor } from '../modules/ai-workflow/llmCallFactor.js';
 import {
   HOTSPOT_QUERY_WORKFLOW_KEY,
   HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
@@ -362,6 +363,8 @@ export class HotspotService {
     fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
   }> {
     try {
+      // 1 个 llm 节点按模式真实调用次数（多角色 = 角色数+1）预检
+      const modeFactor = await resolveModeLlmCallFactor(input.modeId);
       const outcome = await runWorkflow({
         workflowKey: HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
         userId,
@@ -369,6 +372,7 @@ export class HotspotService {
         input,
         idemKey: options?.idemKey ?? null,
         bizKey: options?.idemKey ?? null,
+        expectedLlmCalls: modeFactor.factor,
       });
       if (outcome.idempotentReplay) return { ok: false, replay: true };
       if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
@@ -671,9 +675,13 @@ export class HotspotService {
     fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
   }> {
     try {
-      // 预检取数：本周期的真实扇出数（stocks 含跨板块重复，与实测 LLM 次数一致）+ 1 次主查询。
+      // 预检取数：本周期的真实扇出数（stocks 含跨板块重复，与实测 LLM 次数一致）+ 1 次主查询，
+      // 再乘模式真实调用系数（单角色 1 / 多角色 角色数+1）。
       // 由 service 传入而不是让引擎推算，因为只有 service 知道本次快照实际有多少只票。
-      const expectedLlmCalls = Array.isArray(input.stocks) ? input.stocks.length + 1 : null;
+      const modeFactor = await resolveModeLlmCallFactor(input?.modeId);
+      const expectedLlmCalls = Array.isArray(input.stocks)
+        ? (input.stocks.length + 1) * modeFactor.factor
+        : null;
       const outcome = await runWorkflow({
         workflowKey: HOTSPOT_QUERY_WORKFLOW_KEY,
         userId,
