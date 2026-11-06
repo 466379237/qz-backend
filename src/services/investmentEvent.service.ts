@@ -1,10 +1,21 @@
 import { eq, and, isNull, like, desc, count, or, inArray, notInArray } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
-import { investmentEvents, investmentEventStocks, aiModes, aiModels } from '../db/schema.js';
+import { investmentEvents, investmentEventStocks, aiModes, aiModels, aiModeRuns } from '../db/schema.js';
 import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
 import { aiModelService } from '../modules/data-analysis/providers/aiModel.provider.js';
-import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
+import { runWorkflow } from '../modules/ai-workflow/engine.js';
+import {
+  INVESTMENT_EVENT_WORKFLOW_KEY,
+  resolveInvestmentEventRollout,
+} from '../modules/ai-workflow/rollout.service.js';
+import {
+  buildInvestmentEventAiSuggest,
+  buildInvestmentEventPrompt,
+  normalizeInvestmentEventStockCode,
+  parseAndEnrichInvestmentEventResult,
+  type InvestmentEventAiParsed,
+} from '../modules/data-analysis/providers/business/investmentEventNormalize.js';
 import {
   EVENT_AI_MODE_CONFIG_KEY,
   EVENT_AI_MODEL_CONFIG_KEY,
@@ -23,23 +34,6 @@ import type {
 
 /** 配置为空时按名称回退的模式名 */
 const LEGACY_EVENT_MODE_NAME = '关注事件影响分析';
-
-/** AI 结构化输出 */
-export interface InvestmentEventAiParsed {
-  summary: string;
-  suggest: string;
-  themes: Array<{ name: string; reason?: string }>;
-  affectedStocks: Array<{
-    code: string;
-    name: string;
-    impact?: string;
-    reason?: string;
-    price?: number | null;
-    changePct?: number | null;
-    dataDate?: string | null;
-  }>;
-  affectedSectors: Array<{ name: string; reason?: string }>;
-}
 
 /**
  * 投资关注事件服务 — CRUD + AI 影响评估
@@ -300,7 +294,7 @@ export class InvestmentEventService {
    */
   async getEventsByStock(userId: number, stockCode: string) {
     const db = getDb();
-    const code = this.normalizeStockCode(String(stockCode || ''));
+    const code = normalizeInvestmentEventStockCode(String(stockCode || ''));
     if (!code) return [];
 
     const rows = await db
@@ -341,7 +335,7 @@ export class InvestmentEventService {
     const db = getDb();
     const valid = (stocks || [])
       .map((s) => ({
-        stockCode: this.normalizeStockCode(String(s?.stockCode || '')),
+        stockCode: normalizeInvestmentEventStockCode(String(s?.stockCode || '')),
         stockName: String(s?.stockName || '').trim(),
         impact: String(s?.impact || '').trim(),
         reason: String(s?.reason || '').trim(),
@@ -468,14 +462,17 @@ export class InvestmentEventService {
     try {
       const mode = await this.resolveEventAiMode();
       const model = await this.resolveEventAiModel();
-      const input = this.buildUserInput(event);
-      const result = await aiModeService.run(mode.id, {
-        modelId: model.id,
-        input,
+      // 提示词组装与解析归一化都走共享纯函数，legacy 与工作流两条路径逐字段一致
+      const prompt = buildInvestmentEventPrompt(event);
+      const { parsed, result } = await this.runEventAiEval({
+        eventId,
+        userId,
+        prompt,
+        modeId: Number(mode.id),
+        modelId: Number(model.id),
       });
 
-      const parsed = await this.parseAndEnrichResult(result);
-      const aiSuggest = this.buildAiSuggest(parsed, result);
+      const aiSuggest = buildInvestmentEventAiSuggest(parsed, result);
       const aiRaw = JSON.stringify(parsed, null, 2);
 
       await db
@@ -491,7 +488,7 @@ export class InvestmentEventService {
 
       // AI 评估完成后自动同步受影响股票为关联（AI source，追加不覆盖手动关联）
       const affectedStocks = (parsed.affectedStocks || [])
-        .filter((s) => this.normalizeStockCode(String(s?.code || '')))
+        .filter((s) => normalizeInvestmentEventStockCode(String(s?.code || '')))
         .map((s) => ({
           stockCode: String(s.code),
           stockName: s.name || '',
@@ -518,176 +515,82 @@ export class InvestmentEventService {
     }
   }
 
-  /** 构造 AI 用户输入 */
-  private buildUserInput(event: {
-    title: string;
-    content?: string | null;
-    occurredAt: Date | string;
-    level: string;
-    status: string;
-  }): string {
-    const occurred = event.occurredAt instanceof Date
-      ? event.occurredAt.toISOString()
-      : String(event.occurredAt);
-    return [
-      '【关注事件影响分析】',
-      `事件标题：${event.title}`,
-      `发生时间：${occurred}`,
-      `等级：${event.level}`,
-      `当前状态：${event.status}`,
-      event.content ? `事件详情：\n${event.content}` : '事件详情：（无补充）',
-      '',
-      '请分析：',
-      '1. 该事件可能影响的 A 股板块/主题（提前预判投资主题）；',
-      '2. 可能受影响的个股（代码、名称、影响方向与理由）；',
-      '3. 给出综合建议（关注/观望/忽略等）与一两句摘要。',
-      '请在回复末尾输出约定 JSON 结构（summary、suggest、themes、affectedStocks、affectedSectors）。',
-      '行情字段未知时填 null，禁止编造 price/changePct/dataDate。',
-    ].join('\n');
-  }
+  /**
+   * 执行事件解读：命中工作流走工作流，否则走旧路径；工作流失败按 fallbackPolicy 处理。
+   *
+   * 两条路径返回同一形状 `{ parsed, result }`，后续落库（event 回写 + syncEventStocks）
+   * 完全共用，因此「开关只切执行路径，不改业务结果」。
+   * 工作流内没有写副作用节点，影子执行天然零写业务表。
+   */
+  private async runEventAiEval(params: {
+    eventId: number;
+    userId: number;
+    prompt: string;
+    modeId: number;
+    modelId: number;
+  }): Promise<{ parsed: InvestmentEventAiParsed; result: { parseResult?: unknown; responseLog?: string } }> {
+    const rollout = await resolveInvestmentEventRollout(params.userId);
 
-  /** 解析 AI 结果并补充权威行情 */
-  private async parseAndEnrichResult(result: { parseResult?: unknown; responseLog?: string }): Promise<InvestmentEventAiParsed> {
-    const raw = this.extractJsonObject(result.parseResult, result.responseLog);
-    const parsed: InvestmentEventAiParsed = {
-      summary: this.pickString(raw, ['summary', 'assessment', '分析', '结论']),
-      suggest: this.pickString(raw, ['suggest', 'advice', '建议']),
-      themes: this.normalizeThemes(raw),
-      affectedStocks: this.normalizeStocks(raw),
-      affectedSectors: this.normalizeSectors(raw),
-    };
-
-    if (!parsed.summary && !parsed.suggest) {
-      const text = String(result.responseLog || '').trim();
-      if (text) parsed.summary = text.slice(0, 500);
+    if (!rollout.useWorkflow) {
+      const result = await aiModeService.run(params.modeId, {
+        modelId: params.modelId,
+        input: params.prompt,
+      });
+      return { parsed: await parseAndEnrichInvestmentEventResult(result), result };
     }
 
-    for (let i = 0; i < parsed.affectedStocks.length; i++) {
-      const stock = parsed.affectedStocks[i];
-      const code = this.normalizeStockCode(stock.code);
-      if (!code) continue;
-      stock.code = code;
-      try {
-        const quote = await stockPriceService.getRealtimeQuote(code);
-        stock.price = quote.price;
-        stock.changePct = quote.changePct;
-        stock.dataDate = quote.dataDate || null;
-        if (quote.name) stock.name = quote.name;
-      } catch {
-        stock.price = stock.price ?? null;
-        stock.changePct = stock.changePct ?? null;
-        stock.dataDate = stock.dataDate ?? null;
-      }
-      parsed.affectedStocks[i] = stock;
-    }
-
-    return parsed;
-  }
-
-  private buildAiSuggest(parsed: InvestmentEventAiParsed, result: { parseResult?: unknown; responseLog?: string }) {
-    const text = parsed.summary || parsed.suggest;
-    if (text) return text.slice(0, 500);
-    const fallback = String(result.responseLog || '').trim();
-    return fallback ? fallback.slice(0, 500) : null;
-  }
-
-  private extractJsonObject(parseResult: unknown, responseLog?: string): Record<string, any> {
-    if (parseResult && typeof parseResult === 'object' && !Array.isArray(parseResult)) {
-      return parseResult as Record<string, any>;
-    }
-    const text = String(responseLog || '').trim();
-    if (!text) return {};
     try {
-      const direct = JSON.parse(text);
-      if (direct && typeof direct === 'object' && !Array.isArray(direct)) return direct;
-    } catch { /* continue */ }
-    const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fence?.[1]) {
-      try {
-        const block = JSON.parse(fence[1].trim());
-        if (block && typeof block === 'object' && !Array.isArray(block)) return block;
-      } catch { /* continue */ }
+      const outcome = await runWorkflow({
+        workflowKey: INVESTMENT_EVENT_WORKFLOW_KEY,
+        userId: params.userId,
+        // 模式/模型沿用 service 的解析结果（等价于 legacy 的 mode.id / model.id）
+        input: {
+          prompt: params.prompt,
+          aiModeId: params.modeId,
+          aiModelId: params.modelId,
+          eventId: params.eventId,
+        },
+        bizKey: `investment_event:${params.eventId}`,
+        triggerType: 'API',
+      });
+
+      const output = (outcome.output ?? {}) as Record<string, any>;
+      if (outcome.status !== 'SUCCESS' || !output.parsed || typeof output.parsed !== 'object') {
+        throw new Error(
+          `投资事件解读工作流未产出可用结果: status=${outcome.status}, error=${outcome.errorMessage || '-'}`,
+        );
+      }
+
+      // 摘要回退需要完整 responseLog，从 ai_mode_runs 回读（llm 节点只留 2000 字摘要）
+      const responseLog = await this.loadAiModeRunResponseLog(output.aiModeRunId);
+      return {
+        parsed: output.parsed as InvestmentEventAiParsed,
+        result: { parseResult: output.parsed, responseLog },
+      };
+    } catch (error: any) {
+      if (rollout.fallbackPolicy === 'fail_fast') throw error;
+      logger.warn(
+        `[ai-workflow] 投资事件解读工作流失败，回落旧路径: eventId=${params.eventId}, error=${error?.message || error}`,
+      );
+      const result = await aiModeService.run(params.modeId, {
+        modelId: params.modelId,
+        input: params.prompt,
+      });
+      return { parsed: await parseAndEnrichInvestmentEventResult(result), result };
     }
-    const first = text.indexOf('{');
-    const last = text.lastIndexOf('}');
-    if (first !== -1 && last > first) {
-      try {
-        const sliced = JSON.parse(text.slice(first, last + 1));
-        if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) return sliced;
-      } catch { /* continue */ }
-    }
-    return {};
   }
 
-  private pickString(raw: Record<string, any>, keys: string[]): string {
-    for (const key of keys) {
-      const v = raw[key];
-      if (v === null || v === undefined) continue;
-      const s = String(v).trim();
-      if (s) return s;
-    }
-    return '';
-  }
-
-  private normalizeThemes(raw: Record<string, any>) {
-    const arr = raw.themes || raw.topics || raw.主题;
-    if (!Array.isArray(arr)) return [];
-    return arr
-      .map((item) => {
-        if (typeof item === 'string') return { name: item.trim(), reason: '' };
-        if (!item || typeof item !== 'object') return null;
-        const name = String(item.name || item.theme || item.主题 || '').trim();
-        if (!name) return null;
-        return {
-          name,
-          reason: String(item.reason || item.理由 || '').trim() || undefined,
-        };
-      })
-      .filter(Boolean) as Array<{ name: string; reason?: string }>;
-  }
-
-  private normalizeStocks(raw: Record<string, any>) {
-    const arr = raw.affectedStocks || raw.stocks || raw.受影响股票;
-    if (!Array.isArray(arr)) return [];
-    return arr
-      .map((item) => {
-        if (!item || typeof item !== 'object') return null;
-        const code = this.normalizeStockCode(String(item.code || item.stockCode || ''));
-        const name = String(item.name || item.stockName || '').trim();
-        if (!code && !name) return null;
-        return {
-          code: code || '',
-          name,
-          impact: String(item.impact || item.direction || item.影响 || '').trim() || undefined,
-          reason: String(item.reason || item.理由 || '').trim() || undefined,
-          price: item.price ?? null,
-          changePct: item.changePct ?? null,
-          dataDate: item.dataDate ? String(item.dataDate) : null,
-        };
-      })
-      .filter(Boolean) as InvestmentEventAiParsed['affectedStocks'];
-  }
-
-  private normalizeSectors(raw: Record<string, any>) {
-    const arr = raw.affectedSectors || raw.sectors || raw.板块;
-    if (!Array.isArray(arr)) return [];
-    return arr
-      .map((item) => {
-        if (typeof item === 'string') return { name: item.trim(), reason: '' };
-        if (!item || typeof item !== 'object') return null;
-        const name = String(item.name || item.sectorName || item.板块 || '').trim();
-        if (!name) return null;
-        return {
-          name,
-          reason: String(item.reason || item.理由 || '').trim() || undefined,
-        };
-      })
-      .filter(Boolean) as Array<{ name: string; reason?: string }>;
-  }
-
-  private normalizeStockCode(code: string): string {
-    const m = String(code || '').match(/(?<!\d)(\d{6})(?!\d)/);
-    return m?.[1] || '';
+  /** 按 run id 回读 LLM 原始响应（工作流路径的摘要回退需要完整文本） */
+  private async loadAiModeRunResponseLog(aiModeRunId: unknown): Promise<string> {
+    const id = Number(aiModeRunId);
+    if (!Number.isFinite(id) || id <= 0) return '';
+    const db = getDb();
+    const [row] = await db
+      .select({ responseLog: aiModeRuns.responseLog })
+      .from(aiModeRuns)
+      .where(eq(aiModeRuns.id, id))
+      .limit(1);
+    return String(row?.responseLog ?? '');
   }
 }
 

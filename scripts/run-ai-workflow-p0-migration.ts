@@ -33,6 +33,8 @@ const MIGRATION_FILES = [
   '167SeedStockEvalWorkflow.sql',
   // C-D 追加：shadow_mode / 迭代列 / 变量快照表 / 幂等表
   '168AddAiWorkflowRuntimeColumns.sql',
+  // M1 追加：投资事件解读工作流定义 seed + 单流程开关
+  '169SeedInvestmentEventWorkflow.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -108,11 +110,12 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   ],
 };
 
-/** 8 个配置 key 的默认值（用于「默认值是否一致」提示，不强制失败） */
+/** 灰度/执行配置 key 的默认值（用于「默认值是否一致」提示，不强制失败） */
 const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   { key: 'ai_workflow_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_rollout_user_ids', defaultValue: '' },
   { key: 'ai_workflow_stock_eval_v1_enabled', defaultValue: 'false' },
+  { key: 'ai_workflow_investment_event_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_node_timeout_ms', defaultValue: '60000' },
   { key: 'ai_workflow_node_max_retry', defaultValue: '1' },
   { key: 'ai_workflow_max_steps', defaultValue: '20' },
@@ -276,9 +279,9 @@ async function main() {
     return;
   }
 
-  // ---- 2. 只执行本批 162~165 ----
+  // ---- 2. 只执行本批 162~169 ----
   const connection = await mysql.createConnection(CONFIG.databaseUrl);
-  console.log('\n已连接数据库，开始执行 AI 工作流 P0 B1 迁移（162/163/164/165）');
+  console.log('\n已连接数据库，开始执行 AI 工作流迁移（162~169）');
   for (const file of MIGRATION_FILES) {
     const statements = parseSqlFile(join(__dirname, '..', 'migrations', file));
     for (const stmt of statements) {
@@ -363,7 +366,7 @@ async function main() {
     console.log(`  - ${item.key} = "${actual}"${drift}`);
   }
   if (problems.length > 0) throw new Error(`配置缺失：${problems.join('；')}`);
-  console.log(`  ✔ 8 个 key 全部就绪（实际条数 ${configMap.size}）`);
+  console.log(`  ✔ ${EXPECTED_CONFIGS.length} 个 key 全部就绪（实际条数 ${configMap.size}）`);
 
   // ---- 7. 连通性：插入-查询-回滚 ----
   console.log('\n【连通性校验】');

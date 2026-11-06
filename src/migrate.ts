@@ -1585,6 +1585,18 @@ async function runMigrations() {
       throw error;
     }
 
+    try {
+      // 169：M1 第 1 条业务链路——投资事件解读工作流定义 seed + 单流程开关；全部 ON DUPLICATE KEY UPDATE，可重跑
+      const investmentEventWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '169SeedInvestmentEventWorkflow.sql'));
+      for (const stmt of investmentEventWorkflowStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('169SeedInvestmentEventWorkflow.sql 迁移完成（investment_event_v1 定义 seed + 单流程开关）');
+    } catch (error: any) {
+      logger.error('169 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

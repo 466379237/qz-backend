@@ -1,6 +1,10 @@
 import type { NodeHandler } from '../types.js';
 import { placeholderSanitizeHandler, stockEvalAuthorityBackfillHandler, stockEvalBuildContextHandler } from './stockEval.handlers.js';
 import { outputContractValidateHandler } from './outputContract.handler.js';
+import {
+  investmentEventBuildContextHandler,
+  investmentEventNormalizeHandler,
+} from './investmentEvent.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -49,6 +53,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** 业务输出契约校验：必填/类型/枚举/数组长度/战法维度/持仓口径，失败精确到字段路径 */
   outputContractValidate: outputContractValidateHandler,
+
+  /** M1 投资事件解读：透传 runAiEval 预先拼好的提示词（不取数、不写库） */
+  investmentEventBuildContext: investmentEventBuildContextHandler,
+
+  /** M1 投资事件解读：解析归一化 + 权威行情补齐（不写库，落库留在 service） */
+  investmentEventNormalize: investmentEventNormalizeHandler,
 };
 
 /**
@@ -61,6 +71,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   digest: [],
   stockEvalAuthorityBackfill: [],
   stockEvalBuildContext: [],
+  investmentEventBuildContext: [],
+  investmentEventNormalize: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

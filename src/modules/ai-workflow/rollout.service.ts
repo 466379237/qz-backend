@@ -16,6 +16,9 @@ import { logger } from '../../utils/logger.js';
 /** 股票测评工作流的稳定业务键（代码只认这个，不认 workflowName） */
 export const STOCK_EVAL_WORKFLOW_KEY = 'stock_eval_v1';
 
+/** 投资事件解读工作流的稳定业务键（M1 第 1 条链路） */
+export const INVESTMENT_EVENT_WORKFLOW_KEY = 'investment_event_v1';
+
 /** 灰度配置项元数据（GET 接口回显 + PUT 白名单校验共用同一份事实源） */
 export interface WorkflowConfigDef {
   key: string;
@@ -47,6 +50,13 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     type: 'bool',
     configName: '股票测评工作流开关（stock_eval_v1）',
     description: '单流程开关，仅当总开关与白名单同时命中时才生效',
+  },
+  {
+    key: 'ai_workflow_investment_event_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '投资事件解读工作流开关（investment_event_v1）',
+    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时该链路走原 service 路径',
   },
   {
     key: 'ai_workflow_node_timeout_ms',
@@ -106,6 +116,7 @@ export type RolloutReason =
   | 'rollout_empty'
   | 'not_in_rollout'
   | 'stock_eval_v1_disabled'
+  | 'investment_event_disabled'
   | 'enabled';
 
 export interface RolloutDecision {
@@ -118,9 +129,15 @@ export interface RolloutDecision {
 
 /**
  * 灰度判定：与关系（总开关 AND 白名单 AND 单流程开关）
- * @param userId 当前请求用户（JWT 解析出的 userId）
+ *
+ * 单流程差异只有最后一道：由各自开关 + 各自的 reason 决定，
+ * 前三道（总开关/白名单）全链路共用，避免两条链路判定口径漂移。
  */
-export async function resolveStockEvalRollout(userId: number): Promise<RolloutDecision> {
+async function resolveRollout(
+  userId: number,
+  isSingleChainEnabled: (config: EngineConfigLike) => boolean,
+  singleDisabledReason: RolloutReason,
+): Promise<RolloutDecision> {
   const config = await loadEngineConfig();
   const base = { fallbackPolicy: config.fallbackPolicy } as const;
 
@@ -138,11 +155,27 @@ export async function resolveStockEvalRollout(userId: number): Promise<RolloutDe
     return { ...base, useWorkflow: false, reason: 'not_in_rollout' };
   }
 
-  if (!config.stockEvalV1Enabled) {
-    return { ...base, useWorkflow: false, reason: 'stock_eval_v1_disabled' };
+  if (!isSingleChainEnabled(config)) {
+    return { ...base, useWorkflow: false, reason: singleDisabledReason };
   }
 
   return { ...base, useWorkflow: true, reason: 'enabled' };
+}
+
+/** loadEngineConfig 的返回类型（仅取本文件需要的字段） */
+type EngineConfigLike = Awaited<ReturnType<typeof loadEngineConfig>>;
+
+/**
+ * 股票测评链路灰度判定
+ * @param userId 当前请求用户（JWT 解析出的 userId）
+ */
+export async function resolveStockEvalRollout(userId: number): Promise<RolloutDecision> {
+  return resolveRollout(userId, (config) => config.stockEvalV1Enabled, 'stock_eval_v1_disabled');
+}
+
+/** 投资事件解读链路灰度判定（M1 第 1 条） */
+export async function resolveInvestmentEventRollout(userId: number): Promise<RolloutDecision> {
+  return resolveRollout(userId, (config) => config.investmentEventEnabled, 'investment_event_disabled');
 }
 
 /**

@@ -269,6 +269,8 @@ export interface EngineConfig {
   rolloutUserIds: string;
   /** 单流程开关（stock_eval_v1）；与总开关、白名单为「与」关系 */
   stockEvalV1Enabled: boolean;
+  /** 单流程开关（investment_event_v1 投资事件解读）；同上 */
+  investmentEventEnabled: boolean;
   nodeTimeoutMs: number;
   nodeMaxRetry: number;
   maxSteps: number;

@@ -14,8 +14,10 @@ import {
  * 复用既有 LLM 调用封装，绝不新造 client：
  *   - 唯一入口是 `aiModeService.run(modeId, { modelId, input })`；
  *   - 多 Agent 管线、防占位①②、重试主体全部留在 aiMode.provider.ts，本节点零改动地复用；
- *   - 模式/模型优先取节点 config（`modeId` / `modelId`），缺省回落
- *     `stock_eval_ai_mode_id` / `stock_eval_ai_model_id`（stockEvalService 的既有解析链）；
+ *   - 模式/模型优先取节点 config（`modeId` / `modelId`）；也可用 `modeFromInput` /
+ *     `modelFromInput` 指定「从本次执行入参的哪个字段读 id」（供非 stockEval 链路复用，
+ *     例如投资事件解读由 service 按自己的 sys_config 解析后传入）；都没有才回落
+ *     `stock_eval_ai_mode_id` / `stock_eval_ai_model_id`；
  *   - 温度优先取节点 config.temperature，其次由模式自身的 temperature 生效。
  */
 
@@ -43,12 +45,18 @@ export async function executeLlmNode(
   const config = (node.config || {}) as Record<string, any>;
 
   let modeId = positiveInt(config.modeId);
+  if (!modeId && typeof config.modeFromInput === 'string' && config.modeFromInput.trim()) {
+    modeId = positiveInt((ctx.input as Record<string, any>)?.[config.modeFromInput.trim()]);
+  }
   if (!modeId) {
     const mode = await stockEvalService.resolveStockEvalAiMode({ requireEnabled: true });
     modeId = Number(mode.id);
   }
 
   let modelId = positiveInt(config.modelId);
+  if (!modelId && typeof config.modelFromInput === 'string' && config.modelFromInput.trim()) {
+    modelId = positiveInt((ctx.input as Record<string, any>)?.[config.modelFromInput.trim()]);
+  }
   if (!modelId) {
     const model = await stockEvalService.resolveStockEvalAiModel();
     modelId = Number(model.id);

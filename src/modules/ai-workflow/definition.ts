@@ -72,7 +72,7 @@ export const FORBIDDEN_NODE_CONFIG_KEYS = [
 export const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
   start: [],
   end: [],
-  llm: ['modeId', 'modelId', 'temperature', 'maxTokens', 'systemPrompt', 'input'],
+  llm: ['modeId', 'modelId', 'modeFromInput', 'modelFromInput', 'temperature', 'maxTokens', 'systemPrompt', 'input'],
   tool: ['params'],
   validate: ['requiredKeys', 'enums', 'expectArrayKey'],
   // C-B：branch 的条件参数登记在边条件 handler 上（当前全部无条件），节点 config 只允许空对象
