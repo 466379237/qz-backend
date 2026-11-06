@@ -1708,6 +1708,24 @@ async function runMigrations() {
       throw error;
     }
 
+    // 180：热点风向查询工作流 hotspot_query_v1 + 写节点业务批次幂等表（M2 第 1 条）
+    try {
+      const hotspotQueryStatements = parseSqlFile(join(__dirname, '..', 'migrations', '180SeedHotspotQueryWorkflow.sql'));
+      for (const stmt of hotspotQueryStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 1060=列已存在，1061=索引已存在 → 幂等重跑直接跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('180SeedHotspotQueryWorkflow.sql 迁移完成（hotspot_query_v1 定义 seed + 写批次幂等表 + 双开关）');
+    } catch (error: any) {
+      logger.error('180 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

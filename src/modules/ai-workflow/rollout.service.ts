@@ -25,6 +25,9 @@ export const SCHEDULED_AI_WATCH_WORKFLOW_KEY = 'scheduled_ai_watch_v1';
 /** 热点周度复盘工作流的稳定业务键（M1 第 3 条链路） */
 export const HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY = 'hotspot_weekly_review_v1';
 
+/** 热点风向查询工作流的稳定业务键（M2 第 1 条链路） */
+export const HOTSPOT_QUERY_WORKFLOW_KEY = 'hotspot_query_v1';
+
 /** 灰度配置项元数据（GET 接口回显 + PUT 白名单校验共用同一份事实源） */
 export interface WorkflowConfigDef {
   key: string;
@@ -78,6 +81,13 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     configName: '热点周度复盘工作流开关（hotspot_weekly_review_v1）',
     description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时周报走原 service 路径',
   },
+  {
+    key: 'ai_workflow_hotspot_query_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '热点风向查询工作流开关（hotspot_query_v1）',
+    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时热点查询走原 service 路径',
+  },
   // ---- M2 缺口 4：写开关（第三层，默认关） ----
   // 三层关系：总开关 → 链路开关 → 写开关，任一为关都不许真写业务表。
   // 写开关关闭时链路照常执行，但 writeEffect 节点只产 would_write 提案。
@@ -107,6 +117,13 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     defaultValue: 'false',
     type: 'bool',
     configName: '热点周度复盘写开关（hotspot_weekly_review_v1）',
+    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+  },
+  {
+    key: 'ai_workflow_hotspot_query_v1_write_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '热点风向查询写开关（hotspot_query_v1）',
     description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
   },
   {
@@ -170,6 +187,7 @@ export type RolloutReason =
   | 'investment_event_disabled'
   | 'scheduled_ai_watch_disabled'
   | 'weekly_review_disabled'
+  | 'hotspot_query_disabled'
   | 'enabled';
 
 export interface RolloutDecision {
@@ -239,6 +257,20 @@ export async function resolveScheduledAiWatchRollout(userId: number): Promise<Ro
 /** 热点周度复盘链路灰度判定（M1 第 3 条） */
 export async function resolveWeeklyReviewRollout(userId: number): Promise<RolloutDecision> {
   return resolveRollout(userId, (config) => config.weeklyReviewEnabled, 'weekly_review_disabled');
+}
+
+/**
+ * 热点风向查询链路灰度判定（M2 第 1 条）
+ *
+ * 该链路是新增的第五条，不复用 EngineConfig 里已有的单流程开关字段，
+ * 直接按配置键读一次（sys_configs 单行索引），避免为一条新链路改动 engine.ts / types.ts
+ * 里与并行分支重叠的文件。
+ */
+export async function resolveHotspotQueryRollout(userId: number): Promise<RolloutDecision> {
+  const row: any = await sysConfigService.getByKey('ai_workflow_hotspot_query_enabled');
+  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
+  const enabled = text === 'true' || text === '1';
+  return resolveRollout(userId, () => enabled, 'hotspot_query_disabled');
 }
 
 /**

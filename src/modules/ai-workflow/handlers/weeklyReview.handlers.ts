@@ -49,15 +49,26 @@ export const weeklyReviewBuildContextHandler: NodeHandler = async (_node, ctx) =
  * 只有按 aiModeRunId 回读整行，才能保证「输出结构键与字段值」和 legacy 一致。
  */
 export const weeklyReviewNormalizeHandler: NodeHandler = async (_node, ctx) => {
+  return { output: await buildAiModeRunOutput(ctx, '周度复盘') };
+};
+
+/**
+ * 把 llm 节点输出还原成 AiModeRunResult 形状（多条链路共用）。
+ * label 只用于错误信息前缀，保证各链路失败时能指出是哪条链路。
+ */
+export async function buildAiModeRunOutput(
+  ctx: NodeContext,
+  label: string,
+): Promise<{ result: Record<string, any>; aiModeRunId: number }> {
   const prev = isPlainObject(ctx.prevOutput) ? ctx.prevOutput : {};
   const aiModeRunId = positiveInt(prev.aiModeRunId);
   if (!aiModeRunId) {
-    throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, '周度复盘缺少 aiModeRunId，无法还原 AI 运行记录');
+    throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `${label}缺少 aiModeRunId，无法还原 AI 运行记录`);
   }
 
   const run = await aiModeService.getRunById(aiModeRunId);
   if (!run) {
-    throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `周度复盘 AI 运行记录不存在: ${aiModeRunId}`);
+    throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `${label} AI 运行记录不存在: ${aiModeRunId}`);
   }
 
   let parseResult: Record<string, any> | null = isPlainObject(prev.data) ? prev.data : null;
@@ -81,5 +92,5 @@ export const weeklyReviewNormalizeHandler: NodeHandler = async (_node, ctx) => {
     errorMessage: (run as any)?.errorMessage ?? null,
   };
 
-  return { output: { result, aiModeRunId } };
-};
+  return { result, aiModeRunId };
+}

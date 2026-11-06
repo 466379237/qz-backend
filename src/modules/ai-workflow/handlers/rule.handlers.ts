@@ -13,6 +13,14 @@ import {
   weeklyReviewBuildContextHandler,
   weeklyReviewNormalizeHandler,
 } from './weeklyReview.handlers.js';
+import {
+  hotspotMainInputHandler,
+  hotspotPoolSummaryHandler,
+  hotspotQueryAggregateHandler,
+  hotspotQueryFinalizeHandler,
+  hotspotQueryNormalizeHandler,
+  hotspotStockPromptHandler,
+} from './hotspotQuery.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -79,6 +87,24 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M1 热点周度复盘：回读 ai_mode_runs 还原 AiModeRunResult（不写库） */
   weeklyReviewNormalize: weeklyReviewNormalizeHandler,
+
+  /** M2 热点风向查询：逐股提示词透传（batch 容器内，不取数） */
+  hotspotStockPrompt: hotspotStockPromptHandler,
+
+  /** M2 热点风向查询：按输入下标聚合逐股点评与股池行（不写库） */
+  hotspotQueryAggregate: hotspotQueryAggregateHandler,
+
+  /** M2 热点风向查询：写节点结果 → legacy poolSync 计数（不写库） */
+  hotspotPoolSummary: hotspotPoolSummaryHandler,
+
+  /** M2 热点风向查询：主查询提示词透传（不取数） */
+  hotspotMainInput: hotspotMainInputHandler,
+
+  /** M2 热点风向查询：回读 ai_mode_runs 还原主查询结果（不写库） */
+  hotspotQueryNormalize: hotspotQueryNormalizeHandler,
+
+  /** M2 热点风向查询：终态汇总（不写库） */
+  hotspotQueryFinalize: hotspotQueryFinalizeHandler,
 };
 
 /**
@@ -97,6 +123,12 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   scheduledAiWatchNormalize: [],
   weeklyReviewBuildContext: [],
   weeklyReviewNormalize: [],
+  hotspotStockPrompt: [],
+  hotspotQueryAggregate: [],
+  hotspotPoolSummary: [],
+  hotspotMainInput: [],
+  hotspotQueryNormalize: [],
+  hotspotQueryFinalize: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   outputContractValidate: [
     'requiredKeys',

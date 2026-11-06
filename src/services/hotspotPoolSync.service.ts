@@ -19,7 +19,16 @@ export interface HotspotPoolSyncResult {
  * 热点风向推荐 → 股池概念板块 + 股票/ETF 股池自动落库
  */
 export class HotspotPoolSyncService {
-  async syncPeriodRecommends(userId: number, period: HotspotPeriod): Promise<HotspotPoolSyncResult> {
+  /**
+   * @param options.skipPool 为 true 时只同步概念板块，股池改由工作流写节点落库（M2 热点风向链路）
+   *   拆开的理由：概念板块是全局基础数据（写 SYSTEM_USER_ID 之外的库），不在写节点契约内；
+   *   股池则必须走写节点才能有影子提案与业务幂等。
+   */
+  async syncPeriodRecommends(
+    userId: number,
+    period: HotspotPeriod,
+    options?: { skipPool?: boolean },
+  ): Promise<HotspotPoolSyncResult> {
     const result: HotspotPoolSyncResult = {
       conceptsCreated: 0,
       conceptsUpdated: 0,
@@ -67,6 +76,7 @@ export class HotspotPoolSyncService {
         result.errors.push(msg);
       }
 
+      if (options?.skipPool) continue;
       for (const s of sector.stocks || []) {
         if (!s.code || !s.name) continue;
         try {

@@ -29,14 +29,20 @@ import { STOCK_POOL_WRITE_SPEC } from '../writeCatalog.js';
  *
  * 与 legacy 的差异（刻意为之，已写进报告）：
  *   1) 不做 industry 的东财自动补全——网络调用不能放在数据库事务里；
- *      需要行业时由上游显式传入 industry（M2 的热点数据本来就有）。
+ *      行业由上游（service 预取 / 本地库）显式传入 industry，事务内零网络调用。
  *   2) 行内容完全没变时记 SKIPPED 且不 update，避免无意义的 updated_at 抖动。
+ *   3) 支持业务幂等键 batchKey（同交易日同批次）：同一批次重跑时整行记 REPLAYED，
+ *      业务表与写账本都不增长；这是 (run, node, stockCode) 之外的第二层幂等。
  */
 
 const SOURCE = '热点风向';
 const DEFAULT_NOTE = '热点风向自动入库';
 const MAX_NAME_LENGTH = 32;
 const MAX_INDUSTRY_LENGTH = 512;
+const MAX_BATCH_KEY_LENGTH = 128;
+
+/** 业务幂等占位表（同交易日同批次）：只记「这批行已经被哪个 run 写过」 */
+const CLAIM_TABLE = 'ai_workflow_write_claims';
 
 type SecurityType = 'STOCK' | 'ETF' | 'CB';
 
@@ -45,6 +51,8 @@ interface NormalizedItem {
   name: string;
   type: SecurityType;
   industry: string | null;
+  /** 行级备注（热点·板块名(代码)），缺省回落全局 note */
+  note: string | null;
 }
 
 const PARAM_SCHEMA = {
@@ -65,10 +73,12 @@ const PARAM_SCHEMA = {
           name: { type: 'string' },
           type: { type: 'string', enum: ['STOCK', 'ETF', 'CB'] },
           industry: { type: 'string' },
+          note: { type: 'string' },
         },
       },
     },
     note: { type: 'string' },
+    batchKey: { type: 'string', pattern: '^[A-Za-z0-9:._-]{1,128}$' },
   },
 };
 
@@ -113,7 +123,9 @@ function normalizeItems(raw: unknown): NormalizedItem[] {
         `行业字段超长（${industry.length} > ${MAX_INDUSTRY_LENGTH}）: ${code}`,
       );
     }
-    items.push({ code, name, type, industry });
+    const noteRaw = (entry as any)?.note;
+    const rowNote = typeof noteRaw === 'string' && noteRaw.trim() ? noteRaw.trim() : null;
+    items.push({ code, name, type, industry, note: rowNote });
   }
   if (!items.length) {
     throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, 'items 去重后为空');
@@ -123,6 +135,65 @@ function normalizeItems(raw: unknown): NormalizedItem[] {
 
 function resolveNote(params: Record<string, any>): string {
   return typeof params.note === 'string' && params.note.trim() ? params.note.trim() : DEFAULT_NOTE;
+}
+
+/** 行级备注优先，缺省回落全局 note（legacy 的备注是「热点·板块(代码)」） */
+function noteOf(item: NormalizedItem, fallback: string): string {
+  return item.note || fallback;
+}
+
+/** 业务幂等键：空/超长直接拒绝，避免把长文本塞进唯一索引 */
+function resolveBatchKey(params: Record<string, any>): string | null {
+  const raw = params.batchKey;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const key = String(raw).trim();
+  if (key.length > MAX_BATCH_KEY_LENGTH) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, `batchKey 超长（${key.length} > ${MAX_BATCH_KEY_LENGTH}）`);
+  }
+  return key;
+}
+
+/** 读取该批次已占位的写行（影子提案用；只在事务外只读） */
+async function loadBatchClaims(db: any, batchKey: string, nodeKey: string): Promise<Set<string>> {
+  const raw: any = await db.execute(
+    sql`select write_key from ${sql.raw(CLAIM_TABLE)} where batch_key = ${batchKey} and node_key = ${nodeKey}`,
+  );
+  const rows = Array.isArray(raw) && Array.isArray(raw[0]) ? raw[0] : raw;
+  return new Set((Array.isArray(rows) ? rows : []).map((row: any) => String(row.write_key ?? '')));
+}
+
+/** 事务内预读：该行是否已被同批次的其他 run 写过 */
+async function hasBatchClaim(tx: any, batchKey: string, nodeKey: string, writeKey: string): Promise<boolean> {
+  const raw: any = await tx.execute(
+    sql`select id from ${sql.raw(CLAIM_TABLE)} where batch_key = ${batchKey} and node_key = ${nodeKey} and write_key = ${writeKey} limit 1`,
+  );
+  const rows = Array.isArray(raw) && Array.isArray(raw[0]) ? raw[0] : raw;
+  return Array.isArray(rows) && rows.length > 0;
+}
+
+/** 事务内占用批次行；唯一键冲突说明并发批次抢先写入，整笔回滚 */
+async function claimBatchRow(
+  tx: any,
+  params: { batchKey: string; nodeKey: string; writeKey: string; runId: number; action: WriteRowAction; rowId: number | null },
+): Promise<void> {
+  const now = new Date();
+  try {
+    await tx.execute(
+      sql`insert into ${sql.raw(CLAIM_TABLE)}
+          (uuid, batch_key, node_key, write_key, target_table, run_id, action, row_id, created_at, updated_at)
+          values (${generateUuid()}, ${params.batchKey}, ${params.nodeKey}, ${params.writeKey},
+                  ${STOCK_POOL_WRITE_SPEC.targetTable}, ${params.runId}, ${params.action},
+                  ${params.rowId}, ${now}, ${now})`,
+    );
+  } catch (e) {
+    if (isDuplicateKeyError(e)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.NODE_FAILED,
+        `批次幂等键冲突（batch=${params.batchKey} key=${params.writeKey}）：已整笔回滚，由并发 run 负责写入`,
+      );
+    }
+    throw e;
+  }
 }
 
 function assertRowLimit(node: WorkflowNodeDef, count: number): void {
@@ -224,8 +295,10 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
     const items = normalizeItems(params.items);
     assertRowLimit(node, items.length);
     const note = resolveNote(params);
+    const batchKey = resolveBatchKey(params);
 
     const db = getDb();
+    const claimed = batchKey ? await loadBatchClaims(db, batchKey, node.nodeKey) : new Set<string>();
     const codes = items.map((item) => item.code);
     const existingRows = await db
       .select({
@@ -248,13 +321,20 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
 
     let wouldCreate = 0;
     let wouldUpdate = 0;
+    let wouldReplay = 0;
     const proposedRows = items.map((item) => {
+      const writeKey = buildWriteRowKey(STOCK_POOL_WRITE_HANDLER, { stockCode: item.code });
+      if (claimed.has(writeKey)) {
+        wouldReplay += 1;
+        return { stockCode: item.code, action: 'REPLAY', reason: '同批次已写入' };
+      }
+      const rowNote = noteOf(item, note);
       const existing = existingMap.get(item.code);
       if (!existing) {
         wouldCreate += 1;
-        return { ...planRow(item, note), action: 'CREATE' };
+        return { ...planRow(item, rowNote), action: 'CREATE' };
       }
-      const patch = buildPatch(existing, item, note);
+      const patch = buildPatch(existing, item, rowNote);
       if (Object.keys(patch).length) {
         wouldUpdate += 1;
         return { stockCode: item.code, action: 'UPDATE', ...patch };
@@ -274,7 +354,8 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
       wouldUpdate,
       summary:
         `将向 ${STOCK_POOL_WRITE_SPEC.targetTable} 写入 ${wouldCreate + wouldUpdate} 行` +
-        `（新建 ${wouldCreate} / 更新 ${wouldUpdate} / 跳过 ${items.length - wouldCreate - wouldUpdate}）`,
+        `（新建 ${wouldCreate} / 更新 ${wouldUpdate} / 跳过 ${items.length - wouldCreate - wouldUpdate - wouldReplay}` +
+        `${wouldReplay ? ` / 批次重放 ${wouldReplay}` : ''}）`,
     };
   },
 
@@ -287,6 +368,7 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
     const items = normalizeItems(params.items);
     assertRowLimit(node, items.length);
     const note = resolveNote(params);
+    const batchKey = resolveBatchKey(params);
 
     const db = getDb();
     return db.transaction(async (tx) => {
@@ -298,6 +380,14 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
 
       for (const item of items) {
         const writeKey = buildWriteRowKey(STOCK_POOL_WRITE_HANDLER, { stockCode: item.code });
+        const rowNote = noteOf(item, note);
+
+        // 0) 业务幂等：同交易日同批次已写过该行 → 直接 REPLAYED，不碰业务表也不记 run 账本
+        if (batchKey && await hasBatchClaim(tx, batchKey, node.nodeKey, writeKey)) {
+          replayedRows += 1;
+          rows.push({ writeKey, action: 'REPLAYED', rowId: null });
+          continue;
+        }
 
         // 1) 账本预读：命中说明本 run 已经写过这一行（重跑/重试/resume）
         const ledgerHit = await tx
@@ -335,7 +425,7 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
         let detail: Record<string, any>;
 
         if (existing) {
-          const patch = buildPatch(existing, item, note);
+          const patch = buildPatch(existing, item, rowNote);
           if (Object.keys(patch).length) {
             await tx
               .update(stockPool)
@@ -364,7 +454,7 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
               stockName: item.name,
               securityType: item.type,
               stockSource: SOURCE,
-              note,
+              note: rowNote,
               industry: item.industry,
             } as any)
             // 缺口 1：利用库级唯一约束（user_id, stock_code, 仅未软删）兜住跨 run 并发。
@@ -400,7 +490,7 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
           if (createdByThisStatement) {
             action = 'CREATED';
             createdRows += 1;
-            detail = planRow(item, note);
+            detail = planRow(item, rowNote);
           } else if (affected === 2) {
             // 并发窗口：另一个 run 抢先插入，本次落成更新且确实改动了字段
             action = 'UPDATED';
@@ -423,6 +513,11 @@ export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
           rowId,
           detail,
         });
+
+        // 4) 业务幂等占位：同批次下次重跑直接 REPLAYED（跨 run 生效）
+        if (batchKey) {
+          await claimBatchRow(tx, { batchKey, nodeKey: node.nodeKey, writeKey, runId: ctx.runId, action, rowId });
+        }
 
         rows.push({ writeKey, action, rowId });
       }

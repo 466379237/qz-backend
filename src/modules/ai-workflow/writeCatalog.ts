@@ -30,7 +30,7 @@ export const STOCK_POOL_WRITE_SPEC: WriteNodeSpec = {
   allowedFields: ['stockCode', 'stockName', 'securityType', 'stockSource', 'note', 'industry'],
   keyFields: ['stockCode'],
   maxRowsPerRun: 50,
-  configKeys: ['items', 'note'],
+  configKeys: ['items', 'note', 'batchKey'],
 };
 
 /** 写节点静态契约表（编译期固定；数据库/配置无法新增条目） */

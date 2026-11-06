@@ -47,6 +47,8 @@ const MIGRATION_FILES = [
   '175CreateAiWorkflowApprovals.sql',
   // C-F：提示词资产库 + step trace 提示词版本列（prompt）
   '176CreateAiPromptAssets.sql',
+  // M2 第 1 条：热点风向查询工作流 seed + 写节点业务批次幂等表 + 双开关
+  '180SeedHotspotQueryWorkflow.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -107,6 +109,11 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
     'uuid', 'id', 'prompt_asset_id', 'version_no', 'content', 'variables_json', 'remark',
     'created_by', 'created_at',
   ],
+  // 180（M2 第 1 条）：写节点业务批次幂等占位（跨 run 有效）
+  ai_workflow_write_claims: [
+    'uuid', 'id', 'batch_key', 'node_key', 'write_key', 'target_table', 'run_id', 'action',
+    'row_id', 'created_at', 'updated_at',
+  ],
   ai_tools: [
     'uuid', 'id', 'tool_key', 'tool_name', 'tool_group', 'risk_level', 'status', 'ai_enabled',
     'read_only', 'audit_visible', 'owner_module', 'capability_brief', 'input_schema',
@@ -161,6 +168,10 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   ai_prompt_asset_versions: [
     'PRIMARY', 'uk_ai_prompt_ver_uuid', 'uk_ai_prompt_ver_asset_no', 'idx_ai_prompt_ver_asset',
   ],
+  // 180：批次内 (batch_key, node_key, write_key) 唯一 → 同批次重跑可判定 REPLAYED
+  ai_workflow_write_claims: [
+    'PRIMARY', 'uk_ai_wf_claim_uuid', 'uk_ai_wf_claim_batch_row', 'idx_ai_wf_claim_run',
+  ],
   ai_tools: [
     'PRIMARY', 'uk_ai_tool_uuid', 'uk_ai_tool_key',
     'idx_ai_tool_group_enabled', 'idx_ai_tool_status',
@@ -174,6 +185,8 @@ const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   { key: 'ai_workflow_stock_eval_v1_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_investment_event_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_scheduled_ai_watch_enabled', defaultValue: 'false' },
+  { key: 'ai_workflow_hotspot_query_enabled', defaultValue: 'false' },
+  { key: 'ai_workflow_hotspot_query_v1_write_enabled', defaultValue: 'false' },
   { key: 'ai_workflow_node_timeout_ms', defaultValue: '60000' },
   { key: 'ai_workflow_node_max_retry', defaultValue: '1' },
   { key: 'ai_workflow_max_steps', defaultValue: '20' },
