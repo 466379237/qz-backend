@@ -1642,6 +1642,18 @@ async function runMigrations() {
       throw error;
     }
 
+    try {
+      // 173：写节点账本 ai_workflow_write_ledger（M2 写副作用能力）
+      const writeLedgerStatements = parseSqlFile(join(__dirname, '..', 'migrations', '173AddAiWorkflowWriteLedger.sql'));
+      for (const stmt of writeLedgerStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('173AddAiWorkflowWriteLedger.sql 迁移完成（行级写幂等账本）');
+    } catch (error: any) {
+      logger.error('173 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

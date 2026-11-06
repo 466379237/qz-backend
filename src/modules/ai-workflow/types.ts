@@ -255,6 +255,19 @@ export interface NodeProposal {
   params?: Record<string, any>;
   target?: string | null;
   summary?: string;
+  /**
+   * 写节点影子提案（M2）：必须是完整可审计内容，不能是空壳。
+   * 目标表来自写注册表常量，不受定义/config 影响。
+   */
+  write?: {
+    targetTable: string;
+    operation: string;
+    keyFields: readonly string[];
+    proposedRows: Array<Record<string, any>>;
+    affectedRows: number;
+    wouldCreate: number;
+    wouldUpdate: number;
+  };
 }
 
 /** 节点 handler 契约：可额外挂 propose()，供影子执行描述写操作（不产生副作用） */

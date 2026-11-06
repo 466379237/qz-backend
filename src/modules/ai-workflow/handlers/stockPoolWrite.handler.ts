@@ -1,0 +1,400 @@
+import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { getDb } from '../../../config/database.js';
+import { aiWorkflowWriteLedger, stockPool } from '../../../db/schema.js';
+import { generateUuid } from '../../../utils/uuid.js';
+import {
+  ENGINE_ERRORS,
+  WorkflowError,
+  type NodeContext,
+  type WorkflowNodeDef,
+} from '../types.js';
+import {
+  buildWriteRowKey,
+  resolveWriteParams,
+  type WriteExecutionResult,
+  type WriteNodeHandler,
+  type WriteProposal,
+  type WriteRowAction,
+  type WriteRowOutcome,
+} from '../writeContract.js';
+import { STOCK_POOL_WRITE_SPEC } from '../writeCatalog.js';
+
+/**
+ * 写节点：热点风向 → 股池（write.stockpool.upsertFromHotspot）
+ *
+ * 语义对齐 stockPoolService.ensureFromHotspot / syncPeriodRecommends：
+ *   - 按 (user_id, stock_code, deleted_at IS NULL) 判重；
+ *   - 已存在只补名称/来源/备注/行业，绝不覆盖用户风控字段（警戒线、成本、持仓等）；
+ *   - 新建时来源固定写「热点风向」，备注默认「热点风向自动入库」。
+ *
+ * 与 legacy 的差异（刻意为之，已写进报告）：
+ *   1) 不做 industry 的东财自动补全——网络调用不能放在数据库事务里；
+ *      需要行业时由上游显式传入 industry（M2 的热点数据本来就有）。
+ *   2) 行内容完全没变时记 SKIPPED 且不 update，避免无意义的 updated_at 抖动。
+ */
+
+const SOURCE = '热点风向';
+const DEFAULT_NOTE = '热点风向自动入库';
+const MAX_NAME_LENGTH = 32;
+const MAX_INDUSTRY_LENGTH = 512;
+
+type SecurityType = 'STOCK' | 'ETF' | 'CB';
+
+interface NormalizedItem {
+  code: string;
+  name: string;
+  type: SecurityType;
+  industry: string | null;
+}
+
+const PARAM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['items'],
+  properties: {
+    items: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 50,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['code', 'name'],
+        properties: {
+          code: { type: 'string', pattern: '^\\d{6}$' },
+          name: { type: 'string' },
+          type: { type: 'string', enum: ['STOCK', 'ETF', 'CB'] },
+          industry: { type: 'string' },
+        },
+      },
+    },
+    note: { type: 'string' },
+  },
+};
+
+/** 判断 MySQL 唯一键冲突（Drizzle 把 errno 挂在 cause 上，需逐层取） */
+function isDuplicateKeyError(e: any): boolean {
+  let cur: any = e;
+  for (let i = 0; i < 4 && cur; i++) {
+    if (cur.errno === 1062 || cur.code === 'ER_DUP_ENTRY') return true;
+    cur = cur.cause;
+  }
+  return false;
+}
+
+/** 入参归一化：去重、去空白、长度守卫（不做截断，超长直接失败以便回滚验证） */
+function normalizeItems(raw: unknown): NormalizedItem[] {
+  if (!Array.isArray(raw)) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, 'items 必须是数组');
+  }
+  const seen = new Set<string>();
+  const items: NormalizedItem[] = [];
+  for (const entry of raw) {
+    const code = String((entry as any)?.code ?? '').trim();
+    const name = String((entry as any)?.name ?? '').trim();
+    if (!code || !name) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, 'items 每项都必须有非空的 code 与 name');
+    }
+    if (name.length > MAX_NAME_LENGTH) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_INPUT,
+        `股票名称超长（${name.length} > ${MAX_NAME_LENGTH}）: ${code}`,
+      );
+    }
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const rawType = String((entry as any)?.type ?? 'STOCK').toUpperCase();
+    const type: SecurityType = rawType === 'ETF' || rawType === 'CB' ? rawType : 'STOCK';
+    const industryRaw = (entry as any)?.industry;
+    const industry = typeof industryRaw === 'string' && industryRaw.trim() ? industryRaw.trim() : null;
+    if (industry && industry.length > MAX_INDUSTRY_LENGTH) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_INPUT,
+        `行业字段超长（${industry.length} > ${MAX_INDUSTRY_LENGTH}）: ${code}`,
+      );
+    }
+    items.push({ code, name, type, industry });
+  }
+  if (!items.length) {
+    throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, 'items 去重后为空');
+  }
+  return items;
+}
+
+function resolveNote(params: Record<string, any>): string {
+  return typeof params.note === 'string' && params.note.trim() ? params.note.trim() : DEFAULT_NOTE;
+}
+
+function assertRowLimit(node: WorkflowNodeDef, count: number): void {
+  if (count > STOCK_POOL_WRITE_SPEC.maxRowsPerRun) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_INPUT,
+      `写节点 ${node.nodeKey} 行数 ${count} 超过上限 ${STOCK_POOL_WRITE_SPEC.maxRowsPerRun}`,
+    );
+  }
+}
+
+/** 计算「已存在行需要打的补丁」；返回空对象代表无需改动（SKIPPED） */
+function buildPatch(existing: any, item: NormalizedItem, note: string): Record<string, any> {
+  const patch: Record<string, any> = {};
+  if (existing.stockName !== item.name) patch.stockName = item.name;
+  // 仅当来源为空时写热点来源，避免覆盖用户手工来源
+  if (!existing.stockSource) patch.stockSource = SOURCE;
+  if (note && !existing.note) patch.note = note;
+  // 类型只在目标为 ETF 时纠正，避免把 ETF 改回 STOCK
+  if (item.type === 'ETF' && existing.securityType !== 'ETF') patch.securityType = 'ETF';
+  if (item.industry && !existing.industry) patch.industry = item.industry;
+  return patch;
+}
+
+function planRow(item: NormalizedItem, note: string) {
+  return {
+    stockCode: item.code,
+    stockName: item.name,
+    securityType: item.type,
+    stockSource: SOURCE,
+    note,
+    industry: item.industry,
+  };
+}
+
+/**
+ * 事务内占用账本行。
+ * 已存在 → 该行本次不执行（重跑 / 重试 / resume）。
+ * 唯一键冲突（并发写同一 run+node+key）→ 抛错让整笔事务回滚，避免双写。
+ */
+async function claimLedgerRow(
+  tx: any,
+  params: {
+    runId: number;
+    nodeKey: string;
+    writeKey: string;
+    action: WriteRowAction;
+    rowId: number | null;
+    detail: Record<string, any>;
+  },
+): Promise<{ claimed: boolean; ledgerId: number | null }> {
+  const now = new Date();
+  try {
+    const inserted = await tx
+      .insert(aiWorkflowWriteLedger)
+      .values({
+        uuid: generateUuid(),
+        runId: params.runId,
+        nodeKey: params.nodeKey,
+        writeKey: params.writeKey,
+        targetTable: STOCK_POOL_WRITE_SPEC.targetTable,
+        operation: STOCK_POOL_WRITE_SPEC.operation,
+        action: params.action,
+        rowId: params.rowId,
+        affectedRows: params.action === 'SKIPPED' ? 0 : 1,
+        detailJson: JSON.stringify(params.detail),
+        createdAt: now,
+        updatedAt: now,
+      })
+      .$returningId();
+    return { claimed: true, ledgerId: inserted[0]?.id ?? null };
+  } catch (e) {
+    if (isDuplicateKeyError(e)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.NODE_FAILED,
+        `写账本冲突（run=${params.runId} node=${params.nodeKey} key=${params.writeKey}）：已整笔回滚，避免重复写入`,
+      );
+    }
+    throw e;
+  }
+}
+
+export const STOCK_POOL_WRITE_HANDLER: WriteNodeHandler = {
+  writeKey: STOCK_POOL_WRITE_SPEC.writeKey,
+  targetTable: STOCK_POOL_WRITE_SPEC.targetTable,
+  operation: STOCK_POOL_WRITE_SPEC.operation,
+  allowedFields: STOCK_POOL_WRITE_SPEC.allowedFields,
+  keyFields: STOCK_POOL_WRITE_SPEC.keyFields,
+  maxRowsPerRun: STOCK_POOL_WRITE_SPEC.maxRowsPerRun,
+  configKeys: STOCK_POOL_WRITE_SPEC.configKeys,
+  paramSchema: PARAM_SCHEMA,
+
+  /**
+   * 影子提案：只读查询判 create/update，绝不写库。
+   * 返回的是完整提案（表、操作、影响行数、每行关键字段值），不是空壳。
+   */
+  async propose(node: WorkflowNodeDef, ctx: NodeContext): Promise<WriteProposal> {
+    const params = resolveWriteParams(STOCK_POOL_WRITE_HANDLER, node, ctx);
+    const items = normalizeItems(params.items);
+    assertRowLimit(node, items.length);
+    const note = resolveNote(params);
+
+    const db = getDb();
+    const codes = items.map((item) => item.code);
+    const existingRows = await db
+      .select({
+        stockCode: stockPool.stockCode,
+        stockName: stockPool.stockName,
+        securityType: stockPool.securityType,
+        stockSource: stockPool.stockSource,
+        note: stockPool.note,
+        industry: stockPool.industry,
+      })
+      .from(stockPool)
+      .where(
+        and(
+          eq(stockPool.userId, ctx.userId),
+          inArray(stockPool.stockCode, codes),
+          isNull(stockPool.deletedAt),
+        ),
+      );
+    const existingMap = new Map(existingRows.map((row) => [row.stockCode, row]));
+
+    let wouldCreate = 0;
+    let wouldUpdate = 0;
+    const proposedRows = items.map((item) => {
+      const existing = existingMap.get(item.code);
+      if (!existing) {
+        wouldCreate += 1;
+        return { ...planRow(item, note), action: 'CREATE' };
+      }
+      const patch = buildPatch(existing, item, note);
+      if (Object.keys(patch).length) {
+        wouldUpdate += 1;
+        return { stockCode: item.code, action: 'UPDATE', ...patch };
+      }
+      return { stockCode: item.code, action: 'SKIP' };
+    });
+
+    return {
+      writeKey: STOCK_POOL_WRITE_SPEC.writeKey,
+      handlerKey: String(node.handlerKey ?? STOCK_POOL_WRITE_SPEC.writeKey),
+      targetTable: STOCK_POOL_WRITE_SPEC.targetTable,
+      operation: STOCK_POOL_WRITE_SPEC.operation,
+      keyFields: STOCK_POOL_WRITE_SPEC.keyFields,
+      proposedRows,
+      affectedRows: wouldCreate + wouldUpdate,
+      wouldCreate,
+      wouldUpdate,
+      summary:
+        `将向 ${STOCK_POOL_WRITE_SPEC.targetTable} 写入 ${wouldCreate + wouldUpdate} 行` +
+        `（新建 ${wouldCreate} / 更新 ${wouldUpdate} / 跳过 ${items.length - wouldCreate - wouldUpdate}）`,
+    };
+  },
+
+  /**
+   * 正常执行：一个事务里「业务写入 + 账本占位」，任何一步失败整笔回滚。
+   * 事务边界刻意不包含任何网络调用，避免长事务持锁。
+   */
+  async execute(node: WorkflowNodeDef, ctx: NodeContext): Promise<WriteExecutionResult> {
+    const params = resolveWriteParams(STOCK_POOL_WRITE_HANDLER, node, ctx);
+    const items = normalizeItems(params.items);
+    assertRowLimit(node, items.length);
+    const note = resolveNote(params);
+
+    const db = getDb();
+    return db.transaction(async (tx) => {
+      const rows: WriteRowOutcome[] = [];
+      let createdRows = 0;
+      let updatedRows = 0;
+      let skippedRows = 0;
+      let replayedRows = 0;
+
+      for (const item of items) {
+        const writeKey = buildWriteRowKey(STOCK_POOL_WRITE_HANDLER, { stockCode: item.code });
+
+        // 1) 账本预读：命中说明本 run 已经写过这一行（重跑/重试/resume）
+        const ledgerHit = await tx
+          .select({ id: aiWorkflowWriteLedger.id })
+          .from(aiWorkflowWriteLedger)
+          .where(
+            and(
+              eq(aiWorkflowWriteLedger.runId, ctx.runId),
+              eq(aiWorkflowWriteLedger.nodeKey, node.nodeKey),
+              eq(aiWorkflowWriteLedger.writeKey, writeKey),
+            ),
+          )
+          .limit(1);
+        if (ledgerHit.length) {
+          replayedRows += 1;
+          rows.push({ writeKey, action: 'REPLAYED', rowId: null });
+          continue;
+        }
+
+        // 2) 业务判重（事务内读，保证与写入同一快照）
+        const [existing] = await tx
+          .select()
+          .from(stockPool)
+          .where(
+            and(
+              eq(stockPool.userId, ctx.userId),
+              eq(stockPool.stockCode, item.code),
+              isNull(stockPool.deletedAt),
+            ),
+          )
+          .limit(1);
+
+        let action: WriteRowAction;
+        let rowId: number | null = null;
+        let detail: Record<string, any>;
+
+        if (existing) {
+          const patch = buildPatch(existing, item, note);
+          if (Object.keys(patch).length) {
+            await tx
+              .update(stockPool)
+              .set({ ...patch, updatedAt: new Date() } as any)
+              .where(eq(stockPool.id, existing.id));
+            action = 'UPDATED';
+            updatedRows += 1;
+            detail = { stockCode: item.code, patch };
+          } else {
+            action = 'SKIPPED';
+            skippedRows += 1;
+            detail = { stockCode: item.code, reason: '字段无需变更' };
+          }
+          rowId = existing.id;
+        } else {
+          const inserted = await tx
+            .insert(stockPool)
+            .values({
+              uuid: generateUuid(),
+              userId: ctx.userId,
+              stockCode: item.code,
+              stockName: item.name,
+              securityType: item.type,
+              stockSource: SOURCE,
+              note,
+              industry: item.industry,
+            } as any)
+            .$returningId();
+          action = 'CREATED';
+          createdRows += 1;
+          rowId = inserted[0]?.id ?? null;
+          detail = planRow(item, note);
+        }
+
+        // 3) 账本落位（与业务写入同一事务；失败则整笔回滚）
+        await claimLedgerRow(tx, {
+          runId: ctx.runId,
+          nodeKey: node.nodeKey,
+          writeKey,
+          action,
+          rowId,
+          detail,
+        });
+
+        rows.push({ writeKey, action, rowId });
+      }
+
+      return {
+        writeKey: STOCK_POOL_WRITE_SPEC.writeKey,
+        handlerKey: String(node.handlerKey ?? STOCK_POOL_WRITE_SPEC.writeKey),
+        targetTable: STOCK_POOL_WRITE_SPEC.targetTable,
+        operation: STOCK_POOL_WRITE_SPEC.operation,
+        affectedRows: createdRows + updatedRows,
+        createdRows,
+        updatedRows,
+        skippedRows,
+        replayedRows,
+        rows,
+      };
+    });
+  },
+};

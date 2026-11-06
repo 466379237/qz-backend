@@ -40,6 +40,7 @@ const MIGRATION_FILES = [
   // 缺口修复：scheduled_ai_runs 同日唯一约束（软删感知），并发 check-then-act 双写兜底
   '171AddScheduledAiRunsActiveUnique.sql',
   '172SeedHotspotWeeklyReviewWorkflow.sql',
+  '173AddAiWorkflowWriteLedger.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -73,6 +74,11 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
   ],
   ai_workflow_idempotency: [
     'uuid', 'id', 'workflow_id', 'idem_key', 'run_id', 'created_at', 'updated_at',
+  ],
+  // 173（M2 写副作用）：写节点行级幂等账本
+  ai_workflow_write_ledger: [
+    'uuid', 'id', 'run_id', 'node_key', 'write_key', 'target_table', 'operation', 'action',
+    'row_id', 'affected_rows', 'detail_json', 'created_at', 'updated_at',
   ],
   ai_tools: [
     'uuid', 'id', 'tool_key', 'tool_name', 'tool_group', 'risk_level', 'status', 'ai_enabled',
@@ -108,6 +114,9 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   ],
   ai_workflow_idempotency: [
     'PRIMARY', 'uk_ai_wf_idem_uuid', 'uk_ai_wf_idem_key', 'idx_ai_wf_idem_run',
+  ],
+  ai_workflow_write_ledger: [
+    'PRIMARY', 'uk_ai_wf_write_uuid', 'uk_ai_wf_write_row', 'idx_ai_wf_write_run', 'idx_ai_wf_write_table',
   ],
   ai_tools: [
     'PRIMARY', 'uk_ai_tool_uuid', 'uk_ai_tool_key',

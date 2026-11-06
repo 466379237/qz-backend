@@ -6,6 +6,8 @@ import { aiWorkflowRunService } from '../../services/aiWorkflowRun.service.js';
 import { logger } from '../../utils/logger.js';
 import { executeTool } from './handlers/tool.handler.js';
 import { getRuleHandler, RULE_HANDLERS } from './handlers/rule.handlers.js';
+import { executeWriteNode } from './handlers/write.handlers.js';
+import { getWriteHandler } from './writeRegistry.js';
 import { selectBranchEdge } from './handlers/branch.handlers.js';
 import { normalizeDefinition, resolveBatchContainer, type BatchContainerInfo } from './definition.js';
 import {
@@ -525,6 +527,38 @@ async function executeBranchNode(node: WorkflowNodeDef, ctx: NodeContext): Promi
  */
 async function proposeNodeWrite(node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeProposal> {
   if (node.nodeType === 'rule') {
+    // 写节点：走写注册表的 propose，返回可审计的完整提案（表/操作/行数/关键字段值）
+    if (node.writeEffect === true) {
+      const writeHandler = getWriteHandler(String(node.handlerKey ?? ''));
+      if (writeHandler) {
+        const proposal = await writeHandler.propose(node, ctx);
+        return {
+          nodeKey: node.nodeKey,
+          nodeType: node.nodeType,
+          handlerKey: node.handlerKey ?? null,
+          target: proposal.targetTable,
+          params: {
+            writeKey: proposal.writeKey,
+            operation: proposal.operation,
+            affectedRows: proposal.affectedRows,
+          },
+          summary: proposal.summary,
+          write: {
+            targetTable: proposal.targetTable,
+            operation: proposal.operation,
+            keyFields: proposal.keyFields,
+            proposedRows: proposal.proposedRows,
+            affectedRows: proposal.affectedRows,
+            wouldCreate: proposal.wouldCreate,
+            wouldUpdate: proposal.wouldUpdate,
+          },
+        };
+      }
+      throw WorkflowError.from(
+        ENGINE_ERRORS.MISSING_HANDLER,
+        `写节点 handler 未注册: ${node.nodeKey} / ${node.handlerKey}（写能力只能通过源码注册）`,
+      );
+    }
     const handler = getRuleHandler(String(node.handlerKey ?? ''));
     if (handler?.propose) return handler.propose(node, ctx);
   }
@@ -558,6 +592,11 @@ async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<No
     case 'validate':
       return executeValidateNode(node, ctx);
     case 'rule': {
+      // 写节点：handlerKey 命中写注册表且 writeEffect=true 时才走写执行器。
+      // 未标 writeEffect 的节点即使写了写 handler 也会落到下面 getRuleHandler 而 2001，不会静默写入。
+      if (node.writeEffect === true) {
+        return executeWriteNode(node, ctx);
+      }
       const handler = getRuleHandler(String(node.handlerKey ?? ''));
       if (!handler) {
         throw WorkflowError.from(ENGINE_ERRORS.MISSING_HANDLER, `rule handler 未注册: ${node.handlerKey}`);
@@ -1403,7 +1442,31 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
 function assertHandlers(definition: WorkflowDefinition): void {
   for (const node of definition.nodes) {
     if (node.nodeType === 'rule') {
-      if (!getRuleHandler(String(node.handlerKey ?? ''))) {
+      const handlerKey = String(node.handlerKey ?? '');
+      if (node.writeEffect === true) {
+        // 写节点：只认写注册表；命中 rule 注册表说明跨表重名，直接拒绝避免语义歧义
+        if (!getWriteHandler(handlerKey)) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.MISSING_HANDLER,
+            `写节点 handler 未注册: ${node.nodeKey} / ${handlerKey}（writeEffect=true 只允许引用写注册表）`,
+          );
+        }
+        if (getRuleHandler(handlerKey)) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.INVALID_DEFINITION,
+            `写节点 ${node.nodeKey} 的 handlerKey ${handlerKey} 与 rule 注册表重名：写节点不允许复用纯逻辑 handler`,
+          );
+        }
+        continue;
+      }
+      // 反向保护：写 handler 不能被当作普通 rule 节点使用（否则影子模式不会拦）
+      if (getWriteHandler(handlerKey)) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          `节点 ${node.nodeKey} 引用了写 handler ${handlerKey} 但未声明 writeEffect=true：写节点必须显式声明`,
+        );
+      }
+      if (!getRuleHandler(handlerKey)) {
         throw WorkflowError.from(ENGINE_ERRORS.MISSING_HANDLER, `rule handler 未注册: ${node.nodeKey} / ${node.handlerKey}`);
       }
     }

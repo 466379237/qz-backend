@@ -1,4 +1,5 @@
 import { RULE_HANDLER_CONFIG_KEYS } from './handlers/rule.handlers.js';
+import { WRITE_HANDLER_CONFIG_KEYS } from './writeCatalog.js';
 import { BRANCH_NODE_CONFIG_KEYS, getBranchConditionHandler, validateBranchConditionArgs } from './handlers/branch.handlers.js';
 import { BATCH_NODE_CONFIG_KEYS, normalizeBatchConfig } from './batch.js';
 import {
@@ -100,12 +101,16 @@ export function assertNodeConfigAllowed(node: WorkflowNodeDef): void {
       );
     }
     if (node.nodeType === 'rule') {
-      const ruleAllowed = RULE_HANDLER_CONFIG_KEYS[String(node.handlerKey ?? '').trim()];
-      if (ruleAllowed && !ruleAllowed.includes(key)) {
+      const handlerKey = String(node.handlerKey ?? '').trim();
+      // 写节点与普通 rule 节点用各自的 config 白名单；写节点的键只能来自静态契约目录
+      const allowedKeys = node.writeEffect === true
+        ? WRITE_HANDLER_CONFIG_KEYS[handlerKey]
+        : RULE_HANDLER_CONFIG_KEYS[handlerKey];
+      if (allowedKeys && !allowedKeys.includes(key)) {
         throw WorkflowError.from(
           ENGINE_ERRORS.INVALID_DEFINITION,
           '节点 ' + node.nodeKey + ' 的 config 字段 [' + key + '] 未在 handler ' + String(node.handlerKey) +
-            ' 的白名单内（允许: ' + allowedText(ruleAllowed) + '）',
+            ' 的白名单内（允许: ' + allowedText(allowedKeys) + '）',
         );
       }
       continue;

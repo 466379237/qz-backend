@@ -2206,6 +2206,39 @@ export const aiWorkflowIdempotency = mysqlTable('ai_workflow_idempotency', {
 }));
 
 /**
+ * 写节点账本 ai_workflow_write_ledger（M2 写副作用能力）
+ *
+ * 作用：行级写幂等。同一 run 的节点重复执行（重跑 / 重试 / resume）时，
+ * (run_id, node_key, write_key) 唯一键命中即跳过该行，保证业务表不会重复写。
+ *
+ * 注意：账本行必须与业务写入在**同一个事务**里提交，否则会出现
+ * 「账本已占位但数据未落库」导致的永久漏写。
+ */
+export const aiWorkflowWriteLedger = mysqlTable('ai_workflow_write_ledger', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  runId: bigint('run_id', { mode: 'number' }).notNull(),
+  nodeKey: varchar('node_key', { length: 64 }).notNull(),
+  /** 行级幂等键（由 handler 的 keyFields 拼出） */
+  writeKey: varchar('write_key', { length: 128 }).notNull(),
+  targetTable: varchar('target_table', { length: 64 }).notNull(),
+  operation: varchar('operation', { length: 16 }).notNull(),
+  /** CREATED / UPDATED / SKIPPED */
+  action: varchar('action', { length: 16 }).notNull(),
+  rowId: bigint('row_id', { mode: 'number' }),
+  affectedRows: int('affected_rows').default(0).notNull(),
+  /** 本行写入的字段快照（审计用，不含敏感列） */
+  detailJson: text('detail_json'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiWfWriteUuid: unique('uk_ai_wf_write_uuid').on(table.uuid),
+  ukAiWfWriteRow: unique('uk_ai_wf_write_row').on(table.runId, table.nodeKey, table.writeKey),
+  idxAiWfWriteRun: index('idx_ai_wf_write_run').on(table.runId),
+  idxAiWfWriteTable: index('idx_ai_wf_write_table').on(table.targetTable),
+}));
+
+/**
  * 只读工具注册表 ai_tools
  * 接口注册制事实源：登记即可审计可见，「可被模型调用」由 ai_enabled 逐条放开
  */
