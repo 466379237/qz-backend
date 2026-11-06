@@ -3055,12 +3055,25 @@ export class ReviewService {
     const model = await stockEvalService.resolveWatchlistPurchaseAiModel();
 
     // 逐项只读取数 + 拼装（与 legacy 同一函数）；prepared 留在本地用于结果还原与战法落库
-    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareWatchlistPurchaseWorkflowItem>>> = [];
-    for (const item of items) {
-      preparedList.push(
-        await stockEvalService.prepareWatchlistPurchaseWorkflowItem(item.stockCode, userId, mode),
-      );
+    // 单只取数失败不终止整批：记为失败项，其余项继续扇出（与 LLM 单只失败的 continue 同语义）
+    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareWatchlistPurchaseWorkflowItem>> | null> = [];
+    const runnableIndexes: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      try {
+        preparedList.push(
+          await stockEvalService.prepareWatchlistPurchaseWorkflowItem(items[i].stockCode, userId, mode),
+        );
+        runnableIndexes.push(i);
+      } catch (error: any) {
+        preparedList.push(null);
+        logger.warn(
+          `[ai-workflow] 关注股购入检查单只取数失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
+        );
+        this.markWatchlistPurchaseItemFailed(items, i, error?.message || '取数失败');
+      }
     }
+    // 全部取数失败：无可扇出项，已按失败项落库，直接返回已处理（不回落，避免重复取数）
+    if (runnableIndexes.length === 0) return true;
 
     let outcome: WorkflowRunOutcome | null = null;
     let thrown: any = null;
@@ -3071,18 +3084,18 @@ export class ReviewService {
         input: {
           modeId: mode.id,
           modelId: model.id,
-          items: items.map((item, i) => ({
-            watchlistId: item.watchlistId,
-            stockCode: item.stockCode,
-            stockName: item.stockName,
-            keyword: item.stockCode,
-            prompt: preparedList[i].prompt,
+          items: runnableIndexes.map((i) => ({
+            watchlistId: items[i].watchlistId,
+            stockCode: items[i].stockCode,
+            stockName: items[i].stockName,
+            keyword: items[i].stockCode,
+            prompt: preparedList[i]!.prompt,
           })),
         },
         bizKey: `watchlist_purchase:${reviewId}`,
         triggerType: 'SCHEDULED',
-        // 预检取数：本批次实际候选 N；不足则 0 次 LLM 直接失败
-        expectedLlmCalls: items.length,
+        // 预检取数：本批次实际可扇出项数（扣除取数失败项）；不足则 0 次 LLM 直接失败
+        expectedLlmCalls: runnableIndexes.length,
       });
     } catch (error: any) {
       thrown = error;
@@ -3096,8 +3109,10 @@ export class ReviewService {
         ? (outcome.output as any)
         : {};
       const outItems = Array.isArray(output.items) ? output.items : [];
-      for (let i = 0; i < items.length; i++) {
-        const outItem = outItems[i];
+      for (let pos = 0; pos < runnableIndexes.length; pos++) {
+        const i = runnableIndexes[pos];
+        const prepared = preparedList[i]!;
+        const outItem = outItems[pos];
         if (!outItem || outItem.ok === false) {
           this.markWatchlistPurchaseItemFailed(
             items,
@@ -3111,12 +3126,12 @@ export class ReviewService {
           const runRaw = await stockEvalService.loadWatchlistPurchaseRunRaw(outItem.aiModeRunId);
           const evalResult = await stockEvalService.buildWatchlistPurchaseEvalFromRun(
             items[i].stockCode,
-            preparedList[i].prepared,
+            prepared.prepared,
             runRaw.parseResult ?? outItem.data ?? null,
             runRaw.responseLog,
           );
           this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
-          await stockEvalService.persistWatchlistPurchaseSideEffects(userId, preparedList[i].prepared);
+          await stockEvalService.persistWatchlistPurchaseSideEffects(userId, prepared.prepared);
         } catch (error: any) {
           logger.warn(
             `关注股购入检查 AI 结果还原失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
@@ -3134,7 +3149,8 @@ export class ReviewService {
     // 配额类（含开跑前预检不足）：0 消耗直接失败，绝不回落 legacy，否则会再花一整轮
     if (rollout.fallbackPolicy === 'fail_fast' || quotaBlocked) {
       const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
-      for (let i = 0; i < items.length; i++) {
+      // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
+      for (const i of runnableIndexes) {
         this.markWatchlistPurchaseItemFailed(items, i, `[${reason}] ${errorMessage || 'AI 分析失败'}`);
       }
       logger.warn(
