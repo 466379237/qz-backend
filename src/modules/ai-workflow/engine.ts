@@ -21,6 +21,7 @@ import {
 } from './batch.js';
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
+import { preflightLlmQuota } from './preflight.js';
 import {
   applyVariableWrites,
   collectVariableWrites,
@@ -679,6 +680,8 @@ interface ExecuteCoreParams {
   isResume: boolean;
   /** C-D5 影子执行 */
   shadowMode: boolean;
+  /** 调用方按本次真实 N 预估的 LLM 调用次数（预检用，优先于引擎静态推算） */
+  expectedLlmCalls?: number | null;
 }
 
 /**
@@ -689,6 +692,7 @@ const NON_DEGRADABLE_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.MAX_STEPS.errorCode,
   ENGINE_ERRORS.MAX_LLM_CALLS.errorCode,
   ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED.errorCode,
+  ENGINE_ERRORS.QUOTA_PREFLIGHT_EXCEEDED.errorCode,
   ENGINE_ERRORS.UNKNOWN_NODE_TYPE.errorCode,
   ENGINE_ERRORS.MISSING_HANDLER.errorCode,
   ENGINE_ERRORS.INVALID_DEFINITION.errorCode,
@@ -708,6 +712,23 @@ const NON_DEGRADABLE_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.PROMPT_ASSET_DISABLED.errorCode,
   ENGINE_ERRORS.PROMPT_VERSION_NOT_FOUND.errorCode,
   ENGINE_ERRORS.PROMPT_VAR_MISSING.errorCode,
+]);
+
+/**
+ * 配额类错误：失败后**不回落** legacy。
+ *
+ * 回落只适用于「这条链路坏了、退回老路还能给出结果」的场景；
+ * 配额触顶是「钱和规模」的问题，回落到老路径会再花一整轮，等于双倍付费。
+ *
+ * MAX_STEPS 为什么也算配额：本仓各链路的步数上界 = 图长度 + batchMaxItems × 容器 llm 成员数，
+ * 是纯配置量（批量项数已被 batchMaxItems 封顶），不随行情数据临时波动；
+ * 超步数几乎只能是定义/配额配置不匹配，回落只会把它掩盖成「系统慢了一下」。
+ */
+const QUOTA_BLOCKED_ERROR_CODES = new Set<string>([
+  ENGINE_ERRORS.MAX_STEPS.errorCode,
+  ENGINE_ERRORS.MAX_LLM_CALLS.errorCode,
+  ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED.errorCode,
+  ENGINE_ERRORS.QUOTA_PREFLIGHT_EXCEEDED.errorCode,
 ]);
 
 /**
@@ -792,6 +813,24 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
 
   try {
     await aiWorkflowRunService.markRunning(runId, currentNodeKey);
+
+    // 开跑前配额预检：不够就一次 LLM 都不发（0 消耗），用独立错误码失败且不回落 legacy。
+    // resume 跳过：此时 counters.llmAttempts 重新从 0 计，再预检会把已花掉的调用漏算。
+    if (!isResume) {
+      const preflight = preflightLlmQuota({
+        definition,
+        input,
+        expectedLlmCalls: params.expectedLlmCalls,
+        maxLlmCalls: effectiveConfig.maxLlmCalls,
+        batchMaxItems: limits.batchMaxItems,
+      });
+      if (preflight.exceeded) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.QUOTA_PREFLIGHT_EXCEEDED,
+          `配额预检失败（${preflight.source}）：${preflight.detail}；已拒绝启动，本次 LLM 调用 0 次`,
+        );
+      }
+    }
 
     let cursor: string | null = startNode.nodeKey;
     while (cursor) {
@@ -1472,7 +1511,15 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
   const durationMs = Date.now() - params.runStartedAt;
   // PARTIAL 不算失败：它表示「有节点降级但流程走完了」，不能触发 legacy 回落
   const failed = params.status === 'FAILED' || params.status === 'CANCELLED';
-  const fallbackRequired = failed && params.config.fallbackPolicy === 'legacy_on_error';
+  // 配额类失败不回落：legacy 再跑一轮等于双倍付费。
+  // 预检不足与跑一半超限分开标记，审计时能区分「0 消耗没启动」与「花钱后才停」。
+  const quotaBlocked: 'quota_exceeded' | 'quota_preflight' | null = failed && params.error
+    && QUOTA_BLOCKED_ERROR_CODES.has(params.error.errorCode)
+    ? (params.error.errorCode === ENGINE_ERRORS.QUOTA_PREFLIGHT_EXCEEDED.errorCode
+      ? 'quota_preflight'
+      : 'quota_exceeded')
+    : null;
+  const fallbackRequired = failed && params.config.fallbackPolicy === 'legacy_on_error' && !quotaBlocked;
   const noteText = params.notes && params.notes.length ? params.notes.join(' | ') : null;
 
   await aiWorkflowRunService.finishRun(params.runId, {
@@ -1520,6 +1567,7 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
       : (noteText ? truncate(noteText, 500) : null),
     output: params.output,
     fallbackRequired,
+    fallbackBlocked: quotaBlocked,
     cycleDetected: params.cycleDetected,
     partial: params.status === 'PARTIAL',
     shadowBlocked: params.shadowBlocked ?? 0,
@@ -1539,6 +1587,11 @@ export interface RunWorkflowOptions {
   idemKey?: string | null;
   /** C-D5 影子执行：writeEffect 节点只 propose，不写库 */
   shadowMode?: boolean;
+  /**
+   * 调用方按本次真实 N 预估的 LLM 调用次数（预检用）。
+   * 传了就以它为准；不传则由引擎按图静态推算，推算不出则跳过预检。
+   */
+  expectedLlmCalls?: number | null;
 }
 
 /** 幂等命中：返回既有 run 的最小结果（不重跑、不新增写库） */
@@ -1564,6 +1617,7 @@ async function replayRunOutcome(runId: number): Promise<WorkflowRunOutcome> {
     errorMessage: run.errorMessage ?? null,
     output: null,
     fallbackRequired: false,
+    fallbackBlocked: null,
     cycleDetected: false,
     idempotentReplay: true,
   };
@@ -1622,6 +1676,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
     resumeOutputs: {},
     isResume: false,
     shadowMode: Boolean(options.shadowMode),
+    expectedLlmCalls: options.expectedLlmCalls ?? null,
   });
 }
 

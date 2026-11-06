@@ -857,12 +857,14 @@ export class StockEvalService {
       ?? (Number.isFinite(Number(thrown?.code)) ? Number(thrown.code) : null);
     const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
 
-    if (fallbackPolicy === 'fail_fast') {
+    // 配额类失败（MAX_STEPS / MAX_LLM_CALLS / MAX_COST_YUAN / 预检不足）不回落：
+    // legacy 会再花一整轮，等于双倍付费
+    if (fallbackPolicy === 'fail_fast' || outcome?.fallbackBlocked) {
       if (thrown) throw thrown;
       // 用引擎错误类型抛出，保留 2001 + errorCode，避免控制器把业务失败当 5000
       throw WorkflowError.from(
         ENGINE_ERRORS.MAX_STEPS,
-        `AI 工作流执行失败（fail_fast）: ${errorMessage || '未知原因'}`,
+        `AI 工作流执行失败（${outcome?.fallbackBlocked ?? 'fail_fast'}）: ${errorMessage || '未知原因'}`,
       );
     }
 

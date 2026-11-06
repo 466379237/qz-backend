@@ -49,6 +49,7 @@ const MIGRATION_FILES = [
   '176CreateAiPromptAssets.sql',
   // M2 第 1 条：热点风向查询工作流 seed + 写节点业务批次幂等表 + 双开关
   '180SeedHotspotQueryWorkflow.sql',
+  '181AddWriteClaimsCleanupConfig.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -171,6 +172,7 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   // 180：批次内 (batch_key, node_key, write_key) 唯一 → 同批次重跑可判定 REPLAYED
   ai_workflow_write_claims: [
     'PRIMARY', 'uk_ai_wf_claim_uuid', 'uk_ai_wf_claim_batch_row', 'idx_ai_wf_claim_run',
+    'idx_ai_wf_claim_created',
   ],
   ai_tools: [
     'PRIMARY', 'uk_ai_tool_uuid', 'uk_ai_tool_key',
@@ -192,6 +194,8 @@ const EXPECTED_CONFIGS: Array<{ key: string; defaultValue: string }> = [
   { key: 'ai_workflow_max_steps', defaultValue: '20' },
   { key: 'ai_workflow_max_llm_calls', defaultValue: '4' },
   { key: 'ai_workflow_fallback_policy', defaultValue: 'legacy_on_error' },
+  // 181（M2 缺口 1）：写批次占位保留天数
+  { key: 'ai_workflow_write_claims_retention_days', defaultValue: '30' },
 ];
 
 /** 按分号拆分 SQL 文件，移除整行 `--` 注释（与 migrate.ts 的解析口径一致） */

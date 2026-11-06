@@ -539,6 +539,7 @@ export class InvestmentEventService {
       return { parsed: await parseAndEnrichInvestmentEventResult(result), result };
     }
 
+    let fallbackBlocked: 'quota_exceeded' | 'quota_preflight' | null = null;
     try {
       const outcome = await runWorkflow({
         workflowKey: INVESTMENT_EVENT_WORKFLOW_KEY,
@@ -553,6 +554,7 @@ export class InvestmentEventService {
         bizKey: `investment_event:${params.eventId}`,
         triggerType: 'API',
       });
+      fallbackBlocked = outcome.fallbackBlocked ?? null;
 
       const output = (outcome.output ?? {}) as Record<string, any>;
       if (outcome.status !== 'SUCCESS' || !output.parsed || typeof output.parsed !== 'object') {
@@ -568,7 +570,8 @@ export class InvestmentEventService {
         result: { parseResult: output.parsed, responseLog },
       };
     } catch (error: any) {
-      if (rollout.fallbackPolicy === 'fail_fast') throw error;
+      // 配额类失败不回落：legacy 会再花一整轮，等于双倍付费
+      if (rollout.fallbackPolicy === 'fail_fast' || fallbackBlocked) throw error;
       logger.warn(
         `[ai-workflow] 投资事件解读工作流失败，回落旧路径: eventId=${params.eventId}, error=${error?.message || error}`,
       );

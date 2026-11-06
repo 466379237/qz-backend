@@ -95,6 +95,8 @@ const CONFIG_KEYS = [
   'ai_workflow_fallback_policy',
   'ai_workflow_max_llm_calls',
   'ai_workflow_max_steps',
+  // 缺口 1 修复：用节点超时制造「普通失败」，验证非配额失败仍回落
+  'ai_workflow_node_timeout_ms',
 ];
 
 async function readConfig(key: string): Promise<string> {
@@ -319,10 +321,11 @@ async function main() {
     }
 
     // ---------- 5. 失败回落（legacy_on_error） ----------
-    section('5. 失败回落：max_steps=1 强制工作流失败 → 自动回旧路径');
+    // 用节点超时制造「链路侧普通失败」：它不是配额类，必须仍回落 legacy。
+    section('5. 失败回落：节点超时强制工作流失败 → 自动回旧路径');
     await applyConfig([
       ['ai_workflow_fallback_policy', 'legacy_on_error'],
-      ['ai_workflow_max_steps', '1'],
+      ['ai_workflow_node_timeout_ms', '1'],
     ]);
     const before05 = await runStats(workflowId);
     const fallbackResult: any = await stockEvalService.query({ keyword: KEYWORD } as any, TEST_USER_ID);
@@ -334,12 +337,35 @@ async function main() {
     check(Number(run05?.fallbackUsed) === 1, `run fallback_used=1（实际 ${run05?.fallbackUsed}）`);
     check(fallbackResult.fallbackUsed === true, `响应 fallbackUsed=true（实际 ${fallbackResult.fallbackUsed}）`);
     check(typeof fallbackResult.workflowRunId === 'number', `响应保留失败 run 的 workflowRunId（${fallbackResult.workflowRunId}）`);
-    check(String(run05?.errorMessage || '').includes('超过最大步数'), `error_message 保留原错误码（${run05?.errorMessage}）`);
+    check(String(run05?.errorMessage || '').includes('NODE_TIMEOUT'), `error_message 保留原错误码（${run05?.errorMessage}）`);
     check(fallbackResult.parsed?.code === legacy01.parsed?.code, `用户侧无感：关键字段与 AC-01 一致（code=${fallbackResult.parsed?.code}）`);
     check(fallbackResult.parsed?.name === legacy01.parsed?.name, `name 一致（${fallbackResult.parsed?.name}）`);
     check(JSON.stringify(fallbackResult.marketQuote?.price ?? null) === JSON.stringify(legacy01.marketQuote?.price ?? null), `marketQuote.price 一致（${fallbackResult.marketQuote?.price}）`);
     check(String(fallbackResult.marketQuote?.dataDate || '') === String(legacy01.marketQuote?.dataDate || ''), `marketQuote.dataDate 一致（${fallbackResult.marketQuote?.dataDate}）`);
     check(!!(fallbackResult.parsed?.suggest || fallbackResult.parsed?.advice || fallbackResult.parsed?.assessment), '回落结果仍有可用结论字段');
+
+    // ---------- 5b. 配额失败不回落 ----------
+    // max_steps 属于配额类：即使 policy=legacy_on_error 也不能回落，否则 legacy 会再花一整轮。
+    section('5b. 配额失败不回落：max_steps=1 → 直接报错，fallback_used=0');
+    await applyConfig([
+      ['ai_workflow_fallback_policy', 'legacy_on_error'],
+      ['ai_workflow_node_timeout_ms', '60000'],
+      ['ai_workflow_max_steps', '1'],
+    ]);
+    const before05b = await runStats(workflowId);
+    let quotaError: any = null;
+    try {
+      await stockEvalService.query({ keyword: KEYWORD } as any, TEST_USER_ID);
+    } catch (error: any) {
+      quotaError = error;
+    }
+    const after05b = await runStats(workflowId);
+    const run05b = await latestRun(workflowId);
+    check(after05b.count === before05b.count + 1, `配额失败仍留 1 条 run（实际 ${after05b.count - before05b.count}）`);
+    check(run05b?.status === 'FAILED', `配额失败 run status=FAILED（实际 ${run05b?.status}）`);
+    check(Number(run05b?.fallbackUsed) === 0, `配额失败不回落：fallback_used=0（实际 ${run05b?.fallbackUsed}）`);
+    check(quotaError !== null, '配额失败直接抛错，不返回 legacy 结果');
+    check(String(quotaError?.message || '').includes('quota_exceeded'), `错误信息标记 quota_exceeded（${quotaError?.message}）`);
 
     // ---------- 6. fail_fast 不回落 ----------
     section('6. fail_fast：工作流失败直接抛错，不回落');

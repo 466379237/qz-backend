@@ -426,7 +426,7 @@ export class ScheduledPlanExecutorService {
       }
       const msg = outcome.errorMessage || '工作流执行失败';
       logger.warn(`[scheduledPlanExecutor] AI 盯盘工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
-      if (rollout.fallbackPolicy === 'fail_fast') {
+      if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
         const written = await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
         if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
         return { status: 'ERROR', errorMessage: msg };
@@ -483,7 +483,14 @@ export class ScheduledPlanExecutorService {
     userId: number,
     rule: ScheduledPlanRow,
     params: Record<string, any>,
-  ): Promise<{ ok: boolean; replay: boolean; data?: any; errorMessage?: string }> {
+  ): Promise<{
+    ok: boolean;
+    replay: boolean;
+    data?: any;
+    errorMessage?: string;
+    /** 配额类失败：调用方不能回落 legacy */
+    fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
+  }> {
     const idemKey = `scheduled_ai_watch:${userId}:${rule.id}:${params.planDate}`;
     try {
       const outcome = await runWorkflow({
@@ -498,7 +505,12 @@ export class ScheduledPlanExecutorService {
         return { ok: false, replay: true };
       }
       if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
-        return { ok: false, replay: false, errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}` };
+        return {
+          ok: false,
+          replay: false,
+          errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}`,
+          fallbackBlocked: outcome.fallbackBlocked ?? null,
+        };
       }
       const output = (outcome.output ?? null) as Record<string, any> | null;
       if (!output || typeof output !== 'object') {

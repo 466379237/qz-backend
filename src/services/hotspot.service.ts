@@ -323,7 +323,10 @@ export class HotspotService {
       } else {
         const msg = outcome.errorMessage || '周度复盘工作流执行失败';
         logger.warn(`[hotspot] 周度复盘工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
-        if (rollout.fallbackPolicy === 'fail_fast') throw new Error(msg);
+        // 配额类失败不回落：legacy 会再花一轮，等于双倍付费
+        if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
+          throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
+        }
         // legacy_on_error：落到下面的老路径，行为与迁移前一致
       }
     }
@@ -351,7 +354,13 @@ export class HotspotService {
     userId: number,
     input: { modeId: number; modelId: number; input: string },
     options?: { idemKey?: string; triggerType?: 'MANUAL' | 'API' | 'SCHEDULED' },
-  ): Promise<{ ok: boolean; replay: boolean; data?: AiModeRunResult; errorMessage?: string }> {
+  ): Promise<{
+    ok: boolean;
+    replay: boolean;
+    data?: AiModeRunResult;
+    errorMessage?: string;
+    fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
+  }> {
     try {
       const outcome = await runWorkflow({
         workflowKey: HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
@@ -363,7 +372,12 @@ export class HotspotService {
       });
       if (outcome.idempotentReplay) return { ok: false, replay: true };
       if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
-        return { ok: false, replay: false, errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}` };
+        return {
+          ok: false,
+          replay: false,
+          errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}`,
+          fallbackBlocked: outcome.fallbackBlocked ?? null,
+        };
       }
       const output = (outcome.output ?? null) as Record<string, any> | null;
       const result = output?.result;
@@ -653,8 +667,13 @@ export class HotspotService {
     runNo?: string;
     llmCalls?: number;
     totalSteps?: number;
+    /** 配额类失败：调用方必须直接报错，不能回落 legacy（否则双倍付费） */
+    fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
   }> {
     try {
+      // 预检取数：本周期的真实扇出数（stocks 含跨板块重复，与实测 LLM 次数一致）+ 1 次主查询。
+      // 由 service 传入而不是让引擎推算，因为只有 service 知道本次快照实际有多少只票。
+      const expectedLlmCalls = Array.isArray(input.stocks) ? input.stocks.length + 1 : null;
       const outcome = await runWorkflow({
         workflowKey: HOTSPOT_QUERY_WORKFLOW_KEY,
         userId,
@@ -662,6 +681,7 @@ export class HotspotService {
         input,
         idemKey: options?.idemKey ?? null,
         bizKey: options?.idemKey ?? null,
+        expectedLlmCalls,
       });
       const meta = { runNo: outcome.runNo, status: outcome.status, llmCalls: outcome.llmCalls, totalSteps: outcome.totalSteps };
       if (outcome.idempotentReplay) return { ok: false, replay: true, ...meta };
@@ -671,6 +691,7 @@ export class HotspotService {
           replay: false,
           ...meta,
           errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}`,
+          fallbackBlocked: outcome.fallbackBlocked ?? null,
         };
       }
       const output = (outcome.output ?? null) as Record<string, any> | null;
@@ -805,7 +826,10 @@ export class HotspotService {
         }
         const msg = outcome.errorMessage || '热点风向工作流执行失败';
         logger.warn(`[hotspot] 热点风向工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
-        if (rollout.fallbackPolicy === 'fail_fast') throw new Error(msg);
+        // 配额类失败（含开跑前预检不足）不回落：legacy 会再花一整轮，等于双倍付费
+        if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
+          throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
+        }
         // legacy_on_error：落到下面老路径，行为与迁移前一致
       } else {
         logger.info('[hotspot] 本周期无股池候选（推荐为空），直接走 legacy 路径');

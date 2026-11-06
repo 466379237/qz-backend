@@ -7,6 +7,7 @@ import { startScheduledPlanRunner } from './jobs/scheduledPlanRunner.js';
 import { startGridTradingMonitorRunner } from './jobs/gridTradingMonitorRunner.js';
 import { startDoTMonitorRunner } from './jobs/doTMonitorRunner.js';
 import { startAnalyticsCleanupRunner } from './jobs/analyticsCleanupRunner.js';
+import { startAiWorkflowWriteClaimsCleanupRunner } from './jobs/aiWorkflowWriteClaimsCleanupRunner.js';
 import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
 import { initToolHandlerRegistry } from './modules/ai-workflow/handlers/tool.handler.js';
 import { interruptStaleRuns } from './modules/ai-workflow/runRegistry.js';
@@ -76,6 +77,10 @@ async function main() {
       } catch (err: any) {
         logger.warn(`埋点清理调度器启动失败: ${err.message}`);
       }
+      // 批次占位清理：启动时读保留期配置是异步的，失败只告警不阻断启动
+      void startAiWorkflowWriteClaimsCleanupRunner().catch((err: any) => {
+        logger.warn(`AI 工作流批次占位清理调度器启动失败: ${err.message}`);
+      });
     }
   );
 }

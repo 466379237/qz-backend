@@ -471,7 +471,17 @@ async function main() {
       ],
     });
     created.push(llmLimitWf);
-    const llmLimitRun = await runWorkflow({ workflowKey: llmLimitWf.workflowKey, userId: 1 });
+    // 配额预检：图里有 2 个主链 llm 节点，上限 1 → 开跑前就拒绝，0 次调用（缺口 1 新行为）
+    const preflightRun = await runWorkflow({ workflowKey: llmLimitWf.workflowKey, userId: 1 });
+    check(preflightRun.status === 'FAILED', `预检不足 run=FAILED（实际 ${preflightRun.status}）`);
+    check(String(preflightRun.errorMessage || '').includes('QUOTA_PREFLIGHT_EXCEEDED'), 'error_message 含 QUOTA_PREFLIGHT_EXCEEDED', preflightRun.errorMessage);
+    check(preflightRun.llmCalls === 0 && state.runCalls.length === 0, `预检不足 0 次调用（实际 llm_calls=${preflightRun.llmCalls}, calls=${state.runCalls.length}）`);
+    check(preflightRun.fallbackBlocked === 'quota_preflight', `fallbackBlocked=quota_preflight（实际 ${preflightRun.fallbackBlocked}）`);
+    const preflightSteps = await fetchSteps(preflightRun.runId);
+    check(preflightSteps.length === 0, `预检不足无节点 trace（实际 ${preflightSteps.length}）`);
+
+    // 调用方低估（显式传 1 次）→ 预检放行，运行时闸门仍在第二次调用前拦住
+    const llmLimitRun = await runWorkflow({ workflowKey: llmLimitWf.workflowKey, userId: 1, expectedLlmCalls: 1 });
     check(llmLimitRun.status === 'FAILED', `LLM 上限命中 run=FAILED（实际 ${llmLimitRun.status}）`);
     check(String(llmLimitRun.errorMessage || '').includes('MAX_LLM_CALLS_EXCEEDED'), 'error_message 含 MAX_LLM_CALLS_EXCEEDED', llmLimitRun.errorMessage);
     check(llmLimitRun.llmCalls === 1, `llm_calls=1（实际 ${llmLimitRun.llmCalls}）`);

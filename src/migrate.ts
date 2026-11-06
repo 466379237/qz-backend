@@ -1726,6 +1726,24 @@ async function runMigrations() {
       throw error;
     }
 
+    // 181：写批次占位清理（保留期配置 + created_at 索引）（M2 缺口 1 修复）
+    try {
+      const writeClaimsCleanupStatements = parseSqlFile(join(__dirname, '..', 'migrations', '181AddWriteClaimsCleanupConfig.sql'));
+      for (const stmt of writeClaimsCleanupStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 1060=列已存在，1061=索引已存在 → 幂等重跑直接跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('181AddWriteClaimsCleanupConfig.sql 迁移完成（写批次占位保留期 + created_at 索引）');
+    } catch (error: any) {
+      logger.error('181 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

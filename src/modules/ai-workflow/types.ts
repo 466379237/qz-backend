@@ -41,6 +41,12 @@ export const ENGINE_ERRORS = {
   MISSING_HANDLER: { code: 2001, errorCode: 'HANDLER_NOT_REGISTERED' },
   MAX_STEPS: { code: 2001, errorCode: 'MAX_STEPS_EXCEEDED' },
   MAX_LLM_CALLS: { code: 2001, errorCode: 'MAX_LLM_CALLS_EXCEEDED' },
+  /**
+   * 开跑前配额预检不足：一次 LLM 都还没发就拒绝启动。
+   * 与 MAX_LLM_CALLS_EXCEEDED 的区别是「0 消耗」——审计时能一眼区分
+   * 「钱不够所以没启动」和「跑到一半才超限」。
+   */
+  QUOTA_PREFLIGHT_EXCEEDED: { code: 2001, errorCode: 'QUOTA_PREFLIGHT_EXCEEDED' },
   NODE_TIMEOUT: { code: 2001, errorCode: 'NODE_TIMEOUT' },
   NODE_FAILED: { code: 2001, errorCode: 'NODE_FAILED' },
   /** 输出契约校验不通过（字段级报错写进 message） */
@@ -364,6 +370,13 @@ export interface WorkflowRunOutcome {
   output: any;
   /** 是否「需要回落旧路径」：fallback_policy=legacy_on_error 且执行失败时为 true（真正回落由 B5 rollout 完成） */
   fallbackRequired: boolean;
+  /**
+   * 回落被阻断的原因（仅配额类）：
+   *   quota_exceeded   = 跑到一半撞上 MAX_STEPS / MAX_LLM_CALLS / MAX_COST_YUAN
+   *   quota_preflight  = 开跑前预检就不够，0 次调用
+   * 非空时调用方必须「不回落、直接报错」，否则会再花一整轮 legacy，等于双倍付费。
+   */
+  fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
   cycleDetected: boolean;
   /** C-D1：是否有节点按 onError 降级继续（run.status=PARTIAL） */
   partial?: boolean;
