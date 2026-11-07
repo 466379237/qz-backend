@@ -68,6 +68,8 @@ const MIGRATION_FILES = [
   '189SeedDailyQuotaValues.sql',
   // 周计划模板去掉目标价占位片段
   '190CleanWeeklyPlanTemplateTargetPrice.sql',
+  // 试运行标记 + 细分错误码承载
+  '191AddAiWorkflowTrialAndStepErrorCode.sql',
 ];
 
 /** 6 张新表必须存在的列（与迁移 DDL 逐项对齐） */
@@ -87,12 +89,12 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
   ai_workflow_runs: [
     'uuid', 'id', 'workflow_id', 'version_id', 'run_no', 'trigger_type', 'trigger_user_id', 'biz_key',
     'status', 'current_node_key', 'total_steps', 'llm_calls', 'tool_calls', 'prompt_tokens',
-    'completion_tokens', 'cost_yuan', 'duration_ms', 'error_code', 'error_message', 'fallback_used',
-    'shadow_mode', 'started_at', 'finished_at', 'created_at',
+    'completion_tokens', 'cost_yuan', 'duration_ms', 'error_code', 'error_code_name', 'error_message', 'fallback_used',
+    'shadow_mode', 'run_scene', 'started_at', 'finished_at', 'created_at',
   ],
   ai_workflow_step_runs: [
     'uuid', 'id', 'run_id', 'node_key', 'node_type', 'handler_key', 'seq', 'status', 'attempt_no',
-    'input_summary', 'output_summary', 'input_json', 'output_json', 'error_message',
+    'input_summary', 'output_summary', 'input_json', 'output_json', 'error_message', 'error_code_name',
     'iteration_no', 'iteration_key', 'parent_step_id', 'edge_key', 'write_effect', 'shadow_blocked',
     'would_write_json', 'prompt_asset_key', 'prompt_asset_version_id', 'prompt_asset_version_no',
     'duration_ms', 'started_at', 'finished_at', 'created_at',

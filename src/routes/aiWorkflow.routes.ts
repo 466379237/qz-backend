@@ -41,6 +41,9 @@ export function registerAiWorkflowRoutes(app: Hono) {
   router.put('/workflows/:idOrKey/draft', superAdminMiddleware, (c) => aiWorkflowController.saveDraft(c));
   router.post('/workflows/:idOrKey/publish', superAdminMiddleware, (c) => aiWorkflowController.publishWorkflow(c));
   router.post('/workflows/:idOrKey/rollback', superAdminMiddleware, (c) => aiWorkflowController.rollbackWorkflow(c));
+  // U2 诊断：草稿试运行（validate_only / live）+ 节点单测（同样两档）
+  router.post('/workflows/:idOrKey/trial-run', superAdminMiddleware, (c) => aiWorkflowController.trialRun(c));
+  router.post('/nodes/test', superAdminMiddleware, (c) => aiWorkflowController.testNode(c));
   router.get('/runs', (c) => aiWorkflowController.getRuns(c));
   router.get('/runs/:runId', (c) => aiWorkflowController.getRunDetail(c));
   // C-D4 续跑：路由不强制超管，控制器按「超管或触发人本人」判定

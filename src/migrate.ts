@@ -1902,6 +1902,23 @@ async function runMigrations() {
       throw error;
     }
 
+    // 191：试运行标记 + 细分错误码承载
+    try {
+      const trialSceneStatements = parseSqlFile(join(__dirname, '..', 'migrations', '191AddAiWorkflowTrialAndStepErrorCode.sql'));
+      for (const stmt of trialSceneStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('191AddAiWorkflowTrialAndStepErrorCode.sql 迁移完成（run_scene / error_code_name）');
+    } catch (error: any) {
+      logger.error('191 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

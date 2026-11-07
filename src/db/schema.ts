@@ -862,10 +862,10 @@ export const weeklyReviews = mysqlTable('weekly_reviews', {
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   userId: bigint('user_id', { mode: 'number' }).notNull(),
-  /** 周起始日（周一）YYYY-MM-DD */
-  weekStartDate: date('week_start_date').notNull(),
-  /** 周结束日（周日）YYYY-MM-DD */
-  weekEndDate: date('week_end_date').notNull(),
+  /** 周起始日（周一）YYYY-MM-DD；mode=string 与 service 层归一化字符串口径一致 */
+  weekStartDate: date('week_start_date', { mode: 'string' }).notNull(),
+  /** 周结束日（周日）YYYY-MM-DD；mode=string 同上 */
+  weekEndDate: date('week_end_date', { mode: 'string' }).notNull(),
   /** 下周投资方向 */
   investmentDirection: text('investment_direction'),
   /** 总体备注 */
@@ -2084,6 +2084,8 @@ export const aiWorkflowRuns = mysqlTable('ai_workflow_runs', {
   runNo: varchar('run_no', { length: 40 }).notNull(),
   /** MANUAL / API / SCHEDULED */
   triggerType: varchar('trigger_type', { length: 16 }).default('MANUAL').notNull(),
+  /** 执行场景：NULL=正式执行，TRIAL=编辑器草稿试运行（191） */
+  runScene: varchar('run_scene', { length: 16 }),
   triggerUserId: bigint('trigger_user_id', { mode: 'number' }).notNull(),
   /** 业务关联键（股票 keyword/code 等） */
   bizKey: varchar('biz_key', { length: 128 }),
@@ -2100,6 +2102,8 @@ export const aiWorkflowRuns = mysqlTable('ai_workflow_runs', {
   costYuan: decimal('cost_yuan', { precision: 10, scale: 6 }).default('0').notNull(),
   durationMs: int('duration_ms').default(0).notNull(),
   errorCode: int('error_code'),
+  /** 细分错误码（如 QUOTA_DAILY_EXCEEDED）：error_code 数值口径不变，明细走本列（191） */
+  errorCodeName: varchar('error_code_name', { length: 64 }),
   /** 截断到 500，完整堆栈进 trace */
   errorMessage: varchar('error_message', { length: 500 }),
   /** 是否回落旧路径 */
@@ -2142,6 +2146,8 @@ export const aiWorkflowStepRuns = mysqlTable('ai_workflow_step_runs', {
   outputJson: mediumtext('output_json'),
   /** 完整错误 */
   errorMessage: text('error_message'),
+  /** 细分错误码，前端据此归类，不再匹配 error_message 文案（191） */
+  errorCodeName: varchar('error_code_name', { length: 64 }),
   /** C-C：迭代序号 / 迭代键（单节点执行为 NULL） */
   iterationNo: int('iteration_no'),
   iterationKey: varchar('iteration_key', { length: 128 }),

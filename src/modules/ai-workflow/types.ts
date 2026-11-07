@@ -370,6 +370,8 @@ export interface WorkflowRunOutcome {
   costYuan: number;
   durationMs: number;
   errorCode: number | null;
+  /** 细分错误码（与 errorCode 数值并存，不改变数值口径） */
+  errorCodeName?: string | null;
   errorMessage: string | null;
   /** 终态 output（end 节点的 prevOutput 或最后成功节点输出） */
   output: any;

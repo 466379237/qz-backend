@@ -10,6 +10,7 @@ import { aiWorkflowRegistryService } from '../services/aiWorkflowRegistry.servic
 import { aiWorkflowRunService } from '../services/aiWorkflowRun.service.js';
 import { aiWorkflowAuthoringService } from '../services/aiWorkflowAuthoring.service.js';
 import { aiWorkflowAuditService } from '../services/aiWorkflowAudit.service.js';
+import { aiWorkflowDiagnosticsService } from '../services/aiWorkflowDiagnostics.service.js';
 import { WorkflowError } from '../modules/ai-workflow/types.js';
 import { resumeWorkflowRun } from '../modules/ai-workflow/engine.js';
 
@@ -290,6 +291,74 @@ export const aiWorkflowController = {
       const mapped = failFromWorkflowError(error);
       if (mapped) return c.json(mapped);
       logger.error('发布 AI 工作流失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/v1/ai-workflows/workflows/:idOrKey/trial-run —— 草稿试运行（U2）
+   * mode=validate_only：只校验不调模型、不落 run（校验失败也返回 200 + errors[]）
+   * mode=live：真调模型，run_scene=TRIAL，业务写强制 propose
+   */
+  async trialRun(c: Context) {
+    const idOrKey = String(c.req.param('idOrKey') ?? '').trim();
+    if (!idOrKey) return c.json(fail(1001, '工作流标识不能为空'));
+
+    let body: any;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(fail(1001, '请求体必须是 JSON'));
+    }
+    if (body !== null && body !== undefined && typeof body !== 'object') {
+      return c.json(fail(1001, '请求体必须是对象'));
+    }
+    if (body?.mode !== undefined && body.mode !== 'validate_only' && body.mode !== 'live') {
+      return c.json(fail(1001, "mode 只能是 'validate_only' 或 'live'"));
+    }
+
+    const user = c.get('user');
+    try {
+      const result = await aiWorkflowDiagnosticsService.trialRun(idOrKey, body ?? {}, Number(user?.id ?? 0));
+      if ((result as any).mode === 'live') {
+        const outcome = (result as any).outcome;
+        logger.info(
+          `[ai-workflow] 试运行: key=${idOrKey}, runNo=${outcome?.runNo}, status=${outcome?.status}, ` +
+          `llmCalls=${outcome?.metrics?.llmCalls ?? 0}, by=${user?.id}`,
+        );
+      }
+      return c.json(success(result));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('AI 工作流试运行失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * POST /api/v1/ai-workflows/nodes/test —— 单节点单测（U2）
+   * mode=validate_only：llm 节点跳过模型调用；mode=live：真调模型
+   * 两种情况都不写业务表（写节点强制 propose），也不落 run/step 记录
+   */
+  async testNode(c: Context) {
+    let body: any;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(fail(1001, '请求体必须是 JSON'));
+    }
+    if (body?.mode !== undefined && body.mode !== 'validate_only' && body.mode !== 'live') {
+      return c.json(fail(1001, "mode 只能是 'validate_only' 或 'live'"));
+    }
+
+    const user = c.get('user');
+    try {
+      return c.json(success(await aiWorkflowDiagnosticsService.testNode(body ?? {}, Number(user?.id ?? 0))));
+    } catch (error: any) {
+      const mapped = failFromWorkflowError(error);
+      if (mapped) return c.json(mapped);
+      logger.error('AI 工作流节点单测失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

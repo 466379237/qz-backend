@@ -676,6 +676,16 @@ class AiWorkflowAuthoringService {
     };
   }
 
+  /**
+   * 只校验不落库：草稿试运行 validate_only 复用与保存/发布完全相同的校验链
+   * （类型规范化 + 配置白名单 + 图校验 + tool 登记），避免「能存不能跑」。
+   */
+  async validateDefinition(definition: unknown): Promise<WorkflowDefinition> {
+    const normalized = assertDefinitionForSave(definition);
+    await this.assertToolNodesRegistered(normalized);
+    return normalized;
+  }
+
   /** id 或稳定业务键 → 工作流行（软删一律视为不存在） */
   async resolveWorkflow(idOrKey: string) {
     const db = getDb();

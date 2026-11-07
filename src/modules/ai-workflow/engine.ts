@@ -23,7 +23,7 @@ import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
 import { preflightLlmQuota } from './preflight.js';
 import { preflightDailyQuota } from './dailyQuota.js';
-import { resolveDefinitionLlmCallFactors } from './llmCallFactor.js';
+import { resolveDefinitionLlmCallFactors, resolveModeLlmCallFactor } from './llmCallFactor.js';
 import {
   applyVariableWrites,
   collectVariableWrites,
@@ -439,6 +439,7 @@ async function executeBatchNode(params: BatchNodeParams): Promise<NodeExecutionR
     await aiWorkflowRunService.updateStepRun(parentStepId, {
       status: 'FAILED',
       errorMessage: truncate(normalizeError(rejected.reason).message, 2000),
+      errorCodeName: normalizeError(rejected.reason).errorCode,
       durationMs: Date.now() - startMs,
       finishedAt: new Date(),
     });
@@ -1326,6 +1327,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           inputJson: safeJson({ nodeKey: node.nodeKey, attemptNo: attempt, quota: params.config.maxLlmCalls }),
           outputJson: null,
           errorMessage: truncate(`[${lastError.code}] ${lastError.errorCode}: ${lastError.message}`, 2000),
+          errorCodeName: lastError.errorCode,
           durationMs: 0,
           startedAt: blockedAt,
           finishedAt: blockedAt,
@@ -1422,6 +1424,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           inputJson: safeJson(inputTrace),
           outputJson: safeJson(result.output),
           errorMessage: truncate(`[${blockError.code}] ${blockError.errorCode}: ${blockError.message}`, 2000),
+          errorCodeName: blockError.errorCode,
           ...traceFlags(node, result.output, params.shadowMode),
           ...promptTraceFields(ctx.promptUsage),
           durationMs,
@@ -1474,6 +1477,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         inputJson: safeJson(inputTrace),
         outputJson: null,
         errorMessage: truncate(`[${workflowError.code}] ${workflowError.errorCode}: ${workflowError.message}`, 2000),
+        errorCodeName: workflowError.errorCode,
         ...traceFlags(node, null, params.shadowMode),
         ...promptTraceFields(ctx.promptUsage),
         durationMs,
@@ -1557,6 +1561,8 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
     costYuan: params.counters.costYuan,
     durationMs,
     errorCode: params.error ? params.error.code : null,
+    // 细分错误码单独承载（run.error_code 数值口径不变），后端批次视图/前端归类都读它
+    errorCodeName: params.error ? params.error.errorCode : null,
     errorMessage: params.error
       ? `[${params.error.code}] ${params.error.errorCode}: ${params.error.message}`
       : (noteText ? truncate(noteText, 2000) : null),
@@ -1586,6 +1592,7 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
     costYuan: Number(params.counters.costYuan.toFixed(6)),
     durationMs,
     errorCode: params.error ? params.error.code : null,
+    errorCodeName: params.error ? params.error.errorCode : null,
     errorMessage: params.error
       ? `[${params.error.code}] ${params.error.errorCode}: ${params.error.message}`
       : (noteText ? truncate(noteText, 500) : null),
@@ -1638,6 +1645,7 @@ async function replayRunOutcome(runId: number): Promise<WorkflowRunOutcome> {
     costYuan: Number(run.costYuan ?? 0),
     durationMs: Number(run.durationMs ?? 0),
     errorCode: run.errorCode == null ? null : Number(run.errorCode),
+    errorCodeName: run.errorCodeName ?? null,
     errorMessage: run.errorMessage ?? null,
     output: null,
     fallbackRequired: false,
@@ -1795,4 +1803,224 @@ export function cancelWorkflowRun(runId: number): boolean {
 /** 当前注册的 rule handler key（供测试/诊断） */
 export function listRuleHandlerKeys(): string[] {
   return Object.keys(RULE_HANDLERS);
+}
+
+/** 定义期 handler 校验（供试运行 validate-only / 节点单测复用） */
+export function assertWorkflowHandlers(definition: WorkflowDefinition): void {
+  assertHandlers(definition);
+}
+
+/**
+ * 用「调用方给定的定义」执行一次（编辑器草稿试运行专用）。
+ *
+ * 与 runWorkflow 的差异：
+ *   1) 不读 ai_workflow_versions，直接用传入定义（可来自未保存的编辑器草稿）；
+ *   2) run 行标记 run_scene='TRIAL'，与正式执行区分；
+ *   3) 业务写节点由调用方以 shadowMode=true 强制 propose，试运行绝不写业务表。
+ */
+export async function runWorkflowWithDefinition(options: {
+  workflowId: number;
+  workflowKey: string;
+  versionId: number;
+  definition: WorkflowDefinition;
+  userId: number;
+  input?: Record<string, any>;
+  bizKey?: string | null;
+  shadowMode?: boolean;
+}): Promise<WorkflowRunOutcome> {
+  const config = await loadEngineConfig();
+  assertHandlers(options.definition);
+
+  const created = await aiWorkflowRunService.createRun({
+    workflowId: options.workflowId,
+    versionId: options.versionId,
+    triggerType: 'MANUAL',
+    userId: options.userId,
+    bizKey: options.bizKey ?? null,
+    shadowMode: Boolean(options.shadowMode),
+    runScene: 'TRIAL',
+  });
+
+  return executeCore({
+    loaded: {
+      workflowId: options.workflowId,
+      workflowKey: options.workflowKey,
+      versionId: options.versionId,
+      definition: options.definition,
+    },
+    runId: created.runId,
+    runNo: created.runNo,
+    userId: options.userId,
+    bizKey: options.bizKey ?? null,
+    input: options.input && typeof options.input === 'object' ? options.input : {},
+    config,
+    resumeOutputs: {},
+    isResume: false,
+    shadowMode: Boolean(options.shadowMode),
+  });
+}
+
+export interface SingleNodeTestOptions {
+  /** validate_only=不调模型；live=真调模型 */
+  mode: 'validate_only' | 'live';
+  node: WorkflowNodeDef;
+  /** branch 选边用；目标节点由调用方补成 stub 后传入 */
+  edges?: WorkflowEdgeDef[];
+  input?: Record<string, any>;
+  vars?: Record<string, any>;
+  prevOutput?: any;
+  iteration?: { item?: any; index?: number; key?: string };
+  userId: number;
+  workflowKey?: string;
+}
+
+export interface SingleNodeTestResult {
+  mode: 'validate_only' | 'live';
+  /** 是否真的进入 handler（validate_only 的 llm 节点为 false） */
+  executed: boolean;
+  /** validate_only 下 llm 节点被跳过 */
+  llmSkipped: boolean;
+  output: any;
+  metrics: Required<NodeMetrics>;
+  durationMs: number;
+  resolvedInputs: Record<string, any>;
+  warnings: string[];
+}
+
+const EMPTY_TEST_METRICS: Required<NodeMetrics> = {
+  llmCalls: 0,
+  toolCalls: 0,
+  promptTokens: 0,
+  completionTokens: 0,
+  costYuan: 0,
+};
+
+/**
+ * 单节点单测：不建 run / step 记录，返回输出与耗时。
+ *
+ * 安全边界：
+ *   - writeEffect 节点一律强制 propose（writeBlockReasons=['node_test']），绝不会写业务表；
+ *   - validate_only 下 llm 节点只做静态校验并返回 llmSkipped=true，不发模型请求；
+ *   - approval 节点依赖 run 闸门，单测无法提供，直接拒绝。
+ */
+export async function runSingleNodeForTest(options: SingleNodeTestOptions): Promise<SingleNodeTestResult> {
+  const config = await loadEngineConfig();
+  const node = options.node;
+  const mode = options.mode === 'live' ? 'live' : 'validate_only';
+  const warnings: string[] = [];
+
+  if (node.nodeType === 'approval') {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      `节点 ${node.nodeKey} (approval) 依赖 run 级审批闸门，无法单独测试`,
+    );
+  }
+  assertHandlers({ nodes: [node], edges: options.edges ?? [], schemaVersion: 2, limits: {} } as WorkflowDefinition);
+
+  const input = options.input && typeof options.input === 'object' ? options.input : {};
+  const vars = options.vars && typeof options.vars === 'object' ? options.vars : {};
+  const iteration = options.iteration ?? {};
+  // 先解析 inputs：缺变量属于定义/入参问题，两种模式都应直接报错
+  const resolvedInputs = resolveNodeInputs(node, { vars, input, iteration });
+
+  // live 单测会真实花钱，与正式 run 走同一日级闸门；validate_only 不查库
+  if (mode === 'live') {
+    const modeId = Number((node.config as any)?.modeId ?? 0) || null;
+    const expected = node.nodeType === 'llm' ? (await resolveModeLlmCallFactor(modeId)).factor : 0;
+    const daily = await preflightDailyQuota({ expectedLlmCalls: expected });
+    if (daily.exceeded) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.QUOTA_DAILY_EXCEEDED,
+        `日级配额触顶（${daily.reason}）：${daily.detail}；节点单测已拒绝，本次 LLM 调用 0 次`,
+      );
+    }
+  }
+
+  if (mode === 'validate_only' && node.nodeType === 'llm') {
+    const modeId = Number((node.config as any)?.modeId ?? 0) || null;
+    const factor = await resolveModeLlmCallFactor(modeId);
+    warnings.push(`validate_only 模式未调用模型；按当前模式配置预计 ${factor.factor} 次真实调用（${factor.source}: ${factor.detail}）`);
+    return {
+      mode,
+      executed: false,
+      llmSkipped: true,
+      output: null,
+      metrics: { ...EMPTY_TEST_METRICS },
+      durationMs: 0,
+      resolvedInputs,
+      warnings,
+    };
+  }
+
+  const timeoutMs = Math.max(1, Math.min(
+    node.timeoutMs !== null && node.timeoutMs !== undefined ? Number(node.timeoutMs) : config.nodeTimeoutMs,
+    config.nodeTimeoutMs,
+  ));
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const ctx: NodeContext = {
+    // 单测不落库，run/version 用 0 占位；handler 里涉及 run 写库的部分由写守卫短路
+    runId: 0,
+    workflowId: 0,
+    versionId: 0,
+    workflowKey: String(options.workflowKey ?? 'node_test'),
+    userId: options.userId,
+    bizKey: null,
+    input,
+    prevOutput: options.prevOutput ?? null,
+    outputs: {},
+    attemptNo: 1,
+    signal: controller.signal,
+    outgoingEdges: options.edges ?? [],
+    vars,
+    iteration,
+    shadowMode: node.writeEffect === true,
+    writeGuarded: node.writeEffect === true,
+    writeBlockReasons: node.writeEffect === true ? ['node_test'] : [],
+    resolvedInputs,
+  };
+
+  const startMs = Date.now();
+  try {
+    const result = await Promise.race([
+      dispatchNode(node, ctx),
+      new Promise<never>((_, reject) => {
+        controller.signal.addEventListener('abort', () => {
+          reject(WorkflowError.from(ENGINE_ERRORS.NODE_TIMEOUT, `节点超时（${timeoutMs}ms）: ${node.nodeKey}`));
+        }, { once: true });
+      }),
+    ]);
+    const durationMs = Date.now() - startMs;
+    if (node.writeEffect === true) {
+      warnings.push('写节点在单测中只产 propose，不会写业务表');
+    }
+    return {
+      mode,
+      executed: true,
+      llmSkipped: false,
+      output: result?.output ?? null,
+      metrics: {
+        llmCalls: Number(result?.metrics?.llmCalls ?? 0),
+        toolCalls: Number(result?.metrics?.toolCalls ?? 0),
+        promptTokens: Number(result?.metrics?.promptTokens ?? 0),
+        completionTokens: Number(result?.metrics?.completionTokens ?? 0),
+        costYuan: Number(result?.metrics?.costYuan ?? 0),
+      },
+      durationMs,
+      resolvedInputs,
+      warnings,
+    };
+  } catch (error: any) {
+    if (timedOut) {
+      throw WorkflowError.from(ENGINE_ERRORS.NODE_TIMEOUT, `节点超时（${timeoutMs}ms）: ${node.nodeKey}`);
+    }
+    throw normalizeError(error);
+  } finally {
+    clearTimeout(timer);
+  }
 }

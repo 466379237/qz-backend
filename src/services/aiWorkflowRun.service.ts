@@ -27,6 +27,8 @@ export interface CreateRunInput {
   bizKey?: string | null;
   /** C-D5：影子执行标记，随 run 落库 */
   shadowMode?: boolean;
+  /** 执行场景：NULL=正式，TRIAL=编辑器草稿试运行 */
+  runScene?: 'TRIAL' | null;
 }
 
 export interface StepRunInput {
@@ -42,6 +44,8 @@ export interface StepRunInput {
   inputJson?: string | null;
   outputJson?: string | null;
   errorMessage?: string | null;
+  /** 细分错误码（QUOTA_DAILY_EXCEEDED 等），与 error_code 数值并存 */
+  errorCodeName?: string | null;
   /** C-C 迭代作用域（单节点执行传 null） */
   iterationNo?: number | null;
   iterationKey?: string | null;
@@ -77,6 +81,8 @@ export interface RunProgressPatch {
 export interface RunFinishPatch extends RunProgressPatch {
   status: RunStatus;
   errorCode?: number | null;
+  /** 细分错误码：error_code 数值口径不变，明细走本字段 */
+  errorCodeName?: string | null;
   errorMessage?: string | null;
   fallbackUsed?: boolean;
   durationMs: number;
@@ -106,6 +112,10 @@ export interface StepRunLean {
   promptAssetKey?: string | null;
   promptAssetVersionId?: number | null;
   promptAssetVersionNo?: number | null;
+  /** 完整错误原文（前 2000 字），前端直接展示命中原因 */
+  errorMessage?: string | null;
+  /** 细分错误码，供批次视图归类，不再依赖文案匹配 */
+  errorCodeName?: string | null;
 }
 
 /** C-C5 迭代步骤投影：用于按项续跑（只取判定所需列） */
@@ -174,6 +184,7 @@ export class AiWorkflowRunService {
       versionId: input.versionId,
       runNo,
       triggerType: input.triggerType || 'MANUAL',
+      runScene: input.runScene ?? null,
       triggerUserId: input.userId,
       bizKey: input.bizKey ?? null,
       status: 'PENDING',
@@ -221,6 +232,7 @@ export class AiWorkflowRunService {
       costYuan: toDecimalString(patch.costYuan ?? 0),
       durationMs: patch.durationMs,
       errorCode: patch.errorCode ?? null,
+      errorCodeName: patch.errorCodeName ? String(patch.errorCodeName).slice(0, 64) : null,
       errorMessage: patch.errorMessage ? String(patch.errorMessage).slice(0, 500) : null,
       fallbackUsed: Boolean(patch.fallbackUsed),
       finishedAt: new Date(),
@@ -256,6 +268,7 @@ export class AiWorkflowRunService {
       inputJson: input.inputJson ?? null,
       outputJson: input.outputJson ?? null,
       errorMessage: input.errorMessage ?? null,
+      errorCodeName: input.errorCodeName ? input.errorCodeName.slice(0, 64) : null,
       iterationNo: input.iterationNo ?? null,
       iterationKey: input.iterationKey ?? null,
       parentStepId: input.parentStepId ?? null,
@@ -389,6 +402,9 @@ export class AiWorkflowRunService {
         promptAssetKey: aiWorkflowStepRuns.promptAssetKey,
         promptAssetVersionId: aiWorkflowStepRuns.promptAssetVersionId,
         promptAssetVersionNo: aiWorkflowStepRuns.promptAssetVersionNo,
+        // 批次视图失败归类：前端按 errorCodeName 判断，不再匹配 errorMessage 文案
+        errorMessage: aiWorkflowStepRuns.errorMessage,
+        errorCodeName: aiWorkflowStepRuns.errorCodeName,
       })
       .from(aiWorkflowStepRuns)
       .where(eq(aiWorkflowStepRuns.runId, runId))
@@ -450,6 +466,7 @@ export class AiWorkflowRunService {
     outputSummary?: string | null;
     outputJson?: string | null;
     errorMessage?: string | null;
+    errorCodeName?: string | null;
     durationMs?: number;
     finishedAt?: Date | null;
     shadowBlocked?: boolean;
@@ -461,6 +478,7 @@ export class AiWorkflowRunService {
     if (patch.outputSummary !== undefined) values.outputSummary = patch.outputSummary;
     if (patch.outputJson !== undefined) values.outputJson = patch.outputJson;
     if (patch.errorMessage !== undefined) values.errorMessage = patch.errorMessage;
+    if (patch.errorCodeName !== undefined) values.errorCodeName = patch.errorCodeName;
     if (patch.durationMs !== undefined) values.durationMs = Math.max(0, Math.round(patch.durationMs));
     if (patch.finishedAt !== undefined) values.finishedAt = patch.finishedAt;
     if (patch.shadowBlocked !== undefined) values.shadowBlocked = patch.shadowBlocked ? 1 : 0;
@@ -544,6 +562,7 @@ export class AiWorkflowRunService {
       versionId: aiWorkflowRuns.versionId,
       runNo: aiWorkflowRuns.runNo,
       triggerType: aiWorkflowRuns.triggerType,
+      runScene: aiWorkflowRuns.runScene,
       triggerUserId: aiWorkflowRuns.triggerUserId,
       bizKey: aiWorkflowRuns.bizKey,
       status: aiWorkflowRuns.status,
@@ -554,6 +573,7 @@ export class AiWorkflowRunService {
       costYuan: aiWorkflowRuns.costYuan,
       durationMs: aiWorkflowRuns.durationMs,
       errorCode: aiWorkflowRuns.errorCode,
+      errorCodeName: aiWorkflowRuns.errorCodeName,
       errorMessage: aiWorkflowRuns.errorMessage,
       fallbackUsed: aiWorkflowRuns.fallbackUsed,
       shadowMode: aiWorkflowRuns.shadowMode,
