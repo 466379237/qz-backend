@@ -1,0 +1,409 @@
+{
+  "tag": "M1C-WEEKLY-1793939856236",
+  "checks": [
+    {
+      "name": "关态：只落 1 行周报",
+      "pass": true,
+      "detail": {
+        "weeklyDelta": 1
+      }
+    },
+    {
+      "name": "关态：只 1 次 LLM 且不建 workflow run",
+      "pass": true,
+      "detail": {
+        "modeRunsDelta": 1,
+        "wfRunsDelta": 0
+      }
+    },
+    {
+      "name": "关态：LLM 记录 mode_id=11（周分析）",
+      "pass": true,
+      "detail": {
+        "modeId": 11,
+        "status": "success"
+      }
+    },
+    {
+      "name": "开态：workflow run 为 SUCCESS",
+      "pass": true,
+      "detail": {
+        "status": "SUCCESS",
+        "runNo": "WF328-20261106123928-8252"
+      }
+    },
+    {
+      "name": "开态：5 个节点全部执行",
+      "pass": true,
+      "detail": {
+        "stepCount": 5,
+        "nodes": [
+          "start:SUCCESS",
+          "buildContext:SUCCESS",
+          "analyze:SUCCESS",
+          "normalize:SUCCESS",
+          "end:SUCCESS"
+        ]
+      }
+    },
+    {
+      "name": "开态：引擎记账 1 次 LLM",
+      "pass": true,
+      "detail": {
+        "llmCalls": 1
+      }
+    },
+    {
+      "name": "开态：只落 1 行周报",
+      "pass": true,
+      "detail": {
+        "weeklyDelta": 1
+      }
+    },
+    {
+      "name": "开态：只建 1 个 workflow run",
+      "pass": true,
+      "detail": {
+        "wfRunsDelta": 1
+      }
+    },
+    {
+      "name": "幂等命中：不重复调 LLM、不新增 run",
+      "pass": true,
+      "detail": {
+        "errorName": "WeeklyReviewReplayError",
+        "modeRunsDelta": 0,
+        "wfRunsDelta": 0
+      }
+    },
+    {
+      "name": "新旧对照：顶层键一致",
+      "pass": true,
+      "detail": {
+        "keys": "same"
+      }
+    },
+    {
+      "name": "新旧对照：result 键一致",
+      "pass": true,
+      "detail": {
+        "keys": "same"
+      }
+    },
+    {
+      "name": "新旧对照：harness 结构形状一致",
+      "pass": true,
+      "detail": {
+        "shape": "same"
+      }
+    },
+    {
+      "name": "新旧对照：harness 值差异全部落在噪声内（forkCandidates=0）",
+      "pass": true,
+      "detail": {
+        "harnessDiffPathCount": 8,
+        "noisePathCount": 10,
+        "harnessForks": []
+      }
+    },
+    {
+      "name": "新旧对照：parseResult 内容差异读数（非一致性判据）",
+      "pass": true,
+      "detail": {
+        "contentDiffPathCount": 233,
+        "noiseContentDiffPathCount": 320,
+        "parseResultShapeEqual": false
+      }
+    },
+    {
+      "name": "影子执行：SUCCESS 且业务表零写入",
+      "pass": true,
+      "detail": {
+        "status": "SUCCESS",
+        "weeklyDelta": 0,
+        "steps": 5
+      }
+    },
+    {
+      "name": "影子执行：同样跑满 5 节点",
+      "pass": true,
+      "detail": {
+        "stepCount": 5
+      }
+    }
+  ],
+  "baselineBefore": {
+    "weekly": 100,
+    "modeRuns": 7927,
+    "wfRuns": 0,
+    "steps": 0,
+    "idem": 0
+  },
+  "originalConfigs": {
+    "ai_workflow_enabled": "false",
+    "ai_workflow_rollout_user_ids": "",
+    "ai_workflow_weekly_review_enabled": "false"
+  },
+  "modeRunMaxIdBefore": 7928,
+  "users": {
+    "noiseUser": 146,
+    "offUser": 147,
+    "onUser": 148
+  },
+  "rules": {
+    "offRuleId": 426,
+    "onRuleId": 427
+  },
+  "rolloutOff": {
+    "fallbackPolicy": "legacy_on_error",
+    "useWorkflow": false,
+    "reason": "workflow_disabled"
+  },
+  "noise": {
+    "calls": 2,
+    "harnessDiffPathCount": 10,
+    "harnessDiffPaths": [
+      "result.parseStatus",
+      "result.responseLog",
+      "result.run.completionTokens",
+      "result.run.costYuan",
+      "result.run.durationMs",
+      "result.run.id",
+      "result.run.parseResult",
+      "result.run.parseStatus",
+      "result.run.responseLog",
+      "result.run.uuid"
+    ],
+    "contentDiffPathCount": 320
+  },
+  "off": {
+    "topKeys": [
+      "dataFetchedAt",
+      "dataSource",
+      "liveError",
+      "period",
+      "result",
+      "usedAiMode",
+      "usedAiModel"
+    ],
+    "resultKeys": [
+      "errorMessage",
+      "llmCallCount",
+      "parseResult",
+      "parseStatus",
+      "requestLog",
+      "responseLog",
+      "run"
+    ],
+    "shape": [
+      "dataFetchedAt",
+      "dataSource",
+      "liveError",
+      "period",
+      "result.errorMessage",
+      "result.llmCallCount",
+      "result.parseResult.bullBearDebate.bearReasons[]",
+      "result.parseResult.bullBearDebate.bearReasons[]",
+      "result.parseResult.bullBearDebate.bullReasons[]",
+      "result.parseResult.bullBearDebate.bullReasons[]",
+      "result.parseResult.bullBearDebate.verdict",
+      "result.parseResult.decisionSummary.avoidSector",
+      "result.parseResult.decisionSummary.coreRange",
+      "result.parseResult.decisionSummary.direction",
+      "result.parseResult.decisionSummary.leadingSector",
+      "result.parseResult.decisionSummary.riskLevel",
+      "result.parseResult.decisionSummary.suggestedPosition",
+      "result.parseResult.disclaimer",
+      "result.parseResult.fiveDimensions.capitalSentiment",
+      "result.parseResult.fiveDimensions.marketOverview",
+      "result.parseResult.fiveDimensions.policyNews",
+      "result.parseResult.fiveDimensions.weeklyTech",
+      "result.parseResult.nextWeekStrategy.attackDirection",
+      "result.parseResult.nextWeekStrategy.defenseDirection",
+      "result.parseResult.nextWeekStrategy.keyObservations[]",
+      "result.parseResult.nextWeekStrategy.keyObservations[]",
+      "result.parseResult.nextWeekStrategy.positionRatio",
+      "result.parseResult.reportDate",
+      "result.parseResult.riskAssessment.aggressive",
+      "result.parseResult.riskAssessment.conservative",
+      "result.parseResult.riskAssessment.neutral",
+      "result.parseResult.riskAssessment.verdict",
+      "result.parseResult.stockAnalysis[]",
+      "result.parseResult.stockAnalysis[].capital",
+      "result.parseResult.stockAnalysis[].catalyst",
+      "result.parseResult.stockAnalysis[].code",
+      "result.parseResult.stockAnalysis[].judgment",
+      "result.parseResult.stockAnalysis[].name",
+      "result.parseResult.stockAnalysis[].priority",
+      "result.parseResult.stockAnalysis[].suggestion",
+      "result.parseResult.stockAnalysis[].tags",
+      "result.parseResult.stockAnalysis[].trend",
+      "result.parseResult.stockAnalysis[].weeklyChange",
+      "result.parseResult.stockScores[]",
+      "result.parseResult.stockScores[].capital",
+      "result.parseResult.stockScores[].catalyst",
+      "result.parseResult.stockScores[].code",
+      "result.parseResult.stockScores[].name",
+      "result.parseResult.stockScores[].rating",
+      "result.parseResult.stockScores[].risk",
+      "result.parseResult.stockScores[].total",
+      "result.parseResult.stockScores[].trend",
+      "result.parseResult.stockScores[].valuation",
+      "result.parseStatus",
+      "result.requestLog",
+      "result.responseLog",
+      "result.run.completionTokens",
+      "result.run.costYuan",
+      "result.run.createdAt",
+      "result.run.durationMs",
+      "result.run.errorMessage",
+      "result.run.id",
+      "result.run.inputContent",
+      "result.run.modeId",
+      "result.run.modelId",
+      "result.run.modelName",
+      "result.run.parseResult",
+      "result.run.parseStatus",
+      "result.run.promptTokens",
+      "result.run.requestLog",
+      "result.run.responseLog",
+      "result.run.status",
+      "result.run.uuid",
+      "usedAiMode.id",
+      "usedAiMode.modeName",
+      "usedAiModel.id",
+      "usedAiModel.modelName"
+    ],
+    "weeklyDelta": 1,
+    "modeRunsDelta": 1,
+    "wfRunsDelta": 0,
+    "modeRun": {
+      "id": 7941,
+      "mode_id": 11,
+      "status": "success",
+      "prompt_tokens": 19636,
+      "completion_tokens": 5385,
+      "cost_yuan": "0.082352"
+    },
+    "status": "DONE"
+  },
+  "rolloutOn": {
+    "fallbackPolicy": "legacy_on_error",
+    "useWorkflow": true,
+    "reason": "enabled"
+  },
+  "on": {
+    "workflowKey": "hotspot_weekly_review_v1",
+    "run": {
+      "id": 586,
+      "run_no": "WF328-20261106123928-8252",
+      "status": "SUCCESS",
+      "llm_calls": 1,
+      "prompt_tokens": 19636,
+      "completion_tokens": 5124,
+      "cost_yuan": "0.080264",
+      "shadow_mode": 0
+    },
+    "steps": [
+      {
+        "node_key": "start",
+        "node_type": "start",
+        "status": "SUCCESS",
+        "seq": 1
+      },
+      {
+        "node_key": "buildContext",
+        "node_type": "rule",
+        "status": "SUCCESS",
+        "seq": 2
+      },
+      {
+        "node_key": "analyze",
+        "node_type": "llm",
+        "status": "SUCCESS",
+        "seq": 3
+      },
+      {
+        "node_key": "normalize",
+        "node_type": "rule",
+        "status": "SUCCESS",
+        "seq": 4
+      },
+      {
+        "node_key": "end",
+        "node_type": "end",
+        "status": "SUCCESS",
+        "seq": 5
+      }
+    ],
+    "stepCount": 5,
+    "weeklyDelta": 1,
+    "modeRunsDelta": 1,
+    "wfRunsDelta": 1,
+    "idemDelta": 1,
+    "modeRun": {
+      "id": 7942,
+      "mode_id": 11,
+      "status": "success",
+      "prompt_tokens": 19636,
+      "completion_tokens": 5124,
+      "cost_yuan": "0.080264"
+    },
+    "parseStatus": "success"
+  },
+  "replay": {
+    "errorName": "WeeklyReviewReplayError",
+    "modeRunsDelta": 0,
+    "wfRunsDelta": 0
+  },
+  "parity": {
+    "topLevelKeysEqual": true,
+    "resultKeysEqual": true,
+    "harnessShapeEqual": true,
+    "parseResultShapeEqual": false,
+    "harnessDiffPathCount": 8,
+    "harnessNoisePathCount": 10,
+    "harnessValueForks": [],
+    "harnessForkCount": 0,
+    "contentDiffPathCount": 233,
+    "contentNoiseDiffPathCount": 320,
+    "note": "parseResult 为 LLM 生成内容，两次同路径调用也不同；不作为一致性判据，只报读数"
+  },
+  "shadow": {
+    "status": "SUCCESS",
+    "runId": 587,
+    "stepCount": 5,
+    "weeklyDelta": 0,
+    "wfRunsDelta": 1,
+    "modeRunsDelta": 1
+  },
+  "cleaned": {
+    "userIds": [
+      146,
+      147,
+      148
+    ],
+    "deletedWorkflowRuns": 2
+  },
+  "baselineAfter": {
+    "weekly": 100,
+    "modeRuns": 7927,
+    "wfRuns": 0,
+    "steps": 0,
+    "idem": 0
+  },
+  "finalConfigs": {
+    "ai_workflow_enabled": "false",
+    "ai_workflow_rollout_user_ids": "",
+    "ai_workflow_weekly_review_enabled": "false"
+  },
+  "finalRollout": {
+    "fallbackPolicy": "legacy_on_error",
+    "useWorkflow": false,
+    "reason": "workflow_disabled"
+  },
+  "summary": {
+    "pass": 16,
+    "fail": 0
+  }
+}

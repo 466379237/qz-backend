@@ -1,0 +1,11 @@
+﻿import 'dotenv/config';
+import mysql from 'mysql2/promise';
+import { CONFIG } from '../src/config/index.js';
+const conn = await mysql.createConnection(CONFIG.databaseUrl);
+const q = async (s: string, p: any[] = []) => (await conn.query(s, p as any))[0] as any[];
+console.log('runs total:', JSON.stringify(await q('SELECT COUNT(*) n FROM ai_workflow_runs')));
+console.log('channel biz runs:', JSON.stringify(await q("SELECT COUNT(*) n FROM ai_workflow_runs WHERE biz_key LIKE 'channel_holding:%'")));
+console.log('smoke runs:', JSON.stringify(await q("SELECT COUNT(*) n FROM ai_workflow_runs WHERE biz_key LIKE '%smoke%' OR biz_key LIKE 'wf%'")));
+console.log('recent runs:', JSON.stringify(await q('SELECT id, workflow_key, biz_key, status, trigger_user_id FROM ai_workflow_runs ORDER BY id DESC LIMIT 8')));
+console.log('users total:', JSON.stringify(await q('SELECT COUNT(*) n FROM users')));
+await conn.end(); process.exit(0);

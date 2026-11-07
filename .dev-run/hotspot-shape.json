@@ -1,0 +1,136 @@
+{
+  "current": {
+    "today": {
+      "sectors": 4,
+      "stockItems": 5,
+      "stockUniq": 5,
+      "etfItems": 1,
+      "etfUniq": 1,
+      "llmItems": 5,
+      "dupStockItems": 0
+    },
+    "week": {
+      "sectors": 4,
+      "stockItems": 20,
+      "stockUniq": 15,
+      "etfItems": 0,
+      "etfUniq": 0,
+      "llmItems": 20,
+      "dupStockItems": 5
+    },
+    "month": {
+      "sectors": 0,
+      "stockItems": 0,
+      "stockUniq": 0,
+      "etfItems": 0,
+      "etfUniq": 0,
+      "llmItems": 0,
+      "dupStockItems": 0
+    },
+    "fetchedAt": "2026-11-06 12:36:26"
+  },
+  "historyCommits": 12,
+  "range": {
+    "todayStockItems": {
+      "samples": 12,
+      "min": 15,
+      "max": 20
+    },
+    "weekStockItems": {
+      "samples": 12,
+      "min": 17,
+      "max": 20
+    },
+    "monthStockItems": {
+      "samples": 0,
+      "min": 0,
+      "max": 0
+    }
+  },
+  "recent": [
+    {
+      "rev": "ba2022a",
+      "fetchedAt": "2026-11-02 22:33:29",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "b1b476a",
+      "fetchedAt": "2026-10-21 21:26:22",
+      "today": 20,
+      "week": 17,
+      "month": 0
+    },
+    {
+      "rev": "f9fbe44",
+      "fetchedAt": "2026-10-20 22:57:38",
+      "today": 15,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "87daa13",
+      "fetchedAt": "2026-10-19 09:38:36",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "14e7326",
+      "fetchedAt": "2026-10-12 14:36:50",
+      "today": 20,
+      "week": 17,
+      "month": 0
+    },
+    {
+      "rev": "3f74235",
+      "fetchedAt": "2026-10-09 14:36:43",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "4a2f436",
+      "fetchedAt": "2026-10-09 09:50:36",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "9e2f691",
+      "fetchedAt": "2026-10-01 15:38:49",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "c8616c9",
+      "fetchedAt": "2026-09-30 15:52:28",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "0852538",
+      "fetchedAt": "2026-09-29 14:37:43",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "50f2706",
+      "fetchedAt": "2026-09-24 14:36:29",
+      "today": 19,
+      "week": 20,
+      "month": 0
+    },
+    {
+      "rev": "078d145",
+      "fetchedAt": "2026-09-17 14:02:24",
+      "today": 20,
+      "week": 20,
+      "month": 0
+    }
+  ]
+}

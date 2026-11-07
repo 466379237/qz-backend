@@ -1,0 +1,475 @@
+{
+  "stockPoolDuplicates": {
+    "total": 3271,
+    "active": "3267",
+    "softDeleted": "4",
+    "dupActive": {
+      "dupGroups": 0,
+      "dupRows": "0"
+    },
+    "dupAll": {
+      "dupGroups": 2,
+      "dupRows": "4"
+    }
+  },
+  "baseline": {
+    "stockPoolTotal": 3271,
+    "ledger": 0,
+    "runs": 0,
+    "sysConfigs": 64,
+    "m1": [
+      {
+        "workflow_key": "hotspot_weekly_review_v1",
+        "enabled": 0,
+        "current_version_id": 362,
+        "definition_hash": "305c14b8554ca58ab3ed559dfabca17f6a0c1b4d692db9f45ceb8da19b07082c"
+      },
+      {
+        "workflow_key": "investment_event_v1",
+        "enabled": 0,
+        "current_version_id": 299,
+        "definition_hash": "903cc90c9dc10b17a749a31b5ffb258517f9315e9fc6c8d3bbed6a26b982ddaf"
+      },
+      {
+        "workflow_key": "stock_eval_v1",
+        "enabled": 0,
+        "current_version_id": 55,
+        "definition_hash": "9023f4594e882a0f5c5bf202ec88f21a63157ffbe9db474c334da509c55f1250"
+      }
+    ]
+  },
+  "userId": 157,
+  "workflow": {
+    "workflowKey": "M2B_pool_1793947427205",
+    "workflowId": 418,
+    "versionId": 464
+  },
+  "writeSwitchKey": "ai_workflow_M2B_pool_1793947427205_write_enabled",
+  "writeSwitchOff": {
+    "runId": 682,
+    "status": "SUCCESS",
+    "poolRows": 0,
+    "ledger": 0,
+    "blockReasons": [
+      "write_switch_off"
+    ],
+    "proposal": {
+      "targetTable": "stock_pool",
+      "operation": "UPSERT",
+      "keyFields": [
+        "stockCode"
+      ],
+      "proposedRows": [
+        {
+          "stockCode": "601001",
+          "stockName": "开关关甲",
+          "securityType": "STOCK",
+          "stockSource": "热点风向",
+          "note": "M2B 测试写入",
+          "industry": null,
+          "action": "CREATE"
+        },
+        {
+          "stockCode": "601002",
+          "stockName": "开关关乙",
+          "securityType": "ETF",
+          "stockSource": "热点风向",
+          "note": "M2B 测试写入",
+          "industry": "半导体",
+          "action": "CREATE"
+        }
+      ],
+      "affectedRows": 2,
+      "wouldCreate": 2,
+      "wouldUpdate": 0
+    }
+  },
+  "writeSwitchOn": {
+    "plan": {
+      "targetTable": "stock_pool",
+      "operation": "UPSERT",
+      "keyFields": [
+        "stockCode"
+      ],
+      "proposedRows": [
+        {
+          "stockCode": "601001",
+          "stockName": "开关关甲",
+          "securityType": "STOCK",
+          "stockSource": "热点风向",
+          "note": "M2B 测试写入",
+          "industry": null,
+          "action": "CREATE"
+        },
+        {
+          "stockCode": "601002",
+          "stockName": "开关关乙",
+          "securityType": "ETF",
+          "stockSource": "热点风向",
+          "note": "M2B 测试写入",
+          "industry": "半导体",
+          "action": "CREATE"
+        }
+      ],
+      "affectedRows": 2,
+      "wouldCreate": 2,
+      "wouldUpdate": 0
+    },
+    "real": 684,
+    "mixPlanActions": [
+      "601001:UPDATE",
+      "601003:CREATE"
+    ],
+    "mixExecActions": [
+      "601001:UPDATED",
+      "601003:CREATED"
+    ],
+    "poolRows": 3
+  },
+  "crossRunConcurrency": {
+    "rowsBefore": 5,
+    "rowsAfter": 6,
+    "activeForCode": 1,
+    "allRowsForCode": 1,
+    "distribution": [
+      {
+        "status": "FULFILLED",
+        "runStatus": "SUCCESS",
+        "replay": false,
+        "created": 1,
+        "updated": 0,
+        "skipped": 0,
+        "replayed": 0
+      },
+      {
+        "status": "FULFILLED",
+        "runStatus": "SUCCESS",
+        "replay": false,
+        "created": 0,
+        "updated": 1,
+        "skipped": 0,
+        "replayed": 0
+      }
+    ]
+  },
+  "failureInjection": {
+    "triggerCreated": true,
+    "failStatus": "FAILED",
+    "failMsg": "runNo=WF418-20261106144348-3517 status=FAILED",
+    "rowsBefore": 6,
+    "rowsAfter": 6,
+    "residual": 0,
+    "ledger": 0
+  },
+  "tripleSwitchOrigin": {
+    "enabled": {
+      "config_value": "false"
+    },
+    "rollout": {
+      "config_value": ""
+    },
+    "chain": {
+      "config_value": "false"
+    }
+  },
+  "tripleSwitchCombos": [
+    {
+      "combo": "总关+链路开+写开",
+      "decision": {
+        "fallbackPolicy": "legacy_on_error",
+        "useWorkflow": false,
+        "reason": "workflow_disabled"
+      },
+      "runsBefore": 9,
+      "rowsBefore": 6
+    },
+    {
+      "combo": "总开+链路关+写开",
+      "decision": {
+        "fallbackPolicy": "legacy_on_error",
+        "useWorkflow": false,
+        "reason": "stock_eval_v1_disabled"
+      }
+    },
+    {
+      "combo": "总开+链路开+写关",
+      "decision": {
+        "fallbackPolicy": "legacy_on_error",
+        "useWorkflow": true,
+        "reason": "enabled"
+      },
+      "runStatus": "SUCCESS",
+      "rowsBefore": 6,
+      "rowsAfter": 6,
+      "blockReasons": [
+        "write_switch_off"
+      ]
+    },
+    {
+      "combo": "总开+链路开+写开",
+      "decision": {
+        "fallbackPolicy": "legacy_on_error",
+        "useWorkflow": true,
+        "reason": "enabled"
+      },
+      "runStatus": "SUCCESS",
+      "rowsBefore": 6,
+      "rowsAfter": 7,
+      "created": 1
+    }
+  ],
+  "finalBaseline": {
+    "stockPool": {
+      "total": 3271,
+      "active": "3267",
+      "softDeleted": "4",
+      "dupActive": {
+        "dupGroups": 0,
+        "dupRows": "0"
+      },
+      "dupAll": {
+        "dupGroups": 2,
+        "dupRows": "4"
+      }
+    },
+    "stockPoolTotal": 3271,
+    "ledger": 0,
+    "runs": 0,
+    "sysConfigs": 64,
+    "m1": [
+      {
+        "workflow_key": "hotspot_weekly_review_v1",
+        "enabled": 0,
+        "current_version_id": 362,
+        "definition_hash": "305c14b8554ca58ab3ed559dfabca17f6a0c1b4d692db9f45ceb8da19b07082c"
+      },
+      {
+        "workflow_key": "investment_event_v1",
+        "enabled": 0,
+        "current_version_id": 299,
+        "definition_hash": "903cc90c9dc10b17a749a31b5ffb258517f9315e9fc6c8d3bbed6a26b982ddaf"
+      },
+      {
+        "workflow_key": "stock_eval_v1",
+        "enabled": 0,
+        "current_version_id": 55,
+        "definition_hash": "9023f4594e882a0f5c5bf202ec88f21a63157ffbe9db474c334da509c55f1250"
+      }
+    ],
+    "aiTools": {
+      "total": 12,
+      "notReadOnly": 0
+    }
+  },
+  "results": [
+    {
+      "name": "存量有效行无重复（可安全加唯一约束）",
+      "pass": true,
+      "detail": "{\"dupGroups\":0,\"dupRows\":\"0\"}"
+    },
+    {
+      "name": "写开关默认关：DB 中没有任何显式开启的写开关",
+      "pass": true,
+      "detail": "[]"
+    },
+    {
+      "name": "ai_tools 仍 12 条 / 全部只读",
+      "pass": true,
+      "detail": "{\"total\":12,\"notReadOnly\":0,\"enabled\":7}"
+    },
+    {
+      "name": "写开关关：链路照常执行且 SUCCESS",
+      "pass": true,
+      "detail": "SUCCESS"
+    },
+    {
+      "name": "写开关关：业务表 0 行",
+      "pass": true,
+      "detail": "rows=0"
+    },
+    {
+      "name": "写开关关：写账本 0 行",
+      "pass": true,
+      "detail": "ledger=0"
+    },
+    {
+      "name": "写开关关：step 标记 shadowBlocked 且原因为 write_switch_off",
+      "pass": true,
+      "detail": "[\"write_switch_off\"]"
+    },
+    {
+      "name": "写开关关：would_write 仍为完整提案（表/操作/2 行 CREATE）",
+      "pass": true,
+      "detail": "{\"target\":\"stock_pool\",\"wouldCreate\":2}"
+    },
+    {
+      "name": "写开关可通过动态 key 打开并回显 true",
+      "pass": true,
+      "detail": "{\"key\":\"ai_workflow_M2B_pool_1793947427205_write_enabled\",\"value\":\"true\",\"defaultValue\":\"false\",\"description\":\"false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）\"}"
+    },
+    {
+      "name": "写开关开 + shadowMode：仍 0 行、原因为 shadow_mode",
+      "pass": true,
+      "detail": "{\"rows\":0,\"reasons\":[\"shadow_mode\"]}"
+    },
+    {
+      "name": "写开关开：真写 +2 行 / 账本 +2",
+      "pass": true,
+      "detail": "{\"rows\":2,\"ledger\":2}"
+    },
+    {
+      "name": "影子提案 CREATE 2 行 = 执行 created 2 行（判定准确）",
+      "pass": true,
+      "detail": "{\"wouldCreate\":2,\"created\":2,\"rows\":[\"CREATE\",\"CREATE\"]}"
+    },
+    {
+      "name": "影子提案 UPDATE 1 / CREATE 1，且与执行结果逐行一致",
+      "pass": true,
+      "detail": "{\"planActions\":[\"601001:UPDATE\",\"601003:CREATE\"],\"execActions\":[\"601001:UPDATED\",\"601003:CREATED\"]}"
+    },
+    {
+      "name": "更新只改名称，不覆盖既有来源/备注",
+      "pass": true,
+      "detail": "{\"updated\":1,\"skipped\":0}"
+    },
+    {
+      "name": "混合写后共 3 行",
+      "pass": true,
+      "detail": "rows=3"
+    },
+    {
+      "name": "同 run 重跑：全部 REPLAYED 且行数不变",
+      "pass": true,
+      "detail": "{\"replayed\":2,\"affected\":0,\"rows\":3}"
+    },
+    {
+      "name": "同 idemKey 重放：idempotentReplay=true 且不新建 run/不写行",
+      "pass": true,
+      "detail": "{\"replay\":true,\"rows\":\"4→4\",\"runs\":\"6→6\",\"firstRun\":687}"
+    },
+    {
+      "name": "同 (user_id, stock_code) 第二次插入被唯一键拒绝（1062）",
+      "pass": true,
+      "detail": "1062 ER_DUP_ENTRY"
+    },
+    {
+      "name": "软删后同名股票可再次插入（软删行不参与去重）",
+      "pass": true,
+      "detail": "newId=4351"
+    },
+    {
+      "name": "软删后该 (user_id, stock_code) 有效行仍只有 1 行",
+      "pass": true,
+      "detail": "active=1"
+    },
+    {
+      "name": "ODKU：并发退化分支 affectedRows=2（更新）",
+      "pass": true,
+      "detail": "affectedRows=2"
+    },
+    {
+      "name": "ODKU：只改名，保留用户来源与备注",
+      "pass": true,
+      "detail": "{\"stock_name\":\"ODKU 改名\",\"stock_source\":\"用户自定义\",\"note\":\"用户备注\"}"
+    },
+    {
+      "name": "跨 run 并发：该 (user_id, stock_code) 有效行恒为 1（无双插）",
+      "pass": true,
+      "detail": "active=1"
+    },
+    {
+      "name": "跨 run 并发：总行数只 +1",
+      "pass": true,
+      "detail": "5→6"
+    },
+    {
+      "name": "跨 run 并发：恰好 1 个 CREATED，另一个走更新/跳过/重放/被拒",
+      "pass": true,
+      "detail": "[{\"status\":\"FULFILLED\",\"created\":1,\"updated\":0,\"skipped\":0,\"replayed\":0},{\"status\":\"FULFILLED\",\"created\":0,\"updated\":1,\"skipped\":0,\"replayed\":0}]"
+    },
+    {
+      "name": "注入失败：run 以 FAILED 收尾",
+      "pass": true,
+      "detail": "runNo=WF418-20261106144348-3517 status=FAILED"
+    },
+    {
+      "name": "注入失败：整笔回滚，业务表行数不变",
+      "pass": true,
+      "detail": "6→6"
+    },
+    {
+      "name": "注入失败：无部分写入残留",
+      "pass": true,
+      "detail": "residual=0"
+    },
+    {
+      "name": "注入失败：账本同步回滚（该 run 0 行）",
+      "pass": true,
+      "detail": "ledger=0"
+    },
+    {
+      "name": "组合1 总关：useWorkflow=false / reason=workflow_disabled（整条不走）",
+      "pass": true,
+      "detail": "{\"fallbackPolicy\":\"legacy_on_error\",\"useWorkflow\":false,\"reason\":\"workflow_disabled\"}"
+    },
+    {
+      "name": "组合2 链路关：useWorkflow=false / reason=stock_eval_v1_disabled（整条不走）",
+      "pass": true,
+      "detail": "{\"fallbackPolicy\":\"legacy_on_error\",\"useWorkflow\":false,\"reason\":\"stock_eval_v1_disabled\"}"
+    },
+    {
+      "name": "组合3 写关：useWorkflow=true（链路走），但 0 行写入且原因 write_switch_off",
+      "pass": true,
+      "detail": "{\"decision\":{\"fallbackPolicy\":\"legacy_on_error\",\"useWorkflow\":true,\"reason\":\"enabled\"},\"rows\":\"6→6\",\"reasons\":[\"write_switch_off\"]}"
+    },
+    {
+      "name": "组合4 全开：useWorkflow=true 且真写 +1 行",
+      "pass": true,
+      "detail": "{\"decision\":{\"fallbackPolicy\":\"legacy_on_error\",\"useWorkflow\":true,\"reason\":\"enabled\"},\"rows\":\"6→7\",\"created\":1}"
+    },
+    {
+      "name": "stock_pool 总行数回到基线",
+      "pass": true,
+      "detail": "3271 → 3271"
+    },
+    {
+      "name": "写账本回到基线",
+      "pass": true,
+      "detail": "0 → 0"
+    },
+    {
+      "name": "run 表回到基线",
+      "pass": true,
+      "detail": "0 → 0"
+    },
+    {
+      "name": "sys_configs 回到基线（测试写开关已清除）",
+      "pass": true,
+      "detail": "64 → 64"
+    },
+    {
+      "name": "ai_tools 仍 12 条且全只读",
+      "pass": true,
+      "detail": "12 / 非只读 0"
+    },
+    {
+      "name": "M1 三链路 current_version_id 仍为 55/299/362",
+      "pass": true,
+      "detail": "[{\"key\":\"hotspot_weekly_review_v1\",\"versionId\":362},{\"key\":\"investment_event_v1\",\"versionId\":299},{\"key\":\"stock_eval_v1\",\"versionId\":55}]"
+    },
+    {
+      "name": "M1 三链路定义 hash / enabled 未变",
+      "pass": true,
+      "detail": "[{\"key\":\"hotspot_weekly_review_v1\",\"enabled\":0,\"hash\":\"305c14b8554c\"},{\"key\":\"investment_event_v1\",\"enabled\":0,\"hash\":\"903cc90c9dc1\"},{\"key\":\"stock_eval_v1\",\"enabled\":0,\"hash\":\"9023f4594e88\"}]"
+    },
+    {
+      "name": "所有写开关最终为关",
+      "pass": true,
+      "detail": "[]"
+    }
+  ],
+  "summary": {
+    "pass": 41,
+    "fail": 0
+  }
+}

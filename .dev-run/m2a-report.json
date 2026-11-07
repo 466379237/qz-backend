@@ -1,0 +1,288 @@
+{
+  "aiToolsBefore": {
+    "total": 12,
+    "notReadOnly": 0,
+    "enabled": 7
+  },
+  "userId": 151,
+  "workflow": {
+    "workflowKey": "M2A_pool_1793943456228",
+    "workflowId": 361,
+    "versionId": 399
+  },
+  "shadow": {
+    "runId": 619,
+    "wouldWrite": {
+      "shadowBlocked": true,
+      "wouldWrite": {
+        "nodeKey": "write",
+        "nodeType": "rule",
+        "handlerKey": "write.stockpool.upsertFromHotspot",
+        "target": "stock_pool",
+        "params": {
+          "writeKey": "write.stockpool.upsertFromHotspot",
+          "operation": "UPSERT",
+          "affectedRows": 2
+        },
+        "summary": "将向 stock_pool 写入 2 行（新建 2 / 更新 0 / 跳过 0）",
+        "write": {
+          "targetTable": "stock_pool",
+          "operation": "UPSERT",
+          "keyFields": [
+            "stockCode"
+          ],
+          "proposedRows": [
+            {
+              "stockCode": "600011",
+              "stockName": "影子甲",
+              "securityType": "STOCK",
+              "stockSource": "热点风向",
+              "note": "M2A 测试写入",
+              "industry": null,
+              "action": "CREATE"
+            },
+            {
+              "stockCode": "600012",
+              "stockName": "影子乙",
+              "securityType": "ETF",
+              "stockSource": "热点风向",
+              "note": "M2A 测试写入",
+              "industry": null,
+              "action": "CREATE"
+            }
+          ],
+          "affectedRows": 2,
+          "wouldCreate": 2,
+          "wouldUpdate": 0
+        }
+      }
+    }
+  },
+  "real": {
+    "runId": 620,
+    "nodeOutput": {
+      "writeKey": "write.stockpool.upsertFromHotspot",
+      "handlerKey": "write.stockpool.upsertFromHotspot",
+      "targetTable": "stock_pool",
+      "operation": "UPSERT",
+      "affectedRows": 3,
+      "createdRows": 3,
+      "updatedRows": 0,
+      "skippedRows": 0,
+      "replayedRows": 0,
+      "rows": [
+        {
+          "writeKey": "600011",
+          "action": "CREATED",
+          "rowId": 4285
+        },
+        {
+          "writeKey": "600012",
+          "action": "CREATED",
+          "rowId": 4286
+        },
+        {
+          "writeKey": "600013",
+          "action": "CREATED",
+          "rowId": 4287
+        }
+      ]
+    }
+  },
+  "concurrency": {
+    "fulfilled": [
+      {
+        "runNo": "WF361-20261106133736-5809"
+      }
+    ],
+    "rejected": [
+      "幂等键 M2A:con:1793943456715 的 run 正在建立，请稍后重试"
+    ]
+  },
+  "failure": {
+    "triggerCreated": true,
+    "threw": false,
+    "runFailed": true,
+    "status": "FAILED",
+    "message": "runNo=WF361-20261106133736-6276 status=FAILED",
+    "poolRows": 5,
+    "partialRows": 0,
+    "ledger": 0
+  },
+  "baseline": {
+    "ledgerBefore": 0,
+    "ledgerAfter": 0,
+    "runsBefore": 0,
+    "runsAfter": 0,
+    "aiTools": {
+      "total": 12,
+      "notReadOnly": 0
+    }
+  },
+  "results": [
+    {
+      "name": "写注册表只有 1 个入口且与 ai_tools 无交集",
+      "pass": true,
+      "detail": "write.stockpool.upsertFromHotspot"
+    },
+    {
+      "name": "handler 可从注册表取回",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "测试用户初始股池为空",
+      "pass": true,
+      "detail": "rows=0"
+    },
+    {
+      "name": "影子 run 状态 SUCCESS",
+      "pass": true,
+      "detail": "SUCCESS"
+    },
+    {
+      "name": "影子：业务表行数 0 变化",
+      "pass": true,
+      "detail": "rows=0"
+    },
+    {
+      "name": "影子：写账本 0 行",
+      "pass": true,
+      "detail": "ledger=0"
+    },
+    {
+      "name": "影子：step 标记 shadowBlocked",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "would_write 含目标表/操作/行数",
+      "pass": true,
+      "detail": "{\"targetTable\":\"stock_pool\",\"operation\":\"UPSERT\",\"affectedRows\":2}"
+    },
+    {
+      "name": "would_write 含每行关键字段值",
+      "pass": true,
+      "detail": "[{\"stockCode\":\"600011\",\"stockName\":\"影子甲\",\"securityType\":\"STOCK\",\"stockSource\":\"热点风向\",\"note\":\"M2A 测试写入\",\"industry\":null,\"action\":\"CREATE\"},{\"stockCode\":\"600012\",\"stockName\":\"影子乙\",\"securityType\":\"ETF\",\"stockSource\":\"热点风向\",\"note\":\"M2A 测试写入\",\"industry\":null,\"action\":\"CREATE\"}]"
+    },
+    {
+      "name": "正常 run 状态 SUCCESS",
+      "pass": true,
+      "detail": "SUCCESS"
+    },
+    {
+      "name": "业务表行数 +3",
+      "pass": true,
+      "detail": "rows=3"
+    },
+    {
+      "name": "写账本 +3",
+      "pass": true,
+      "detail": "ledger=3"
+    },
+    {
+      "name": "节点输出 affectedRows=3 / created=3",
+      "pass": true,
+      "detail": "{\"affectedRows\":3,\"createdRows\":3}"
+    },
+    {
+      "name": "字段值可核对：名称/来源/备注",
+      "pass": true,
+      "detail": "{\"name\":\"影子甲\",\"source\":\"热点风向\",\"note\":\"M2A 测试写入\"}"
+    },
+    {
+      "name": "ETF 类型与行业落到库",
+      "pass": true,
+      "detail": "{\"type\":\"ETF\",\"industry\":\"半导体\"}"
+    },
+    {
+      "name": "同 run 重跑：全部 REPLAYED",
+      "pass": true,
+      "detail": "{\"replayed\":3,\"affected\":0}"
+    },
+    {
+      "name": "同 run 重跑：行数不变",
+      "pass": true,
+      "detail": "rows=3"
+    },
+    {
+      "name": "同 idemKey 重放：idempotentReplay=true",
+      "pass": true,
+      "detail": "runNo=WF361-20261106133736-8193"
+    },
+    {
+      "name": "同 idemKey 重放：不新建 run",
+      "pass": true,
+      "detail": "2 → 2"
+    },
+    {
+      "name": "同 idemKey 重放：行数不变",
+      "pass": true,
+      "detail": "rows=3"
+    },
+    {
+      "name": "并发后业务表只 +2（无重复写）",
+      "pass": true,
+      "detail": "rows=5, 并发新增=2"
+    },
+    {
+      "name": "并发只有一个真执行，另一个重放或被拒",
+      "pass": true,
+      "detail": "{\"fulfilled\":[{\"status\":\"SUCCESS\"}],\"rejected\":[\"幂等键 M2A:con:1793943456715 的 run 正在建立，请稍后重试\"]}"
+    },
+    {
+      "name": "注入失败：run 以 FAILED 收尾（返回 FAILED 或抛错）",
+      "pass": true,
+      "detail": "runNo=WF361-20261106133736-6276 status=FAILED"
+    },
+    {
+      "name": "注入失败：前两行被整笔回滚（0 行残留）",
+      "pass": true,
+      "detail": "rows=5, 残留=0"
+    },
+    {
+      "name": "注入失败：账本同步回滚",
+      "pass": true,
+      "detail": "ledger=0"
+    },
+    {
+      "name": "写 handler 未声明 writeEffect → 拒绝",
+      "pass": true,
+      "detail": "节点 write 引用了写 handler write.stockpool.upsertFromHotspot 但未声明 writeEffect=true：写节点必须显式声明"
+    },
+    {
+      "name": "未注册写 handler → 拒绝",
+      "pass": true,
+      "detail": "写节点 handler 未注册: write / write.evil.dropTable（writeEffect=true 只允许引用写注册表）"
+    },
+    {
+      "name": "config 传表名 → 拒绝",
+      "pass": true,
+      "detail": "节点 write 的 config 字段 [table] 未在 handler write.stockpool.upsertFromHotspot 的白名单内（允许: items, note）"
+    },
+    {
+      "name": "写入严格按 userId 隔离",
+      "pass": true,
+      "detail": "otherUser rows=0"
+    },
+    {
+      "name": "写账本回到基线",
+      "pass": true,
+      "detail": "0 → 0"
+    },
+    {
+      "name": "run 表回到基线",
+      "pass": true,
+      "detail": "0 → 0"
+    },
+    {
+      "name": "ai_tools 仍是 12 条且全部只读",
+      "pass": true,
+      "detail": "12 / 非只读 0"
+    }
+  ],
+  "summary": {
+    "pass": 32,
+    "fail": 0
+  }
+}

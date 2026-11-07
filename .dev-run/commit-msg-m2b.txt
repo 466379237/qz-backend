@@ -1,0 +1,27 @@
+fix(ai-workflow): stock_pool 软删感知唯一约束 + 独立写开关（M2-B 上线前缺口 1/4）
+
+缺口 1：stock_pool 缺库级唯一约束，跨 run 并发存在双插窗口
+- 迁移 174：STORED 生成列 active_uniq_key = CASE WHEN deleted_at IS NULL
+  THEN CONCAT(user_id, ':', stock_code) ELSE NULL END + UNIQUE KEY
+  uk_stock_pool_active_user_code。软删行恒为 NULL，MySQL 唯一索引对 NULL 不去重，
+  从而保留“软删后可重新入库”的语义（与 171 scheduled_ai_runs 同一坑位同一解法）
+- 写节点 INSERT 改 ON DUPLICATE KEY UPDATE（id = LAST_INSERT_ID(id)），
+  只补名称/来源/备注/行业/证券类型，绝不覆盖用户风控字段
+- 本连接下 affectedRows 不可靠（插入=1、命中无变更=1、命中有变更=2），
+  故用“本轮生成 uuid 反查该行”判定 CREATED，affectedRows=2 记 UPDATED，
+  其余记 SKIPPED，避免并发退化分支被误记为新建
+- 影子提案仍按读-判-写产出 CREATE/UPDATE/SKIPPED，逐行与执行结果一致
+
+缺口 4：独立写开关 ai_workflow_<workflowKey>_write_enabled
+- 默认关：缺省或非 true/1 一律视为关，未显式开启的链路只产提案
+- 三层“与”关系：总开关 ai_workflow_enabled → 链路开关 → 写开关，任一关即不真写
+- 链路开、写关时链路照常执行（run SUCCESS），writeEffect 节点只产提案，
+  step 上写 writeBlockReasons=['write_switch_off'] 供审计溯源
+- rollout 层补 4 条写开关配置定义，updateWorkflowConfig 支持动态写开关 key
+
+验证：scripts/m2b-write-hardening.ts（41 项断言全 PASS）
+存量重复：总 3271 / 有效 3267 / 软删 4；有效行重复组 0、重复行 0（可安全加约束）
+跨 run 并发：两 run 同 (user_id, stock_code) → CREATED 1 + UPDATED 1，有效行恒为 1
+幂等：同 run 重跑全部 REPLAYED（affected 0）；同 idemKey 重放不新建 run、不写行
+失败注入：BEFORE INSERT 触发器报错 → run FAILED、整笔回滚、0 残留、账本 0
+收尾：stock_pool 3271→3271、账本 0、run 0、sys_configs 64、写开关全部复原为关
