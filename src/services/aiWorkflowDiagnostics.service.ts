@@ -16,6 +16,7 @@ import {
   type WorkflowRunOutcome,
 } from '../modules/ai-workflow/types.js';
 import { aiWorkflowAuthoringService } from './aiWorkflowAuthoring.service.js';
+import { stockEvalService } from '../modules/data-analysis/providers/business/stockEval.provider.js';
 
 /**
  * 编辑器诊断能力（U2）：
@@ -108,6 +109,26 @@ function collectWarnings(definition: WorkflowDefinition): string[] {
   return warnings;
 }
 
+/**
+ * 试运行的 K 兜底。
+ *
+ * stock_eval_v1 的 evaluate 节点在 llm.handler 内按 sys_configs
+ * （stock_ai_mode_id → stock_eval_ai_mode_id → 名称）解析模式，定义里没有任何模式线索，
+ * 预检只能给保守上界 9（最大 8 角色 + 1）。这里复用同一个解析函数拿真实模式，
+ * 让估算收敛到「角色数 + 1」（4 角色 → 5），避免把真实只要 5 次的链路误判为超配额。
+ * 只用于试运行/诊断的预估，不参与运行时取数，也不改变线上链路。
+ */
+async function resolveChainFallbackModeId(workflowKey: string): Promise<number | null> {
+  if (workflowKey !== 'stock_eval_v1') return null;
+  try {
+    const mode = await stockEvalService.resolveStockEvalAiMode({ requireEnabled: false });
+    const id = Number(mode?.id);
+    return Number.isFinite(id) && id > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 class AiWorkflowDiagnosticsService {
   /**
    * 草稿试运行。
@@ -134,13 +155,33 @@ class AiWorkflowDiagnosticsService {
       // 与 saveDraft / publish 同一套校验：类型规范化 + 配置白名单 + 图校验 + tool 登记
       const definition = await aiWorkflowAuthoringService.validateDefinition(rawDefinition);
       assertWorkflowHandlers(definition);
-      const config = await loadEngineConfig();
-      const limits = resolveEffectiveLimits(definition, config);
       const warnings = collectWarnings(definition);
 
+      // 编辑器只回传 nodes/edges 时 limits 会缺失，直接退到全局默认（4），
+      // 与线上生效值（stock_eval_v1 = 6）不一致；试运行用线上版本 limits 兜底并显式提示，
+      // 避免「明明线上够用，试运行却被预检拒掉」。
+      // normalizeDefinition 会把 limits 规范成含 undefined 字段的对象，这里只数「真正声明了数值」的键
+      const declaredLimitKeys = definition.limits && typeof definition.limits === 'object'
+        ? Object.values(definition.limits).filter((v) => typeof v === 'number' && Number.isFinite(v)).length
+        : 0;
+      if (!declaredLimitKeys && workflow.currentVersionId) {
+        const published = await aiWorkflowAuthoringService.getVersionDefinition(workflow.currentVersionId);
+        if (published?.limits && Object.keys(published.limits).length) {
+          definition.limits = published.limits;
+          warnings.push(
+            `请求定义未声明 limits，已继承线上版本配额（maxLlmCalls=${published.limits.maxLlmCalls ?? '默认'}）`,
+          );
+        }
+      }
+
+      const config = await loadEngineConfig();
+      const limits = resolveEffectiveLimits(definition, config);
+      const factors = await resolveDefinitionLlmCallFactors(definition, input, {
+        fallbackModeId: await resolveChainFallbackModeId(workflow.workflowKey),
+      });
+      const estimate = estimateExpectedLlmCalls(definition, input, limits.batchMaxItems, factors);
+
       if (mode === 'validate_only') {
-        const factors = await resolveDefinitionLlmCallFactors(definition, input);
-        const estimate = estimateExpectedLlmCalls(definition, input, limits.batchMaxItems, factors);
         return {
           mode,
           valid: true,
@@ -179,6 +220,8 @@ class AiWorkflowDiagnosticsService {
         input,
         bizKey: body?.bizKey ?? null,
         shadowMode: true,
+        // 与 validate_only 用同一份收敛后的估算，替代引擎的静态保守上界（否则 9 > 6 必被拒）
+        expectedLlmCalls: estimate.value,
       });
       return {
         mode,

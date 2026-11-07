@@ -707,6 +707,21 @@ class AiWorkflowAuthoringService {
   }
 
   /**
+   * 取指定版本的定义 JSON。
+   * 用途：编辑器只回传 nodes/edges 时，试运行用线上版本的 limits 兜底，
+   * 避免整条链路的配额退回到全局默认值（与线上生效值不一致）。
+   */
+  async getVersionDefinition(versionId: number): Promise<any | null> {
+    if (!Number.isFinite(versionId) || versionId <= 0) return null;
+    const [row] = await getDb()
+      .select({ definition: aiWorkflowVersions.definition })
+      .from(aiWorkflowVersions)
+      .where(eq(aiWorkflowVersions.id, versionId))
+      .limit(1);
+    return row?.definition ?? null;
+  }
+
+  /**
    * tool 节点的 tool_key 必须是 ai_tools 里已登记、且 read_only=1 的工具。
    * 这样编辑期就挡住「随便写个外部 key」，不用等执行时才报 TOOL_NOT_ALLOWED。
    */

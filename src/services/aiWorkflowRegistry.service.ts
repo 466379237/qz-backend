@@ -185,6 +185,10 @@ class AiWorkflowRegistryService {
     let selectedVersion: Record<string, any> | null = null;
     let nodes: any[] = [];
     let edges: any[] = [];
+    /** 链路级配额/图版本：编辑器「读出来再保存/试运行」必须原样带走，
+     *  否则 limits 丢失会回落到全局默认（ai_workflow_max_llm_calls），与线上生效值不一致 */
+    let limits: Record<string, any> | null = null;
+    let schemaVersion: number | null = null;
     if (selected) {
       const [versionRow] = await db
         .select({ id: aiWorkflowVersions.id, versionNo: aiWorkflowVersions.versionNo, definition: aiWorkflowVersions.definition })
@@ -193,6 +197,8 @@ class AiWorkflowRegistryService {
         .limit(1);
       const definition: any = versionRow?.definition ?? null;
       edges = Array.isArray(definition?.edges) ? definition.edges : [];
+      limits = definition?.limits && typeof definition.limits === 'object' ? definition.limits : null;
+      schemaVersion = Number.isFinite(Number(definition?.schemaVersion)) ? Number(definition.schemaVersion) : null;
 
       // 节点表是执行事实源；历史版本可能未落节点表，回退 definition.nodes
       // 画布坐标与 v2 契约字段（outputs/inputs/onError/...）只存在于 definition.nodes，节点表无对应列，
@@ -261,6 +267,8 @@ class AiWorkflowRegistryService {
         : null,
       versions: versionItems,
       selectedVersion,
+      schemaVersion,
+      limits,
       nodes,
       edges,
     };

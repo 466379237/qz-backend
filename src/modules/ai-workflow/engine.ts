@@ -1827,6 +1827,9 @@ export async function runWorkflowWithDefinition(options: {
   input?: Record<string, any>;
   bizKey?: string | null;
   shadowMode?: boolean;
+  /** 调用方按「本次真实 N × K」算出的预期调用数；试运行用它替代静态保守上界，
+   *  避免「定义里没有模式线索」的链路被 8+1 的保守估值误拦 */
+  expectedLlmCalls?: number | null;
 }): Promise<WorkflowRunOutcome> {
   const config = await loadEngineConfig();
   assertHandlers(options.definition);
@@ -1857,6 +1860,7 @@ export async function runWorkflowWithDefinition(options: {
     resumeOutputs: {},
     isResume: false,
     shadowMode: Boolean(options.shadowMode),
+    expectedLlmCalls: options.expectedLlmCalls ?? null,
   });
 }
 

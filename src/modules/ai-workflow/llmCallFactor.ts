@@ -72,20 +72,33 @@ export async function resolveModeLlmCallFactor(modeId: number | null | undefined
   return llmCallFactorFromModeRow(rows[0] ?? null);
 }
 
+export interface ResolveFactorOptions {
+  /**
+   * 定义里没有模式线索时由调用方补一个默认模式 id。
+   * 目前只有 stock_eval_v1：它的 llm 节点在 handler 内按 sys_configs 解析模式，
+   * 定义里既没有 modeId 也没有 modeFromInput，预检只能给保守上界 9。
+   * 仅供试运行/诊断预估使用，不参与运行时取数。
+   */
+  fallbackModeId?: number | null;
+}
+
 /**
  * 为定义里的每个 llm 节点解出 K。
  *
- * 取数顺序与 llm.handler 保持一致：directModel → config.modeId → config.modeFromInput → 未知。
+ * 取数顺序与 llm.handler 保持一致：directModel → config.modeId → config.modeFromInput →
+ * options.fallbackModeId（调用方补充）→ 未知。
  * 最后一种（stock_eval_v1 由 handler 内按证券类型选模式）在预检阶段无法确定，
  * 直接给保守上界，而不是假装 1 次。
  */
 export async function resolveDefinitionLlmCallFactors(
   definition: WorkflowDefinition,
   input: Record<string, any>,
+  options?: ResolveFactorOptions,
 ): Promise<Map<string, LlmCallFactor>> {
   const result = new Map<string, LlmCallFactor>();
   const cache = new Map<number, LlmCallFactor>();
   const nodes = definition.nodes ?? [];
+  const fallbackModeId = Number(options?.fallbackModeId ?? 0);
 
   for (const node of nodes) {
     if (node.nodeType !== 'llm') continue;
@@ -100,6 +113,9 @@ export async function resolveDefinitionLlmCallFactors(
     if (!Number.isFinite(modeId) || modeId <= 0) {
       const field = typeof config.modeFromInput === 'string' ? config.modeFromInput.trim() : '';
       if (field) modeId = Number(input?.[field]);
+    }
+    if (!Number.isFinite(modeId) || modeId <= 0) {
+      modeId = Number.isFinite(fallbackModeId) && fallbackModeId > 0 ? fallbackModeId : 0;
     }
     if (!Number.isFinite(modeId) || modeId <= 0) {
       result.set(node.nodeKey, CONSERVATIVE);
