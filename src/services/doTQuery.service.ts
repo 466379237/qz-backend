@@ -264,21 +264,25 @@ export class DoTQueryService {
     ];
     const now = new Date();
     // 时间窗在 JS 侧判定（原因同统一列表：DATETIME 驱动时区与 raw sql Date 参数格式不一致）
+    const activeCodes = await this.activeRecordCodes(userId);
     const watchRows = await db
       .select({
+        stockCode: doTWatchStocks.stockCode,
         status: doTWatchStocks.monitorStatus,
         endAt: doTWatchStocks.monitorEndAt,
       })
       .from(doTWatchStocks)
       .where(and(...watchBase));
+    // 与统一列表同口径：监听侧只统计「正在做T还没结束」的股票，避免统计条与列表对不上
+    const watchScopeRows = watchRows.filter((row) => activeCodes.has(row.stockCode));
     const toTime = (value: unknown) => {
       const date = value instanceof Date ? value : new Date(String(value));
       return Number.isNaN(date.getTime()) ? 0 : date.getTime();
     };
-    const watchExpired = watchRows.filter((row) => row.status === DOT_WATCH_STATUS.EXPIRED
+    const watchExpired = watchScopeRows.filter((row) => row.status === DOT_WATCH_STATUS.EXPIRED
       || toTime(row.endAt) <= now.getTime()).length;
-    const monitoring = watchRows.length - watchExpired;
-    const watchTotal = watchRows.length;
+    const monitoring = watchScopeRows.length - watchExpired;
+    const watchTotal = watchScopeRows.length;
 
     return {
       pendingBuy,
@@ -359,6 +363,20 @@ export class DoTQueryService {
       }
       return { batchId, updatedIds: ids, failed: [] as Array<{ id: number; reason: string }> };
     });
+  }
+
+  /** 存在未完成做T 记录（OPEN/PARTIAL）的股票集合（统计条监听侧口径） */
+  private async activeRecordCodes(userId: number): Promise<Set<string>> {
+    const db = getDb();
+    const rows = await db
+      .select({ stockCode: intradayTRecords.stockCode })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        isNull(intradayTRecords.deletedAt),
+        inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
+      ));
+    return new Set(rows.map((row) => row.stockCode));
   }
 }
 

@@ -3,12 +3,7 @@ import { serve } from '@hono/node-server';
 import app from './app.js';
 import { initDatabase } from './config/database.js';
 import { logger } from './utils/logger.js';
-import { startScheduledPlanRunner } from './jobs/scheduledPlanRunner.js';
-import { startGridTradingMonitorRunner } from './jobs/gridTradingMonitorRunner.js';
-import { startDoTMonitorRunner } from './jobs/doTMonitorRunner.js';
-import { startAnalyticsCleanupRunner } from './jobs/analyticsCleanupRunner.js';
-import { startAiWorkflowWriteClaimsCleanupRunner } from './jobs/aiWorkflowWriteClaimsCleanupRunner.js';
-import { startAiWorkflowAuditCleanupRunner } from './jobs/aiWorkflowAuditCleanupRunner.js';
+import { startScheduler } from './jobs/scheduler.js';
 import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
 import { initToolHandlerRegistry } from './modules/ai-workflow/handlers/tool.handler.js';
 import { interruptStaleRuns } from './modules/ai-workflow/runRegistry.js';
@@ -57,35 +52,12 @@ async function main() {
     (info) => {
       logger.info(`服务已启动: http://localhost:${info.port}`);
       logger.info(`健康检查: http://localhost:${info.port}/api/health`);
-      // 数据库就绪后注册定时计划扫描 + 网格交易监控
+      // 数据库就绪后启动统一调度器（任务注册表见 jobs/tasks/index.ts）
       try {
-        startScheduledPlanRunner();
+        startScheduler();
       } catch (err: any) {
-        logger.warn(`定时计划调度器启动失败: ${err.message}`);
+        logger.warn(`统一调度器启动失败: ${err.message}`);
       }
-      try {
-        startGridTradingMonitorRunner();
-      } catch (err: any) {
-        logger.warn(`网格交易监控调度器启动失败: ${err.message}`);
-      }
-      try {
-        startDoTMonitorRunner();
-      } catch (err: any) {
-        logger.warn(`做T监控调度器启动失败: ${err.message}`);
-      }
-      try {
-        startAnalyticsCleanupRunner();
-      } catch (err: any) {
-        logger.warn(`埋点清理调度器启动失败: ${err.message}`);
-      }
-      // 批次占位清理：启动时读保留期配置是异步的，失败只告警不阻断启动
-      void startAiWorkflowWriteClaimsCleanupRunner().catch((err: any) => {
-        logger.warn(`AI 工作流批次占位清理调度器启动失败: ${err.message}`);
-      });
-      // 审计清理：同上，只增表的 TTL，失败不影响主服务
-      void startAiWorkflowAuditCleanupRunner().catch((err: any) => {
-        logger.warn(`AI 工作流审计清理调度器启动失败: ${err.message}`);
-      });
     }
   );
 }

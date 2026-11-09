@@ -12,7 +12,7 @@ export interface WriteNodeSpec {
   writeKey: string;
   /** 唯一目标表（写死，不接受运行期传入） */
   targetTable: string;
-  operation: 'INSERT' | 'UPSERT';
+  operation: 'INSERT' | 'UPSERT' | 'DELETE';
   /** 允许写入的列（白名单） */
   allowedFields: readonly string[];
   /** 行级幂等键字段 */
@@ -33,9 +33,72 @@ export const STOCK_POOL_WRITE_SPEC: WriteNodeSpec = {
   configKeys: ['items', 'note', 'batchKey'],
 };
 
+/** 做T 聊天登记写节点：只写 intraday_t_records，数据来自用户确认后的草稿 */
+export const DOT_CHAT_WRITE_SPEC: WriteNodeSpec = {
+  writeKey: 'write.dot.createRecords',
+  targetTable: 'intraday_t_records',
+  operation: 'INSERT',
+  allowedFields: [
+    'direction', 'stockCode', 'stockName', 'openPrice', 'openQty', 'openTime',
+    'targetMode', 'targetRate', 'source', 'note',
+  ],
+  keyFields: ['idempotencyKey'],
+  maxRowsPerRun: 10,
+  configKeys: [],
+};
+
+/** 聊天渠道商管理：新增渠道商（channels） */
+export const CHANNEL_CREATE_WRITE_SPEC: WriteNodeSpec = {
+  writeKey: 'write.channel.create',
+  targetTable: 'channels',
+  operation: 'INSERT',
+  allowedFields: ['name', 'remark', 'enabled'],
+  keyFields: ['name'],
+  maxRowsPerRun: 1,
+  configKeys: ['params'],
+};
+
+/** 聊天渠道商管理：软删渠道商（channels，连带其下股票由 service 处理） */
+export const CHANNEL_DELETE_WRITE_SPEC: WriteNodeSpec = {
+  writeKey: 'write.channel.delete',
+  targetTable: 'channels',
+  operation: 'DELETE',
+  allowedFields: ['channelId'],
+  keyFields: ['channelId'],
+  maxRowsPerRun: 1,
+  configKeys: ['params'],
+};
+
+/** 聊天渠道商管理：给渠道商新增推荐股票（channel_stocks） */
+export const CHANNEL_STOCK_ADD_WRITE_SPEC: WriteNodeSpec = {
+  writeKey: 'write.channel.stock.add',
+  targetTable: 'channel_stocks',
+  operation: 'INSERT',
+  allowedFields: ['channelId', 'stockCode', 'stockName', 'buyRange', 'stopLossRange', 'position', 'note'],
+  keyFields: ['channelId', 'stockCode'],
+  maxRowsPerRun: 1,
+  configKeys: ['params'],
+};
+
+/** 聊天渠道商管理：软删渠道商下的股票（channel_stocks） */
+export const CHANNEL_STOCK_DELETE_WRITE_SPEC: WriteNodeSpec = {
+  writeKey: 'write.channel.stock.delete',
+  targetTable: 'channel_stocks',
+  operation: 'DELETE',
+  allowedFields: ['channelId', 'stockId', 'stockCode'],
+  keyFields: ['stockId'],
+  maxRowsPerRun: 1,
+  configKeys: ['params'],
+};
+
 /** 写节点静态契约表（编译期固定；数据库/配置无法新增条目） */
 export const WRITE_NODE_SPECS: Record<string, WriteNodeSpec> = {
   [STOCK_POOL_WRITE_SPEC.writeKey]: STOCK_POOL_WRITE_SPEC,
+  [DOT_CHAT_WRITE_SPEC.writeKey]: DOT_CHAT_WRITE_SPEC,
+  [CHANNEL_CREATE_WRITE_SPEC.writeKey]: CHANNEL_CREATE_WRITE_SPEC,
+  [CHANNEL_DELETE_WRITE_SPEC.writeKey]: CHANNEL_DELETE_WRITE_SPEC,
+  [CHANNEL_STOCK_ADD_WRITE_SPEC.writeKey]: CHANNEL_STOCK_ADD_WRITE_SPEC,
+  [CHANNEL_STOCK_DELETE_WRITE_SPEC.writeKey]: CHANNEL_STOCK_DELETE_WRITE_SPEC,
 };
 
 /** 按 writeKey 取静态契约 */

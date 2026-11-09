@@ -15,6 +15,7 @@ import {
 } from '../db/schema.js';
 import { DoTError, formatLocalDateTime, num } from '../utils/doTCommon.js';
 import { loadDoTConfig } from './doTConfig.service.js';
+import { DOT_STATUS } from '../constants/doTParams.js';
 
 export interface ListAlertsParams {
   /** 起始时间（ISO/YYYY-MM-DD HH:mm:ss），默认今天 00:00 */
@@ -43,6 +44,8 @@ export interface DoTAlertItem {
   delivered: boolean;
   read: boolean;
   mutedUntil: string | null;
+  /** 监听类提醒：该股当前是否仍有未完成做T记录（决定「前往处理」跳做T页还是关注股票页） */
+  hasActiveRecord: boolean;
 }
 
 class DoTAlertService {
@@ -105,11 +108,30 @@ class DoTAlertService {
       const watchRows = await getDb()
         .select({
           id: doTWatchStocks.id,
+          stockCode: doTWatchStocks.stockCode,
           stockName: doTWatchStocks.stockName,
         })
         .from(doTWatchStocks)
         .where(inArray(doTWatchStocks.id, watchIds));
       for (const w of watchRows) nameMap.set(`w${w.id}`, w.stockName);
+    }
+
+    // 监听类提醒：补充「该股是否仍有未完成做T记录」，前端据此决定跳做T页还是关注股票页
+    const watchCodes = [...new Set(rows
+      .filter((r) => r.watchId !== null && r.watchId !== undefined)
+      .map((r) => r.stockCode))];
+    const activeWatchCodes = new Set<string>();
+    if (watchCodes.length > 0) {
+      const activeRows = await getDb()
+        .select({ stockCode: intradayTRecords.stockCode })
+        .from(intradayTRecords)
+        .where(and(
+          eq(intradayTRecords.userId, userId),
+          isNull(intradayTRecords.deletedAt),
+          inArray(intradayTRecords.stockCode, watchCodes),
+          inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
+        ));
+      for (const r of activeRows) activeWatchCodes.add(r.stockCode);
     }
 
     return rows.map((r) => ({
@@ -129,6 +151,7 @@ class DoTAlertService {
       delivered: r.deliveredAt !== null && r.deliveredAt !== undefined,
       read: r.readAt !== null && r.readAt !== undefined,
       mutedUntil: formatLocalDateTime(r.mutedUntil),
+      hasActiveRecord: r.watchId !== null && r.watchId !== undefined && activeWatchCodes.has(r.stockCode),
     }));
   }
 
@@ -202,6 +225,7 @@ class DoTAlertService {
   /** 单行出参（名称在单条操作时从关联表补；取不到回退代码） */
   private async formatRow(row: typeof intradayTAlerts.$inferSelect): Promise<DoTAlertItem> {
     let stockName = row.stockCode;
+    let hasActiveRecord = false;
     if (row.recordId) {
       const [r] = await getDb()
         .select({ stockName: intradayTRecords.stockName })
@@ -216,6 +240,18 @@ class DoTAlertService {
         .where(eq(doTWatchStocks.id, row.watchId))
         .limit(1);
       if (w) stockName = w.stockName;
+      // 监听类：该股是否仍有未完成做T记录（决定前端跳转页）
+      const [active] = await getDb()
+        .select({ id: intradayTRecords.id })
+        .from(intradayTRecords)
+        .where(and(
+          eq(intradayTRecords.userId, row.userId),
+          eq(intradayTRecords.stockCode, row.stockCode),
+          isNull(intradayTRecords.deletedAt),
+          inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
+        ))
+        .limit(1);
+      hasActiveRecord = Boolean(active);
     }
     return {
       id: row.uuid,
@@ -234,6 +270,7 @@ class DoTAlertService {
       delivered: row.deliveredAt !== null && row.deliveredAt !== undefined,
       read: row.readAt !== null && row.readAt !== undefined,
       mutedUntil: formatLocalDateTime(row.mutedUntil),
+      hasActiveRecord,
     };
   }
 }

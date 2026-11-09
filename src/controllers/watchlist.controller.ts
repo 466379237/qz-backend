@@ -14,7 +14,9 @@ export const watchlistController = {
       // 白名单收窄：非法 status 直接丢弃（按不过滤处理），避免脏参数进 SQL
       const status = toWatchlistStatus(c.req.query('status'));
       const stockCode = c.req.query('stockCode');
-      const result = await watchlistService.getList(userId, status, stockCode);
+      // 关注股票页按需回填实时行情（与做T列表同源）；其他页面不传，保持原行为
+      const withQuote = c.req.query('withQuote') === '1';
+      const result = await watchlistService.getList(userId, status, stockCode, withQuote);
       return c.json(success(result));
     } catch (error: any) {
       logger.error('查询关注列表失败:', error.message);

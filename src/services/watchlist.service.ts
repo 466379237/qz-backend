@@ -3,6 +3,7 @@ import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { watchlist, stockPrices, stockAssessmentConditions, dataDicts } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
+import { doTQuoteService } from './doTQuote.service.js';
 import type { CreateWatchlistDto, UpdateWatchlistDto, PromoteDto } from '../types/index.js';
 
 /** 关注列表状态枚举（与 schema 的 mysqlEnum('status', [...]) 保持一致） */
@@ -44,7 +45,7 @@ export class WatchlistService {
   /**
    * 查询关注列表
    */
-  async getList(userId: number, status?: WatchlistStatus, stockCode?: string) {
+  async getList(userId: number, status?: WatchlistStatus, stockCode?: string, withQuote = false) {
     const db = getDb();
     const conditions: any[] = [eq(watchlist.userId, userId), isNull(watchlist.deletedAt)];
 
@@ -90,10 +91,35 @@ export class WatchlistService {
       for (const d of dictRows) labelMap[d.dictValue] = d.dictLabel;
     }
 
-    return rows.map(r => ({
+    const mapped = rows.map(r => ({
       ...r,
       assessmentMet: (condByCode[r.stockCode] || []).map(v => ({ value: v, label: labelMap[v] || v })),
+      // 行情默认空，仅在 withQuote=true 时回填（避免首页/复盘等既有调用被额外取价拖慢）
+      currentPrice: null as number | null,
+      priceDirection: null as 'up' | 'down' | 'flat' | null,
+      changePct: null as number | null,
+      fetchIntervalSec: null as number | null,
+      divergence: null as 'top' | 'bottom' | null,
+      quoteReason: 'not_applicable' as string,
+      quoteTime: null as string | null,
     }));
+
+    if (!withQuote || mapped.length === 0) return mapped;
+
+    // 关注股票页需要与做T页一致的实时行情：复用同一取价服务（非交易时段零请求）
+    const quoteMap = await doTQuoteService.getListQuotes(mapped.map((row) => row.stockCode));
+    for (const row of mapped) {
+      const quote = quoteMap.get(row.stockCode);
+      if (!quote) continue;
+      row.currentPrice = quote.currentPrice;
+      row.priceDirection = quote.priceDirection;
+      row.changePct = quote.changePct;
+      row.fetchIntervalSec = quote.fetchIntervalSec;
+      row.divergence = quote.divergence;
+      row.quoteReason = quote.reason;
+      row.quoteTime = quote.quoteTime;
+    }
+    return mapped;
   }
 
   /** 从股价表解析证券名称 */

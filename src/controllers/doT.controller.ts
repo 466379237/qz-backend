@@ -263,7 +263,11 @@ export const doTController = {
   async listWatchlist(c: Context) {
     try {
       const userId = getCurrentUserId(c);
-      const data = await doTWatchService.list(userId, c.req.query('status'));
+      const data = await doTWatchService.list(
+        userId,
+        c.req.query('status'),
+        c.req.query('withQuote') === '1',
+      );
       return c.json(success(data));
     } catch (error) {
       return handleError(c, error, '查询做T 监听名单');

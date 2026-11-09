@@ -20,7 +20,7 @@ import {
   DEFAULT_AUDIT_RETENTION_DAYS,
   AUDIT_RETENTION_CONFIG_KEY,
 } from '../src/services/aiWorkflowAudit.service.js';
-import { runAuditCleanupOnce } from '../src/jobs/aiWorkflowAuditCleanupRunner.js';
+import { runAuditCleanupOnce } from '../src/jobs/tasks/aiWorkflowAuditCleanup.task.js';
 
 const TAG = `ttl_${Date.now()}`;
 let passed = 0;

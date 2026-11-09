@@ -12,6 +12,7 @@ import { sectorHeatService } from '../../data-fetch/providers/sectorHeat.provide
 import { stockLookupService } from '../../data-fetch/providers/stockLookup.provider.js';
 import { strategyIndicatorService } from '../../data-analysis/providers/strategyIndicator.provider.js';
 import { reviewService } from '../../data-analysis/providers/business/review.provider.js';
+import { marketBreadthService } from '../../data-fetch/providers/marketBreadth.provider.js';
 import { getDb } from '../../../config/database.js';
 import { aiWorkflowStepRuns } from '../../../db/schema.js';
 import { generateUuid } from '../../../utils/uuid.js';
@@ -212,6 +213,15 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
       .filter((row) => (!startDate || row.date >= startDate) && (!endDate || row.date <= endDate))
       .sort((a, b) => String(a.date).localeCompare(String(b.date)));
     return { list, total: list.length };
+  },
+
+  /** 大盘广度：全市场涨跌家数，聊天未指定标的时的公共语境 */
+  'market.breadth': async () => {
+    const snapshot = marketBreadthService.read();
+    if (!snapshot) {
+      throw new ToolCallError(2001, 'MARKET_BREADTH_UNAVAILABLE', '暂无大盘广度数据');
+    }
+    return snapshot;
   },
 
   /** 做T行情（P0 登记但不开放）：复用列表行情服务，非交易时段零请求 */

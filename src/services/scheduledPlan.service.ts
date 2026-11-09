@@ -512,11 +512,12 @@ export class ScheduledPlanService {
   /**
    * 预生成计划日历（保存规则后立即可见）
    * 仅 PLAN + MONTHLY 生效；HOTSPOT 及其余周期返回 []
-   * 对每个未过期的任务日生成 TASK 计划；开启提醒时同时生成到期日前一个工作日的 REMIND 计划
+   * 对每个未过期的任务日生成 TASK 计划；周末目标日额外在周四/周五生成 REMIND 计划
    * 月份范围由 resolveGenerateMonths 决定：当月始终预生成，月底前 4 天窗口内连下月一并预生成
    * 核心生成逻辑委托 scheduledPlanExecutor.ensureMonthlyGenerated，与调度器月度预生成共用
+   * @param opts.reviveDeleted 规则被编辑/重新启用时传 true：恢复此前被 clean 软删的计划
    */
-  async previewGenerate(userId: number, ruleId: number) {
+  async previewGenerate(userId: number, ruleId: number, opts?: { reviveDeleted?: boolean }) {
     const rule = await this.getById(userId, ruleId);
     if (!rule) throw new Error('定时计划不存在');
     const taskType = ((rule as { taskType?: string }).taskType || 'PLAN') as ScheduledTaskType;
@@ -529,6 +530,7 @@ export class ScheduledPlanService {
         rule as ScheduledPlanRow,
         target.year,
         target.month,
+        opts,
       );
     }
     return [];
@@ -578,7 +580,8 @@ export class ScheduledPlanService {
       && taskType === 'PLAN'
       && (rule.recurType === 'WEEKLY' || rule.recurType === 'MONTHLY')
     ) {
-      await this.previewGenerate(userId, rule.id);
+      // 编辑/重新启用：clean 刚软删了本规则的未来计划，重新生成时必须允许恢复，否则整月计划永久消失
+      await this.previewGenerate(userId, rule.id, { reviveDeleted: true });
     }
 
     // 交割日规则：即时刷新当月交割日提醒（内部按启用规则过滤并清理/重建 POS_CTRL）

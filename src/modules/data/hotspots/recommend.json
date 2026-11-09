@@ -1,67 +1,166 @@
 {
-  "fetchedAt": "2026-11-06 12:36:26",
+  "fetchedAt": "2026-11-09 14:36:06",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "公用事业",
-      "sectorCode": "BK0427",
+      "sectorName": "煤炭",
+      "sectorCode": "BK0437",
       "stocks": [
         {
-          "code": "000595",
-          "name": "新能股份",
-          "changePct": 10.02,
-          "analysis": "暂不值得投资。该股当日虽以10.02%涨幅封至5.38元，但成交量仅18.56万手，量能偏小，涨停的持续性暂无法确认，追高介入风险较大，建议先观察后续量价配合情况。"
-        },
-        {
-          "code": "001258",
-          "name": "立新能源",
+          "code": "600121",
+          "name": "郑州煤电",
           "changePct": 10,
-          "analysis": "暂不值得投资。该股当日虽以10%涨幅封至9.57元，但仅凭32.80万手成交量无法判断封板是否牢固、资金是否真实承接，且缺少换手率、封单量等数据，追高介入的风险收益比不清晰，建议先观察后续量能变化。"
+          "analysis": null
         },
         {
-          "code": "002310",
-          "name": "东方新能",
-          "changePct": 9.95,
-          "analysis": "暂不值得投资。该股当日虽以9.95%涨幅封至2.32元，但成交量达115.74万手，放量涨停后短线追高风险偏大，且缺少基本面与估值数据，暂无法确认其上涨持续性，建议先观察后续量价配合再决定。"
+          "code": "600408",
+          "name": "安泰集团",
+          "changePct": 9.93,
+          "analysis": null
         },
         {
-          "code": "600644",
-          "name": "乐山电力",
-          "changePct": 8.12,
-          "analysis": "暂不值得投资。该股当日涨幅已达9.15%、现价8.47元，接近涨停，短线追高风险明显大于机会；成交量61.13万手显示换手活跃，但缺乏基本面数据支撑，暂无法确认其上涨持续性，建议等回调企稳后再评估。"
+          "code": "600403",
+          "name": "大有能源",
+          "changePct": 7.39,
+          "analysis": null
         },
         {
-          "code": "603706",
-          "name": "东方环宇",
-          "changePct": 4.58,
-          "analysis": "观望。该股现价18.19元、当日涨5.45%，已高于推荐时4.58%的涨幅，追高性价比下降；成交量5.91万手，仅凭此数据暂无法确认放量是否持续，建议等回踩确认后再考虑。"
+          "code": "601918",
+          "name": "新集能源",
+          "changePct": 6.46,
+          "analysis": null
+        },
+        {
+          "code": "600792",
+          "name": "云煤能源",
+          "changePct": 6.28,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "稀土",
+      "sectorCode": "BK1626",
+      "stocks": [
+        {
+          "code": "301226",
+          "name": "祥明智能",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "603389",
+          "name": "亚振家居",
+          "changePct": 10,
+          "analysis": null
+        },
+        {
+          "code": "600259",
+          "name": "中稀有色",
+          "changePct": 6.9,
+          "analysis": null
+        },
+        {
+          "code": "301265",
+          "name": "华新科技",
+          "changePct": 4.94,
+          "analysis": null
+        },
+        {
+          "code": "300224",
+          "name": "正海磁材",
+          "changePct": 4.26,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "机器人",
+      "sectorCode": "BK1408",
+      "stocks": [
+        {
+          "code": "301226",
+          "name": "祥明智能",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "688585",
+          "name": "上纬新材",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "300825",
+          "name": "阿尔特",
+          "changePct": 15.61,
+          "analysis": null
+        },
+        {
+          "code": "300421",
+          "name": "力星股份",
+          "changePct": 14.88,
+          "analysis": null
+        },
+        {
+          "code": "300473",
+          "name": "德尔股份",
+          "changePct": 13.36,
+          "analysis": null
         }
       ],
       "etfs": [
         {
-          "code": "159301",
-          "name": "华夏中证全指公用事业交易型开放式指数证券投资基金",
-          "changePct": 0.83
+          "code": "562500",
+          "name": "华夏中证机器人交易型开放式指数证券投资基金",
+          "changePct": 1.74
         }
       ]
     },
     {
-      "sectorName": "光伏设备",
-      "sectorCode": "BK1031",
-      "stocks": [],
-      "etfs": []
-    },
-    {
-      "sectorName": "交通运输",
-      "sectorCode": "BK1210",
-      "stocks": [],
-      "etfs": []
-    },
-    {
-      "sectorName": "传媒",
-      "sectorCode": "BK0486",
-      "stocks": [],
-      "etfs": []
+      "sectorName": "国防军工",
+      "sectorCode": "BK1204",
+      "stocks": [
+        {
+          "code": "301306",
+          "name": "西测测试",
+          "changePct": 13.43,
+          "analysis": null
+        },
+        {
+          "code": "688002",
+          "name": "睿创微纳",
+          "changePct": 6.27,
+          "analysis": null
+        },
+        {
+          "code": "605123",
+          "name": "派克新材",
+          "changePct": 6.22,
+          "analysis": null
+        },
+        {
+          "code": "688636",
+          "name": "智明达",
+          "changePct": 5.82,
+          "analysis": null
+        },
+        {
+          "code": "600118",
+          "name": "中国卫星",
+          "changePct": 5,
+          "analysis": null
+        }
+      ],
+      "etfs": [
+        {
+          "code": "512810",
+          "name": "华宝中证军工交易型开放式指数证券投资基金",
+          "changePct": 1.18
+        }
+      ]
     }
   ],
   "week": [

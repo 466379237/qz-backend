@@ -81,14 +81,16 @@ export const NODE_CONFIG_KEYS: Record<string, readonly string[]> = {
     'skipSnapshotEnrich', 'skillIds',
     'promptAssetKey', 'promptAssetVersionId', 'promptTarget',
   ],
-  tool: ['params'],
+  tool: ['params', 'toolKeyFrom', 'paramsFrom'],
   validate: ['requiredKeys', 'enums', 'expectArrayKey'],
   // C-B：branch 的条件参数登记在边条件 handler 上（当前全部无条件），节点 config 只允许空对象
   branch: BRANCH_NODE_CONFIG_KEYS,
   // C-C：批量容器配置（sourceVar / itemVar / concurrency / onItemError / aggregate / maxItems）
   batch: BATCH_NODE_CONFIG_KEYS,
   // C-F：人工确认闸门配置
-  approval: ['approverUserIds', 'approverRoles', 'timeoutSeconds', 'onTimeout', 'prompt', 'summarySource'],
+  approval: ['approverUserIds', 'approverRoles', 'timeoutSeconds', 'onTimeout', 'prompt', 'summarySource', 'allowSelfApprove'],
+  // 子工作流调用：静态 key 或从变量取值，input 支持字面量 / { path } 映射
+  workflow: ['workflowKey', 'workflowKeyFrom', 'input', 'passThrough', 'versionId', 'shadowMode'],
 };
 
 /** approval 节点的确认人角色范围（与 users.role 取值一致） */
@@ -158,6 +160,8 @@ export interface ApprovalNodeConfig {
   onTimeout: 'reject' | 'continue';
   prompt: string | null;
   summarySource: string;
+  /** 仅用于「本人确认本人操作」：为 true 时允许发起人自己确认，且不得再声明审批人范围 */
+  allowSelfApprove: boolean;
 }
 
 export function normalizeApprovalConfig(node: WorkflowNodeDef): ApprovalNodeConfig {
@@ -197,7 +201,16 @@ export function normalizeApprovalConfig(node: WorkflowNodeDef): ApprovalNodeConf
     }
   }
 
-  if (!approverUserIds.length && !approverRoles.length) {
+  const allowSelfApprove = config.allowSelfApprove === true || String(config.allowSelfApprove ?? '').trim().toLowerCase() === 'true';
+  // 本人确认语义与审批人范围互斥：避免把「用户确认」误配成「可绕过审批」
+  if (allowSelfApprove && (approverUserIds.length || approverRoles.length)) {
+    throw WorkflowError.from(
+      ENGINE_ERRORS.INVALID_DEFINITION,
+      '节点 ' + nodeKey + ' 开启 allowSelfApprove 时不能再声明 approverUserIds / approverRoles',
+    );
+  }
+
+  if (!allowSelfApprove && !approverUserIds.length && !approverRoles.length) {
     throw WorkflowError.from(
       ENGINE_ERRORS.INVALID_DEFINITION,
       '节点 ' + nodeKey + ' (approval) 必须声明确认人范围：approverUserIds 或 approverRoles 至少一项',
@@ -253,7 +266,7 @@ export function normalizeApprovalConfig(node: WorkflowNodeDef): ApprovalNodeConf
     summarySource = text;
   }
 
-  return { approverUserIds, approverRoles, timeoutSeconds, onTimeout, prompt, summarySource };
+  return { approverUserIds, approverRoles, timeoutSeconds, onTimeout, prompt, summarySource, allowSelfApprove };
 }
 
 /** llm 节点 promptAssetKey 的规范化 + 定义期校验（内容是否存在在运行期查库） */
@@ -320,6 +333,36 @@ export function assertNodeSemantics(node: WorkflowNodeDef): void {
   }
   if (node.nodeType === 'llm') {
     normalizeLlmPromptConfig(node);
+    return;
+  }
+  if (node.nodeType === 'workflow') {
+    const config = (node.config ?? {}) as Record<string, any>;
+    const staticKey = String(config.workflowKey ?? '').trim();
+    const keyFrom = String(config.workflowKeyFrom ?? '').trim();
+    if (!staticKey && !keyFrom) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' (workflow) 必须配置 workflowKey 或 workflowKeyFrom',
+      );
+    }
+    if (staticKey && !/^[a-z][a-z0-9_]{2,63}$/.test(staticKey)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 workflowKey 只能是小写字母开头、含数字/下划线的 3..64 位字符串',
+      );
+    }
+    if (keyFrom && !/^(vars|input|prevOutput)\.[A-Za-z0-9_.]+$/.test(keyFrom)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 workflowKeyFrom 只能是 vars./input./prevOutput. 变量路径',
+      );
+    }
+    if (config.input !== undefined && config.input !== null && (typeof config.input !== 'object' || Array.isArray(config.input))) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 input 必须是对象',
+      );
+    }
   }
 }
 

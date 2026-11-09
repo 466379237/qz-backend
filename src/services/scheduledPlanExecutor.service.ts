@@ -58,13 +58,26 @@ function prevWorkday(date: Date): Date {
   return result;
 }
 
-/** 下一工作日（跳过周末） */
-function nextWorkday(date: Date): Date {
-  const result = new Date(date);
-  while (isWeekend(result)) {
-    result.setDate(result.getDate() + 1);
+/**
+ * 计算月度计划的提前提醒日
+ * - 目标日为周六：本周四（-2 天）、周五（-1 天）
+ * - 目标日为周日：本周四（-3 天）、周五（-2 天）
+ * - 其余日期：开启 remindWorkdayBefore 时取前一个工作日
+ * 为什么周末固定提前到周四/周五：周末无法操盘，必须在本周最后两个交易日给出可执行提醒
+ */
+export function resolveMonthlyRemindDates(target: Date, remindWorkdayBefore: boolean): Date[] {
+  const day = target.getDay();
+  const y = target.getFullYear();
+  const m = target.getMonth();
+  const d = target.getDate();
+  if (day === 6) {
+    return [new Date(y, m, d - 2), new Date(y, m, d - 1)];
   }
-  return result;
+  if (day === 0) {
+    return [new Date(y, m, d - 3), new Date(y, m, d - 2)];
+  }
+  if (!remindWorkdayBefore) return [];
+  return [prevWorkday(target)];
 }
 
 /**
@@ -135,10 +148,12 @@ export class ScheduledPlanExecutorService {
 
   /**
    * 月度翻页预生成：确保规则在目标月份已生成固定计划
-   * - 幂等：目标月（plan_year/plan_month，含软删）已存在该规则计划 → 直接跳过，避免每月重复生成
-   * - 未生成则补全目标月内尚未过期的任务日（TASK）与提前提醒（REMIND），与 previewGenerate 逻辑一致
+   * - 按天幂等：目标月内已有的计划（含软删）按日期建索引，缺哪天补哪天
+   *   （此前「该月只要有任意一条就整月跳过」，会导致部分生成失败或规则编辑后剩余日期永远补不上）
+   * - 任务日按自然日生成，不再做周末顺延；周末目标日改用提前提醒兜底
+   * - 软删记录默认视为「已处理」（日历手动删除不复活）；reviveDeleted=true 时物理删旧行后重建
+   *   （仅规则被编辑/重新启用时传入，代表用户希望按最新规则重新生成）
    * - 目标月可为当月或下月（月底前 MONTHLY_PRE_GENERATE_DAYS 天窗口内提前预生成下月）
-   * - 逐日生成由 execute 的 scheduledPlanId+planDate 判重兜底（含软删），天然防重复/防复活
    * @param year 目标年份
    * @param month 目标月份（0-based，与 JS Date 一致）
    */
@@ -147,13 +162,14 @@ export class ScheduledPlanExecutorService {
     rule: ScheduledPlanRow,
     year: number,
     month: number,
+    opts?: { reviveDeleted?: boolean },
   ): Promise<boolean> {
     const db = getDb();
     const month1 = month + 1; // weekly_plans.plan_month 为 1-based
 
-    // 当月已生成过（含软删，避免「日历删除单条后复活」）则跳过
-    const existed = await db
-      .select({ id: weeklyPlans.id })
+    // 一次性取出该规则该月已有计划（含软删），按本地日期建索引供逐日判重
+    const existingRows = await db
+      .select({ id: weeklyPlans.id, planDate: weeklyPlans.planDate, deletedAt: weeklyPlans.deletedAt })
       .from(weeklyPlans)
       .where(
         and(
@@ -162,9 +178,15 @@ export class ScheduledPlanExecutorService {
           eq(weeklyPlans.planYear, year),
           eq(weeklyPlans.planMonth, month1),
         ),
-      )
-      .limit(1);
-    if (existed.length > 0) return false;
+      );
+    const existingByDate = new Map<string, { id: number; deletedAt: Date | null }>();
+    for (const row of existingRows) {
+      if (!row.planDate) continue;
+      existingByDate.set(formatDate(new Date(row.planDate as any)), {
+        id: row.id,
+        deletedAt: (row.deletedAt as Date | null) ?? null,
+      });
+    }
 
     const todayStr = formatDate(new Date());
     const lastDay = new Date(year, month + 1, 0).getDate();
@@ -173,27 +195,34 @@ export class ScheduledPlanExecutorService {
       .map((s) => parseInt(s.trim(), 10))
       .filter((n) => n >= 1 && n <= 31);
 
+    let generated = false;
+
+    /** 指定日期无有效计划时生成（已过期日期跳过） */
+    const ensurePlanOn = async (dateStr: string, role: 'TASK' | 'REMIND') => {
+      if (dateStr <= todayStr) return; // 已过期/今天，跳过（今天由调度器兜底）
+      const hit = existingByDate.get(dateStr);
+      if (hit) {
+        // 已有有效计划：不重复生成；软删记录默认保留删除状态，避免手动删除的计划复活
+        if (!hit.deletedAt || !opts?.reviveDeleted) return;
+        // 规则编辑/重新启用：清掉旧的软删占位行，按规则最新内容重建
+        await db.delete(weeklyPlans).where(eq(weeklyPlans.id, hit.id));
+        existingByDate.delete(dateStr);
+      }
+      await this.execute(userId, rule, role, dateStr);
+      generated = true;
+    };
+
     for (const d of days) {
+      // 任务日按自然日落地（周末不顺延）
       const target = new Date(year, month, Math.min(d, lastDay));
-      const due = nextWorkday(target); // 周末顺延
-      const dueStr = formatDate(due);
-      if (dueStr <= todayStr) continue; // 已过期/今天，跳过（今天由调度器兜底）
+      await ensurePlanOn(formatDate(target), 'TASK');
 
-      await this.execute(userId, rule, 'TASK', dueStr);
-
-      if (rule.remindWorkdayBefore) {
-        const remind = new Date(due);
-        remind.setDate(remind.getDate() - 1);
-        while (isWeekend(remind)) {
-          remind.setDate(remind.getDate() - 1);
-        }
-        const remindStr = formatDate(remind);
-        if (remindStr > todayStr) {
-          await this.execute(userId, rule, 'REMIND', remindStr);
-        }
+      // 周末目标日提前到周四/周五提醒；工作日按开关提前一个工作日
+      for (const remind of resolveMonthlyRemindDates(target, !!rule.remindWorkdayBefore)) {
+        await ensurePlanOn(formatDate(remind), 'REMIND');
       }
     }
-    return true;
+    return generated;
   }
 
   /**
@@ -279,8 +308,9 @@ export class ScheduledPlanExecutorService {
       stockName: rule.stockName || '',
       // 标题取规则名称，避免日历列表中无标题
       title: rule.name || rule.stockName || '',
+      // 周末目标日会在周四、周五各生成一条提醒，提前天数不固定，"明日执行"不再准确
       content: isRemind
-        ? `【提前提醒】明日执行「${rule.name}」${rule.content ? '\n' + rule.content : ''}`
+        ? `【提前提醒】请提前安排「${rule.name}」${rule.content ? '\n' + rule.content : ''}`
         : (rule.content || undefined),
       color: isRemind ? '#e6a23c' : (rule.color || '#409eff'),
       note: rule.note || undefined,

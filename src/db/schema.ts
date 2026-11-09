@@ -1675,6 +1675,12 @@ export const chatMessages = mysqlTable('chat_messages', {
   status: varchar('status', { length: 16 }).notNull().default('success'),
   /** 本次注入给模型的上下文摘要 JSON */
   contextJson: mediumtext('context_json'),
+  /** 聊天编排：路由决策 / 执行摘要 / 待补全状态 JSON */
+  orchestrationJson: mediumtext('orchestration_json'),
+  /** 本次消息命中的能力类型：chat / workflow / tool */
+  routeType: varchar('route_type', { length: 16 }),
+  /** 本次消息命中的能力 key（workflowKey 或 toolKey） */
+  routeKey: varchar('route_key', { length: 64 }),
   /** 本次使用的智能体ID（ai_modes.id） */
   modeId: bigint('mode_id', { mode: 'number' }),
   /** 智能体名称（冗余） */
@@ -1940,7 +1946,7 @@ export const doTWatchStocks = mysqlTable('do_t_watch_stocks', {
   idxDotWatchActive: index('idx_dot_watch_active').on(table.userId, table.monitorStatus, table.monitorEndAt),
 }));
 
-// 做T优先提醒与去重账本（迁移 161）：P1 doTMonitorRunner 命中条件后写入，
+// 做T优先提醒与去重账本（迁移 161）：P1 做T监控任务命中条件后写入，
 // 去重键唯一索引 + 冷却/上限/静音落库，多端一致；不把提醒状态塞进主记录表
 export const intradayTAlerts = mysqlTable('intraday_t_alerts', {
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
@@ -2277,6 +2283,10 @@ export const aiWorkflowApprovals = mysqlTable('ai_workflow_approvals', {
   timeoutSeconds: int('timeout_seconds').default(3600).notNull(),
   /** reject=按拒绝结束 / continue=超时继续 */
   onTimeout: varchar('on_timeout', { length: 16 }).default('reject').notNull(),
+  /** 本人确认语义：仅发起人可确认，默认 false（普通审批禁止自批） */
+  allowSelfApprove: boolean('allow_self_approve').default(false).notNull(),
+  /** 用户确认时提交的最终载荷（做T 卡片改过的草稿），写节点优先使用 */
+  decisionPayloadJson: mediumtext('decision_payload_json'),
   expiresAt: datetime('expires_at').notNull(),
   decidedBy: bigint('decided_by', { mode: 'number' }),
   decidedAt: datetime('decided_at'),

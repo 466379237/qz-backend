@@ -17,7 +17,8 @@ import { validateToolParams } from './toolSchema.js';
  * 本文件只有类型与纯函数，不 import 数据库，保证可离线单测。
  */
 
-export type WriteOperation = 'INSERT' | 'UPSERT';
+/** DELETE 表示软删（deleted_at 置位），不接受物理删除 */
+export type WriteOperation = 'INSERT' | 'UPSERT' | 'DELETE';
 
 /** 影子执行提案：必须能回答「写哪张表、什么操作、几行、关键字段是什么」 */
 export interface WriteProposal {
@@ -34,10 +35,12 @@ export interface WriteProposal {
   /** 预计新建 / 更新的行数，便于人工核对 */
   wouldCreate: number;
   wouldUpdate: number;
+  /** 预计软删的行数（DELETE 类写节点使用） */
+  wouldDelete?: number;
   summary: string;
 }
 
-export type WriteRowAction = 'CREATED' | 'UPDATED' | 'SKIPPED' | 'REPLAYED';
+export type WriteRowAction = 'CREATED' | 'UPDATED' | 'DELETED' | 'SKIPPED' | 'REPLAYED';
 
 export interface WriteRowOutcome {
   writeKey: string;

@@ -63,58 +63,71 @@ async function request(method, path, { token, body } = {}) {
 }
 
 async function main() {
-  console.log('1. 登录...');
-  const login = await request('POST', '/auth/login', {
-    body: { username: 'admin', password: 'admin123' },
-  });
-  const token = login.token;
-  if (!token) throw new Error('登录未返回 token');
+  // 本地可用 API_TOKEN 直连（账号密码可能与脚本默认值不一致）
+  let token = process.env.API_TOKEN;
+  if (!token) {
+    console.log('1. 登录...');
+    const login = await request('POST', '/auth/login', {
+      body: {
+        username: process.env.ADMIN_USERNAME || 'admin',
+        password: process.env.ADMIN_PASSWORD || 'admin123',
+      },
+    });
+    token = login.token;
+  }
+  if (!token) throw new Error('未登录成功（请提供 API_TOKEN 或正确的账号密码）');
 
   console.log('2. 读取周分析.md 技能内容...');
-  let skillContent;
+  let skillContent = '';
   try {
     skillContent = readFileSync(WEEKLY_DOC_PATH, 'utf-8');
+    console.log(`  ✅ 内容 ${skillContent.length} 字符`);
   } catch (e) {
-    throw new Error(`读取周分析.md 失败（${WEEKLY_DOC_PATH}）: ${e?.message || e}`);
+    // 本地可能没有该文档：跳过技能创建，仅创建模式，不阻断工作流接入
+    console.warn(`  ⚠ 读取周分析.md 失败（${WEEKLY_DOC_PATH}），本次跳过技能创建: ${e?.message || e}`);
   }
-  console.log(`  ✅ 内容 ${skillContent.length} 字符`);
 
   console.log('3. 查询 mx-data / mx-xuangu skill...');
   const skills = await request('GET', '/ai-skills', { token });
   const mxData = (skills || []).find((s) => s.skillKey === 'mx-data' && s.enabled !== false);
   const mxXuangu = (skills || []).find((s) => s.skillKey === 'mx-xuangu' && s.enabled !== false);
-  if (!mxData) throw new Error('未找到已启用的 mx-data skill');
-  if (!mxXuangu) throw new Error('未找到已启用的 mx-xuangu skill');
-  console.log(`  ✅ mx-data id=${mxData.id}`);
-  console.log(`  ✅ mx-xuangu id=${mxXuangu.id}`);
+  // 本地环境可能没有 mx 技能；技能只作为提示词正文注入，缺失时绑定空数组即可
+  if (!mxData) console.warn('  ⚠ 未找到已启用的 mx-data skill，本次不绑定技能');
+  if (!mxXuangu) console.warn('  ⚠ 未找到已启用的 mx-xuangu skill，本次不绑定技能');
 
-  console.log('4. 创建/更新「周分析」AI 技能...');
-  const existingSkill = (skills || []).find((s) => s.skillKey === SKILL_KEY);
-  const skillPayload = {
-    skillKey: SKILL_KEY,
-    skillName: SKILL_NAME,
-    category: CATEGORY,
-    description: DESCRIPTION,
-    content: skillContent,
-    changeNote: '同步自 docs/.trae/documents/周分析.md',
-  };
-  let skill;
-  if (existingSkill) {
-    console.log(`  ⏭ 已存在 id=${existingSkill.id}，执行更新...`);
-    skill = await request('PUT', `/ai-skills/${existingSkill.id}`, { token, body: skillPayload });
-    console.log(`  ✅ 已更新技能 id=${skill.id}（v${skill.version}）`);
+  let skill = null;
+  if (skillContent.trim()) {
+    console.log('4. 创建/更新「周分析」AI 技能...');
+    const existingSkill = (skills || []).find((s) => s.skillKey === SKILL_KEY);
+    const skillPayload = {
+      skillKey: SKILL_KEY,
+      skillName: SKILL_NAME,
+      category: CATEGORY,
+      description: DESCRIPTION,
+      content: skillContent,
+      changeNote: '同步自 docs/.trae/documents/周分析.md',
+    };
+    if (existingSkill) {
+      console.log(`  ⏭ 已存在 id=${existingSkill.id}，执行更新...`);
+      skill = await request('PUT', `/ai-skills/${existingSkill.id}`, { token, body: skillPayload });
+      console.log(`  ✅ 已更新技能 id=${skill.id}（v${skill.version}）`);
+    } else {
+      console.log('  新建技能...');
+      skill = await request('POST', '/ai-skills', { token, body: skillPayload });
+      console.log(`  ✅ 已创建技能 id=${skill.id}（v${skill.version}）`);
+    }
   } else {
-    console.log('  新建技能...');
-    skill = await request('POST', '/ai-skills', { token, body: skillPayload });
-    console.log(`  ✅ 已创建技能 id=${skill.id}（v${skill.version}）`);
+    console.warn('  ⚠ 无周分析技能内容，模式将只使用 systemPrompt');
   }
 
   console.log('5. 创建/更新「周分析」AI 模式...');
+  const skillIds = [skill?.id, mxData?.id, mxXuangu?.id]
+    .filter((id) => Number.isFinite(Number(id)) && Number(id) > 0);
   const modePayload = {
     modeName: MODE_NAME,
     description: DESCRIPTION,
     systemPrompt: SYSTEM_PROMPT,
-    skillIds: [skill.id, mxData.id, mxXuangu.id],
+    skillIds,
     enabled: true,
   };
   const modes = await request('GET', '/ai-modes', { token });

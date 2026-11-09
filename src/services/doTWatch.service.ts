@@ -3,7 +3,9 @@ import { getDb } from '../config/database.js';
 import { doTWatchStocks, intradayTRecords, stockPool } from '../db/schema.js';
 import { isValidStockName, stockLookupService } from '../modules/data-fetch/providers/stockLookup.provider.js';
 import { loadDoTConfig } from './doTConfig.service.js';
-import { DOT_WATCH_STATUS } from '../constants/doTParams.js';
+import { doTQuoteService } from './doTQuote.service.js';
+import type { DoTQuoteReason } from './doTQuote.service.js';
+import { DOT_STATUS, DOT_WATCH_STATUS } from '../constants/doTParams.js';
 import type { DoTMonitorDuration, DoTWatchStatus } from '../constants/doTParams.js';
 import {
   DoTError,
@@ -48,6 +50,16 @@ export interface DoTWatchItem {
   hasTodayRecord: boolean;
   /** 是否在当前持仓（前端用于「非持仓」标签） */
   inHolding: boolean;
+  /** 是否存在未完成做T 记录（OPEN/PARTIAL）：为 true 时监听行归「日内做T」页，否则归「关注股票」页 */
+  hasActiveRecord: boolean;
+  /* ---------- 实时行情（仅 withQuote=true 时回填，与做T列表同源） ---------- */
+  currentPrice: number | null;
+  priceDirection: 'up' | 'down' | 'flat' | null;
+  changePct: number | null;
+  fetchIntervalSec: number | null;
+  divergence: 'top' | 'bottom' | null;
+  quoteReason: DoTQuoteReason;
+  quoteTime: string | null;
   createdAt: string | null;
   updatedAt: string | null;
 }
@@ -92,6 +104,8 @@ interface FormatContext {
   now: Date;
   todayCodes: Set<string>;
   holdingCodes: Set<string>;
+  /** 存在未完成做T 记录的股票集合 */
+  activeRecordCodes: Set<string>;
 }
 
 /** DATETIME 列可能是 Date 或字符串（驱动差异），统一转 Date */
@@ -118,6 +132,15 @@ function formatItem(row: any, ctx: FormatContext): DoTWatchItem {
     status: expired ? DOT_WATCH_STATUS.EXPIRED : DOT_WATCH_STATUS.ACTIVE,
     hasTodayRecord: ctx.todayCodes.has(row.stockCode),
     inHolding: ctx.holdingCodes.has(row.stockCode),
+    hasActiveRecord: ctx.activeRecordCodes.has(row.stockCode),
+    // 行情默认空，由 list(withQuote=true) 统一回填
+    currentPrice: null,
+    priceDirection: null,
+    changePct: null,
+    fetchIntervalSec: null,
+    divergence: null,
+    quoteReason: 'not_applicable',
+    quoteTime: null,
     createdAt: formatLocalDateTime(row.createdAt),
     updatedAt: formatLocalDateTime(row.updatedAt),
   };
@@ -151,6 +174,23 @@ export class DoTWatchService {
         eq(stockPool.userId, userId),
         isNull(stockPool.deletedAt),
         sql`${stockPool.quantity} > 0`,
+      ));
+    return new Set(rows.map((row) => row.stockCode));
+  }
+
+  /**
+   * 存在未完成做T 记录（OPEN/PARTIAL）的股票集合。
+   * 监听行归属判定：有未完成做T → 留在「日内做T」页；否则 → 「关注股票」页。
+   */
+  private async activeRecordCodes(userId: number): Promise<Set<string>> {
+    const db = getDb();
+    const rows = await db
+      .select({ stockCode: intradayTRecords.stockCode })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        isNull(intradayTRecords.deletedAt),
+        inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
       ));
     return new Set(rows.map((row) => row.stockCode));
   }
@@ -190,15 +230,16 @@ export class DoTWatchService {
   }
 
   private async buildContext(userId: number, now: Date): Promise<FormatContext> {
-    const [todayCodes, holdingCodes] = await Promise.all([
+    const [todayCodes, holdingCodes, activeRecordCodes] = await Promise.all([
       this.todayRecordCodes(userId),
       this.holdingCodes(userId),
+      this.activeRecordCodes(userId),
     ]);
-    return { now, todayCodes, holdingCodes };
+    return { now, todayCodes, holdingCodes, activeRecordCodes };
   }
 
   /** 名单列表（含上限与过期统计，供前端展示 n/50 与「另有 m 已过期」） */
-  async list(userId: number, statusQuery?: unknown) {
+  async list(userId: number, statusQuery?: unknown, withQuote = false) {
     const filter = readStatusFilter(statusQuery);
     const cfg = await loadDoTConfig();
     const now = new Date();
@@ -218,6 +259,23 @@ export class DoTWatchService {
 
     const ctx = await this.buildContext(userId, now);
     const items = rows.map((row) => formatItem(row, ctx));
+
+    // 关注股票页需要与做T页一致的实时行情：复用同一取价服务（非交易时段零请求）
+    if (withQuote && items.length > 0) {
+      const quoteMap = await doTQuoteService.getListQuotes(items.map((item) => item.stockCode));
+      for (const item of items) {
+        const quote = quoteMap.get(item.stockCode);
+        if (!quote) continue;
+        item.currentPrice = quote.currentPrice;
+        item.priceDirection = quote.priceDirection;
+        item.changePct = quote.changePct;
+        item.fetchIntervalSec = quote.fetchIntervalSec;
+        item.divergence = quote.divergence;
+        item.quoteReason = quote.reason;
+        item.quoteTime = quote.quoteTime;
+      }
+    }
+
     const active = items.filter((item) => item.status === DOT_WATCH_STATUS.ACTIVE);
     const expired = items.filter((item) => item.status === DOT_WATCH_STATUS.EXPIRED);
     const list = filter === 'active' ? active : filter === 'expired' ? expired : items;

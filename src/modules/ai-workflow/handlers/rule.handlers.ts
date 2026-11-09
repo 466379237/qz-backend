@@ -37,6 +37,8 @@ import {
   reviewStockAggregateHandler,
   reviewStockPromptHandler,
 } from './reviewStock.handlers.js';
+import { dotChatParseHandler, dotChatPreviewHandler } from './dotChat.handlers.js';
+import { channelChatParseHandler } from './channelManage.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -145,6 +147,13 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M3 复盘逐股：按下标对齐逐项结果 + 结构化失败标识（不写库） */
   reviewStockAggregate: reviewStockAggregateHandler,
+
+  /** 做T 聊天：一句话解析（意图 + 抽参 + 标的识别，不写库） */
+  'dot.chat.parse': dotChatParseHandler,
+  /** 做T 聊天：方案预览（与落库同一算价内核，不写库） */
+  'dot.chat.preview': dotChatPreviewHandler,
+  /** 渠道商管理聊天：一句话解析（动作 + 渠道商/股票实体匹配，不写库） */
+  'channel.chat.parse': channelChatParseHandler,
 };
 
 /**
@@ -186,6 +195,9 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
     'holdingContract',
     'skipTypeCheck',
   ],
+  'dot.chat.parse': [],
+  'dot.chat.preview': [],
+  'channel.chat.parse': [],
 };
 
 /** rule handler 中文说明（编辑器抽屉「规则说明」展示用，与上方注册表注释一一对应） */
@@ -217,6 +229,9 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   reviewOverviewNormalize: '复盘总览：回读 ai_mode_runs 还原 AiModeRunResult + 结构化成功标识（不写库）',
   reviewStockPrompt: '复盘逐股：逐项提示词透传（batch 容器内，不取数）',
   reviewStockAggregate: '复盘逐股：按下标对齐逐项结果 + 结构化失败标识（不写库）',
+  'dot.chat.parse': '做T 聊天：一句话解析（意图 + 抽参 + 标的识别；不写库）',
+  'dot.chat.preview': '做T 聊天：方案预览（与落库同一算价内核；不写库）',
+  'channel.chat.parse': '渠道商管理聊天：一句话解析（动作 + 渠道商/股票实体匹配；不写库）',
 };
 
 export function getRuleHandler(handlerKey: string): NodeHandler | undefined {

@@ -129,7 +129,7 @@ interface EmitRuleContext {
 }
 
 class DoTMonitorService {
-  /** 执行一轮监控（由 doTMonitorRunner 在交易时段内定时调用） */
+  /** 执行一轮监控（由统一调度器的做T监控任务在交易时段内定时调用） */
   async run(now: Date = new Date()): Promise<DoTMonitorTickResult> {
     const { alert: alertConfig, watch: watchConfig } = await loadDoTConfig();
     const todayKey = formatDateKey(now);

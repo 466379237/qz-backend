@@ -310,14 +310,17 @@ async function runMigrations() {
     }
 
     // 029：weekly_plans 复盘字段（含 week_start_date/week_end_date）。与 035 有 5 列重叠，
-    // 故必须排在 034/035 之前：先由 029 建齐全列，035 因列已存在而整体跳过。
+    // 故必须排在 034/035 之前：先由 029 建齐重叠列，035 再逐列补齐剩余列。
     await applyMigration(connection, join(__dirname, '..', 'migrations', '029AddReviewFieldsToWeeklyPlans.sql'));
 
     // 034：weekly_plans 新增 priority/content/color 列（幂等：列已存在则整体跳过）
     await applyMigration(connection, join(__dirname, '..', 'migrations', '034AddWeeklyPlanColumns.sql'));
 
-    // 035：补全 weekly_plans 缺失列（幂等：列已存在则整体跳过）
-    await applyMigration(connection, join(__dirname, '..', 'migrations', '035AddMissingWeeklyPlanColumns.sql'));
+    // 035：补全 weekly_plans 缺失列。必须逐语句幂等：文件内与 029 有 5 列重叠，
+    // 整条 ALTER 会因 Duplicate column 失败并把同语句里的 plan_year/plan_month 一起丢掉。
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '035AddMissingWeeklyPlanColumns.sql'), {
+      perStatement: true,
+    });
 
     // 036 口径（以现库为准）：
     // - review_records.idx_review_records_user_time 现库已是 4 列（由 130 覆盖），文件里的 3 列同名定义不执行，也不 DROP 重建；
@@ -1916,6 +1919,127 @@ async function runMigrations() {
       logger.info('191AddAiWorkflowTrialAndStepErrorCode.sql 迁移完成（run_scene / error_code_name）');
     } catch (error: any) {
       logger.error('191 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 192：补齐工作流 LLM 节点缺失的智能体配置行（event / watchlist / weekly，只建行不写值）
+    try {
+      const workflowAiModeConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '192RepairWorkflowAiModeConfigs.sql'));
+      for (const stmt of workflowAiModeConfigStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('192RepairWorkflowAiModeConfigs.sql 迁移完成（补齐 event/watchlist/weekly 智能体配置行）');
+    } catch (error: any) {
+      logger.error('192 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 193：聊天编排 + 本人确认字段
+    try {
+      const chatOrchestrationStatements = parseSqlFile(join(__dirname, '..', 'migrations', '193AddChatOrchestrationColumns.sql'));
+      for (const stmt of chatOrchestrationStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('193AddChatOrchestrationColumns.sql 迁移完成（approval allow_self_approve / chat orchestration_json）');
+    } catch (error: any) {
+      logger.error('193 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 194：聊天工作流 seed（做T 登记 / 工具桥接 / 大盘广度工具）
+    try {
+      const chatWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '194SeedChatWorkflows.sql'));
+      for (const stmt of chatWorkflowStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('194SeedChatWorkflows.sql 迁移完成（dot_register_v1 / chat_tool_call_v1 / market.breadth）');
+    } catch (error: any) {
+      logger.error('194 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 195：聊天工作流编排配置
+    try {
+      const chatConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '195SeedChatOrchestrationConfigs.sql'));
+      for (const stmt of chatConfigStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('195SeedChatOrchestrationConfigs.sql 迁移完成（聊天编排配置）');
+    } catch (error: any) {
+      logger.error('195 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 196：复盘逐股 review_stock_v1 批量内按证券类型分流（v2 发布）
+    try {
+      const reviewStockBranchStatements = parseSqlFile(join(__dirname, '..', 'migrations', '196SeedReviewStockTypeBranch.sql'));
+      for (const stmt of reviewStockBranchStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 可能返回已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('196SeedReviewStockTypeBranch.sql 迁移完成（review_stock_v1 v2：批量内 branch 按证券类型分流）');
+    } catch (error: any) {
+      logger.error('196 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 197：聊天渠道商管理工作流 channel_manage_v1 + 写开关 + 开启聊天编排
+    try {
+      const channelManageStatements = parseSqlFile(join(__dirname, '..', 'migrations', '197SeedChannelManageWorkflow.sql'));
+      for (const stmt of channelManageStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('197SeedChannelManageWorkflow.sql 迁移完成（channel_manage_v1：渠道商/股票新增删除）');
+    } catch (error: any) {
+      logger.error('197 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 198：统一调度器基础表（任务租约锁 + 执行记录）
+    try {
+      const schedulerStatements = parseSqlFile(join(__dirname, '..', 'migrations', '198CreateSchedulerTables.sql'));
+      for (const stmt of schedulerStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 表已存在视为已落地（CREATE TABLE IF NOT EXISTS 理论上不会走到这里）
+          if (error?.errno === 1050) continue;
+          throw error;
+        }
+      }
+      logger.info('198CreateSchedulerTables.sql 迁移完成（sys_job_locks / sys_job_runs）');
+    } catch (error: any) {
+      logger.error('198 迁移执行失败:', error.message);
       throw error;
     }
 

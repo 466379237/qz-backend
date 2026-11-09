@@ -1,154 +1,164 @@
 {
-  "fetchedAt": "2026-11-06 12:35:59",
+  "fetchedAt": "2026-11-09 14:35:23",
   "source": "mx-data",
   "today": {
     "chartType": "bar",
     "dates": [],
     "categories": [
-      "公用事业",
-      "光伏设备",
-      "交通运输",
-      "传媒",
-      "环保",
-      "证券",
-      "电力设备",
-      "基础化工",
-      "商贸零售",
-      "固态电池"
+      "煤炭",
+      "稀土",
+      "机器人",
+      "国防军工",
+      "消费电子",
+      "通信",
+      "电子",
+      "汽车",
+      "银行",
+      "家用电器"
     ],
     "series": [
       {
         "name": "涨跌幅",
         "changePct": [
-          0.46,
-          0.16,
-          -0.36,
-          -0.55,
-          -0.65,
-          -0.83,
-          -1,
-          -1.18,
-          -1.21,
-          -1.66
+          3.24,
+          2.99,
+          2.93,
+          1.38,
+          1.25,
+          1.16,
+          1.11,
+          1.08,
+          0.9,
+          0.79
         ]
       }
     ],
     "title": "涨幅前10板块当日截面",
     "rankMetric": "今日涨跌幅",
     "topNames": [
-      "公用事业",
-      "光伏设备",
-      "交通运输",
-      "传媒",
-      "环保",
-      "证券",
-      "电力设备",
-      "基础化工",
-      "商贸零售",
-      "固态电池"
+      "煤炭",
+      "稀土",
+      "机器人",
+      "国防军工",
+      "消费电子",
+      "通信",
+      "电子",
+      "汽车",
+      "银行",
+      "家用电器"
     ],
     "codes": [
-      "BK0427",
-      "BK1031",
-      "BK1210",
-      "BK0486",
-      "BK0728",
-      "BK0473",
-      "BK1200",
-      "BK1206",
-      "BK1213",
-      "BK0968"
+      "BK0437",
+      "BK1626",
+      "BK1408",
+      "BK1204",
+      "BK1037",
+      "BK1215",
+      "BK1201",
+      "BK1211",
+      "BK1283",
+      "BK0456"
     ],
     "heatRefs": [
       {
-        "name": "公用事业",
-        "code": "BK0427",
-        "changePct": 0.46
+        "name": "煤炭",
+        "code": "BK0437",
+        "changePct": 3.24
       },
       {
-        "name": "光伏设备",
-        "code": "BK1031",
-        "changePct": 0.16
+        "name": "稀土",
+        "code": "BK1626",
+        "changePct": 2.99
       },
       {
-        "name": "交通运输",
-        "code": "BK1210",
-        "changePct": -0.36
+        "name": "机器人",
+        "code": "BK1408",
+        "changePct": 2.93
       },
       {
-        "name": "传媒",
-        "code": "BK0486",
-        "changePct": -0.55
-      },
-      {
-        "name": "环保",
-        "code": "BK0728",
-        "changePct": -0.65
-      },
-      {
-        "name": "证券",
-        "code": "BK0473",
-        "changePct": -0.83
-      },
-      {
-        "name": "电力设备",
-        "code": "BK1200",
-        "changePct": -1
-      },
-      {
-        "name": "基础化工",
-        "code": "BK1206",
-        "changePct": -1.18
-      },
-      {
-        "name": "商贸零售",
-        "code": "BK1213",
-        "changePct": -1.21
-      },
-      {
-        "name": "固态电池",
-        "code": "BK0968",
-        "changePct": -1.66
-      },
-      {
-        "name": "算力概念",
-        "code": "BK1134",
-        "changePct": -1.9
-      },
-      {
-        "name": "电池",
-        "code": "BK1033",
-        "changePct": -1.92
-      },
-      {
-        "name": "计算机",
-        "code": "BK1207",
-        "changePct": -1.95
-      },
-      {
-        "name": "软件开发",
-        "code": "BK0737",
-        "changePct": -1.99
+        "name": "国防军工",
+        "code": "BK1204",
+        "changePct": 1.38
       },
       {
         "name": "消费电子",
         "code": "BK1037",
-        "changePct": -2.06
+        "changePct": 1.25
       },
       {
         "name": "通信",
         "code": "BK1215",
-        "changePct": -2.66
-      },
-      {
-        "name": "半导体",
-        "code": "BK1036",
-        "changePct": -2.68
+        "changePct": 1.16
       },
       {
         "name": "电子",
         "code": "BK1201",
-        "changePct": -2.75
+        "changePct": 1.11
+      },
+      {
+        "name": "汽车",
+        "code": "BK1211",
+        "changePct": 1.08
+      },
+      {
+        "name": "银行",
+        "code": "BK1283",
+        "changePct": 0.9
+      },
+      {
+        "name": "家用电器",
+        "code": "BK0456",
+        "changePct": 0.79
+      },
+      {
+        "name": "固态电池",
+        "code": "BK0968",
+        "changePct": -0.45
+      },
+      {
+        "name": "轻工制造",
+        "code": "BK1212",
+        "changePct": -0.46
+      },
+      {
+        "name": "航运",
+        "code": "BK1482",
+        "changePct": -0.54
+      },
+      {
+        "name": "软件开发",
+        "code": "BK0737",
+        "changePct": -0.57
+      },
+      {
+        "name": "电力设备",
+        "code": "BK1200",
+        "changePct": -0.73
+      },
+      {
+        "name": "钢铁",
+        "code": "BK0479",
+        "changePct": -0.74
+      },
+      {
+        "name": "房地产",
+        "code": "BK1202",
+        "changePct": -0.78
+      },
+      {
+        "name": "美容护理",
+        "code": "BK1035",
+        "changePct": -0.86
+      },
+      {
+        "name": "电池",
+        "code": "BK1033",
+        "changePct": -0.86
+      },
+      {
+        "name": "光伏设备",
+        "code": "BK1031",
+        "changePct": -2.25
       }
     ]
   },

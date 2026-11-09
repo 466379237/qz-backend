@@ -2,7 +2,7 @@ import { eq, and, isNull } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { scheduledPlans } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
-import { scheduledPlanExecutor, resolveGenerateMonths } from './scheduledPlanExecutor.service.js';
+import { scheduledPlanExecutor, resolveGenerateMonths, resolveMonthlyRemindDates } from './scheduledPlanExecutor.service.js';
 import type { ScheduledRecurType, ScheduledRunStatus } from '../types/index.js';
 
 /**
@@ -33,14 +33,6 @@ function toBusinessWeekday(date: Date): number {
 function isWeekend(date: Date): boolean {
   const day = date.getDay();
   return day === 0 || day === 6;
-}
-
-function nextWorkday(date: Date): Date {
-  const result = new Date(date);
-  while (isWeekend(result)) {
-    result.setDate(result.getDate() + 1);
-  }
-  return result;
 }
 
 function normalizeStatusDate(raw: unknown): string | null {
@@ -118,25 +110,28 @@ export class ScheduledPlanTriggerService {
       return days.includes(weekday);
     }
     if (type === 'MONTHLY') {
-      const dayNum = parseInt(rule.recurValue || '', 10);
-      if (!dayNum) return false;
+      // 月度任务按自然日判日（不做周末顺延），支持逗号分隔的多个日期
+      const days = (rule.recurValue || '')
+        .split(',')
+        .map((s) => parseInt(s.trim(), 10))
+        .filter((n) => !Number.isNaN(n) && n >= 1 && n <= 31);
+      if (days.length === 0) return false;
       const year = today.getFullYear();
       const month = today.getMonth();
       const lastDay = new Date(year, month + 1, 0).getDate();
-      const targetDay = Math.min(dayNum, lastDay);
-      let target = new Date(year, month, targetDay);
-      if (isWeekend(target)) {
-        target = nextWorkday(target);
-      }
-      return formatDate(target) === formatDate(today);
+      const todayStr = formatDate(today);
+      return days.some((d) => {
+        const target = new Date(year, month, Math.min(d, lastDay));
+        return formatDate(target) === todayStr;
+      });
     }
     return false;
   }
 
   /**
    * 判断今天对规则的角色：
-   * - TASK：MONTHLY 到期日（含周末顺延至下一工作日）或其余周期原到期逻辑
-   * - REMIND：MONTHLY 到期日前一个工作日（仅当 remindWorkdayBefore 开启）
+   * - TASK：MONTHLY 到达自然日任务日，或其余周期原到期逻辑
+   * - REMIND：MONTHLY 的提前提醒日（周末目标日固定为周四/周五；工作日目标日按开关取前一个工作日）
    * - null：无关
    */
   getDueRole(
@@ -158,25 +153,18 @@ export class ScheduledPlanTriggerService {
     const year = today.getFullYear();
     const month = today.getMonth();
     const lastDay = new Date(year, month + 1, 0).getDate();
-
-    // 每个任务日按月末截断后顺延至下一工作日，得到实际到期日
-    const dueDates = days.map((d) => {
-      const target = new Date(year, month, Math.min(d, lastDay));
-      return nextWorkday(target);
-    });
     const todayStr = formatDate(today);
 
-    // 1) 今天是否为到期日
-    for (const due of dueDates) {
-      if (formatDate(due) === todayStr) return 'TASK';
-    }
+    // 任务日按自然日计算（周末不顺延）
+    const targets = days.map((d) => new Date(year, month, Math.min(d, lastDay)));
 
-    // 2) 今天是否为某到期日的前一个工作日（仅工作日才产生提醒；周末不生成提醒计划）
-    if (rule.remindWorkdayBefore && !isWeekend(today)) {
-      const tomorrowWorkday = nextWorkday(new Date(year, month, today.getDate() + 1));
-      for (const due of dueDates) {
-        if (formatDate(due) === formatDate(tomorrowWorkday)) return 'REMIND';
-      }
+    // 1) 今天是否为任务日
+    if (targets.some((target) => formatDate(target) === todayStr)) return 'TASK';
+
+    // 2) 今天是否为某个任务日的提前提醒日
+    for (const target of targets) {
+      const remindDates = resolveMonthlyRemindDates(target, !!rule.remindWorkdayBefore);
+      if (remindDates.some((d) => formatDate(d) === todayStr)) return 'REMIND';
     }
     return null;
   }

@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { aiTools, aiWorkflows, aiWorkflowNodes, aiWorkflowVersions } from '../db/schema.js';
+import { aiModels, aiModes, aiTools, aiWorkflows, aiWorkflowNodes, aiWorkflowVersions } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { assertDefinitionForSave, FORBIDDEN_NODE_CONFIG_KEYS, NODE_CONFIG_KEYS } from '../modules/ai-workflow/definition.js';
 import { hashDefinition } from '../modules/ai-workflow/hash.js';
@@ -94,17 +94,56 @@ class AiWorkflowAuthoringService {
   /** 编辑器元数据：节点闭集 + config 键白名单（与引擎同一份常量）+ 可用工具 + 风险提示 */
   async getEditorMeta() {
     const db = getDb();
-    const tools = await db
+    // 编辑器需要列出可选的智能体/大模型，避免用户手填 id 后「存得进、跑不动」
+    const [tools, modes, models] = await Promise.all([
+      db
+        .select({
+          toolKey: aiTools.toolKey,
+          toolName: aiTools.toolName,
+          toolGroup: aiTools.toolGroup,
+          aiEnabled: aiTools.aiEnabled,
+          readOnly: aiTools.readOnly,
+        })
+        .from(aiTools)
+        .where(eq(aiTools.status, 'ACTIVE'))
+        .orderBy(asc(aiTools.toolKey)),
+      db
+        .select({
+          id: aiModes.id,
+          modeName: aiModes.modeName,
+          enabled: aiModes.enabled,
+          runMode: aiModes.runMode,
+        })
+        .from(aiModes)
+        .where(isNull(aiModes.deletedAt))
+        .orderBy(asc(aiModes.id)),
+      db
+        .select({
+          id: aiModels.id,
+          modelName: aiModels.modelName,
+          model: aiModels.model,
+          enabled: aiModels.enabled,
+          isDefault: aiModels.isDefault,
+        })
+        .from(aiModels)
+        .where(isNull(aiModels.deletedAt))
+        .orderBy(desc(aiModels.isDefault), asc(aiModels.id)),
+    ]);
+
+    const selectableWorkflows = await db
       .select({
-        toolKey: aiTools.toolKey,
-        toolName: aiTools.toolName,
-        toolGroup: aiTools.toolGroup,
-        aiEnabled: aiTools.aiEnabled,
-        readOnly: aiTools.readOnly,
+        workflowKey: aiWorkflows.workflowKey,
+        workflowName: aiWorkflows.workflowName,
+        description: aiWorkflows.description,
+        bizScene: aiWorkflows.bizScene,
       })
-      .from(aiTools)
-      .where(eq(aiTools.status, 'ACTIVE'))
-      .orderBy(asc(aiTools.toolKey));
+      .from(aiWorkflows)
+      .where(and(
+        eq(aiWorkflows.status, 'PUBLISHED'),
+        isNull(aiWorkflows.deletedAt),
+        sql`${aiWorkflows.currentVersionId} is not null`,
+      ))
+      .orderBy(asc(aiWorkflows.workflowKey));
 
     return {
       nodeTypes: [...WORKFLOW_NODE_TYPES],
@@ -116,6 +155,12 @@ class AiWorkflowAuthoringService {
         description: RULE_HANDLER_DESCRIPTIONS[key] ?? '',
       })),
       toolKeys: tools,
+      /** llm 节点下拉可选的智能体（ai_modes） */
+      aiModes: modes,
+      /** llm 节点下拉可选的大模型（ai_models） */
+      aiModels: models,
+      /** workflow 节点下拉可选的子工作流（仅已发布且有当前版本） */
+      workflowKeys: selectableWorkflows,
       /** 引擎默认上限，前端提示用（实际值仍以 sys_configs 为准） */
       engineLimits: { maxSteps: 20, maxLlmCalls: 4, nodeTimeoutMs: 60000 },
     };
@@ -141,6 +186,7 @@ class AiWorkflowAuthoringService {
 
     const definition = assertDefinitionForSave(input.definition ?? DEFAULT_SKELETON_DEFINITION);
     await this.assertToolNodesRegistered(definition);
+    await this.assertLlmNodeReferences(definition);
     const definitionHash = hashDefinition(definition);
 
     const created = await db.transaction(async (tx) => {
@@ -229,6 +275,7 @@ class AiWorkflowAuthoringService {
 
     const definition = assertDefinitionForSave(input.definition);
     await this.assertToolNodesRegistered(definition);
+    await this.assertLlmNodeReferences(definition);
     const definitionHash = hashDefinition(definition);
 
     const saved = await db.transaction(async (tx) => {
@@ -399,6 +446,7 @@ class AiWorkflowAuthoringService {
     // 权威校验：以库里的 definition 为准，前端校验结果不作数
     const definition = assertDefinitionForSave(draftRow.definition);
     await this.assertToolNodesRegistered(definition);
+    await this.assertLlmNodeReferences(definition);
 
     const draftVersionId = Number(draftRow.id);
     const draftVersionNo = Number(draftRow.versionNo);
@@ -684,6 +732,7 @@ class AiWorkflowAuthoringService {
   async validateDefinition(definition: unknown): Promise<WorkflowDefinition> {
     const normalized = assertDefinitionForSave(definition);
     await this.assertToolNodesRegistered(normalized);
+    await this.assertLlmNodeReferences(normalized);
     return normalized;
   }
 
@@ -749,6 +798,94 @@ class AiWorkflowAuthoringService {
       }
       if (!row.readOnly) {
         throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `tool 节点 ${node.nodeKey} 引用了非只读工具: ${toolKey}（P0 只允许只读工具）`);
+      }
+    }
+  }
+
+  /**
+   * llm 节点的静态引用校验：写死 modeId/modelId 时必须存在且启用。
+   *
+   * 为什么只校验静态引用：modeFromInput / modeFromItem 由 service 在运行时解析，
+   * 定义期无法得知实际 id；不检查未指定模式的历史定义，避免「能跑的定义存不回去」。
+   */
+  private async assertLlmNodeReferences(definition: WorkflowDefinition) {
+    const llmNodes = definition.nodes.filter((n) => n.nodeType === 'llm');
+    if (!llmNodes.length) return;
+
+    const modeIdOf = (node: (typeof llmNodes)[number]): number | null => {
+      const value = Number((node.config as Record<string, any> | null | undefined)?.modeId);
+      return Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+    };
+    const modelIdOf = (node: (typeof llmNodes)[number]): number | null => {
+      const value = Number((node.config as Record<string, any> | null | undefined)?.modelId);
+      return Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+    };
+
+    const modeIds = [...new Set(llmNodes.map(modeIdOf).filter((id): id is number => id != null))];
+    const modelIds = [...new Set(llmNodes.map(modelIdOf).filter((id): id is number => id != null))];
+
+    const [modeRows, modelRows] = await Promise.all([
+      modeIds.length
+        ? getDb()
+            .select({ id: aiModes.id, modeName: aiModes.modeName, enabled: aiModes.enabled })
+            .from(aiModes)
+            .where(and(inArray(aiModes.id, modeIds), isNull(aiModes.deletedAt)))
+        : Promise.resolve([]),
+      modelIds.length
+        ? getDb()
+            .select({ id: aiModels.id, modelName: aiModels.modelName, enabled: aiModels.enabled })
+            .from(aiModels)
+            .where(and(inArray(aiModels.id, modelIds), isNull(aiModels.deletedAt)))
+        : Promise.resolve([]),
+    ]);
+    const modeMap = new Map(modeRows.map((row) => [Number(row.id), row]));
+    const modelMap = new Map(modelRows.map((row) => [Number(row.id), row]));
+
+    for (const node of llmNodes) {
+      const config = (node.config ?? {}) as Record<string, any>;
+      const modeId = modeIdOf(node);
+      if (modeId != null) {
+        const mode = modeMap.get(modeId);
+        if (!mode) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.INVALID_DEFINITION,
+            `llm 节点 ${node.nodeKey} 引用的智能体 #${modeId} 不存在或已删除`,
+          );
+        }
+        if (!mode.enabled) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.INVALID_DEFINITION,
+            `llm 节点 ${node.nodeKey} 引用的智能体「${mode.modeName}」已停用，请选择启用中的智能体`,
+          );
+        }
+      }
+
+      const modelId = modelIdOf(node);
+      if (modelId != null) {
+        const model = modelMap.get(modelId);
+        if (!model) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.INVALID_DEFINITION,
+            `llm 节点 ${node.nodeKey} 引用的大模型 #${modelId} 不存在或已删除`,
+          );
+        }
+        if (!model.enabled) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.INVALID_DEFINITION,
+            `llm 节点 ${node.nodeKey} 引用的大模型「${model.modelName}」已停用，请选择启用中的大模型`,
+          );
+        }
+      }
+
+      const directModel = config.directModel === true || String(config.directModel ?? '') === 'true';
+      const hasDynamicModel = Boolean(
+        String(config.modelFromInput ?? '').trim() || String(config.modelFromItem ?? '').trim(),
+      );
+      if (directModel && modelId == null && !hasDynamicModel) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          `llm 节点 ${node.nodeKey} 为直连模型，但缺少 modelId（或 modelFromInput/modelFromItem）`,
+        );
       }
     }
   }

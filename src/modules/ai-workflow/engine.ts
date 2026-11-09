@@ -21,6 +21,7 @@ import {
 } from './batch.js';
 import { executeLlmNode } from './handlers/llm.handler.js';
 import { executeValidateNode } from './handlers/validate.handler.js';
+import { workflowNodeHandler } from './handlers/workflow.handler.js';
 import { preflightLlmQuota } from './preflight.js';
 import { preflightDailyQuota } from './dailyQuota.js';
 import { resolveDefinitionLlmCallFactors, resolveModeLlmCallFactor } from './llmCallFactor.js';
@@ -602,6 +603,24 @@ async function proposeNodeWrite(node: WorkflowNodeDef, ctx: NodeContext): Promis
 }
 
 /** 派发单个节点：未知类型/未注册 handler 一律 2001，不静默跳过 */
+function readRuntimePath(expr: string, ctx: NodeContext): any {
+  const text = String(expr ?? '').trim();
+  if (!text) return undefined;
+  const segments = text.split('.').map((item) => item.trim()).filter(Boolean);
+  if (!segments.length) return undefined;
+  let cursor: any;
+  if (segments[0] === 'vars') cursor = ctx.vars ?? {};
+  else if (segments[0] === 'input') cursor = ctx.input ?? {};
+  else if (segments[0] === 'prevOutput') cursor = ctx.prevOutput ?? {};
+  else return undefined;
+  for (const segment of segments.slice(1)) {
+    if (cursor === null || cursor === undefined || typeof cursor !== 'object') return undefined;
+    if (!Object.prototype.hasOwnProperty.call(cursor, segment)) return undefined;
+    cursor = cursor[segment];
+  }
+  return cursor;
+}
+
 async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<NodeExecutionResult> {
   // 写守卫：影子 run 或写开关关闭时，writeEffect 节点只 propose，不执行真实 handler
   const guardReasons: string[] = ctx.writeBlockReasons?.length
@@ -640,12 +659,27 @@ async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<No
       return handler(node, ctx);
     }
     case 'tool': {
-      const toolKey = String(node.handlerKey ?? '').trim();
-      if (!toolKey) {
-        throw WorkflowError.from(ENGINE_ERRORS.MISSING_HANDLER, `tool 节点缺少 handler_key（tool_key）: ${node.nodeKey}`);
-      }
       const config = (node.config || {}) as Record<string, any>;
-      const params = (config.params && typeof config.params === 'object') ? config.params : {};
+      const staticKey = String(node.handlerKey ?? '').trim();
+      const dynamicKey = config.toolKeyFrom
+        ? String(readRuntimePath(config.toolKeyFrom, ctx) ?? '').trim()
+        : '';
+      const toolKey = staticKey || dynamicKey;
+      if (!toolKey) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.MISSING_HANDLER,
+          `tool 节点缺少 handler_key 或可解析的 toolKeyFrom: ${node.nodeKey}`,
+        );
+      }
+      const params = config.paramsFrom
+        ? (readRuntimePath(config.paramsFrom, ctx) ?? {})
+        : ((config.params && typeof config.params === 'object') ? config.params : {});
+      if (!params || typeof params !== 'object' || Array.isArray(params)) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_INPUT,
+          `tool 节点 ${node.nodeKey} 的参数不是对象（paramsFrom=${config.paramsFrom || '-'}）`,
+        );
+      }
       // audit=false：由引擎统一写一条 step trace，避免同一节点出现两行
       const output = await executeTool({
         toolKey,
@@ -658,6 +692,8 @@ async function dispatchNode(node: WorkflowNodeDef, ctx: NodeContext): Promise<No
       });
       return { output, metrics: { toolCalls: 1 } };
     }
+    case 'workflow':
+      return workflowNodeHandler(node, ctx);
     default:
       throw WorkflowError.from(ENGINE_ERRORS.UNKNOWN_NODE_TYPE, `未知节点类型: ${node.nodeType}`);
   }
@@ -1744,8 +1780,11 @@ function assertHandlers(definition: WorkflowDefinition): void {
         throw WorkflowError.from(ENGINE_ERRORS.MISSING_HANDLER, `rule handler 未注册: ${node.nodeKey} / ${node.handlerKey}`);
       }
     }
-    if (node.nodeType === 'tool' && !String(node.handlerKey ?? '').trim()) {
-      throw WorkflowError.from(ENGINE_ERRORS.MISSING_HANDLER, `tool 节点缺少 handler_key: ${node.nodeKey}`);
+    if (node.nodeType === 'tool') {
+      const hasDynamicKey = Boolean(String((node.config as any)?.toolKeyFrom ?? '').trim());
+      if (!String(node.handlerKey ?? '').trim() && !hasDynamicKey) {
+        throw WorkflowError.from(ENGINE_ERRORS.MISSING_HANDLER, `tool 节点缺少 handler_key 或 toolKeyFrom: ${node.nodeKey}`);
+      }
     }
     // C-F：approval 的确认人范围 / llm 的资产引用在加载期再校验一次（防止历史脏定义直接跑）
     assertNodeSemantics(node);

@@ -15,10 +15,12 @@ import { fail } from './response.js';
 export const PERM = {
   /** 查看「使用分析」页与报表数据 */
   ANALYTICS_VIEW: 'analytics:view',
+  /** 复制带调用详情的 AI 回答（聊天窗口「分享」） */
+  CHAT_SHARE: 'chat:share',
 } as const;
 
-/** 解析白名单。每次读 env，改配置重启即生效，不做模块级缓存 */
-function analyticsUsers(): string[] {
+/** 解析白名单。同一份名单同时控制 analytics:view 与 chat:share；每次读 env，改配置重启即生效 */
+function allowedUsers(): string[] {
   return (process.env.ANALYTICS_ALLOWED_USERS ?? 'ljc,admin')
     .split(',')
     .map(s => s.trim().toLowerCase())
@@ -29,8 +31,8 @@ function analyticsUsers(): string[] {
 export function buildPermissions(user: { username?: string | null }): string[] {
   const perms: string[] = ['base'];
   const username = user.username?.toLowerCase();
-  if (username && analyticsUsers().includes(username)) {
-    perms.push(PERM.ANALYTICS_VIEW);
+  if (username && allowedUsers().includes(username)) {
+    perms.push(PERM.ANALYTICS_VIEW, PERM.CHAT_SHARE);
   }
   return perms;
 }

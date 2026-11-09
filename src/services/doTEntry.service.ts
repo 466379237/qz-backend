@@ -226,9 +226,10 @@ export class DoTEntryService {
 
     const now = new Date();
     const db = getDb();
-    const [holdingCodes, todayCodes] = await Promise.all([
+    const [holdingCodes, todayCodes, activeRecordCodes] = await Promise.all([
       this.holdingCodes(userId),
       this.todayRecordCodes(userId),
+      this.activeRecordCodes(userId),
     ]);
 
     const records: DoTEntryItem[] = [];
@@ -400,6 +401,8 @@ export class DoTEntryService {
           : new Date(String(row.monitorEndAt));
         const expired = row.monitorStatus === DOT_WATCH_STATUS.EXPIRED
           || endAt.getTime() <= now.getTime();
+        // 监听行归属拆分：只有「正在做T还没结束」的股票留在本页，其余监听归关注股票页
+        if (!activeRecordCodes.has(row.stockCode)) return false;
         if (status === DOT_ENTRY_STATUS.MONITORING) return !expired;
         if (status === DOT_ENTRY_STATUS.EXPIRED) return expired;
         return true;
@@ -702,6 +705,23 @@ export class DoTEntryService {
         eq(stockPool.userId, userId),
         isNull(stockPool.deletedAt),
         sql`${stockPool.quantity} > 0`,
+      ));
+    return new Set(rows.map((row) => row.stockCode));
+  }
+
+  /**
+   * 存在未完成做T 记录（OPEN/PARTIAL）的股票集合。
+   * 统一列表的监听行只保留这些股票：做T 记录结束/放弃后，对应监听行自动移出本页。
+   */
+  private async activeRecordCodes(userId: number): Promise<Set<string>> {
+    const db = getDb();
+    const rows = await db
+      .select({ stockCode: intradayTRecords.stockCode })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        isNull(intradayTRecords.deletedAt),
+        inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
       ));
     return new Set(rows.map((row) => row.stockCode));
   }

@@ -105,6 +105,7 @@ export async function prepareApprovalGate(node: WorkflowNodeDef, ctx: NodeContex
       summaryPreview: summary.preview,
       timeoutSeconds: config.timeoutSeconds,
       onTimeout: config.onTimeout,
+      allowSelfApprove: config.allowSelfApprove,
     });
     return { kind: 'pending', approval: created };
   }
@@ -142,6 +143,7 @@ export function buildApprovalOutput(result: ApprovalGateResult, nodeKey: string)
     comment: approval.decisionComment,
     timeoutSeconds: approval.timeoutSeconds,
     onTimeout: approval.onTimeout,
+    allowSelfApprove: approval.allowSelfApprove,
   };
 }
 

@@ -19,6 +19,8 @@ export function registerChatRoutes(app: Hono) {
   // 消息（流式主路径 + 非流式兜底）
   router.post('/conversations/:uuid/messages', (c) => chatController.askStream(c));
   router.post('/conversations/:uuid/messages/sync', (c) => chatController.askSync(c));
+  // 挂起的工作流确认/取消（做T 卡片与通用确认卡片共用）
+  router.post('/conversations/:uuid/confirmations/:approvalId', (c) => chatController.confirm(c));
 
   // 消息反馈
   router.post('/messages/:uuid/feedback', (c) => chatController.feedback(c));

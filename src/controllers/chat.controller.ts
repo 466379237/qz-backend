@@ -1,6 +1,7 @@
 import { Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
+import { chatOrchestratorService } from '../services/chatOrchestrator.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getCurrentUserId } from '../utils/auth.js';
@@ -135,6 +136,9 @@ export const chatController = {
         const result = await chatService.askStream(userId, uuid, question, {
           onMeta: (m) => send('meta', m),
           onContext: (ctx) => send('context', ctx),
+          onRoute: (route) => send('route', route),
+          onStep: (step) => send('step', step),
+          onConfirm: (payload) => send('confirm', payload),
           onDelta: (text) => send('delta', { text }),
           signal: ac.signal,
         });
@@ -145,6 +149,36 @@ export const chatController = {
       }
       await chain;
     });
+  },
+
+  /** POST /api/v1/chat/conversations/:uuid/confirmations/:approvalId 确认/取消挂起的工作流 */
+  async confirm(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuid = c.req.param('uuid');
+      const approvalId = parseInt(c.req.param('approvalId'), 10);
+      if (!Number.isFinite(approvalId) || approvalId <= 0) {
+        return c.json(fail(1001, '确认单 id 不合法'));
+      }
+      const body = await c.req.json().catch(() => ({}));
+      const action = String(body?.action ?? '').trim();
+      if (action !== 'approve' && action !== 'reject') {
+        return c.json(fail(1001, 'action 只能是 approve 或 reject'));
+      }
+      const data = await chatOrchestratorService.confirm({
+        userId,
+        conversationUuid: uuid,
+        messageUuid: String(body?.messageUuid ?? '').trim(),
+        approvalId,
+        action,
+        comment: body?.comment ? String(body.comment) : undefined,
+        payload: body?.payload,
+      });
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('聊天确认失败:', error?.message || error);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '确认失败'));
+    }
   },
 
   /** POST /api/v1/chat/messages/:uuid/feedback 赞/踩 */

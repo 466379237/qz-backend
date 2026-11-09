@@ -46,7 +46,7 @@ export interface ChatAskResult {
   conversationUuid: string;
   messageUuid: string;
   content: string;
-  status: 'success' | 'error' | 'aborted';
+  status: 'success' | 'error' | 'aborted' | 'waiting_approval' | 'cancelled';
   durationMs: number;
   agentId?: number;
   agentName?: string;
@@ -65,6 +65,14 @@ export interface ChatStreamHandlers {
   onContext?: (summary: Record<string, any>) => void;
   /** 逐字增量 */
   onDelta?: (text: string) => void;
+  /** 意图路由结果（工作流模式） */
+  onRoute?: (route: Record<string, any>) => void;
+  /** 执行进度（工作流/工具） */
+  onStep?: (step: Record<string, any>) => void;
+  /** 需要用户确认（approval 挂起） */
+  onConfirm?: (payload: Record<string, any>) => void;
+  /** 编排链路失败（控制器仍会统一兜底发送 error 事件） */
+  onError?: (message: string) => void;
   /** 取消信号 */
   signal?: AbortSignal;
 }
@@ -157,7 +165,7 @@ export class ChatService {
   }
 
   /** 按 uuid 取会话（带归属校验） */
-  private async getConversationMeta(userId: number, uuid: string) {
+  async getConversationMeta(userId: number, uuid: string) {
     const db = getDb();
     const [row] = await db
       .select()
@@ -195,6 +203,9 @@ export class ChatService {
       content: row.content,
       status: row.status,
       contextSummary: this.safeParseJson(row.contextJson),
+      orchestration: this.safeParseJson(row.orchestrationJson),
+      routeType: row.routeType ?? null,
+      routeKey: row.routeKey ?? null,
       agentName: row.modeName,
       modelName: row.modelName,
       durationMs: row.durationMs,
@@ -251,7 +262,7 @@ export class ChatService {
    * 解析聊天使用的智能体
    * 优先级：chat_ai_mode_id（常用设置） → stock_ai_mode_id（股票智能体） → 报错
    */
-  private async resolveAgent() {
+  async resolveAgent() {
     const chatAgent = await this.resolveAgentByConfigKey(CHAT_AI_MODE_CONFIG_KEY);
     if (chatAgent) return chatAgent;
     const fallback = await this.resolveAgentByConfigKey(FALLBACK_AI_MODE_CONFIG_KEY);
@@ -260,7 +271,7 @@ export class ChatService {
   }
 
   /** 解析聊天使用的模型：chat_ai_model_id → 全局默认 */
-  private async resolveModel() {
+  async resolveModel() {
     const db = getDb();
     const raw = await this.getConfigValue(CHAT_AI_MODEL_CONFIG_KEY);
     if (raw) {
@@ -291,7 +302,7 @@ export class ChatService {
   }
 
   /** 读取智能体绑定的技能内容（拼进 system） */
-  private async loadAgentSkills(modeId: number) {
+  async loadAgentSkills(modeId: number) {
     const db = getDb();
     const links = await db
       .select({ skillId: aiModeSkills.skillId })
@@ -507,7 +518,7 @@ export class ChatService {
   }
 
   /** 取最近若干轮对话（用于多轮上下文） */
-  private async loadHistory(conversationId: number) {
+  async loadHistory(conversationId: number) {
     const db = getDb();
     const rows = await db
       .select({
@@ -526,7 +537,7 @@ export class ChatService {
   }
 
   /** 组装 system 提示词 */
-  private buildSystemContent(agent: any, skills: { skillName: string; skillKey: string; content: string }[]) {
+  buildSystemContent(agent: any, skills: { skillName: string; skillKey: string; content: string }[]) {
     const parts: string[] = [];
     if (agent.systemPrompt) parts.push(agent.systemPrompt);
     if (skills.length) {
@@ -622,7 +633,7 @@ export class ChatService {
   }
 
   /** 插入一条 assistant 占位消息，返回 uuid 与 id */
-  private async createAssistantMessage(userId: number, conversationId: number, agent: any, model: any) {
+  async createAssistantMessage(userId: number, conversationId: number, agent: any, model: any) {
     const db = getDb();
     const uuid = generateUuid();
     const res = await db.insert(chatMessages).values({
@@ -642,17 +653,20 @@ export class ChatService {
   }
 
   /** 完成落库（更新 assistant 消息 + 会话计数） */
-  private async finalize(
+  async finalize(
     messageUuid: string,
     conversationId: number,
     data: {
       content: string;
-      status: 'success' | 'error' | 'aborted';
+      status: 'success' | 'error' | 'aborted' | 'waiting_approval' | 'cancelled';
       durationMs: number;
       usage?: { promptTokens?: number; completionTokens?: number };
       contextSummary?: Record<string, any>;
       model?: any;
       errorMessage?: string;
+      orchestrationJson?: Record<string, any> | null;
+      routeType?: string | null;
+      routeKey?: string | null;
     },
   ) {
     const db = getDb();
@@ -667,6 +681,9 @@ export class ChatService {
         completionTokens: data.usage?.completionTokens ?? null,
         costYuan: cost != null ? String(cost) : null,
         contextJson: data.contextSummary ? JSON.stringify(data.contextSummary) : null,
+        orchestrationJson: data.orchestrationJson ? JSON.stringify(data.orchestrationJson) : null,
+        routeType: data.routeType ?? null,
+        routeKey: data.routeKey ?? null,
         errorMessage: data.errorMessage?.slice(0, 500) ?? null,
       })
       .where(eq(chatMessages.uuid, messageUuid));
@@ -692,6 +709,34 @@ export class ChatService {
     const inCost = ((usage.promptTokens || 0) / 1_000_000) * (priceIn || 0);
     const outCost = ((usage.completionTokens || 0) / 1_000_000) * (priceOut || 0);
     return Number((inCost + outCost).toFixed(6));
+  }
+
+  /** 更新消息的编排信息（确认/取消后回写） */
+  async updateMessageOrchestration(
+    userId: number,
+    messageUuid: string,
+    patch: {
+      content?: string;
+      status?: 'success' | 'error' | 'aborted' | 'waiting_approval' | 'cancelled';
+      orchestrationJson?: Record<string, any> | null;
+      routeType?: string | null;
+      routeKey?: string | null;
+      errorMessage?: string | null;
+    },
+  ) {
+    const db = getDb();
+    const data: Record<string, any> = {};
+    if (patch.content !== undefined) data.content = patch.content;
+    if (patch.status !== undefined) data.status = patch.status;
+    if (patch.orchestrationJson !== undefined) {
+      data.orchestrationJson = patch.orchestrationJson ? JSON.stringify(patch.orchestrationJson) : null;
+    }
+    if (patch.routeType !== undefined) data.routeType = patch.routeType;
+    if (patch.routeKey !== undefined) data.routeKey = patch.routeKey;
+    if (patch.errorMessage !== undefined) data.errorMessage = patch.errorMessage;
+    if (Object.keys(data).length) {
+      await db.update(chatMessages).set(data).where(and(eq(chatMessages.uuid, messageUuid), eq(chatMessages.userId, userId)));
+    }
   }
 
   /** 非流式问答（兜底 / 调试用） */
@@ -770,6 +815,18 @@ export class ChatService {
     question: string,
     handlers: ChatStreamHandlers = {},
   ): Promise<ChatAskResult> {
+    // 工作流编排开关：打开后走「意图路由 → 工作流/工具 → 校验 → 答复」新链路
+    const { chatOrchestratorService } = await import('../../../services/chatOrchestrator.service.js');
+    if (await chatOrchestratorService.isEnabled(userId)) {
+      return chatOrchestratorService.askStream({
+        chat: this,
+        userId,
+        conversationUuid,
+        question,
+        handlers,
+      });
+    }
+
     const started = Date.now();
     const { conv, agent, model, messages, contextSummary } = await this.prepare(
       userId,

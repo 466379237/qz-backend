@@ -41,6 +41,8 @@ export interface CreateApprovalInput {
   summaryPreview: string | null;
   timeoutSeconds: number;
   onTimeout: string;
+  /** 本人确认语义：仅发起人可确认，且不再走审批人范围校验 */
+  allowSelfApprove?: boolean;
 }
 
 export interface AiWorkflowApprovalRow {
@@ -60,6 +62,8 @@ export interface AiWorkflowApprovalRow {
   summaryPreview: string | null;
   timeoutSeconds: number;
   onTimeout: string;
+  allowSelfApprove: boolean;
+  decisionPayloadJson: string | null;
   expiresAt: Date;
   decidedBy: number | null;
   decidedAt: Date | null;
@@ -100,6 +104,8 @@ function toRow(raw: any): AiWorkflowApprovalRow {
     summaryPreview: raw.summaryPreview ?? null,
     timeoutSeconds: Number(raw.timeoutSeconds),
     onTimeout: raw.onTimeout,
+    allowSelfApprove: raw.allowSelfApprove === true || Number(raw.allowSelfApprove) === 1,
+    decisionPayloadJson: raw.decisionPayloadJson ?? null,
     expiresAt: raw.expiresAt,
     decidedBy: raw.decidedBy === null || raw.decidedBy === undefined ? null : Number(raw.decidedBy),
     decidedAt: raw.decidedAt ?? null,
@@ -112,6 +118,12 @@ function toRow(raw: any): AiWorkflowApprovalRow {
 /** 视角：能否由当前人确认（不抛错，供列表展示用） */
 function canDecide(row: AiWorkflowApprovalRow, actor: ApprovalActor): { decidable: boolean; reason: string | null } {
   if (row.status !== 'PENDING') return { decidable: false, reason: `NOT_PENDING:${row.status}` };
+  // 本人确认：只有发起人自己可以操作，其他人一律不可见为可操作
+  if (row.allowSelfApprove) {
+    return Number(actor.id) === row.requestedBy
+      ? { decidable: true, reason: null }
+      : { decidable: false, reason: 'SELF_CONFIRM_ONLY' };
+  }
   if (Number(actor.id) === row.requestedBy) return { decidable: false, reason: 'SELF_APPROVAL_FORBIDDEN' };
   const inUsers = row.approverUserIds.includes(Number(actor.id));
   const inRoles = row.approverRoles.includes(String(actor.role));
@@ -126,6 +138,18 @@ export const aiWorkflowApprovalService = {
       .select()
       .from(aiWorkflowApprovals)
       .where(and(eq(aiWorkflowApprovals.runId, runId), eq(aiWorkflowApprovals.nodeKey, nodeKey)))
+      .limit(1);
+    return rows[0] ? toRow(rows[0]) : null;
+  },
+
+  /** 取某次 run 最新一条待办（聊天确认场景按 runId 即可定位） */
+  async findLatestByRun(runId: number): Promise<AiWorkflowApprovalRow | null> {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(aiWorkflowApprovals)
+      .where(eq(aiWorkflowApprovals.runId, Number(runId)))
+      .orderBy(desc(aiWorkflowApprovals.id))
       .limit(1);
     return rows[0] ? toRow(rows[0]) : null;
   },
@@ -154,6 +178,7 @@ export const aiWorkflowApprovalService = {
         summaryPreview: input.summaryPreview ? input.summaryPreview.slice(0, 500) : null,
         timeoutSeconds: input.timeoutSeconds,
         onTimeout: input.onTimeout,
+        allowSelfApprove: Boolean(input.allowSelfApprove),
         expiresAt,
       } as any).$returningId();
       const id = Number(inserted[0]?.id);
@@ -243,20 +268,30 @@ export const aiWorkflowApprovalService = {
       );
     }
 
-    // 发起人不能自批：即使超管也不放行
-    if (Number(actor.id) === row.requestedBy) {
-      throw WorkflowError.from(
-        ENGINE_ERRORS.APPROVAL_FORBIDDEN,
-        `发起人不能确认自己触发的执行（requestedBy=${row.requestedBy}）`,
-      );
-    }
-    const inUsers = row.approverUserIds.includes(Number(actor.id));
-    const inRoles = row.approverRoles.includes(String(actor.role));
-    if (!inUsers && !inRoles) {
-      throw WorkflowError.from(
-        ENGINE_ERRORS.APPROVAL_FORBIDDEN,
-        `不在确认人范围：userId=${actor.id} role=${actor.role}（允许用户 ${row.approverUserIds.join(',') || '-'}；允许角色 ${row.approverRoles.join(',') || '-'}）`,
-      );
+    // 本人确认：只允许发起人自己操作，其他人一律拒绝
+    if (row.allowSelfApprove) {
+      if (Number(actor.id) !== row.requestedBy) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.APPROVAL_FORBIDDEN,
+          `该确认单仅允许发起人本人操作（requestedBy=${row.requestedBy}）`,
+        );
+      }
+    } else {
+      // 发起人不能自批：即使超管也不放行
+      if (Number(actor.id) === row.requestedBy) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.APPROVAL_FORBIDDEN,
+          `发起人不能确认自己触发的执行（requestedBy=${row.requestedBy}）`,
+        );
+      }
+      const inUsers = row.approverUserIds.includes(Number(actor.id));
+      const inRoles = row.approverRoles.includes(String(actor.role));
+      if (!inUsers && !inRoles) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.APPROVAL_FORBIDDEN,
+          `不在确认人范围：userId=${actor.id} role=${actor.role}（允许用户 ${row.approverUserIds.join(',') || '-'}；允许角色 ${row.approverRoles.join(',') || '-'}）`,
+        );
+      }
     }
 
     const nextStatus: ApprovalStatus = decision === 'APPROVE' ? 'APPROVED' : 'REJECTED';
@@ -279,6 +314,23 @@ export const aiWorkflowApprovalService = {
 
     logger.info(`[approval] ${nextStatus} id=${id} run=${row.runId} node=${row.nodeKey} by=${actor.id}(${actor.role})`);
     return (await this.getById(id)) as AiWorkflowApprovalRow;
+  },
+
+  /**
+   * 记录用户确认时提交的最终载荷（做T 卡片上改过的价格/数量）
+   * 写节点在 resume 后按 runId + nodeKey 读取，优先级高于暂停前的预览值。
+   */
+  async setDecisionPayload(id: number, payload: unknown): Promise<void> {
+    const db = getDb();
+    let text: string | null = null;
+    try {
+      text = payload === undefined || payload === null ? null : JSON.stringify(payload);
+    } catch {
+      text = null;
+    }
+    await db.update(aiWorkflowApprovals)
+      .set({ decisionPayloadJson: text, updatedAt: new Date() } as any)
+      .where(eq(aiWorkflowApprovals.id, Number(id)));
   },
 
   /** 待办列表（审计查询）：可按 run/状态/流程过滤；附带 run 状态便于定位 */

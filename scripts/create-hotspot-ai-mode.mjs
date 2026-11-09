@@ -58,27 +58,34 @@ async function request(method, path, { token, body } = {}) {
 }
 
 async function main() {
-  console.log('1. 登录...');
-  const login = await request('POST', '/auth/login', {
-    body: { username: 'admin', password: 'admin123' },
-  });
-  const token = login.token;
-  if (!token) throw new Error('登录未返回 token');
+  // 本地可用 API_TOKEN 直连（账号密码可能与脚本默认值不一致）
+  let token = process.env.API_TOKEN;
+  if (!token) {
+    console.log('1. 登录...');
+    const login = await request('POST', '/auth/login', {
+      body: {
+        username: process.env.ADMIN_USERNAME || 'admin',
+        password: process.env.ADMIN_PASSWORD || 'admin123',
+      },
+    });
+    token = login.token;
+  }
+  if (!token) throw new Error('未登录成功（请提供 API_TOKEN 或正确的账号密码）');
 
   console.log('2. 查询 mx-data / mx-xuangu skill...');
   const skills = await request('GET', '/ai-skills', { token });
   const mxData = (skills || []).find((s) => s.skillKey === 'mx-data' && s.enabled !== false);
   const mxXuangu = (skills || []).find((s) => s.skillKey === 'mx-xuangu' && s.enabled !== false);
-  if (!mxData) throw new Error('未找到已启用的 mx-data skill');
-  if (!mxXuangu) throw new Error('未找到已启用的 mx-xuangu skill');
-  console.log(`  ✅ mx-data id=${mxData.id}`);
-  console.log(`  ✅ mx-xuangu id=${mxXuangu.id}`);
+  // 本地环境可能没有 mx 技能；技能只作为提示词正文注入，缺失时绑定空数组即可
+  if (!mxData) console.warn('  ⚠ 未找到已启用的 mx-data skill，本次不绑定技能');
+  if (!mxXuangu) console.warn('  ⚠ 未找到已启用的 mx-xuangu skill，本次不绑定技能');
+  const skillIds = [mxData?.id, mxXuangu?.id].filter((id) => Number.isFinite(Number(id)) && Number(id) > 0);
 
   const payload = {
     modeName: MODE_NAME,
     description: DESCRIPTION,
     systemPrompt: SYSTEM_PROMPT,
-    skillIds: [mxData.id, mxXuangu.id],
+    skillIds,
     enabled: true,
   };
 

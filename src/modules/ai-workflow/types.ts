@@ -15,7 +15,7 @@
  * C-C：新增 batch —— 数组驱动容器，按 parentBatchKey 归子图，逐项执行后聚合
  * C-F：新增 approval —— 人工确认闸门，执行到此处 run 挂起为 WAITING_APPROVAL
  */
-export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'batch', 'approval', 'end'] as const;
+export const WORKFLOW_NODE_TYPES = ['start', 'llm', 'rule', 'tool', 'validate', 'branch', 'batch', 'approval', 'workflow', 'end'] as const;
 export type WorkflowNodeType = (typeof WORKFLOW_NODE_TYPES)[number];
 
 /**
@@ -81,6 +81,13 @@ export const ENGINE_ERRORS = {
   BATCH_MAX_ITEMS_EXCEEDED: { code: 2001, errorCode: 'BATCH_MAX_ITEMS_EXCEEDED' },
   /** onItemError=fail 时单项失败终止整批 */
   BATCH_ITEM_FAILED: { code: 2001, errorCode: 'BATCH_ITEM_FAILED' },
+  // —— 子工作流调用（workflow 节点） ——
+  /** 调用链出现重复 workflowKey */
+  SUBWORKFLOW_CYCLE: { code: 2001, errorCode: 'SUBWORKFLOW_CYCLE' },
+  /** 子工作流挂起在人工确认，父 run 一期不支持跨层等待 */
+  SUBWORKFLOW_SUSPENDED: { code: 2001, errorCode: 'SUBWORKFLOW_SUSPENDED' },
+  /** 子工作流调用深度超过上限 */
+  SUBWORKFLOW_DEPTH_EXCEEDED: { code: 2001, errorCode: 'SUBWORKFLOW_DEPTH_EXCEEDED' },
   // —— C-F 人工确认（approval） ——
   /** 待办不存在（已清理 / 非本流程） */
   APPROVAL_NOT_FOUND: { code: 1005, errorCode: 'APPROVAL_NOT_FOUND' },

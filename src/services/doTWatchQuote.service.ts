@@ -4,7 +4,7 @@
  * 为什么独立成服务：
  *   原 doTMonitorService 只判断「现价 ≤ 目标买入价」，缺少实时涨跌状态与背离识别；
  *   本服务把「手动监听名单」与「当日未完成做T记录」合并为统一监听候选，
- *   在网格交易调度器（gridTradingMonitorRunner）内按每股动态频率取价，
+ *   在统一调度器的做T监控任务内按每股动态频率取价，
  *   产出涨跌方向、分钟K、MACD/OBV 背离信号，并向列表提供只读快照。
  *
  * 单一数据流：提醒只在本服务 run() 内产生，复用 intraday_t_alerts 降噪口径
@@ -181,7 +181,7 @@ class DoTWatchQuoteService {
     return s;
   }
 
-  /** 执行一轮监听（由 gridTradingMonitorRunner 在交易时段内定时调用） */
+  /** 执行一轮监听（由统一调度器的做T监控任务在交易时段内定时调用） */
   async run(now: Date = new Date()): Promise<DoTWatchQuoteTickResult> {
     const { alert: alertConfig } = await loadDoTConfig();
     const todayKey = formatDateKey(now);
