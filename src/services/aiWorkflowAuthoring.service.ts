@@ -5,7 +5,7 @@ import { generateUuid } from '../utils/uuid.js';
 import { assertDefinitionForSave, FORBIDDEN_NODE_CONFIG_KEYS, NODE_CONFIG_KEYS } from '../modules/ai-workflow/definition.js';
 import { hashDefinition } from '../modules/ai-workflow/hash.js';
 import { aiWorkflowAuditService } from './aiWorkflowAudit.service.js';
-import { RULE_HANDLER_CONFIG_KEYS, RULE_HANDLERS } from '../modules/ai-workflow/handlers/rule.handlers.js';
+import { RULE_HANDLER_CONFIG_KEYS, RULE_HANDLER_DESCRIPTIONS, RULE_HANDLERS } from '../modules/ai-workflow/handlers/rule.handlers.js';
 import { ENGINE_ERRORS, WORKFLOW_NODE_TYPES, WorkflowError, type WorkflowDefinition } from '../modules/ai-workflow/types.js';
 
 /**
@@ -113,6 +113,7 @@ class AiWorkflowAuthoringService {
       ruleHandlers: Object.keys(RULE_HANDLERS).map((key) => ({
         key,
         configKeys: [...(RULE_HANDLER_CONFIG_KEYS[key] ?? [])],
+        description: RULE_HANDLER_DESCRIPTIONS[key] ?? '',
       })),
       toolKeys: tools,
       /** 引擎默认上限，前端提示用（实际值仍以 sys_configs 为准） */

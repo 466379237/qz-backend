@@ -188,6 +188,37 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   ],
 };
 
+/** rule handler 中文说明（编辑器抽屉「规则说明」展示用，与上方注册表注释一一对应） */
+export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
+  noop: '空操作：用于 start→rule(noop)→end 这类连通性验证与占位节点',
+  echo: '原样透传上游输出（无上游时透传本次执行入参），便于串联排查',
+  digest: '文本摘要：把上游输出压成一个短字符串，避免大对象在 trace 里反复放大',
+  stockEvalAuthorityBackfill: '权威回写：行情 / 股东 / 融资 / 战法 signal+values 以服务端数据覆盖模型输出',
+  stockEvalBuildContext: '上下文构建：透传 query() 预先拼好的提示词给 llm 节点（不取数、不写库）',
+  placeholderSanitize: '防占位：检出 → 触发重做；重做用尽仍占位 → 净化置空但不放行',
+  outputContractValidate: '业务输出契约校验：必填/类型/枚举/数组长度/战法维度/持仓口径，失败精确到字段路径',
+  investmentEventBuildContext: '投资事件解读：透传 runAiEval 预先拼好的提示词（不取数、不写库）',
+  investmentEventNormalize: '投资事件解读：解析归一化 + 权威行情补齐（不写库，落库留在 service）',
+  scheduledAiWatchBuildContext: '定时 AI 盯盘：校验 service 预先组装的 userInput 与模板（不取数、不写库）',
+  scheduledAiWatchNormalize: '定时 AI 盯盘：把 LLM 结果整理成 scheduled_ai_runs 落库字段（不写库）',
+  weeklyReviewBuildContext: '热点周度复盘：校验 service 预先组装的提示词与 mode/model id（不取数、不写库）',
+  weeklyReviewNormalize: '热点周度复盘：回读 ai_mode_runs 还原 AiModeRunResult（不写库）',
+  hotspotStockPrompt: '热点风向查询：逐股提示词透传（batch 容器内，不取数）',
+  hotspotQueryAggregate: '热点风向查询：按输入下标聚合逐股点评与股池行（不写库）',
+  hotspotPoolSummary: '热点风向查询：写节点结果 → legacy poolSync 计数（不写库）',
+  hotspotMainInput: '热点风向查询：主查询提示词透传（不取数）',
+  hotspotQueryNormalize: '热点风向查询：回读 ai_mode_runs 还原主查询结果（不写库）',
+  hotspotQueryFinalize: '热点风向查询：终态汇总（不写库）',
+  watchlistPurchasePrompt: '关注股购入检查：逐项提示词透传（batch 容器内，不取数）',
+  watchlistPurchaseAggregate: '关注股购入检查：按下标对齐逐项结果并汇总失败项（不写库）',
+  channelHoldingPrompt: '渠道商持仓检查：逐项提示词透传（batch 容器内，不取数）',
+  channelHoldingAggregate: '渠道商持仓检查：按下标对齐逐项结果，并给出结构化失败类别（不写库）',
+  reviewOverviewBuildContext: '复盘总览：校验 service 预先组装的提示词与 mode/model id（不取数、不写库）',
+  reviewOverviewNormalize: '复盘总览：回读 ai_mode_runs 还原 AiModeRunResult + 结构化成功标识（不写库）',
+  reviewStockPrompt: '复盘逐股：逐项提示词透传（batch 容器内，不取数）',
+  reviewStockAggregate: '复盘逐股：按下标对齐逐项结果 + 结构化失败标识（不写库）',
+};
+
 export function getRuleHandler(handlerKey: string): NodeHandler | undefined {
   return RULE_HANDLERS[String(handlerKey ?? '').trim()];
 }

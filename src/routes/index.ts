@@ -102,6 +102,9 @@ import { registerAiToolRoutes } from './aiTool.routes.js';
 import { registerAiWorkflowRoutes } from './aiWorkflow.routes.js';
 // 导入提示词资产库路由注册函数（C-F）
 import { registerAiPromptRoutes } from './aiPrompt.routes.js';
+
+// 导入 AI 执行监控路由注册函数
+import { registerAiMonitorRoutes } from './aiMonitor.routes.js';
 // 导入 AI 聊天路由注册函数
 import { registerChatRoutes } from './chat.routes.js';
 import { registerAnalyticsRoutes } from './analytics.routes.js';
@@ -222,6 +225,9 @@ export function registerRoutes(app: Hono) {
 
   // 提示词资产库（/api/v1/ai-prompts）
   registerAiPromptRoutes(app);
+
+  // AI 执行监控（/api/v1/ai-monitor：总览/工作流执行/智能体执行/技能使用）
+  registerAiMonitorRoutes(app);
 
   // AI 聊天窗口
   registerChatRoutes(app);

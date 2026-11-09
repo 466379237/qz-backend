@@ -28,6 +28,7 @@
     "test:ai:prompt": "tsx scripts/ai-prompt-asset-smoke.ts",
     "compare:stock-eval": "tsx scripts/compare-stock-eval.ts",
     "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
+    "restore:review-data": "node scripts/restore-review-data.mjs",
     "lint": "tsc --noEmit",
     "fix:encoding": "node scripts/fix-encoding.mjs"
   },
