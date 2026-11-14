@@ -14,6 +14,7 @@ import {
 import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { hotspotPoolSyncService, type HotspotPoolSyncResult } from './hotspotPoolSync.service.js';
+import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
 import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
@@ -328,7 +329,13 @@ export class HotspotService {
         if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
           throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
         }
-        // legacy_on_error：落到下面的老路径，行为与迁移前一致
+        // legacy_on_error：回落前先给 run 打 fallback_used，否则回落次数在库上不可见
+        if (outcome.runId) {
+          await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
+            logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${outcome.runId}, error=${error?.message || error}`);
+          });
+        }
+        // 落到下面的老路径，行为与迁移前一致
       }
     }
 
@@ -358,6 +365,7 @@ export class HotspotService {
   ): Promise<{
     ok: boolean;
     replay: boolean;
+    runId?: number;
     data?: AiModeRunResult;
     errorMessage?: string;
     fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
@@ -379,6 +387,7 @@ export class HotspotService {
         return {
           ok: false,
           replay: false,
+          runId: outcome.runId,
           errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}`,
           fallbackBlocked: outcome.fallbackBlocked ?? null,
         };
@@ -386,7 +395,7 @@ export class HotspotService {
       const output = (outcome.output ?? null) as Record<string, any> | null;
       const result = output?.result;
       if (!result || typeof result !== 'object') {
-        return { ok: false, replay: false, errorMessage: '工作流未返回归一化结果' };
+        return { ok: false, replay: false, runId: outcome.runId, errorMessage: '工作流未返回归一化结果' };
       }
       return { ok: true, replay: false, data: result as AiModeRunResult };
     } catch (e: any) {
@@ -668,6 +677,7 @@ export class HotspotService {
     status?: string;
     data?: Record<string, any>;
     errorMessage?: string;
+    runId?: number;
     runNo?: string;
     llmCalls?: number;
     totalSteps?: number;
@@ -691,7 +701,7 @@ export class HotspotService {
         bizKey: options?.idemKey ?? null,
         expectedLlmCalls,
       });
-      const meta = { runNo: outcome.runNo, status: outcome.status, llmCalls: outcome.llmCalls, totalSteps: outcome.totalSteps };
+      const meta = { runId: outcome.runId, runNo: outcome.runNo, status: outcome.status, llmCalls: outcome.llmCalls, totalSteps: outcome.totalSteps };
       if (outcome.idempotentReplay) return { ok: false, replay: true, ...meta };
       if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
         return {
@@ -838,7 +848,13 @@ export class HotspotService {
         if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
           throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
         }
-        // legacy_on_error：落到下面老路径，行为与迁移前一致
+        // legacy_on_error：回落前先给 run 打 fallback_used，否则回落次数在库上不可见
+        if (outcome.runId) {
+          await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
+            logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${outcome.runId}, error=${error?.message || error}`);
+          });
+        }
+        // 落到下面老路径，行为与迁移前一致
       } else {
         logger.info('[hotspot] 本周期无股池候选（推荐为空），直接走 legacy 路径');
       }

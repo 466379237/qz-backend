@@ -56,6 +56,13 @@ const HOLIDAYS: Array<{ name: string; dates: string[] }> = [
   { name: '国庆节', dates: generateDateRange('2027-10-01', '2027-10-07') },
 ];
 
+/**
+ * 节假日数据覆盖到的最新年份
+ * 2027 为推算值（官方通知未发布），2028 起缺失；补数据时同步更新此常量。
+ * 服务端启动会依据它打印维护提醒，避免 2028 年后节假日被误判为交易日。
+ */
+export const HOLIDAY_DATA_END_YEAR = 2027;
+
 /** 节假日 Set（YYYY-MM-DD） */
 const HOLIDAY_SET = new Set<string>();
 for (const h of HOLIDAYS) {

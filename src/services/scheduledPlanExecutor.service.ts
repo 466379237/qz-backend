@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { scheduledPlans, weeklyPlans, scheduledAiRuns, weeklyAnalysisRuns } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
+import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { hotspotService, WeeklyReviewReplayError } from './hotspot.service.js';
 import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
@@ -462,6 +463,12 @@ export class ScheduledPlanExecutorService {
         return { status: 'ERROR', errorMessage: msg };
       }
       // legacy_on_error：继续走下面的老路径（与投资事件链路口径一致）
+      // 回落前先给 run 打 fallback_used，否则回落次数在库上不可见
+      if (outcome.runId) {
+        await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((markError: any) => {
+          logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${outcome.runId}, error=${markError?.message || markError}`);
+        });
+      }
     }
 
     return this.runAiWatchLegacy(userId, rule, aiTemplate, userInput, model);
@@ -518,6 +525,7 @@ export class ScheduledPlanExecutorService {
     replay: boolean;
     data?: any;
     errorMessage?: string;
+    runId?: number;
     /** 配额类失败：调用方不能回落 legacy */
     fallbackBlocked?: 'quota_exceeded' | 'quota_preflight' | null;
   }> {
@@ -538,13 +546,14 @@ export class ScheduledPlanExecutorService {
         return {
           ok: false,
           replay: false,
+          runId: outcome.runId,
           errorMessage: outcome.errorMessage || `工作流状态 ${outcome.status}`,
           fallbackBlocked: outcome.fallbackBlocked ?? null,
         };
       }
       const output = (outcome.output ?? null) as Record<string, any> | null;
       if (!output || typeof output !== 'object') {
-        return { ok: false, replay: false, errorMessage: '工作流未返回归一化结果' };
+        return { ok: false, replay: false, runId: outcome.runId, errorMessage: '工作流未返回归一化结果' };
       }
       return {
         ok: true,

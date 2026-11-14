@@ -10,7 +10,12 @@ import type { WorkflowDefinition } from '../modules/ai-workflow/types.js';
  * 聊天可调用能力注册表
  *
  * 口径（与方案一致）：
- *   1) 工作流：PUBLISHED + 有 currentVersionId + 未删除；排除 bizScene=SYSTEM 与排除清单；
+ *   1) 工作流：PUBLISHED + 有 currentVersionId + 未删除 + bizScene='CHAT'；排除 bizScene=SYSTEM 与排除清单；
+ *      为什么只收 CHAT：业务链路（stock_eval_v1 / investment_event_v1 / review_* / hotspot_* 等）
+ *      的入参由各自 service 组装（prompt / modeId / modelId）并自行传 expectedLlmCalls，
+ *      聊天只带 question/text 调用时既满足不了入参契约，也会因静态预检按保守上界被拒；
+ *      把它们放进候选只会变成「可路由、跑不了」。
+ *      bizScene='CHAT' 就是「登记为可被聊天调用」的标记，新增聊天能力必须以该场景 seed。
  *   2) 工具：ai_enabled=1 + ACTIVE + READ + read_only=1（复用 aiToolService）；
  *   3) 安全闸：含 writeEffect 节点的工作流，必须存在 approval 节点，且所有写节点都能从某条 approval 可达；
  *      不满足的一律不进候选（宁可少用，也不让聊天绕过写确认）。
@@ -107,7 +112,7 @@ class ChatCapabilityRegistryService {
     for (const row of workflowRows) {
       const versionId = row.currentVersionId == null ? null : Number(row.currentVersionId);
       if (!versionId) continue;
-      if (String(row.bizScene ?? '') === 'SYSTEM') continue;
+      if (String(row.bizScene ?? '') !== 'CHAT') continue;
       if (excluded.has(row.workflowKey)) continue;
 
       const [version] = await db

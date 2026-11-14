@@ -24,7 +24,7 @@ import { executeValidateNode } from './handlers/validate.handler.js';
 import { workflowNodeHandler } from './handlers/workflow.handler.js';
 import { preflightLlmQuota } from './preflight.js';
 import { preflightDailyQuota } from './dailyQuota.js';
-import { resolveDefinitionLlmCallFactors, resolveModeLlmCallFactor } from './llmCallFactor.js';
+import { resolveModeLlmCallFactor } from './llmCallFactor.js';
 import {
   applyVariableWrites,
   collectVariableWrites,
@@ -375,7 +375,9 @@ async function executeBatchNode(params: BatchNodeParams): Promise<NodeExecutionR
           `超过流程成本上限 maxCostYuan=${config.maxCostYuan}（容器 ${node.nodeKey} 第 ${index} 项，节点 ${current.nodeKey}）`);
       }
       const output = result.output !== undefined ? result.output : prev;
-      if (!skipped) prev = output;
+      // branch 的输出只是选择决策（与主链同语义）：不覆盖 prevOutput，
+      // 否则容器内下游节点（如 llm）会拿到 { branch: {...} } 而不是上游业务输出。
+      if (!skipped && current.nodeType !== 'branch') prev = output;
       itemOutput = output;
       // C-C1：容器内部 branch 只允许在容器内短路（校验期已拦住出容器）
       if (current.nodeType === 'branch') {
@@ -867,19 +869,15 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
           `日级配额触顶（${daily.reason}）：${daily.detail}；已拒绝启动，本次 LLM 调用 0 次`,
         );
       }
-      // 调用方已给真实次数时不再查库；兜底推算需要每个 llm 节点的真实调用系数 K（多角色 >1）
-      const hasCallerExpected = typeof params.expectedLlmCalls === 'number'
-        && Number.isFinite(params.expectedLlmCalls);
-      const llmCallFactors = hasCallerExpected
-        ? undefined
-        : await resolveDefinitionLlmCallFactors(definition, input);
+      // B0-1 口径统一：maxLlmCalls 与运行时闸门都按「节点尝试次数」计，
+      // 预检不再乘多角色调用系数 K（否则 channel_holding_v1 / investment_event_v1 被必然误拦）。
+      // expectedLlmCalls 仍透传，只用于日级配额与成本口径。
       const preflight = preflightLlmQuota({
         definition,
         input,
         expectedLlmCalls: params.expectedLlmCalls,
         maxLlmCalls: effectiveConfig.maxLlmCalls,
         batchMaxItems: limits.batchMaxItems,
-        llmCallFactors,
       });
       if (preflight.exceeded) {
         throw WorkflowError.from(

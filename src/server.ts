@@ -7,6 +7,7 @@ import { startScheduler } from './jobs/scheduler.js';
 import { aiModeService } from './modules/data-analysis/providers/aiMode.provider.js';
 import { initToolHandlerRegistry } from './modules/ai-workflow/handlers/tool.handler.js';
 import { interruptStaleRuns } from './modules/ai-workflow/runRegistry.js';
+import { HOLIDAY_DATA_END_YEAR } from './utils/tradingDays.js';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
@@ -16,6 +17,16 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
  */
 async function main() {
   logger.info(`服务启动中，环境: ${process.env.NODE_ENV || 'development'}`);
+
+  // 节假日数据只覆盖到 2027（且为推算值），2028 起缺失。
+  // 每年 10 月官方通知发布后需同步补齐 tradingDays.ts 与 holidays.js，否则节假日会被当作交易日。
+  const beijingYear = new Date(Date.now() + 8 * 60 * 60 * 1000).getUTCFullYear();
+  if (beijingYear >= HOLIDAY_DATA_END_YEAR) {
+    logger.warn(
+      `[trading-days] 节假日数据最新到 ${HOLIDAY_DATA_END_YEAR} 年（2027 为推算值），` +
+      `当前为 ${beijingYear} 年，请尽快补齐 tradingDays.ts / holidays.js`,
+    );
+  }
 
   // 初始化数据库连接
   try {

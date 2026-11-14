@@ -111,6 +111,8 @@ import { registerAnalyticsRoutes } from './analytics.routes.js';
 import { registerTrackRoutes } from './track.routes.js';
 // 导入日内做T 路由注册函数
 import { registerDoTRoutes } from './doT.routes.js';
+// 导入交易前复习路由注册函数
+import { registerPreTradeReviewRoutes } from './preTradeReview.routes.js';
 
 /**
  * 路由汇总注册
@@ -240,4 +242,7 @@ export function registerRoutes(app: Hono) {
 
   // 日内做T（P0：记录 + 算价 + 列表闭环）
   registerDoTRoutes(app);
+
+  // 交易前复习（状态 / 已读确认）
+  registerPreTradeReviewRoutes(app);
 }

@@ -54,6 +54,12 @@ export const ENGINE_ERRORS = {
   QUOTA_DAILY_EXCEEDED: { code: 2001, errorCode: 'QUOTA_DAILY_EXCEEDED' },
   NODE_TIMEOUT: { code: 2001, errorCode: 'NODE_TIMEOUT' },
   NODE_FAILED: { code: 2001, errorCode: 'NODE_FAILED' },
+  /**
+   * 模型调用成功但输出不可用（无法解析为 JSON / 内容为空）。
+   * 与 NODE_FAILED 分开命名，便于区分「网络/鉴权失败」与「模型答了但用不了」；
+   * 数值仍沿用 2001，不新增对外错误码。
+   */
+  LLM_OUTPUT_INVALID: { code: 2001, errorCode: 'LLM_OUTPUT_INVALID' },
   /** 输出契约校验不通过（字段级报错写进 message） */
   OUTPUT_CONTRACT_INVALID: { code: 2001, errorCode: 'OUTPUT_CONTRACT_INVALID' },
   /** 纠偏重做后仍存在占位内容：已净化置空但不放行 */

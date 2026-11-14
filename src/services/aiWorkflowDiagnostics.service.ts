@@ -179,7 +179,9 @@ class AiWorkflowDiagnosticsService {
       const factors = await resolveDefinitionLlmCallFactors(definition, input, {
         fallbackModeId: await resolveChainFallbackModeId(workflow.workflowKey),
       });
-      const estimate = estimateExpectedLlmCalls(definition, input, limits.batchMaxItems, factors);
+      // 展示口径按「真实模型调用次数」估算（含多角色系数 K），便于评估成本；
+      // 预检比较用的是节点尝试次数（B0-1 后与运行时闸门同口径），两者不混用。
+      const estimate = estimateExpectedLlmCalls(definition, input, limits.batchMaxItems, factors, 'call');
 
       if (mode === 'validate_only') {
         return {

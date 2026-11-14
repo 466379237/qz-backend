@@ -1,4 +1,26 @@
-import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, index, unique } from 'drizzle-orm/mysql-core';
+import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, index, unique, customType } from 'drizzle-orm/mysql-core';
+
+/**
+ * 本地时区 DATETIME 列（仅用于由代码写入 Date 的执行时间字段）
+ *
+ * 背景：Drizzle 内置 datetime 会把 JS Date 序列化成 UTC 字符串（toISOString），
+ * 而本项目其余时间（created_at / 审计 created_at 等）由 MySQL CURRENT_TIMESTAMP
+ * 按数据库本地时区（+08:00）写入。两者混用会让 started_at/finished_at 比 created_at 早 8 小时。
+ * 这里在列级别统一按本地时区格式化写入；读取仍由 mysql2 按本地时区解析成 Date，
+ * 与 DB 默认值口径一致，不需要改全局连接或 dateStrings 配置。
+ */
+const localDateTime = customType<{ data: Date; driverData: string }>({
+  dataType() {
+    return 'datetime';
+  },
+  toDriver(value: Date) {
+    // 运行时容错：已有本地时间字符串时原样透传（避免二次格式化）
+    if (!(value instanceof Date)) return value as unknown as string;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} `
+      + `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`;
+  },
+});
 
 // ============================================================
 // Drizzle ORM Schema 定义 — 8张表
@@ -2116,8 +2138,8 @@ export const aiWorkflowRuns = mysqlTable('ai_workflow_runs', {
   fallbackUsed: boolean('fallback_used').default(false).notNull(),
   /** C-D5 影子执行：1=只 propose、不写库；老 run 默认 0 */
   shadowMode: boolean('shadow_mode').default(false).notNull(),
-  startedAt: datetime('started_at').notNull(),
-  finishedAt: datetime('finished_at'),
+  startedAt: localDateTime('started_at').notNull(),
+  finishedAt: localDateTime('finished_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
 }, (table) => ({
   ukAiWfRunUuid: unique('uk_ai_wf_run_uuid').on(table.uuid),
@@ -2172,8 +2194,8 @@ export const aiWorkflowStepRuns = mysqlTable('ai_workflow_step_runs', {
   promptAssetVersionId: bigint('prompt_asset_version_id', { mode: 'number' }),
   promptAssetVersionNo: int('prompt_asset_version_no'),
   durationMs: int('duration_ms').default(0).notNull(),
-  startedAt: datetime('started_at').notNull(),
-  finishedAt: datetime('finished_at'),
+  startedAt: localDateTime('started_at').notNull(),
+  finishedAt: localDateTime('finished_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
 }, (table) => ({
   ukAiWfStepUuid: unique('uk_ai_wf_step_uuid').on(table.uuid),
@@ -2417,4 +2439,68 @@ export const aiTools = mysqlTable('ai_tools', {
   idxAiToolGroupEnabled: index('idx_ai_tool_group_enabled').on(table.toolGroup, table.aiEnabled),
   idxAiToolStatus: index('idx_ai_tool_status').on(table.status),
 }));
+
+// ============================================================
+// 交易前复习（内容 / 已读回执 / 内容版本）
+// ============================================================
+
+/**
+ * 交易前复习内容表 pre_trade_review_items
+ * 纯文本内容，按 LESSON（惨案教训）/ RULE（交易规则）分组展示
+ */
+export const preTradeReviewItems = mysqlTable('pre_trade_review_items', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** LESSON=惨案教训，RULE=交易规则 */
+  category: mysqlEnum('category', ['LESSON', 'RULE']).default('RULE').notNull(),
+  title: varchar('title', { length: 128 }).notNull(),
+  /** 纯文本，保留换行 */
+  content: text('content').notNull(),
+  sortOrder: int('sort_order').default(0).notNull(),
+  /** 适用范围，v1 固定 ALL；USER 为按账号维度预留 */
+  scope: mysqlEnum('scope', ['ALL', 'USER']).default('ALL').notNull(),
+  /** scope=USER 时生效，预留 */
+  userId: bigint('user_id', { mode: 'number' }),
+  enabled: boolean('enabled').default(true).notNull(),
+  createdBy: bigint('created_by', { mode: 'number' }),
+  updatedBy: bigint('updated_by', { mode: 'number' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: bigint('deleted_by', { mode: 'number' }),
+}, (table) => ({
+  ukPtrItemsUuid: unique('uk_ptr_items_uuid').on(table.uuid),
+  idxPtrItemsList: index('idx_ptr_items_list').on(table.enabled, table.category, table.sortOrder, table.deletedAt),
+  idxPtrItemsScope: index('idx_ptr_items_scope').on(table.scope, table.userId, table.enabled, table.deletedAt),
+}));
+
+/**
+ * 交易前复习已读回执表 pre_trade_review_reads
+ * 唯一键保证「同一用户 + 交易日 + 上午/下午 + 内容版本」只记一次
+ */
+export const preTradeReviewReads = mysqlTable('pre_trade_review_reads', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 交易日（北京时间 YYYY-MM-DD） */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  session: mysqlEnum('session', ['AM', 'PM']).notNull(),
+  contentVersion: int('content_version').notNull(),
+  /** 由服务端按北京时间显式写入，不依赖 DB 时区 */
+  readAt: datetime('read_at').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukPtrReadsUserDateSessionVer: unique('uk_ptr_reads_user_date_session_ver')
+    .on(table.userId, table.tradeDate, table.session, table.contentVersion),
+  idxPtrReadsTradeDate: index('idx_ptr_reads_trade_date').on(table.tradeDate),
+}));
+
+/**
+ * 交易前复习内容版本表 pre_trade_review_meta（单行，id=1）
+ */
+export const preTradeReviewMeta = mysqlTable('pre_trade_review_meta', {
+  id: bigint('id', { mode: 'number' }).primaryKey(),
+  contentVersion: int('content_version').default(1).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
 

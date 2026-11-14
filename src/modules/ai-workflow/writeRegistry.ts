@@ -2,6 +2,7 @@ import {
   STOCK_POOL_WRITE_HANDLER,
 } from './handlers/stockPoolWrite.handler.js';
 import { dotRecordWriteHandler } from './handlers/dotRecordWrite.handler.js';
+import { investmentEventCreateWriteHandler } from './handlers/investmentEventWrite.handler.js';
 import {
   CHANNEL_CREATE_HANDLER,
   CHANNEL_DELETE_HANDLER,
@@ -34,6 +35,7 @@ export const WRITE_NODE_HANDLERS: Record<string, WriteNodeHandler> = {
   [CHANNEL_DELETE_HANDLER.writeKey]: CHANNEL_DELETE_HANDLER,
   [CHANNEL_STOCK_ADD_HANDLER.writeKey]: CHANNEL_STOCK_ADD_HANDLER,
   [CHANNEL_STOCK_DELETE_HANDLER.writeKey]: CHANNEL_STOCK_DELETE_HANDLER,
+  [investmentEventCreateWriteHandler.writeKey]: investmentEventCreateWriteHandler,
 };
 
 /** 按 handlerKey 取写节点；未注册返回 undefined（调用方负责 2001） */

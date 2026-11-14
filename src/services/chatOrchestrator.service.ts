@@ -9,6 +9,7 @@ import { chatCapabilityRegistry, type ChatCapabilityCatalog } from './chatCapabi
 import { runWorkflow, resumeWorkflowRun } from '../modules/ai-workflow/engine.js';
 import type { WorkflowRunOutcome } from '../modules/ai-workflow/types.js';
 import { aiWorkflowApprovalService } from './aiWorkflowApproval.service.js';
+import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import { doTChatService } from './doTChat.service.js';
 import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
 import type { ChatAskResult, ChatStreamHandlers } from '../modules/data-analysis/providers/chat.provider.js';
@@ -63,8 +64,14 @@ const CHAT_TOOL_BRIDGE_WORKFLOW = 'chat_tool_call_v1';
 const DOT_WORKFLOW_KEY = 'dot_register_v1';
 /** 渠道商管理聊天工作流（新增/删除渠道商与其下股票） */
 const CHANNEL_WORKFLOW_KEY = 'channel_manage_v1';
+/** 创建关注事件聊天工作流 */
+const INVESTMENT_EVENT_CREATE_WORKFLOW_KEY = 'investment_event_create_v1';
 /** 支持「缺参追问 → 用户补一句继续」的挂起工作流集合 */
-const PENDING_WORKFLOW_KEYS = new Set<string>([DOT_WORKFLOW_KEY, CHANNEL_WORKFLOW_KEY]);
+const PENDING_WORKFLOW_KEYS = new Set<string>([
+  DOT_WORKFLOW_KEY,
+  CHANNEL_WORKFLOW_KEY,
+  INVESTMENT_EVENT_CREATE_WORKFLOW_KEY,
+]);
 const MAX_QUESTION_CHARS = 2000;
 const ROUTER_MAX_CAPABILITIES = 40;
 const ROUTER_PROMPT_BUDGET = 6000;
@@ -76,7 +83,7 @@ const ROUTER_SYSTEM_PROMPT = `你是聊天消息的意图路由器。
 可用 route：
 - "chat"：闲聊、常识、创作、无法确定意图的问题；
 - "tool"：需要实时行情、持仓、板块热度、K线、日历等只读数据；
-- "workflow"：需要执行一条已发布工作流（如做T登记、复盘、热点、股票测评等）。
+- "workflow"：需要执行一条已发布工作流（当前可用的聊天工作流：做T登记、渠道商管理、创建关注事件）。
 输出结构：
 {"route":"chat|workflow|tool","targetKey":"目标 key 或 null","args":{},"calls":[{"toolKey":"key","args":{}}],"reason":"一句话理由","confidence":0.0}
 规则：
@@ -85,7 +92,10 @@ const ROUTER_SYSTEM_PROMPT = `你是聊天消息的意图路由器。
 3. 参数用清单里的入参键；没有把握就留空。
 4. 无法确定时输出 route="chat"。
 5. 用户要登记做T（含股票名/代码 + 做T词或买卖价格数量）时优先 route="workflow"、targetKey="dot_register_v1"。
-6. 用户要新增/删除渠道商，或给渠道商新增/删除推荐股票时，route="workflow"、targetKey="channel_manage_v1"，args 可留空（工作流会自行解析用户原话）。`;
+6. 用户要新增/删除渠道商，或给渠道商新增/删除推荐股票时，route="workflow"、targetKey="channel_manage_v1"，args 可留空（工作流会自行解析用户原话）。
+7. 用户要创建/关注/盯住/记录一条关注事件时（含「帮我关注 / 盯 / 跟踪」+ 解禁、重组、业绩、减持等事件描述，可以只给月份），route="workflow"、targetKey="investment_event_create_v1"，args 可留空（工作流会自行解析用户原话）。
+8. 用户只是询问「能不能 / 可不可以 / 怎么」添加关注事件这类能力咨询，没有给出具体事件时，route="chat"。
+9. 上一轮正在创建关注事件（已有确认卡片或草稿），本轮用户只补时间或说「X月中就提醒 / 提前到X月」，仍然 route="workflow"、targetKey="investment_event_create_v1"，不要当闲聊。`;
 
 function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
@@ -179,7 +189,14 @@ class ChatOrchestratorService {
 
     const orchestration: Record<string, any> = {};
     try {
-      const pending = await this.loadPendingState(Number(conv.id));
+      const lastAssistant = await this.loadLastAssistantMeta(Number(conv.id));
+      const pending = lastAssistant?.orchestration?.pending?.workflowKey
+        ? lastAssistant.orchestration.pending
+        : null;
+      // 上一轮若停在关注事件确认卡片上，本轮可能只是补一句时间/提醒
+      const eventTopic = lastAssistant?.status === 'waiting_approval'
+        ? (lastAssistant.orchestration?.eventTopic ?? null)
+        : null;
       const catalog = await chatCapabilityRegistry.list();
       const route = pending && PENDING_WORKFLOW_KEYS.has(String(pending.workflowKey))
         ? {
@@ -190,7 +207,26 @@ class ChatOrchestratorService {
             confidence: 1,
             calls: [],
           }
-        : await this.route(question, history, catalog, model);
+        : (eventTopic?.draft && this.isEventSupplement(question))
+          ? {
+              type: 'workflow',
+              targetKey: INVESTMENT_EVENT_CREATE_WORKFLOW_KEY,
+              // 带上上一轮草稿：只补提醒/时间时不覆盖标题与发生时间
+              args: { text: question, draft: eventTopic.draft },
+              reason: '继续上一轮关注事件补充',
+              confidence: 1,
+              calls: [],
+            }
+          : this.isEventCreateIntent(question)
+            ? {
+                type: 'workflow',
+                targetKey: INVESTMENT_EVENT_CREATE_WORKFLOW_KEY,
+                args: { text: question },
+                reason: '规则命中创建关注事件意图',
+                confidence: 1,
+                calls: [],
+              }
+            : await this.route(question, history, catalog, model);
       orchestration.route = route;
       handlers.onRoute?.(route);
 
@@ -202,14 +238,35 @@ class ChatOrchestratorService {
         const approval = waiting.runId ? await aiWorkflowApprovalService.findLatestByRun(waiting.runId) : null;
         const rawSummary = approval?.summaryJson ? this.safeParse(approval.summaryJson) : null;
         const summary = rawSummary?.value !== undefined ? rawSummary.value : rawSummary;
+        // 关注事件：等待确认时从 run 的节点输出里取 eventParse 草稿（可能含空字段），
+        // 下发给前端做可编辑卡片；同时记进 eventTopic 供下一轮「补一句」续话题。
+        // 注意不能直接读 waiting.output：approval 上游是 branch 节点，输出只有 branch 决策。
+        let eventDraft: any = null;
+        if (route.targetKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY && waiting.runId) {
+          try {
+            const outputs = await aiWorkflowRunService.getSuccessfulOutputs(Number(waiting.runId));
+            eventDraft = outputs?.eventParse?.draft ?? null;
+          } catch (error: any) {
+            logger.warn(`[chat-orchestrator] 读取关注事件草稿失败: ${error?.message || error}`);
+          }
+        }
         const pendingState = this.buildPendingState(route.targetKey, summary);
         orchestration.confirmation = {
           approvalId: approval?.id ?? null,
           runId: waiting.runId,
           workflowKey: route.targetKey,
           expiresAt: approval?.expiresAt ?? null,
+          ...(eventDraft ? { draft: eventDraft } : {}),
         };
         if (pendingState) orchestration.pending = pendingState;
+        if (eventDraft) {
+          orchestration.eventTopic = {
+            draft: eventDraft,
+            approvalId: approval?.id ?? null,
+            runId: waiting.runId,
+            messageUuid: assistant.uuid,
+          };
+        }
         const content = approval?.promptText || '需要你确认后继续执行';
         handlers.onConfirm?.({
           approvalId: approval?.id ?? null,
@@ -218,7 +275,12 @@ class ChatOrchestratorService {
           summary,
           expiresAt: approval?.expiresAt ?? null,
           messageUuid: assistant.uuid,
+          ...(eventDraft ? { draft: eventDraft } : {}),
         });
+        // 新卡片已生成：把上一张同话题卡片作废，避免两张待确认卡片并存
+        if (eventDraft && eventTopic?.approvalId && eventTopic.approvalId !== approval?.id) {
+          await this.supersedePreviousEventCard(userId, eventTopic);
+        }
         handlers.onDelta?.(content);
         const durationMs = Date.now() - started;
         await chat.finalize(assistant.uuid, Number(conv.id), {
@@ -380,21 +442,114 @@ class ChatOrchestratorService {
   }
 
   /**
-   * 从最近一条助手消息里恢复待补全状态（做T / 渠道商管理）
+   * 读最近一条助手消息的编排信息
    *
-   * 只认最近一条：挂起状态应由紧随其后的用户发言来补全；
+   * 只认最近一条：挂起/续话题状态应由紧随其后的用户发言来补全；
    * 若放大到最近 N 条，历史已处理完的挂起会把后续无关提问也劫持进同一工作流。
    */
-  private async loadPendingState(conversationId: number): Promise<any | null> {
+  private async loadLastAssistantMeta(
+    conversationId: number,
+  ): Promise<{ uuid: string; status: string; orchestration: any } | null> {
     const db = getDb();
     const rows = await db
-      .select({ orchestrationJson: chatMessages.orchestrationJson })
+      .select({
+        uuid: chatMessages.uuid,
+        status: chatMessages.status,
+        orchestrationJson: chatMessages.orchestrationJson,
+      })
       .from(chatMessages)
       .where(and(eq(chatMessages.conversationId, conversationId), eq(chatMessages.role, 'assistant')))
       .orderBy(desc(chatMessages.id))
       .limit(1);
-    const parsed = this.safeParse(rows[0]?.orchestrationJson);
-    return parsed?.pending?.workflowKey ? parsed.pending : null;
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      uuid: String(row.uuid),
+      status: String(row.status ?? ''),
+      orchestration: this.safeParse(row.orchestrationJson) ?? {},
+    };
+  }
+
+  /**
+   * 是否只是给上一轮关注事件「补一句」（时间/提醒）
+   *
+   * 碎片句（「6月中就提醒」）路由模型不可靠，这里用确定性规则直接续到同一工作流；
+   * 有问号、能力咨询、正常提问一律不劫持。
+   */
+  private isEventSupplement(text: string): boolean {
+    const raw = String(text ?? '').trim();
+    if (!raw || raw.length > 40) return false;
+    if (/[?？]/.test(raw)) return false;
+    if (/(怎么|如何|为什么|是什么|能不能|能否|可以吗)/.test(raw)) return false;
+    if (/(提醒|提前)/.test(raw) && /(\d|[一二三四五六七八九十])\s*(月|日|天|周)|月|周/.test(raw)) return true;
+    // 整句就是一个日期/月份片段：6月中、6月15日、2027-06-15
+    if (/^(?:\d{4}\s*[-/年]\s*)?\d{1,2}\s*月(?:初|中|底|末)?(?:\s*\d{1,2}\s*日?)?$/.test(raw)) return true;
+    return /^\d{4}\s*[-/]\s*\d{1,2}(?:\s*[-/]\s*\d{1,2})?$/.test(raw);
+  }
+
+  /**
+   * 规则命中「创建关注事件」意图（不依赖路由模型）
+   *
+   * 「帮我关注 明年7月有大规模解禁」这类句子路由模型容易漏判成闲聊，
+   * 这里用「关注/盯/跟踪 + 事件主题词或时间」直接进工作流；问句与能力咨询不拦，交给路由模型。
+   */
+  private isEventCreateIntent(text: string): boolean {
+    const raw = String(text ?? '').trim();
+    if (!raw || raw.length > 60) return false;
+    if (/[?？]/.test(raw)) return false;
+    if (/(可以|能不能|能否|怎么|如何|支持|有没有|是什么)/.test(raw)) return false;
+    // 行情类问法（「关注一下6月行情」）不是关注事件，交回路由模型
+    if (/(行情|大盘|走势|板块|K线|股价|买入|卖出|持有|仓位|资金|成交量)/.test(raw)) return false;
+    const follow = /(创建|新增|添加|记录|设置|关注|盯|跟踪)/.test(raw);
+    if (!follow) return false;
+    const eventSignal = /(关注事件|事件|解禁|重组|减持|增持|定增|业绩|预告|年报|季报|中报|分红|股东大会|并购|收购|回购|退市|立案|问询|停牌|复牌|上市|发行|发布会|政策|补贴|招标|中标|专利|获批|集采|关税)/.test(raw);
+    const hasTime = /(\d{4}\s*[-/年])|(\d{1,2}\s*月)|(明年|后年|今年|下个月|下月)|(提前\s*\d+\s*(天|日|周))/.test(raw);
+    return eventSignal || hasTime;
+  }
+
+  /** 新一轮卡片取代上一张：拒绝旧 approval + 把旧消息标记为已取消 */
+  private async supersedePreviousEventCard(
+    userId: number,
+    previous: { approvalId?: number; runId?: number; messageUuid?: string },
+  ) {
+    const approvalId = Number(previous?.approvalId ?? 0);
+    if (!approvalId) return;
+    const previousApproval = await aiWorkflowApprovalService.getById(approvalId);
+    if (!previousApproval || previousApproval.status !== 'PENDING') return;
+    try {
+      await aiWorkflowApprovalService.decide(
+        previousApproval.id,
+        { id: Number(userId), role: '' },
+        'REJECT',
+        '已被新的确认卡片取代',
+      );
+      await resumeWorkflowRun(previousApproval.runId);
+    } catch (error: any) {
+      // 拒绝后 run 以 APPROVAL_REJECTED 结束属于预期
+      if (String(error?.errorCode ?? '') !== 'APPROVAL_REJECTED') {
+        logger.warn(`[chat-orchestrator] 作废旧关注事件确认失败: ${error?.message || error}`);
+      }
+    }
+    if (!previous.messageUuid) return;
+    // 旧消息标记失败不影响新卡片展示，仅记录告警
+    try {
+      const db = getDb();
+      const [row] = await db
+        .select({ orchestrationJson: chatMessages.orchestrationJson })
+        .from(chatMessages)
+        .where(and(eq(chatMessages.uuid, String(previous.messageUuid)), eq(chatMessages.userId, Number(userId))))
+        .limit(1);
+      const orchestration = this.safeParse(row?.orchestrationJson) ?? {};
+      await chatService.updateMessageOrchestration(userId, String(previous.messageUuid), {
+        status: 'cancelled',
+        orchestrationJson: {
+          ...orchestration,
+          confirmation: { ...(orchestration.confirmation ?? {}), status: 'cancelled' },
+        },
+      });
+    } catch (error: any) {
+      logger.warn(`[chat-orchestrator] 标记旧关注事件卡片已取消失败: ${error?.message || error}`);
+    }
   }
 
   /** 调用路由大模型并校验结果 */
@@ -762,6 +917,16 @@ class ChatOrchestratorService {
           candidates: [],
         };
       }
+      if (workflowKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY) {
+        return {
+          workflowKey,
+          // 带上已解析的标题/发生时间，下一句只补缺失项即可继续
+          draft: output.draft ?? null,
+          records: [],
+          missing: output.missing ?? { question: String(output.reply ?? '请补充事件信息') },
+          candidates: [],
+        };
+      }
       return {
         workflowKey: DOT_WORKFLOW_KEY,
         draft: output.draft ?? null,
@@ -814,7 +979,9 @@ class ChatOrchestratorService {
           logger.warn(`[chat-orchestrator] 拒绝后 resume 失败（按已取消处理）: ${error?.message || error}`);
         }
       }
-      const content = '已取消，本次未写入任何记录';
+      const content = approval.workflowKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY
+        ? '已取消，未创建关注事件'
+        : '已取消，本次未写入任何记录';
       const nextOrchestration = {
         ...orchestration,
         confirmation: { ...(orchestration.confirmation ?? {}), status: 'cancelled' },
@@ -834,6 +1001,25 @@ class ChatOrchestratorService {
         throw new Error(preview?.reason || '当前做T 方案不可行，请调整后再确认');
       }
       await aiWorkflowApprovalService.setDecisionPayload(approval.id, params.payload);
+    }
+
+    // approve：关注事件卡片上可能补全/改过草稿，先校验必填，再交给写节点按 runId 读取
+    if (params.payload && approval.workflowKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY) {
+      const raw = params.payload?.draft && typeof params.payload.draft === 'object'
+        ? params.payload.draft
+        : params.payload;
+      const eventDraft = {
+        title: String(raw?.title ?? '').trim(),
+        occurredAt: String(raw?.occurredAt ?? '').trim(),
+        level: ['HIGH', 'MEDIUM', 'LOW'].includes(String(raw?.level)) ? String(raw.level) : 'MEDIUM',
+        followExpireAt: raw?.followExpireAt ? String(raw.followExpireAt) : null,
+        content: raw?.content ? String(raw.content) : null,
+        note: raw?.note ? String(raw.note) : null,
+        stockCodes: Array.isArray(raw?.stockCodes) ? raw.stockCodes.map((item: any) => String(item)) : [],
+      };
+      if (!eventDraft.title) throw new Error('请填写事件标题');
+      if (!eventDraft.occurredAt) throw new Error('请填写发生时间');
+      await aiWorkflowApprovalService.setDecisionPayload(approval.id, { draft: eventDraft });
     }
 
     await aiWorkflowApprovalService.decide(approval.id, actor, 'APPROVE', params.comment ?? null);

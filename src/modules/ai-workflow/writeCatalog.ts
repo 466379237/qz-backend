@@ -91,6 +91,19 @@ export const CHANNEL_STOCK_DELETE_WRITE_SPEC: WriteNodeSpec = {
   configKeys: ['params'],
 };
 
+/** 聊天创建关注事件：只写 investment_events，数据来自用户确认后的草稿 */
+export const INVESTMENT_EVENT_CREATE_WRITE_SPEC: WriteNodeSpec = {
+  writeKey: 'write.investmentEvent.create',
+  targetTable: 'investment_events',
+  operation: 'INSERT',
+  allowedFields: [
+    'title', 'content', 'occurredAt', 'level', 'status', 'followExpireAt', 'note', 'stockCodes',
+  ],
+  keyFields: ['title', 'occurredAt'],
+  maxRowsPerRun: 1,
+  configKeys: ['params'],
+};
+
 /** 写节点静态契约表（编译期固定；数据库/配置无法新增条目） */
 export const WRITE_NODE_SPECS: Record<string, WriteNodeSpec> = {
   [STOCK_POOL_WRITE_SPEC.writeKey]: STOCK_POOL_WRITE_SPEC,
@@ -99,6 +112,7 @@ export const WRITE_NODE_SPECS: Record<string, WriteNodeSpec> = {
   [CHANNEL_DELETE_WRITE_SPEC.writeKey]: CHANNEL_DELETE_WRITE_SPEC,
   [CHANNEL_STOCK_ADD_WRITE_SPEC.writeKey]: CHANNEL_STOCK_ADD_WRITE_SPEC,
   [CHANNEL_STOCK_DELETE_WRITE_SPEC.writeKey]: CHANNEL_STOCK_DELETE_WRITE_SPEC,
+  [INVESTMENT_EVENT_CREATE_WRITE_SPEC.writeKey]: INVESTMENT_EVENT_CREATE_WRITE_SPEC,
 };
 
 /** 按 writeKey 取静态契约 */

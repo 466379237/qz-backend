@@ -109,6 +109,15 @@ export async function executeLlmNode(
   const temperature = config.temperature != null ? Number(config.temperature) : undefined;
   const maxTokens = config.maxTokens != null ? positiveInt(config.maxTokens) : null;
 
+  /**
+   * 节点级 LLM 超时覆盖：节点声明了 timeoutMs 时，把该值（提前 1s 收口，保证节点外层超时不会先触发）
+   * 作为本次模型调用超时，避免为了单个长耗时节点拉大全局 ai_models.timeout 影响所有调用；
+   * 未声明 timeoutMs 的节点保持原口径（ai_models.timeout），行为不变。
+   */
+  const nodeTimeoutMs = positiveInt(node.timeoutMs);
+  const llmTimeoutMs = nodeTimeoutMs ? Math.max(1000, nodeTimeoutMs - 1000) : undefined;
+  const timeoutPatch = llmTimeoutMs ? { timeoutMs: llmTimeoutMs } : {};
+
   if (directModel) {
     if (!modelId) {
       throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `llm 节点 ${node.nodeKey} 直连模式缺少 modelId/modelFromInput`);
@@ -127,6 +136,7 @@ export async function executeLlmNode(
       const direct = await aiModeService.runDirectLlmJson(model, systemPrompt, input, {
         ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
         ...(maxTokens ? { maxTokens } : {}),
+        ...timeoutPatch,
       });
       const text = String(direct.content ?? '');
       return {
@@ -194,14 +204,22 @@ export async function executeLlmNode(
       ...(maxTokens ? { maxTokens } : {}),
       ...(skipSnapshotEnrich ? { skipSnapshotEnrich: true } : {}),
       ...(skillIds ? { skillIds } : {}),
+      ...timeoutPatch,
     } as any);
 
     const runRow = (result?.run ?? {}) as Record<string, any>;
     const runStatus = String(runRow.status ?? '');
     if (runStatus !== 'success') {
+      // 区分「调用失败」与「模型有返回但输出不可用」：
+      // 后者 parseStatus=failed，单独记 LLM_OUTPUT_INVALID，避免统一淹没在 NODE_FAILED 里；
+      // 两种都带上 ai_mode_run_id，便于直接回查 ai_mode_runs.responseLog。
+      const parseStatus = String(result?.parseStatus ?? 'none');
+      const outputInvalid = parseStatus === 'failed';
       throw WorkflowError.from(
-        ENGINE_ERRORS.NODE_FAILED,
-        `llm 节点 ${node.nodeKey} 调用失败: ${result?.errorMessage || runStatus || '未知原因'}`,
+        outputInvalid ? ENGINE_ERRORS.LLM_OUTPUT_INVALID : ENGINE_ERRORS.NODE_FAILED,
+        `llm 节点 ${node.nodeKey} ${outputInvalid ? '输出无法解析' : '调用失败'}: ${
+          result?.errorMessage || runStatus || '未知原因'
+        }（parseStatus=${parseStatus}, ai_mode_run_id=${runRow.id ?? '-'}）`,
       );
     }
 

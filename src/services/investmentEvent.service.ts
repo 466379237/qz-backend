@@ -23,6 +23,7 @@ import {
   sysConfigService,
 } from './sysConfig.service.js';
 import { logger } from '../utils/logger.js';
+import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import type {
   CreateInvestmentEventDto,
   UpdateInvestmentEventDto,
@@ -541,6 +542,8 @@ export class InvestmentEventService {
     }
 
     let fallbackBlocked: 'quota_exceeded' | 'quota_preflight' | null = null;
+    // 回落到 legacy 前要标记 fallback_used，runId 必须块外可见
+    let workflowRunId: number | null = null;
     try {
       // 1 个 llm 节点按模式真实调用次数（多角色 = 角色数+1）预检
       const modeFactor = await resolveModeLlmCallFactor(params.modeId);
@@ -559,6 +562,7 @@ export class InvestmentEventService {
         expectedLlmCalls: modeFactor.factor,
       });
       fallbackBlocked = outcome.fallbackBlocked ?? null;
+      workflowRunId = outcome.runId ?? null;
 
       const output = (outcome.output ?? {}) as Record<string, any>;
       if (outcome.status !== 'SUCCESS' || !output.parsed || typeof output.parsed !== 'object') {
@@ -576,6 +580,12 @@ export class InvestmentEventService {
     } catch (error: any) {
       // 配额类失败不回落：legacy 会再花一整轮，等于双倍付费
       if (rollout.fallbackPolicy === 'fail_fast' || fallbackBlocked) throw error;
+      // 回落前先给 run 打 fallback_used，否则回落次数在库上不可见
+      if (workflowRunId) {
+        await aiWorkflowRunService.markFallbackUsed(workflowRunId).catch((markError: any) => {
+          logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${workflowRunId}, error=${markError?.message || markError}`);
+        });
+      }
       logger.warn(
         `[ai-workflow] 投资事件解读工作流失败，回落旧路径: eventId=${params.eventId}, error=${error?.message || error}`,
       );

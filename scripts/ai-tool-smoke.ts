@@ -19,7 +19,7 @@ import {
 
 /**
  * B2 只读工具冒烟测试
- * 覆盖：12 条可列出 / 开放 7 条 / 响应无 url|method / 白名单外拒绝且底层调用 0 /
+ * 覆盖：13 条可列出 / 开放 8 条 / 响应无 url|method / 白名单外拒绝且底层调用 0 /
  *       非法参数 1001 / 未鉴权 1003 / 写工具门禁 / 审计落 step_runs。
  */
 
@@ -72,7 +72,7 @@ async function main() {
   const gate = await initToolHandlerRegistry();
   check(gate.ok, `启动自检通过（登记 ${gate.total} 条，异常 ${gate.offending.length} 条）`, gate.offending);
   const status = getToolRegistryStatus();
-  check(status.handlerKeys.length === 12, `本地 handler 注册 12 条（实际 ${status.handlerKeys.length}）`, status.handlerKeys);
+  check(status.handlerKeys.length === 13, `本地 handler 注册 13 条（实际 ${status.handlerKeys.length}）`, status.handlerKeys);
 
   const token = jwt.sign(
     { userId: 1, username: 'smoke', role: 'SUPER_ADMIN' },
@@ -86,10 +86,10 @@ async function main() {
   const listRes = await app.request('/api/v1/ai/tools?page=1&pageSize=50', { headers: authHeaders });
   const listJson: any = await listRes.json();
   check(listRes.status === 200 && listJson.code === 0, 'GET /api/v1/ai/tools 返回 200 + code=0', listJson);
-  check(listJson?.data?.total === 12, `共 12 条工具（total=${listJson?.data?.total}）`);
-  check(Array.isArray(listJson?.data?.list) && listJson.data.list.length === 12, `列表返回 12 条（实际 ${listJson?.data?.list?.length}）`);
+  check(listJson?.data?.total === 13, `共 13 条工具（total=${listJson?.data?.total}）`);
+  check(Array.isArray(listJson?.data?.list) && listJson.data.list.length === 13, `列表返回 13 条（实际 ${listJson?.data?.list?.length}）`);
   const enabledCount = (listJson?.data?.list ?? []).filter((item: any) => item.aiEnabled === true).length;
-  check(enabledCount === 7, `开放 7 条（实际 ${enabledCount}）`);
+  check(enabledCount === 8, `开放 8 条（实际 ${enabledCount}）`);
   const firstItemKeys = Object.keys(listJson?.data?.list?.[0] ?? {});
   check(!firstItemKeys.includes('inputSchema') && !firstItemKeys.includes('capabilityBrief'), '列表为瘦投影，不含 inputSchema/capabilityBrief', firstItemKeys);
   const listRouteHits = findRouteFields(listJson);

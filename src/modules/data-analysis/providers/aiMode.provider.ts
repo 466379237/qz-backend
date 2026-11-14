@@ -466,6 +466,19 @@ export class AiModeService {
   }
 
   /**
+   * 本次 LLM 调用超时（毫秒）
+   * 优先级：调用级覆盖（dto.timeoutMs，仅工作流 llm 节点按节点 timeoutMs 注入）
+   *        > ai_models.timeout > 60s 兜底，统一封顶 120s。
+   * 为什么需要覆盖：全局 ai_models.timeout 对长提示词节点（如周度复盘）偏紧，
+   * 但直接拉大会影响所有单次调用；节点级覆盖把影响限制在声明了 timeoutMs 的节点上。
+   */
+  private resolveCallTimeout(model: any, overrideMs?: number): number {
+    const override = Number(overrideMs);
+    if (Number.isFinite(override) && override > 0) return Math.min(Math.floor(override), 120000);
+    return Math.min(model.timeout || 60000, 120000);
+  }
+
+  /**
    * 单次调用（原逻辑）
    */
   private async runSingle(
@@ -486,7 +499,7 @@ export class AiModeService {
     if (systemContent.trim()) messages.push({ role: 'system', content: systemContent });
     messages.push({ role: 'user', content: dto.input });
 
-    const timeout = Math.min(model.timeout || 60000, 120000);
+    const timeout = this.resolveCallTimeout(model, dto.timeoutMs);
     // 提示词里要求输出 JSON 时才开 jsonMode，避免散文类模式被强制 JSON（防占位规则文本刻意不含 json 字样）
     const expectsJson = /json/i.test(systemContent);
     const startedAt = Date.now();
@@ -615,7 +628,7 @@ export class AiModeService {
     // 1. 角色并行（并发上限 4，避免角色多时打爆接口限流）
     const roleResults = await this.mapWithConcurrency(roles, 4, async (role) => {
       const roleModel = roleModels.get(role.key)!;
-      const timeout = Math.min(roleModel.timeout || 60000, 120000);
+      const timeout = this.resolveCallTimeout(roleModel, dto.timeoutMs);
       // 角色提示词同样含示例占位（如「多头观点摘要（白话）」），统一注入防占位规则从源头减少复刻
       const systemContent = [withAntiPlaceholderRule(role.systemPrompt.trim()), noToolConstraint].filter(Boolean).join('\n\n');
       const messages: { role: string; content: string }[] = [];
@@ -743,7 +756,7 @@ export class AiModeService {
     synthMessages.push({ role: 'user', content: synthUser });
     // 汇总输出股票多时易触顶，输出上限按模式配置 ×2（未配置默认 16384）
     const synthMaxTokens = llmOptions.maxTokens && llmOptions.maxTokens > 0 ? llmOptions.maxTokens * 2 : 16384;
-    const synthTimeout = Math.min(synthModel.timeout || 60000, 120000);
+    const synthTimeout = this.resolveCallTimeout(synthModel, dto.timeoutMs);
     requestSteps.push({
       role: 'synth',
       name: '汇总',
@@ -1496,7 +1509,7 @@ export class AiModeService {
     model: any,
     systemPrompt: string,
     userInput: string,
-    options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal },
+    options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; timeoutMs?: number },
   ): Promise<{
     content: string;
     parsed: Record<string, any> | null;
@@ -1507,7 +1520,7 @@ export class AiModeService {
     const messages: { role: string; content: string }[] = [];
     if (systemPrompt && systemPrompt.trim()) messages.push({ role: 'system', content: systemPrompt });
     messages.push({ role: 'user', content: userInput });
-    const timeout = Math.min(model.timeout || 60000, 120000);
+    const timeout = this.resolveCallTimeout(model, options?.timeoutMs);
     const { content, parsed, usage, callCount } = await this.callLlmForJson(model, messages, timeout, options);
     return {
       content,

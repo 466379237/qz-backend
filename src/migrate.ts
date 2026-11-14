@@ -2043,6 +2043,65 @@ async function runMigrations() {
       throw error;
     }
 
+    // 199：修正渠道商名称错别字（早盘之心 → 早盘之星）
+    // 纯数据迁移：库里已没有「早盘之心」视为已生效，避免每次启动重复执行
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '199FixChannelNameTypo.sql'), {
+      skipWhenSql: "SELECT 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM channels WHERE name = '早盘之心' AND deleted_at IS NULL)",
+    });
+
+    // 200：修正渠道商名称与 stock_source 字典不一致（北向大师5号 → 北向大师）
+    // 纯数据迁移：库里已没有「北向大师5号」视为已生效，避免每次启动重复执行
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '200FixChannelNameNorthMaster5.sql'), {
+      skipWhenSql: "SELECT 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM channels WHERE name = '北向大师5号' AND deleted_at IS NULL)",
+    });
+
+    // 201：聊天「创建关注事件」工作流 investment_event_create_v1 + 写开关
+    try {
+      const investmentEventCreateStatements = parseSqlFile(join(__dirname, '..', 'migrations', '201SeedInvestmentEventCreateWorkflow.sql'));
+      for (const stmt of investmentEventCreateStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('201SeedInvestmentEventCreateWorkflow.sql 迁移完成（investment_event_create_v1：聊天创建关注事件）');
+    } catch (error: any) {
+      logger.error('201 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 202：交易前复习（内容 / 已读回执 / 内容版本） + 总开关
+    try {
+      const preTradeReviewStatements = parseSqlFile(join(__dirname, '..', 'migrations', '202CreatePreTradeReview.sql'));
+      for (const stmt of preTradeReviewStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 可能返回已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('202CreatePreTradeReview.sql 迁移完成（pre_trade_review_items/reads/meta + 总开关）');
+    } catch (error: any) {
+      logger.error('202 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 203：11:30 自动退出独立开关
+    try {
+      const autoLogoutStatements = parseSqlFile(join(__dirname, '..', 'migrations', '203AddTradingDisciplineAutoLogoutConfig.sql'));
+      for (const stmt of autoLogoutStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('203AddTradingDisciplineAutoLogoutConfig.sql 迁移完成（trading_discipline_auto_logout_enabled）');
+    } catch (error: any) {
+      logger.error('203 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

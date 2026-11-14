@@ -898,6 +898,8 @@ export interface RunAiModeDto {
   temperature?: number;
   /** 临时覆盖输出长度上限（缺省用模式配置） */
   maxTokens?: number;
+  /** 临时覆盖本次 LLM 调用超时（毫秒）；工作流 llm 节点用节点 timeoutMs 注入，未传时仍用 ai_models.timeout */
+  timeoutMs?: number;
 }
 
 /** 智能体调试运行结果 */
