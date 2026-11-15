@@ -40,6 +40,11 @@ function textOf(value: unknown): string {
 }
 
 async function resolveDraft(ctx: NodeContext, params: Record<string, any>): Promise<Record<string, any>> {
+  // 聊天确认单直接执行路径：优先读注入的最终回填载荷，绕过 approval/工作流 run
+  if (ctx.confirmPayload) {
+    return { ...(ctx.confirmPayload as Record<string, any>) };
+  }
+
   const approval = await aiWorkflowApprovalService.findLatestByRun(ctx.runId);
   const override = approval?.decisionPayloadJson ? parseJson(approval.decisionPayloadJson) : null;
   const fromVars = (ctx.vars?.eventParse as any)?.draft;

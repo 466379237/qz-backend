@@ -2,8 +2,8 @@ import { Context } from 'hono';
 import { success, fail, paginated } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { WorkflowError } from '../modules/ai-workflow/types.js';
-import { resumeWorkflowRun } from '../modules/ai-workflow/engine.js';
 import { aiWorkflowApprovalService, type ApprovalActor } from '../services/aiWorkflowApproval.service.js';
+import { resumeRunAndAncestors } from '../services/aiWorkflowResumeChain.service.js';
 
 /**
  * 人工确认待办控制器（C-F approval）
@@ -12,11 +12,8 @@ import { aiWorkflowApprovalService, type ApprovalActor } from '../services/aiWor
  *   发起人不能自批；确认人必须命中 approverUserIds 或 approverRoles。
  *
  * 幂等：批准/拒绝走状态条件更新，重复或并发只生效一次；
- *       续跑在同一进程内用 Set 去重，避免两条续跑把同一条 run 执行两次。
+ *       续跑串行化与父子链续跑统一收在 aiWorkflowResumeChain.service，避免多处各写一份。
  */
-
-/** 同一 run 的续跑串行化（进程内），保证「一次批准只产生一条续跑」 */
-const resumingRuns = new Set<number>();
 
 function failFromWorkflowError(error: unknown) {
   if (error instanceof WorkflowError) {
@@ -52,21 +49,17 @@ async function decideAndResume(c: Context, decision: 'APPROVE' | 'REJECT') {
 
     let run: any = null;
     let resumeError: string | null = null;
-    if (resumingRuns.has(approval.runId)) {
-      resumeError = 'ALREADY_RESUMING: 该执行已在续跑中，本次操作只更新待办状态';
-    } else {
-      resumingRuns.add(approval.runId);
-      try {
-        run = await resumeWorkflowRun(approval.runId);
-      } catch (error: any) {
-        // 决策已落库成功，续跑失败不回滚决策：把原因带回给调用方，便于人工介入
-        resumeError = error instanceof WorkflowError
-          ? `[${error.errorCode}] ${error.message}`
-          : String(error?.message ?? error);
-        logger.error(`[approval] run 续跑失败: runId=${approval.runId}, ${resumeError}`);
-      } finally {
-        resumingRuns.delete(approval.runId);
-      }
+    try {
+      // 子流程确认 → 先续子 run，再沿 parent_run_id 续父 run（跨层等待）
+      const resumed = await resumeRunAndAncestors(approval.runId);
+      run = resumed.run;
+      resumeError = resumed.error;
+    } catch (error: any) {
+      // 决策已落库成功，续跑失败不回滚决策：把原因带回给调用方，便于人工介入
+      resumeError = error instanceof WorkflowError
+        ? `[${error.errorCode}] ${error.message}`
+        : String(error?.message ?? error);
+      logger.error(`[approval] run 续跑失败: runId=${approval.runId}, ${resumeError}`);
     }
 
     logger.info(

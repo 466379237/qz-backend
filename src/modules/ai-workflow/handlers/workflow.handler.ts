@@ -1,3 +1,5 @@
+import { aiWorkflowApprovalService } from '../../../services/aiWorkflowApproval.service.js';
+import { aiWorkflowRunService } from '../../../services/aiWorkflowRun.service.js';
 import {
   ENGINE_ERRORS,
   WorkflowError,
@@ -10,16 +12,21 @@ import {
 /**
  * 子工作流调用节点（workflow）
  *
- * 边界（一期）：
+ * 边界：
  *   1) 只允许调用已发布工作流（runWorkflow 内部强校验 PUBLISHED）；
  *   2) 调用链最大深度 3，且不允许同一 key 在链上重复（防环）；
- *   3) 子工作流挂起在人工确认时，父 run 直接失败（不支持跨层等待）；
- *   4) 子 run 的调用量/成本汇总进父节点 metrics，避免绕过父流程配额。
+ *   3) 子工作流挂起在人工确认时，父 run 也挂起（suspend），等确认后逐级续跑——
+ *      不再像一期那样直接判失败；
+ *   4) 子 run 的调用量/成本汇总进父节点 metrics，避免绕过父流程配额；
+ *   5) resume 时按 (parent_run_id, parent_node_key) 复用已发起的子 run，不重复建 run / 重复扣费。
  */
 
 /** 调用链元信息藏在 input 的保留键里，随 run input 一起持久化，resume 不丢 */
 export const WORKFLOW_META_KEY = '__workflowMeta';
 const MAX_SUBWORKFLOW_DEPTH = 3;
+
+/** 子 run 已到终态但未成功：父流程必须失败，不能继续往下走 */
+const CHILD_TERMINAL_FAILURES = new Set(['FAILED', 'INTERRUPTED', 'CANCELLED']);
 
 function readPath(root: any, path: string): any {
   const segments = String(path ?? '').split('.').map((item) => item.trim()).filter(Boolean);
@@ -55,6 +62,33 @@ function resolveInputMapping(raw: unknown, ctx: NodeContext): Record<string, any
   return out;
 }
 
+/** 子 run 成功后的输出包装：output 取子 run 的 end 节点输出 */
+async function buildCompletedResult(childRunId: number): Promise<NodeExecutionResult> {
+  const [child, output] = await Promise.all([
+    aiWorkflowRunService.getRunById(childRunId),
+    aiWorkflowRunService.getRunFinalOutput(childRunId),
+  ]);
+  const status = String(child?.status ?? 'SUCCESS');
+  return {
+    output: {
+      runId: childRunId,
+      runNo: child?.runNo ?? null,
+      status,
+      partial: status === 'PARTIAL',
+      output,
+    },
+    metrics: child
+      ? {
+        llmCalls: Number(child.llmCalls ?? 0),
+        toolCalls: Number(child.toolCalls ?? 0),
+        promptTokens: Number(child.promptTokens ?? 0),
+        completionTokens: Number(child.completionTokens ?? 0),
+        costYuan: Number(child.costYuan ?? 0),
+      }
+      : undefined,
+  };
+}
+
 export const workflowNodeHandler: NodeHandler = async (
   node: WorkflowNodeDef,
   ctx: NodeContext,
@@ -86,6 +120,42 @@ export const workflowNodeHandler: NodeHandler = async (
     );
   }
 
+  // 节点单测（runId=0）没有父 run，不做父子复用
+  const parentRunId = Number(ctx.runId) > 0 ? Number(ctx.runId) : null;
+
+  /**
+   * resume 复用：父 run 重新执行到本节点时，先看这个节点之前是否已经发起过子 run。
+   * 已完成 → 直接取子 run 输出（不重跑）；仍挂起 → 继续 suspend；失败 → 父流程失败。
+   */
+  if (parentRunId) {
+    const existing = await aiWorkflowRunService.findChildRun(parentRunId, node.nodeKey);
+    if (existing) {
+      const childRunId = Number(existing.id);
+      const status = String(existing.status);
+      if (status === 'SUCCESS' || status === 'PARTIAL') {
+        return buildCompletedResult(childRunId);
+      }
+      if (status === 'WAITING_APPROVAL') {
+        const approval = await aiWorkflowApprovalService.findLatestByRun(childRunId);
+        return {
+          output: { runId: childRunId, runNo: existing.runNo, status },
+          suspend: { childRunId, approvalId: approval ? Number(approval.id) : null },
+        };
+      }
+      if (CHILD_TERMINAL_FAILURES.has(status)) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.NODE_FAILED,
+          `子工作流 ${workflowKey} 未成功（runId=${childRunId}，status=${status}），父流程终止`,
+        );
+      }
+      // PENDING / RUNNING：上一进程还没收尾，此时直接新建会重复扣费，明确报错交给运维处理
+      throw WorkflowError.from(
+        ENGINE_ERRORS.NODE_FAILED,
+        `子工作流 ${workflowKey} 仍处于 ${status}（runId=${childRunId}），请先续跑该子 run 再重试父流程`,
+      );
+    }
+  }
+
   const childInput: Record<string, any> = config.passThrough === true ? { ...(ctx.input ?? {}) } : {};
   Object.assign(childInput, resolveInputMapping(config.input, ctx));
   childInput[WORKFLOW_META_KEY] = { depth: depth + 1, callStack: [...callStack, workflowKey] };
@@ -100,13 +170,17 @@ export const workflowNodeHandler: NodeHandler = async (
     triggerType: 'API',
     versionId: config.versionId != null && Number(config.versionId) > 0 ? Number(config.versionId) : undefined,
     shadowMode: config.shadowMode === true,
+    parentRunId,
+    parentNodeKey: parentRunId ? node.nodeKey : null,
   });
 
   if (outcome.status === 'WAITING_APPROVAL') {
-    throw WorkflowError.from(
-      ENGINE_ERRORS.SUBWORKFLOW_SUSPENDED,
-      `子工作流 ${workflowKey} 挂起在人工确认（runId=${outcome.runId}），一期不支持跨层等待`,
-    );
+    // 跨层等待：把子 run 交给引擎，父 run 也挂成 WAITING_APPROVAL
+    const approval = await aiWorkflowApprovalService.findLatestByRun(Number(outcome.runId));
+    return {
+      output: { runId: outcome.runId, runNo: outcome.runNo, status: outcome.status },
+      suspend: { childRunId: Number(outcome.runId), approvalId: approval ? Number(approval.id) : null },
+    };
   }
   if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
     throw WorkflowError.from(

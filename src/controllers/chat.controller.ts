@@ -173,6 +173,7 @@ export const chatController = {
         action,
         comment: body?.comment ? String(body.comment) : undefined,
         payload: body?.payload,
+        kind: body?.kind === 'workflow' ? 'workflow' : (body?.kind === 'chat' ? 'chat' : undefined),
       });
       return c.json(success(data));
     } catch (error: any) {

@@ -1,15 +1,19 @@
 import axios from 'axios';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { chatConversations, chatMessages } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { chatCapabilityRegistry, type ChatCapabilityCatalog } from './chatCapabilityRegistry.service.js';
-import { runWorkflow, resumeWorkflowRun } from '../modules/ai-workflow/engine.js';
-import type { WorkflowRunOutcome } from '../modules/ai-workflow/types.js';
-import { aiWorkflowApprovalService } from './aiWorkflowApproval.service.js';
+import { aiToolService } from './aiTool.service.js';
+import { chatFormPrefillService } from './chatFormPrefill.service.js';
+import { executeTool } from '../modules/ai-workflow/handlers/tool.handler.js';
+import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
+import { aiWorkflowApprovalService } from './aiWorkflowApproval.service.js';
+import { resumeRunAndAncestors } from './aiWorkflowResumeChain.service.js';
+import { chatWriteActionService } from './chatWriteAction.service.js';
 import { doTChatService } from './doTChat.service.js';
 import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
 import type { ChatAskResult, ChatStreamHandlers } from '../modules/data-analysis/providers/chat.provider.js';
@@ -60,42 +64,51 @@ interface ChatServiceLike {
   ): Promise<void>;
 }
 
-const CHAT_TOOL_BRIDGE_WORKFLOW = 'chat_tool_call_v1';
-const DOT_WORKFLOW_KEY = 'dot_register_v1';
-/** 渠道商管理聊天工作流（新增/删除渠道商与其下股票） */
-const CHANNEL_WORKFLOW_KEY = 'channel_manage_v1';
-/** 创建关注事件聊天工作流 */
-const INVESTMENT_EVENT_CREATE_WORKFLOW_KEY = 'investment_event_create_v1';
-/** 支持「缺参追问 → 用户补一句继续」的挂起工作流集合 */
-const PENDING_WORKFLOW_KEYS = new Set<string>([
-  DOT_WORKFLOW_KEY,
-  CHANNEL_WORKFLOW_KEY,
-  INVESTMENT_EVENT_CREATE_WORKFLOW_KEY,
-]);
+/** 做T 写接口 key：确认前需先按同一算价内核校验可行性 */
+const WRITE_DOT_TOOL_KEY = 'write.dot.createRecords';
 const MAX_QUESTION_CHARS = 2000;
 const ROUTER_MAX_CAPABILITIES = 40;
 const ROUTER_PROMPT_BUDGET = 6000;
 const MAX_TOOL_CALLS = 3;
 const RESULT_JSON_LIMIT = 8000;
 
+/**
+ * 写操作子流程 → ai_tools 写接口 key
+ * 聊天下发工作流确认卡时据此取 formSchema，保证「走工作流」也能在卡片上改参数。
+ */
+const CHAT_WRITE_SUBFLOW_TOOL_KEYS: Record<string, string> = {
+  chat_dot_confirm_v1: 'write.dot.createRecords',
+  chat_channel_create_v1: 'write.channel.create',
+  chat_channel_delete_v1: 'write.channel.delete',
+  chat_channel_stock_add_v1: 'write.channel.stock.add',
+  chat_channel_stock_delete_v1: 'write.channel.stock.delete',
+  chat_event_create_v1: 'write.investmentEvent.create',
+};
+
+/** 总工作流里代表「写操作」的 route 取值（其余为 tool / chat） */
+const CHAT_WRITE_ROUTES = new Set([
+  'dot', 'channel_create', 'channel_delete', 'channel_stock_add', 'channel_stock_delete', 'event_create',
+]);
+
 const ROUTER_SYSTEM_PROMPT = `你是聊天消息的意图路由器。
 你只能输出一个 JSON 对象，不要输出 Markdown、代码块或任何解释。
 可用 route：
 - "chat"：闲聊、常识、创作、无法确定意图的问题；
 - "tool"：需要实时行情、持仓、板块热度、K线、日历等只读数据；
-- "workflow"：需要执行一条已发布工作流（当前可用的聊天工作流：做T登记、渠道商管理、创建关注事件）。
+- "action"：需要执行一条写操作（登记做T、管理渠道商、创建关注事件等，需用户确认后落库）。
 输出结构：
-{"route":"chat|workflow|tool","targetKey":"目标 key 或 null","args":{},"calls":[{"toolKey":"key","args":{}}],"reason":"一句话理由","confidence":0.0}
+{"route":"chat|action|tool","targetKey":"目标 key 或 null","args":{},"calls":[{"toolKey":"key","args":{}}],"reason":"一句话理由","confidence":0.0}
 规则：
 1. tool 路由的 calls 最多 3 条；单条时也要写进 calls。
 2. 只能使用清单中出现的 key，不得编造。
-3. 参数用清单里的入参键；没有把握就留空。
+3. 参数用清单里的入参键；没有把握就留空，交给用户在确认表单里补全。
 4. 无法确定时输出 route="chat"。
-5. 用户要登记做T（含股票名/代码 + 做T词或买卖价格数量）时优先 route="workflow"、targetKey="dot_register_v1"。
-6. 用户要新增/删除渠道商，或给渠道商新增/删除推荐股票时，route="workflow"、targetKey="channel_manage_v1"，args 可留空（工作流会自行解析用户原话）。
-7. 用户要创建/关注/盯住/记录一条关注事件时（含「帮我关注 / 盯 / 跟踪」+ 解禁、重组、业绩、减持等事件描述，可以只给月份），route="workflow"、targetKey="investment_event_create_v1"，args 可留空（工作流会自行解析用户原话）。
-8. 用户只是询问「能不能 / 可不可以 / 怎么」添加关注事件这类能力咨询，没有给出具体事件时，route="chat"。
-9. 上一轮正在创建关注事件（已有确认卡片或草稿），本轮用户只补时间或说「X月中就提醒 / 提前到X月」，仍然 route="workflow"、targetKey="investment_event_create_v1"，不要当闲聊。`;
+5. 写操作一律 route="action"，targetKey 用「写接口」清单里的 key，args 从用户原话里提取能确定的字段。
+6. 用户只是询问「能不能 / 可不可以 / 怎么」这类能力咨询、没有给出具体操作时，route="chat"。
+7. 写操作涉及渠道商时，args.channelId 必须取自「可选渠道商」清单里的 id，禁止编造。
+8. 用户只说了渠道商名称（如「早盘之星」）时，按名称在「可选渠道商」清单里匹配对应 id；匹配不到就留空，交给用户在确认表单里补。
+9. 可选渠道商清单为空时不要填 channelId。
+10. 写操作涉及股票时，args 同时给出 stockName 与 stockCode；能确定代码就填（如「中兴通讯」= 000063），不确定就留空，禁止编造。`;
 
 function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
@@ -187,100 +200,57 @@ class ChatOrchestratorService {
       modelName: model.modelName,
     });
 
+    /**
+     * 总工作流入口（开关控制）：chat_master_workflow_key 非空时先跑总工作流，
+     * 由它做意图识别并分发给子流程；空值保持原有路由链路，零行为变化。
+     */
+    const masterWorkflowKey = await getConfigValue('chat_master_workflow_key');
+    if (masterWorkflowKey) {
+      return await this.askViaMasterWorkflow({
+        chat,
+        userId,
+        conv,
+        assistant,
+        agent,
+        model,
+        skills,
+        history,
+        question,
+        handlers,
+        started,
+        masterWorkflowKey,
+      });
+    }
+
     const orchestration: Record<string, any> = {};
     try {
-      const lastAssistant = await this.loadLastAssistantMeta(Number(conv.id));
-      const pending = lastAssistant?.orchestration?.pending?.workflowKey
-        ? lastAssistant.orchestration.pending
-        : null;
-      // 上一轮若停在关注事件确认卡片上，本轮可能只是补一句时间/提醒
-      const eventTopic = lastAssistant?.status === 'waiting_approval'
-        ? (lastAssistant.orchestration?.eventTopic ?? null)
-        : null;
-      const catalog = await chatCapabilityRegistry.list();
-      const route = pending && PENDING_WORKFLOW_KEYS.has(String(pending.workflowKey))
-        ? {
-            type: 'workflow',
-            targetKey: String(pending.workflowKey),
-            args: { text: question, draft: pending.draft, records: pending.records },
-            reason: `继续补全上一轮待确认的 ${pending.workflowKey}`,
-            confidence: 1,
-            calls: [],
-          }
-        : (eventTopic?.draft && this.isEventSupplement(question))
-          ? {
-              type: 'workflow',
-              targetKey: INVESTMENT_EVENT_CREATE_WORKFLOW_KEY,
-              // 带上上一轮草稿：只补提醒/时间时不覆盖标题与发生时间
-              args: { text: question, draft: eventTopic.draft },
-              reason: '继续上一轮关注事件补充',
-              confidence: 1,
-              calls: [],
-            }
-          : this.isEventCreateIntent(question)
-            ? {
-                type: 'workflow',
-                targetKey: INVESTMENT_EVENT_CREATE_WORKFLOW_KEY,
-                args: { text: question },
-                reason: '规则命中创建关注事件意图',
-                confidence: 1,
-                calls: [],
-              }
-            : await this.route(question, history, catalog, model);
+      const catalog = await chatCapabilityRegistry.list({ userId });
+      const route = await this.route(question, history, catalog, model);
       orchestration.route = route;
+      // 经典聊天链路不走工作流：显式标记，便于前端如实展示「未使用工作流」
+      orchestration.usedWorkflow = false;
       handlers.onRoute?.(route);
 
-      const executions = await this.executeRoute(route, userId, question, conv.uuid, handlers);
+      const executions = await this.executeRoute(route, userId, question, conv.uuid, assistant.uuid, handlers, catalog);
       orchestration.executions = executions;
+      orchestration.pipeline = this.buildPipeline(route, executions);
 
       const waiting = executions.find((item) => item.status === 'WAITING_APPROVAL');
       if (waiting) {
-        const approval = waiting.runId ? await aiWorkflowApprovalService.findLatestByRun(waiting.runId) : null;
-        const rawSummary = approval?.summaryJson ? this.safeParse(approval.summaryJson) : null;
-        const summary = rawSummary?.value !== undefined ? rawSummary.value : rawSummary;
-        // 关注事件：等待确认时从 run 的节点输出里取 eventParse 草稿（可能含空字段），
-        // 下发给前端做可编辑卡片；同时记进 eventTopic 供下一轮「补一句」续话题。
-        // 注意不能直接读 waiting.output：approval 上游是 branch 节点，输出只有 branch 决策。
-        let eventDraft: any = null;
-        if (route.targetKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY && waiting.runId) {
-          try {
-            const outputs = await aiWorkflowRunService.getSuccessfulOutputs(Number(waiting.runId));
-            eventDraft = outputs?.eventParse?.draft ?? null;
-          } catch (error: any) {
-            logger.warn(`[chat-orchestrator] 读取关注事件草稿失败: ${error?.message || error}`);
-          }
-        }
-        const pendingState = this.buildPendingState(route.targetKey, summary);
+        const confirmation = waiting.confirmation;
+        // 写接口统一走确认单：前端按 formSchema 渲染通用表单，回填后确认才复用写 handler 落库
         orchestration.confirmation = {
-          approvalId: approval?.id ?? null,
-          runId: waiting.runId,
+          approvalId: confirmation?.id ?? null,
+          runId: 0,
           workflowKey: route.targetKey,
-          expiresAt: approval?.expiresAt ?? null,
-          ...(eventDraft ? { draft: eventDraft } : {}),
-        };
-        if (pendingState) orchestration.pending = pendingState;
-        if (eventDraft) {
-          orchestration.eventTopic = {
-            draft: eventDraft,
-            approvalId: approval?.id ?? null,
-            runId: waiting.runId,
-            messageUuid: assistant.uuid,
-          };
-        }
-        const content = approval?.promptText || '需要你确认后继续执行';
-        handlers.onConfirm?.({
-          approvalId: approval?.id ?? null,
-          runId: waiting.runId,
-          workflowKey: route.targetKey,
-          summary,
-          expiresAt: approval?.expiresAt ?? null,
+          toolKey: route.targetKey,
+          formSchema: waiting.formSchema ?? null,
+          draft: waiting.draft ?? null,
+          expiresAt: confirmation?.expiresAt ? confirmation.expiresAt.toISOString() : null,
           messageUuid: assistant.uuid,
-          ...(eventDraft ? { draft: eventDraft } : {}),
-        });
-        // 新卡片已生成：把上一张同话题卡片作废，避免两张待确认卡片并存
-        if (eventDraft && eventTopic?.approvalId && eventTopic.approvalId !== approval?.id) {
-          await this.supersedePreviousEventCard(userId, eventTopic);
-        }
+        };
+        const content = '需要你确认后继续执行';
+        handlers.onConfirm?.(orchestration.confirmation);
         handlers.onDelta?.(content);
         const durationMs = Date.now() - started;
         await chat.finalize(assistant.uuid, Number(conv.id), {
@@ -308,35 +278,6 @@ class ChatOrchestratorService {
       const failed = executions.find((item) => item.status === 'FAILED');
       if (failed) {
         throw new Error(failed.error || `能力 ${failed.targetKey} 执行失败`);
-      }
-
-      // 做T 缺参：直接返回追问文案并保存待补全状态，下一轮跳过路由
-      const pendingState = this.extractPendingState(route, executions);
-      if (pendingState) {
-        orchestration.pending = pendingState;
-        const content = pendingState.missing?.question || '请补充本次操作需要的信息';
-        handlers.onDelta?.(content);
-        const durationMs = Date.now() - started;
-        await chat.finalize(assistant.uuid, Number(conv.id), {
-          content,
-          status: 'success',
-          durationMs,
-          contextSummary: { route: route.type, targetKey: route.targetKey },
-          model,
-          orchestrationJson: orchestration,
-          routeType: route.type,
-          routeKey: route.targetKey ?? null,
-        });
-        return {
-          conversationUuid: conv.uuid,
-          messageUuid: assistant.uuid,
-          content,
-          status: 'success',
-          durationMs,
-          agentName: agent.modeName,
-          modelName: model.modelName,
-          contextSummary: { route: route.type, targetKey: route.targetKey },
-        };
       }
 
       const direct = this.extractDirectReply(executions);
@@ -442,114 +383,282 @@ class ChatOrchestratorService {
   }
 
   /**
-   * 读最近一条助手消息的编排信息
+   * 总工作流链路：runWorkflow(chat_master_*) → 工具答复 / 写操作确认卡 / 闲聊答复
    *
-   * 只认最近一条：挂起/续话题状态应由紧随其后的用户发言来补全；
-   * 若放大到最近 N 条，历史已处理完的挂起会把后续无关提问也劫持进同一工作流。
+   * 职责边界：
+   *   - 总流程负责「意图识别 + 分发」，读工具与写操作都在工作流里执行（产生 run，可在执行记录看到）；
+   *   - 答复文本仍由聊天模型生成，保证人设、skills、历史上下文与原来一致。
    */
-  private async loadLastAssistantMeta(
-    conversationId: number,
-  ): Promise<{ uuid: string; status: string; orchestration: any } | null> {
-    const db = getDb();
-    const rows = await db
-      .select({
-        uuid: chatMessages.uuid,
-        status: chatMessages.status,
-        orchestrationJson: chatMessages.orchestrationJson,
-      })
-      .from(chatMessages)
-      .where(and(eq(chatMessages.conversationId, conversationId), eq(chatMessages.role, 'assistant')))
-      .orderBy(desc(chatMessages.id))
-      .limit(1);
-    const row = rows[0];
-    if (!row) return null;
+  private async askViaMasterWorkflow(params: {
+    chat: ChatServiceLike;
+    userId: number;
+    conv: any;
+    assistant: { uuid: string; id: number };
+    agent: any;
+    model: any;
+    skills: Array<{ skillName: string; skillKey: string; content: string }>;
+    history: Array<{ role: string; content: string }>;
+    question: string;
+    handlers: ChatStreamHandlers;
+    started: number;
+    masterWorkflowKey: string;
+  }): Promise<ChatAskResult> {
+    const {
+      chat, userId, conv, assistant, agent, model, skills, history, question, handlers, started, masterWorkflowKey,
+    } = params;
+    const orchestration: Record<string, any> = { masterWorkflowKey };
+    const contextSummary = { route: 'workflow', targetKey: masterWorkflowKey };
+
+    try {
+      // 渠道商清单是动态的：随入参传给总流程的意图节点，定义里只放固定的 JSON 契约
+      const catalog = await chatCapabilityRegistry.list({ userId });
+      const outcome = await runWorkflow({
+        workflowKey: masterWorkflowKey,
+        userId,
+        triggerType: 'API',
+        bizKey: conv.uuid,
+        input: {
+          question,
+          modeId: Number(agent.id),
+          modelId: Number(model.id),
+          history: history.slice(-6),
+          catalogText: this.buildCatalogText(catalog),
+        },
+      });
+
+      orchestration.run = { runId: outcome.runId, runNo: outcome.runNo, status: outcome.status };
+      // 总工作流链路：标记「用了哪条工作流」，前端据此展示工作流与 runId
+      orchestration.usedWorkflow = true;
+      orchestration.workflow = { workflowKey: masterWorkflowKey, runId: outcome.runId, status: outcome.status };
+      handlers.onStep?.({
+        phase: 'execute',
+        targetKey: masterWorkflowKey,
+        status: outcome.status === 'WAITING_APPROVAL'
+          ? 'waiting_approval'
+          : (outcome.status === 'FAILED' ? 'failed' : 'success'),
+      });
+
+      // 子流程挂起人工确认：父 run 同样 WAITING_APPROVAL，聊天下发可编辑确认卡
+      if (outcome.status === 'WAITING_APPROVAL') {
+        const confirmation = await this.buildWorkflowConfirmation(
+          masterWorkflowKey,
+          Number(outcome.runId),
+          assistant.uuid,
+          { userId, question },
+        );
+        orchestration.confirmation = confirmation;
+        orchestration.route = {
+          type: 'action',
+          targetKey: confirmation.toolKey ?? null,
+          targetName: confirmation.formSchema?.title ?? null,
+          args: confirmation.draft ?? {},
+        };
+        orchestration.executions = [{
+          targetKey: confirmation.toolKey || masterWorkflowKey,
+          runId: Number(outcome.runId),
+          status: 'WAITING_APPROVAL',
+        }];
+        orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
+        const content = '需要你确认后继续执行';
+        handlers.onConfirm?.(confirmation);
+        handlers.onDelta?.(content);
+        const durationMs = Date.now() - started;
+        await chat.finalize(assistant.uuid, Number(conv.id), {
+          content,
+          status: 'waiting_approval',
+          durationMs,
+          contextSummary,
+          model,
+          orchestrationJson: orchestration,
+          routeType: 'workflow',
+          routeKey: masterWorkflowKey,
+        });
+        return {
+          conversationUuid: conv.uuid,
+          messageUuid: assistant.uuid,
+          content,
+          status: 'waiting_approval',
+          durationMs,
+          agentName: agent.modeName,
+          modelName: model.modelName,
+          contextSummary,
+        };
+      }
+
+      if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
+        throw new Error(outcome.errorMessage || `总工作流执行失败（${outcome.status}）`);
+      }
+
+      // 读意图节点输出：write 直接用业务摘要；tool/chat 交给聊天模型组织答复
+      const intentOutput = await aiWorkflowRunService.getNodeOutput(Number(outcome.runId), 'intent');
+      const intent = (intentOutput && typeof intentOutput === 'object'
+        && intentOutput.data && typeof intentOutput.data === 'object')
+        ? intentOutput.data as Record<string, any>
+        : {};
+      const routeKey = String(intent.route ?? 'chat').trim() || 'chat';
+
+      let content = '';
+      let usage: { promptTokens?: number; completionTokens?: number } | undefined = {
+        promptTokens: outcome.promptTokens,
+        completionTokens: outcome.completionTokens,
+      };
+
+      if (CHAT_WRITE_ROUTES.has(routeKey)) {
+        content = this.extractWorkflowReply(outcome.output) || '已执行完成';
+        this.streamText(content, handlers);
+        orchestration.route = {
+          type: 'action',
+          targetKey: intent.toolKey ?? null,
+          args: intent.params ?? {},
+          reason: intent.reason,
+        };
+        orchestration.executions = [{
+          targetKey: String(intent.toolKey ?? masterWorkflowKey),
+          status: 'SUCCESS',
+          output: outcome.output,
+        }];
+      } else {
+        const isTool = routeKey === 'tool';
+        const targetKey = isTool ? String(intent.toolKey ?? '').trim() : null;
+        const targetName = isTool ? catalog.tools.find((tool) => tool.key === targetKey)?.name : undefined;
+        const executions = isTool
+          ? [{ targetKey: targetKey || 'tool', targetName, status: 'SUCCESS', output: outcome.output }]
+          : [];
+        const route = isTool
+          ? {
+            type: 'tool', targetKey, targetName, args: intent.toolArgs ?? {}, reason: intent.reason, confidence: intent.confidence,
+          }
+          : {
+            type: 'chat', targetKey: null, args: {}, reason: intent.reason, confidence: intent.confidence,
+          };
+        orchestration.route = route;
+        orchestration.executions = executions;
+        orchestration.pipeline = this.buildPipeline(route, executions);
+
+        const streamed = await this.streamAnswer({
+          chat,
+          agent,
+          model,
+          skills,
+          history,
+          question,
+          route,
+          executions,
+          signal: handlers.signal,
+          onDelta: (text) => handlers.onDelta?.(text),
+        });
+        content = streamed.content;
+        usage = streamed.usage;
+      }
+
+      orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
+      const durationMs = Date.now() - started;
+      await chat.finalize(assistant.uuid, Number(conv.id), {
+        content,
+        status: 'success',
+        durationMs,
+        usage,
+        contextSummary,
+        model,
+        orchestrationJson: orchestration,
+        routeType: 'workflow',
+        routeKey: masterWorkflowKey,
+      });
+      return {
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        content,
+        status: 'success',
+        durationMs,
+        agentName: agent.modeName,
+        modelName: model.modelName,
+        promptTokens: usage?.promptTokens,
+        completionTokens: usage?.completionTokens,
+        contextSummary,
+      };
+    } catch (error: any) {
+      const durationMs = Date.now() - started;
+      const message = error?.message || '总工作流执行失败';
+      logger.warn(`[chat-orchestrator] 总工作流失败: ${message}`);
+      orchestration.error = message;
+      await chat.finalize(assistant.uuid, Number(conv.id), {
+        content: '',
+        status: 'error',
+        durationMs,
+        errorMessage: message,
+        model,
+        orchestrationJson: orchestration,
+        routeType: 'workflow',
+        routeKey: masterWorkflowKey,
+      });
+      handlers.onError?.(message);
+      throw new Error(message);
+    }
+  }
+
+  /** 取父 run 当前挂起的子流程确认单，组装成前端确认卡载荷（带可编辑表单） */
+  private async buildWorkflowConfirmation(
+    masterWorkflowKey: string,
+    parentRunId: number,
+    messageUuid: string,
+    ctx: { userId: number; question?: string },
+  ) {
+    const childRun = await aiWorkflowRunService.findLatestChildRun(parentRunId);
+    const approval = childRun ? await aiWorkflowApprovalService.findLatestByRun(Number(childRun.id)) : null;
+    const childWorkflowKey = String(childRun?.workflowKey ?? '');
+    const toolKey = CHAT_WRITE_SUBFLOW_TOOL_KEYS[childWorkflowKey] ?? '';
+
+    // 工作流确认卡也要能改参数：按子流程对应的写接口取 formSchema，并注入渠道商/股票选项
+    let formSchema: any = null;
+    let draft: Record<string, any> | null = null;
+    if (toolKey && childRun) {
+      try {
+        const tool = (await aiToolService.getAllowedWriteTools()).find((item) => item.toolKey === toolKey);
+        if (tool?.formSchema) {
+          const childInput = await aiWorkflowRunService.getRunInput(Number(childRun.id));
+          const prepared = await chatFormPrefillService.prepare({
+            userId: Number(ctx.userId),
+            toolKey,
+            draft: (childInput as any)?.params ?? null,
+            formSchema: tool.formSchema,
+            question: ctx.question,
+          });
+          formSchema = prepared.formSchema;
+          draft = prepared.draft;
+        }
+      } catch (error: any) {
+        logger.warn(`[chat-orchestrator] 工作流确认表单构建失败 tool=${toolKey}: ${error?.message || error}`);
+      }
+    }
+
     return {
-      uuid: String(row.uuid),
-      status: String(row.status ?? ''),
-      orchestration: this.safeParse(row.orchestrationJson) ?? {},
+      kind: 'workflow' as const,
+      approvalId: approval ? Number(approval.id) : null,
+      runId: childRun ? Number(childRun.id) : 0,
+      workflowKey: masterWorkflowKey,
+      toolKey: toolKey || masterWorkflowKey,
+      formSchema,
+      draft,
+      prompt: approval?.promptText ?? '需要你确认后继续执行',
+      summaryPreview: approval?.summaryPreview ?? null,
+      expiresAt: approval?.expiresAt ? approval.expiresAt.toISOString() : null,
+      messageUuid,
+      status: 'pending',
     };
   }
 
-  /**
-   * 是否只是给上一轮关注事件「补一句」（时间/提醒）
-   *
-   * 碎片句（「6月中就提醒」）路由模型不可靠，这里用确定性规则直接续到同一工作流；
-   * 有问号、能力咨询、正常提问一律不劫持。
-   */
-  private isEventSupplement(text: string): boolean {
-    const raw = String(text ?? '').trim();
-    if (!raw || raw.length > 40) return false;
-    if (/[?？]/.test(raw)) return false;
-    if (/(怎么|如何|为什么|是什么|能不能|能否|可以吗)/.test(raw)) return false;
-    if (/(提醒|提前)/.test(raw) && /(\d|[一二三四五六七八九十])\s*(月|日|天|周)|月|周/.test(raw)) return true;
-    // 整句就是一个日期/月份片段：6月中、6月15日、2027-06-15
-    if (/^(?:\d{4}\s*[-/年]\s*)?\d{1,2}\s*月(?:初|中|底|末)?(?:\s*\d{1,2}\s*日?)?$/.test(raw)) return true;
-    return /^\d{4}\s*[-/]\s*\d{1,2}(?:\s*[-/]\s*\d{1,2})?$/.test(raw);
-  }
-
-  /**
-   * 规则命中「创建关注事件」意图（不依赖路由模型）
-   *
-   * 「帮我关注 明年7月有大规模解禁」这类句子路由模型容易漏判成闲聊，
-   * 这里用「关注/盯/跟踪 + 事件主题词或时间」直接进工作流；问句与能力咨询不拦，交给路由模型。
-   */
-  private isEventCreateIntent(text: string): boolean {
-    const raw = String(text ?? '').trim();
-    if (!raw || raw.length > 60) return false;
-    if (/[?？]/.test(raw)) return false;
-    if (/(可以|能不能|能否|怎么|如何|支持|有没有|是什么)/.test(raw)) return false;
-    // 行情类问法（「关注一下6月行情」）不是关注事件，交回路由模型
-    if (/(行情|大盘|走势|板块|K线|股价|买入|卖出|持有|仓位|资金|成交量)/.test(raw)) return false;
-    const follow = /(创建|新增|添加|记录|设置|关注|盯|跟踪)/.test(raw);
-    if (!follow) return false;
-    const eventSignal = /(关注事件|事件|解禁|重组|减持|增持|定增|业绩|预告|年报|季报|中报|分红|股东大会|并购|收购|回购|退市|立案|问询|停牌|复牌|上市|发行|发布会|政策|补贴|招标|中标|专利|获批|集采|关税)/.test(raw);
-    const hasTime = /(\d{4}\s*[-/年])|(\d{1,2}\s*月)|(明年|后年|今年|下个月|下月)|(提前\s*\d+\s*(天|日|周))/.test(raw);
-    return eventSignal || hasTime;
-  }
-
-  /** 新一轮卡片取代上一张：拒绝旧 approval + 把旧消息标记为已取消 */
-  private async supersedePreviousEventCard(
-    userId: number,
-    previous: { approvalId?: number; runId?: number; messageUuid?: string },
-  ) {
-    const approvalId = Number(previous?.approvalId ?? 0);
-    if (!approvalId) return;
-    const previousApproval = await aiWorkflowApprovalService.getById(approvalId);
-    if (!previousApproval || previousApproval.status !== 'PENDING') return;
-    try {
-      await aiWorkflowApprovalService.decide(
-        previousApproval.id,
-        { id: Number(userId), role: '' },
-        'REJECT',
-        '已被新的确认卡片取代',
-      );
-      await resumeWorkflowRun(previousApproval.runId);
-    } catch (error: any) {
-      // 拒绝后 run 以 APPROVAL_REJECTED 结束属于预期
-      if (String(error?.errorCode ?? '') !== 'APPROVAL_REJECTED') {
-        logger.warn(`[chat-orchestrator] 作废旧关注事件确认失败: ${error?.message || error}`);
-      }
+  /** 从工作流最终输出里提取可直接展示的文本（兼容子流程包装与写节点结果） */
+  private extractWorkflowReply(output: any): string {
+    if (typeof output === 'string') return output.trim();
+    if (!output || typeof output !== 'object') return '';
+    const direct = this.extractDirectReply([{ output }]);
+    if (direct) return direct;
+    if (typeof output.message === 'string' && output.message.trim()) return output.message.trim();
+    if (typeof output.created === 'number') {
+      return Number(output.created) > 0 ? `已登记 ${output.created} 笔做T 记录` : '没有新增记录（可能已登记过）';
     }
-    if (!previous.messageUuid) return;
-    // 旧消息标记失败不影响新卡片展示，仅记录告警
-    try {
-      const db = getDb();
-      const [row] = await db
-        .select({ orchestrationJson: chatMessages.orchestrationJson })
-        .from(chatMessages)
-        .where(and(eq(chatMessages.uuid, String(previous.messageUuid)), eq(chatMessages.userId, Number(userId))))
-        .limit(1);
-      const orchestration = this.safeParse(row?.orchestrationJson) ?? {};
-      await chatService.updateMessageOrchestration(userId, String(previous.messageUuid), {
-        status: 'cancelled',
-        orchestrationJson: {
-          ...orchestration,
-          confirmation: { ...(orchestration.confirmation ?? {}), status: 'cancelled' },
-        },
-      });
-    } catch (error: any) {
-      logger.warn(`[chat-orchestrator] 标记旧关注事件卡片已取消失败: ${error?.message || error}`);
-    }
+    if (output.output !== undefined) return this.extractWorkflowReply(output.output);
+    return '';
   }
 
   /** 调用路由大模型并校验结果 */
@@ -610,28 +719,40 @@ class ChatOrchestratorService {
       if (!calls.length) {
         return { type: 'chat', targetKey: null, args, calls: [], reason, confidence };
       }
-      return { type: 'tool', targetKey: calls[0].toolKey, args, calls, reason, confidence };
+      const toolName = catalog.tools.find((tool) => tool.key === calls[0].toolKey)?.name;
+      return { type: 'tool', targetKey: calls[0].toolKey, targetName: toolName, args, calls, reason, confidence };
     }
-    if (routeType === 'workflow') {
+    if (routeType === 'action') {
       const key = String(parsed.targetKey ?? '').trim();
-      const allowed = catalog.workflows.some((workflow) => workflow.key === key);
-      if (!allowed) {
+      const tool = catalog.writeTools.find((item) => item.key === key);
+      if (!tool) {
         return { type: 'chat', targetKey: null, args, calls: [], reason, confidence };
       }
-      return { type: 'workflow', targetKey: key, args, calls: [], reason, confidence };
+      return { type: 'action', targetKey: key, targetName: tool.name, args, calls: [], reason, confidence };
     }
     return { type: 'chat', targetKey: null, args, calls: [], reason, confidence };
   }
 
-  /** 能力清单 Prompt（带预算：超限先丢工具 schema，再截断） */
+  /** 能力清单 Prompt（带预算：超限先丢只读工具 schema，再截断） */
   private buildCatalogText(catalog: ChatCapabilityCatalog): string {
-    const limitedWorkflows = catalog.workflows.slice(0, ROUTER_MAX_CAPABILITIES);
-    const limitedTools = catalog.tools.slice(0, Math.max(1, ROUTER_MAX_CAPABILITIES - limitedWorkflows.length));
+    const limitedWriteTools = catalog.writeTools.slice(0, ROUTER_MAX_CAPABILITIES);
+    const limitedTools = catalog.tools.slice(0, Math.max(1, ROUTER_MAX_CAPABILITIES - limitedWriteTools.length));
+    // 渠道商清单放在写接口之后、只读工具之前：预算不足先丢只读工具 schema，渠道商字典必须保留
+    const channelLines = catalog.channels.length
+      ? [
+        '可选渠道商（channelId 只能从这里选）：',
+        ...catalog.channels.map((item) => `- ${item.id} | ${item.name}`),
+      ]
+      : [];
     const build = (withSchema: boolean) => [
-      '工作流：',
-      ...limitedWorkflows.map((workflow) =>
-        `- ${workflow.key} | ${workflow.name} | ${truncate(workflow.description || '无描述', 120)}`),
-      '工具：',
+      '写接口（route=action，需确认）：',
+      ...limitedWriteTools.map((tool) => {
+        const fields = tool.formSchema?.fields ?? [];
+        const fieldKeys = Array.isArray(fields) ? fields.map((field: any) => field?.prop).filter(Boolean).join(',') : '';
+        return `- ${tool.key} | ${tool.name} | ${truncate(tool.description || '无描述', 120)} | 可填字段:${truncate(fieldKeys, 160)}`;
+      }),
+      ...channelLines,
+      '只读工具（route=tool）：',
       ...limitedTools.map((tool) => {
         const schema = withSchema ? ` | 入参:${truncate(JSON.stringify(tool.inputSchema ?? {}), 400)}` : '';
         return `- ${tool.key} | ${tool.name} | ${truncate(tool.description || '无描述', 120)}${schema}`;
@@ -643,72 +764,100 @@ class ChatOrchestratorService {
     return truncate(text, ROUTER_PROMPT_BUDGET);
   }
 
-  /** 执行路由结果：工具走通用桥接工作流，工作流直接执行 */
+  /**
+   * 执行链路摘要（给人看，不参与执行）
+   * stage=route/execute/result；确认接口在完成后会追加 result 项。
+   */
+  private buildPipeline(route: Record<string, any>, executions: Array<Record<string, any>>) {
+    const typeLabel = route.type === 'action' ? '写操作' : route.type === 'tool' ? '工具' : '闲聊';
+    const targetLabel = route.targetName || route.targetKey || '';
+    const pipeline: Array<Record<string, any>> = [{
+      stage: 'route',
+      label: targetLabel ? `识别为：${typeLabel} · ${targetLabel}（${route.targetKey}）` : `识别为：${typeLabel}`,
+      detail: route.reason || undefined,
+    }];
+    for (const step of executions) {
+      const statusLabel = step.status === 'SUCCESS'
+        ? '成功'
+        : (step.status === 'FAILED' ? '失败' : (step.status === 'WAITING_APPROVAL' ? '待确认' : String(step.status ?? '')));
+      pipeline.push({
+        stage: 'execute',
+        label: `${step.targetName || step.targetKey}：${statusLabel}`,
+        runId: step.runId,
+      });
+    }
+    return pipeline;
+  }
+
+  /** 确认/取消后补一条结果项，历史消息里能看到最终结果 */
+  private appendPipelineResult(orchestration: Record<string, any>, label: string): Array<Record<string, any>> {
+    const pipeline = Array.isArray(orchestration.pipeline) ? orchestration.pipeline : [];
+    return [...pipeline, { stage: 'result', label }];
+  }
+
+  /** 执行路由结果：只读工具走桥接工作流，写接口走确认单 */
   private async executeRoute(
     route: Record<string, any>,
     userId: number,
     question: string,
     conversationUuid: string,
+    messageUuid: string,
     handlers: ChatStreamHandlers,
-  ): Promise<Array<{ targetKey: string; runId?: number; status: string; output?: any; error?: string }>> {
+    catalog: ChatCapabilityCatalog,
+  ): Promise<Array<{ targetKey: string; targetName?: string; runId?: number; status: string; output?: any; error?: string; confirmation?: any; formSchema?: any; draft?: any }>> {
     if (route.type === 'chat') return [];
 
     if (route.type === 'tool') {
       const results = [];
       for (const call of route.calls ?? []) {
         const targetKey = String(call.toolKey);
+        const targetName = catalog.tools.find((tool) => tool.key === targetKey)?.name;
         handlers.onStep?.({ phase: 'execute', targetKey, status: 'running' });
         try {
-          const outcome = await runWorkflow({
-            workflowKey: CHAT_TOOL_BRIDGE_WORKFLOW,
+          // 只读工具直调 executeTool，不再走 chat_tool_call_v1 桥接工作流
+          const output = await executeTool({
+            toolKey: targetKey,
+            params: call.args ?? {},
             userId,
-            input: { toolKey: targetKey, params: call.args ?? {} },
-            bizKey: conversationUuid,
-            triggerType: 'API',
+            audit: false,
           });
-          const status = outcome.status;
-          if (status !== 'SUCCESS' && status !== 'PARTIAL') {
-            throw new Error(outcome.errorMessage || `工具 ${targetKey} 执行失败`);
-          }
-          results.push({ targetKey, runId: outcome.runId, status, output: outcome.output });
-          handlers.onStep?.({ phase: 'execute', targetKey, status: 'success', runId: outcome.runId, durationMs: outcome.durationMs });
+          results.push({ targetKey, targetName, status: 'SUCCESS', output });
+          handlers.onStep?.({ phase: 'execute', targetKey, status: 'success' });
         } catch (error: any) {
           const message = error?.message || `工具 ${targetKey} 执行失败`;
           handlers.onStep?.({ phase: 'execute', targetKey, status: 'failed', error: message });
-          results.push({ targetKey, status: 'FAILED', error: message });
+          results.push({ targetKey, targetName, status: 'FAILED', error: message });
         }
       }
       return results;
     }
 
     const targetKey = String(route.targetKey);
+    const targetName = catalog.writeTools.find((tool) => tool.key === targetKey)?.name;
     handlers.onStep?.({ phase: 'execute', targetKey, status: 'running' });
     try {
-      const input: Record<string, any> = { question, text: question, ...(route.args ?? {}) };
-      const outcome: WorkflowRunOutcome = await runWorkflow({
-        workflowKey: targetKey,
+      // 写接口不直接执行：建独立确认单，前端按 formSchema 回填后确认才复用写 handler 落库
+      const confirmation = await chatWriteActionService.createConfirmation({
         userId,
-        input,
+        toolKey: targetKey,
+        draft: route.args ?? null,
         bizKey: conversationUuid,
-        triggerType: 'API',
+        messageUuid,
+        question,
       });
-      const status = outcome.status;
-      if (status === 'SUCCESS' || status === 'PARTIAL') {
-        handlers.onStep?.({ phase: 'execute', targetKey, status: 'success', runId: outcome.runId, durationMs: outcome.durationMs });
-      } else if (status !== 'WAITING_APPROVAL') {
-        handlers.onStep?.({ phase: 'execute', targetKey, status: 'failed', runId: outcome.runId, error: outcome.errorMessage || '' });
-      }
+      handlers.onStep?.({ phase: 'execute', targetKey, status: 'waiting_approval' });
       return [{
         targetKey,
-        runId: outcome.runId,
-        status,
-        output: outcome.output,
-        error: status === 'FAILED' ? (outcome.errorMessage || '工作流执行失败') : undefined,
+        targetName,
+        status: 'WAITING_APPROVAL',
+        confirmation,
+        formSchema: confirmation.formSchema,
+        draft: confirmation.draft,
       }];
     } catch (error: any) {
-      const message = error?.message || `工作流 ${targetKey} 执行失败`;
+      const message = error?.message || `写接口 ${targetKey} 建确认单失败`;
       handlers.onStep?.({ phase: 'execute', targetKey, status: 'failed', error: message });
-      return [{ targetKey, status: 'FAILED', error: message }];
+      return [{ targetKey, targetName, status: 'FAILED', error: message }];
     }
   }
 
@@ -886,60 +1035,13 @@ class ChatOrchestratorService {
     }
   }
 
-  /** 从工作流输出里提取待补全状态 */
-  private buildPendingState(workflowKey: string, summary: any): any | null {
-    if (!summary || workflowKey !== DOT_WORKFLOW_KEY) return null;
-    const status = String(summary.status ?? summary.dotParse?.status ?? '');
-    if (status !== 'need_more') return null;
-    return {
-      workflowKey,
-      draft: summary.draft ?? summary.dotParse?.draft ?? null,
-      records: summary.records ?? summary.dotParse?.records ?? [],
-      missing: summary.missing ?? summary.dotParse?.missing ?? null,
-      candidates: summary.candidates ?? summary.dotParse?.candidates ?? [],
-    };
-  }
-
-  /** 执行结果里出现 need_more 时，保存待补全状态（做T / 渠道商管理） */
-  private extractPendingState(route: Record<string, any>, executions: Array<{ output?: any }>): any | null {
-    const workflowKey = String(route.targetKey ?? '');
-    if (!PENDING_WORKFLOW_KEYS.has(workflowKey)) return null;
-    for (const execution of executions) {
-      const output = execution?.output ?? {};
-      if (String(output?.status ?? '') !== 'need_more') continue;
-      if (workflowKey === CHANNEL_WORKFLOW_KEY) {
-        return {
-          workflowKey,
-          // 带上动作与已识别实体，下一句只补充缺失信息即可继续
-          draft: { action: output.action ?? null, params: output.params ?? {} },
-          records: [],
-          missing: { question: String(output.reply ?? '请补充本次操作需要的信息') },
-          candidates: [],
-        };
-      }
-      if (workflowKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY) {
-        return {
-          workflowKey,
-          // 带上已解析的标题/发生时间，下一句只补缺失项即可继续
-          draft: output.draft ?? null,
-          records: [],
-          missing: output.missing ?? { question: String(output.reply ?? '请补充事件信息') },
-          candidates: [],
-        };
-      }
-      return {
-        workflowKey: DOT_WORKFLOW_KEY,
-        draft: output.draft ?? null,
-        records: output.records ?? [],
-        missing: output.missing ?? null,
-        candidates: output.candidates ?? [],
-      };
-    }
-    return null;
-  }
-
   /**
-   * 确认/取消（做T 卡片或通用确认卡片）
+   * 确认/取消待办
+   *
+   * 两种来源：
+   *   1) 聊天写接口确认单（ai_chat_confirmations.id，kind=chat 或缺省）：按 formSchema 回填后直接落库；
+   *   2) 总工作流子流程的 approval（ai_workflow_approvals.id，kind=workflow）：
+   *      确认后先续跑子 run，再沿 parent_run_id 续跑父 run，最终结果写回同一条 assistant 消息。
    */
   async confirm(params: {
     userId: number;
@@ -949,6 +1051,7 @@ class ChatOrchestratorService {
     action: 'approve' | 'reject';
     comment?: string;
     payload?: any;
+    kind?: 'chat' | 'workflow';
   }) {
     const { userId, conversationUuid, messageUuid, approvalId, action } = params;
     const db = getDb();
@@ -962,29 +1065,45 @@ class ChatOrchestratorService {
       .limit(1);
     if (!message || Number(message.conversationId) !== Number(conv.id)) throw new Error('消息不存在或不属于当前会话');
 
-    const approval = await aiWorkflowApprovalService.getById(Number(approvalId));
-    if (!approval) throw new Error('确认单不存在');
-    if (approval.requestedBy !== Number(userId)) throw new Error('无权确认该操作');
-
     const orchestration = this.safeParse(message.orchestrationJson) ?? {};
-    const actor = { id: Number(userId), role: '' };
+
+    // 总工作流确认卡：直接走 workflow approval 分支，避免与聊天确认单 id 段混淆
+    if (params.kind === 'workflow') {
+      return await this.confirmWorkflowApproval({
+        userId,
+        conversationUuid,
+        messageUuid,
+        approvalId: Number(approvalId),
+        action,
+        comment: params.comment,
+        payload: params.payload,
+        orchestration,
+      });
+    }
+
+    const confirmation = await chatWriteActionService.getById(Number(approvalId));
+    // 聊天确认单未命中时按 workflow approval 兜底（兼容未传 kind 的旧前端）
+    if (!confirmation) {
+      return await this.confirmWorkflowApproval({
+        userId,
+        conversationUuid,
+        messageUuid,
+        approvalId: Number(approvalId),
+        action,
+        comment: params.comment,
+        payload: params.payload,
+        orchestration,
+      });
+    }
+    if (Number(confirmation.userId) !== Number(userId)) throw new Error('无权确认该操作');
 
     if (action === 'reject') {
-      await aiWorkflowApprovalService.decide(approval.id, actor, 'REJECT', params.comment ?? null);
-      try {
-        await resumeWorkflowRun(approval.runId);
-      } catch (error: any) {
-        // 拒绝后 run 以 APPROVAL_REJECTED 结束属于预期
-        if (String(error?.errorCode ?? '') !== 'APPROVAL_REJECTED') {
-          logger.warn(`[chat-orchestrator] 拒绝后 resume 失败（按已取消处理）: ${error?.message || error}`);
-        }
-      }
-      const content = approval.workflowKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY
-        ? '已取消，未创建关注事件'
-        : '已取消，本次未写入任何记录';
+      await chatWriteActionService.reject(userId, confirmation.id);
+      const content = '已取消，本次未写入任何记录';
       const nextOrchestration = {
         ...orchestration,
         confirmation: { ...(orchestration.confirmation ?? {}), status: 'cancelled' },
+        pipeline: this.appendPipelineResult(orchestration, content),
       };
       await chatService.updateMessageOrchestration(userId, messageUuid, {
         content,
@@ -995,37 +1114,16 @@ class ChatOrchestratorService {
     }
 
     // approve：做T 允许带最终草稿，先按同一算价内核再校验一次
-    if (params.payload && approval.workflowKey === DOT_WORKFLOW_KEY) {
+    if (params.payload && confirmation.toolKey === WRITE_DOT_TOOL_KEY) {
       const preview = await doTChatService.previewDraft(Number(userId), params.payload);
       if (!preview?.feasible) {
         throw new Error(preview?.reason || '当前做T 方案不可行，请调整后再确认');
       }
-      await aiWorkflowApprovalService.setDecisionPayload(approval.id, params.payload);
     }
 
-    // approve：关注事件卡片上可能补全/改过草稿，先校验必填，再交给写节点按 runId 读取
-    if (params.payload && approval.workflowKey === INVESTMENT_EVENT_CREATE_WORKFLOW_KEY) {
-      const raw = params.payload?.draft && typeof params.payload.draft === 'object'
-        ? params.payload.draft
-        : params.payload;
-      const eventDraft = {
-        title: String(raw?.title ?? '').trim(),
-        occurredAt: String(raw?.occurredAt ?? '').trim(),
-        level: ['HIGH', 'MEDIUM', 'LOW'].includes(String(raw?.level)) ? String(raw.level) : 'MEDIUM',
-        followExpireAt: raw?.followExpireAt ? String(raw.followExpireAt) : null,
-        content: raw?.content ? String(raw.content) : null,
-        note: raw?.note ? String(raw.note) : null,
-        stockCodes: Array.isArray(raw?.stockCodes) ? raw.stockCodes.map((item: any) => String(item)) : [],
-      };
-      if (!eventDraft.title) throw new Error('请填写事件标题');
-      if (!eventDraft.occurredAt) throw new Error('请填写发生时间');
-      await aiWorkflowApprovalService.setDecisionPayload(approval.id, { draft: eventDraft });
-    }
-
-    await aiWorkflowApprovalService.decide(approval.id, actor, 'APPROVE', params.comment ?? null);
-    let outcome: WorkflowRunOutcome;
+    let result: any;
     try {
-      outcome = await resumeWorkflowRun(approval.runId);
+      result = await chatWriteActionService.confirm(userId, confirmation.id, params.payload ?? {});
     } catch (error: any) {
       const messageText = error?.message || '执行失败';
       await chatService.updateMessageOrchestration(userId, messageUuid, {
@@ -1036,30 +1134,127 @@ class ChatOrchestratorService {
       throw new Error(messageText);
     }
 
-    const content = this.formatOutcomeText(outcome);
+    const content = this.formatWriteResult(result);
     const nextOrchestration = {
       ...orchestration,
       confirmation: { ...(orchestration.confirmation ?? {}), status: 'approved' },
-      result: { runId: outcome.runId, status: outcome.status, output: outcome.output },
+      pipeline: this.appendPipelineResult(orchestration, content),
+      result,
       pending: undefined,
     };
     await chatService.updateMessageOrchestration(userId, messageUuid, {
       content,
-      status: outcome.status === 'SUCCESS' || outcome.status === 'PARTIAL' ? 'success' : 'error',
+      status: 'success',
       orchestrationJson: nextOrchestration,
     });
-    return { status: outcome.status, content, output: outcome.output };
+    return { status: 'success', content, output: result };
   }
 
-  /** 从 run 结果生成做T/通用确认后的简短文案 */
-  private formatOutcomeText(outcome: WorkflowRunOutcome): string {
-    if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
-      return `执行未成功：${outcome.errorMessage || outcome.errorCodeName || outcome.status}`;
+  /**
+   * 总工作流子流程确认：决定 → 续子 run → 续父链 → 把父 run 最终文本写回消息。
+   * 归属校验防止拿到别处 approvalId 就能操作别人的流程。
+   */
+  private async confirmWorkflowApproval(params: {
+    userId: number;
+    conversationUuid: string;
+    messageUuid: string;
+    approvalId: number;
+    action: 'approve' | 'reject';
+    comment?: string;
+    payload?: any;
+    orchestration: Record<string, any>;
+  }) {
+    const {
+      userId, conversationUuid, messageUuid, approvalId, action, comment, payload, orchestration,
+    } = params;
+
+    const approval = await aiWorkflowApprovalService.getById(approvalId);
+    if (!approval) throw new Error('确认单不存在');
+    const childRun = await aiWorkflowRunService.getRunById(Number(approval.runId));
+    const parentRunId = childRun?.parentRunId == null ? null : Number(childRun.parentRunId);
+    const parentRun = parentRunId ? await aiWorkflowRunService.getRunById(parentRunId) : null;
+    if (!childRun || !parentRun) throw new Error('该确认单不属于聊天工作流');
+    if (Number(parentRun.triggerUserId) !== Number(userId) || String(parentRun.bizKey ?? '') !== String(conversationUuid)) {
+      throw new Error('无权确认该操作');
     }
-    const output: any = outcome.output ?? {};
-    const detail = output.dotWrite ?? output.result ?? output;
+
+    const actor = { id: Number(userId), role: '' };
+
+    if (action === 'reject') {
+      await aiWorkflowApprovalService.decide(approvalId, actor, 'REJECT', comment ?? null);
+      // 拒绝同样要续跑：子 run 以 APPROVAL_REJECTED 结束，父 run 随之失败收尾
+      await resumeRunAndAncestors(approval.runId).catch(() => null);
+      const content = '已取消，本次未写入任何记录';
+      await chatService.updateMessageOrchestration(userId, messageUuid, {
+        content,
+        status: 'cancelled',
+        orchestrationJson: {
+          ...orchestration,
+          confirmation: { ...(orchestration.confirmation ?? {}), status: 'cancelled' },
+          pipeline: this.appendPipelineResult(orchestration, content),
+        },
+      });
+      return { status: 'cancelled', content };
+    }
+
+    // 可编辑确认卡：先把用户回填的参数写入待办，子流程的 approvalPayload 节点会读取它
+    if (payload && typeof payload === 'object' && Object.keys(payload).length) {
+      await aiWorkflowApprovalService.setDecisionPayload(approvalId, payload);
+    }
+    await aiWorkflowApprovalService.decide(approvalId, actor, 'APPROVE', comment ?? null);
+    const resumed = await resumeRunAndAncestors(approval.runId);
+    if (resumed.error && !resumed.run) throw new Error(resumed.error);
+
+    const refreshedParent = await aiWorkflowRunService.getRunById(Number(parentRunId));
+    const parentStatus = String(refreshedParent?.status ?? '');
+    const masterWorkflowKey = String(orchestration.masterWorkflowKey ?? '').trim()
+      || await getConfigValue('chat_master_workflow_key');
+
+    // 父链路又挂起在下一个确认节点：把新的确认卡推给前端
+    if (parentStatus === 'WAITING_APPROVAL') {
+      const nextConfirmation = await this.buildWorkflowConfirmation(
+        masterWorkflowKey,
+        Number(parentRunId),
+        messageUuid,
+        { userId },
+      );
+      const content = '需要你继续确认下一步';
+      await chatService.updateMessageOrchestration(userId, messageUuid, {
+        content,
+        orchestrationJson: { ...orchestration, confirmation: nextConfirmation },
+      });
+      return { status: 'waiting_approval', content, confirmation: nextConfirmation };
+    }
+
+    let content: string;
+    let messageStatus: 'success' | 'error';
+    if (parentStatus === 'SUCCESS' || parentStatus === 'PARTIAL') {
+      const output = await aiWorkflowRunService.getRunFinalOutput(Number(parentRunId));
+      content = this.extractWorkflowReply(output) || '已执行完成';
+      messageStatus = 'success';
+    } else {
+      content = `执行失败：${refreshedParent?.errorMessage || parentStatus || '未知状态'}`;
+      messageStatus = 'error';
+    }
+
+    await chatService.updateMessageOrchestration(userId, messageUuid, {
+      content,
+      status: messageStatus,
+      errorMessage: messageStatus === 'error' ? content : null,
+      orchestrationJson: {
+        ...orchestration,
+        confirmation: { ...(orchestration.confirmation ?? {}), status: 'approved' },
+        pipeline: this.appendPipelineResult(orchestration, content),
+      },
+    });
+    return { status: messageStatus, content };
+  }
+
+  /** 从写 handler 结果生成确认后的简短文案 */
+  private formatWriteResult(result: any): string {
+    const detail: any = result ?? {};
     if (detail && typeof detail === 'object') {
-      // 渠道商管理写节点直接给出人话摘要
+      // 渠道商管理 / 关注事件写节点直接给出人话摘要
       if (typeof detail.message === 'string' && detail.message) return detail.message;
       if (detail.created !== undefined) {
         if (detail.duplicated) return `这批 ${detail.total ?? detail.created} 笔已存在，未重复登记`;

@@ -4,6 +4,7 @@ import {
   aiWorkflowIdempotency,
   aiWorkflowRuns,
   aiWorkflowRunVars,
+  aiWorkflows,
   aiWorkflowStepRuns,
 } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
@@ -29,6 +30,10 @@ export interface CreateRunInput {
   shadowMode?: boolean;
   /** 执行场景：NULL=正式，TRIAL=编辑器草稿试运行 */
   runScene?: 'TRIAL' | null;
+  /** 父 run id：子工作流调用时写入（跨层等待的父子续跑依据） */
+  parentRunId?: number | null;
+  /** 父 run 中发起调用的 workflow 节点 key */
+  parentNodeKey?: string | null;
 }
 
 export interface StepRunInput {
@@ -189,6 +194,8 @@ export class AiWorkflowRunService {
       bizKey: input.bizKey ?? null,
       status: 'PENDING',
       shadowMode: Boolean(input.shadowMode),
+      parentRunId: input.parentRunId ?? null,
+      parentNodeKey: input.parentNodeKey ? String(input.parentNodeKey).slice(0, 64) : null,
       startedAt: new Date(),
     } as any).$returningId();
     const runId = Number(result[0]?.id);
@@ -375,6 +382,107 @@ export class AiWorkflowRunService {
     const db = getDb();
     const rows = await db.select().from(aiWorkflowRuns).where(eq(aiWorkflowRuns.id, runId)).limit(1);
     return rows[0] || null;
+  }
+
+  /**
+   * 父 run 的某个 workflow 节点最近一次发起的子 run。
+   * 跨层等待的 resume 靠它判断「子流程是已完成、仍挂起还是失败」，避免重复建 run / 重复扣费。
+   */
+  async findChildRun(parentRunId: number, parentNodeKey: string) {
+    const db = getDb();
+    const rows = await db
+      .select({
+        id: aiWorkflowRuns.id,
+        runNo: aiWorkflowRuns.runNo,
+        workflowId: aiWorkflowRuns.workflowId,
+        versionId: aiWorkflowRuns.versionId,
+        status: aiWorkflowRuns.status,
+        triggerUserId: aiWorkflowRuns.triggerUserId,
+        bizKey: aiWorkflowRuns.bizKey,
+      })
+      .from(aiWorkflowRuns)
+      .where(and(
+        eq(aiWorkflowRuns.parentRunId, Number(parentRunId)),
+        eq(aiWorkflowRuns.parentNodeKey, String(parentNodeKey).slice(0, 64)),
+      ))
+      .orderBy(desc(aiWorkflowRuns.id))
+      .limit(1);
+    return rows[0] || null;
+  }
+
+  /**
+   * 父 run 最近一次发起的子 run（不限定节点）。
+   * 聊天入口只拿到父 runId 时，用它定位当前挂起在哪条子流程上。
+   */
+  async findLatestChildRun(parentRunId: number) {
+    const db = getDb();
+    const rows = await db
+      .select({
+        id: aiWorkflowRuns.id,
+        runNo: aiWorkflowRuns.runNo,
+        workflowId: aiWorkflowRuns.workflowId,
+        workflowKey: aiWorkflows.workflowKey,
+        status: aiWorkflowRuns.status,
+        parentNodeKey: aiWorkflowRuns.parentNodeKey,
+      })
+      .from(aiWorkflowRuns)
+      .innerJoin(aiWorkflows, eq(aiWorkflows.id, aiWorkflowRuns.workflowId))
+      .where(eq(aiWorkflowRuns.parentRunId, Number(parentRunId)))
+      .orderBy(desc(aiWorkflowRuns.id))
+      .limit(1);
+    return rows[0] || null;
+  }
+
+  /**
+   * 单个节点的最近一次成功输出（聊天读总工作流的 intent 结果用）。
+   * 不走 getSuccessfulOutputs，避免把整条 run 的所有大字段都读出来。
+   */
+  async getNodeOutput(runId: number, nodeKey: string): Promise<any> {
+    const db = getDb();
+    const rows = await db
+      .select({ outputJson: aiWorkflowStepRuns.outputJson })
+      .from(aiWorkflowStepRuns)
+      .where(and(
+        eq(aiWorkflowStepRuns.runId, Number(runId)),
+        eq(aiWorkflowStepRuns.nodeKey, String(nodeKey)),
+        eq(aiWorkflowStepRuns.status, 'SUCCESS'),
+      ))
+      .orderBy(desc(aiWorkflowStepRuns.seq), desc(aiWorkflowStepRuns.id))
+      .limit(1);
+    const raw = rows[0]?.outputJson;
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      logger.warn(`[ai-workflow] 解析节点输出失败: runId=${runId}, node=${nodeKey}`);
+      return null;
+    }
+  }
+
+  /**
+   * run 的最终输出：取 end 节点最后一条成功 trace 的 output_json。
+   * 子流程完成后父流程复用该输出，不需要再重跑子流程。
+   */
+  async getRunFinalOutput(runId: number): Promise<any> {
+    const db = getDb();
+    const rows = await db
+      .select({ outputJson: aiWorkflowStepRuns.outputJson })
+      .from(aiWorkflowStepRuns)
+      .where(and(
+        eq(aiWorkflowStepRuns.runId, Number(runId)),
+        eq(aiWorkflowStepRuns.nodeType, 'end'),
+        eq(aiWorkflowStepRuns.status, 'SUCCESS'),
+      ))
+      .orderBy(desc(aiWorkflowStepRuns.seq), desc(aiWorkflowStepRuns.id))
+      .limit(1);
+    const raw = rows[0]?.outputJson;
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      logger.warn(`[ai-workflow] 解析 run 最终输出失败: runId=${runId}`);
+      return null;
+    }
   }
 
   /** 节点 trace 列表（瘦投影，按 seq 升序；排序列有索引 idx_ai_wf_step_run_seq） */

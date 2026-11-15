@@ -559,6 +559,8 @@ export const watchlist = mysqlTable('watchlist', {
   watchScore: int('watch_score').notNull().default(0),
   /** 派生关注级别：ACTIVE积极关注/ NORMAL普通关注/ CAUTION谨慎观察（由 watch_score 计算） */
   watchLevel: varchar('watch_level', { length: 16 }).notNull().default('NORMAL'),
+  /** 关注标识：STOP_LOSS_BREAK=止损破位（复盘创建时检测到跌破止损价自动打标） */
+  watchTag: varchar('watch_tag', { length: 32 }),
   promotedTradeId: bigint('promoted_trade_id', { mode: 'number' }),
   promotedAt: datetime('promoted_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -1122,6 +1124,84 @@ export const aiModels = mysqlTable('ai_models', {
 });
 
 /**
+ * RAG 配置 rag_configs
+ * 单行配置（id=1）：embedding 端点与模型由「数据库管理」页面维护，API Key 只写不回显
+ */
+export const ragConfigs = mysqlTable('rag_configs', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** OpenAI 兼容基址（调用时拼 /embeddings） */
+  baseUrl: varchar('base_url', { length: 255 }).notNull(),
+  /** embedding 模型名（如 text-embedding-v3） */
+  embeddingModel: varchar('embedding_model', { length: 64 }).notNull(),
+  /** API Key（接口只返回掩码） */
+  apiKey: varchar('api_key', { length: 255 }).notNull().default(''),
+  /** 请求超时（毫秒） */
+  timeout: int('timeout').default(30000).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+});
+
+/**
+ * RAG 知识文档 rag_documents
+ * 个人知识库文档：文本粘贴 / 文件上传入库，按 user_id 隔离；软删除
+ */
+export const ragDocuments = mysqlTable('rag_documents', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 归属用户（检索按 userId 过滤） */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 标题 */
+  title: varchar('title', { length: 128 }).notNull(),
+  /** 来源：TEXT=粘贴文本；FILE=上传文件 */
+  sourceType: varchar('source_type', { length: 16 }).notNull(),
+  /** 上传文件名（文本入库为空） */
+  fileName: varchar('file_name', { length: 255 }),
+  /** 正文字符数 */
+  charCount: int('char_count').default(0).notNull(),
+  /** 分块数 */
+  chunkCount: int('chunk_count').default(0).notNull(),
+  /** 状态：READY=可检索；FAILED=向量化失败 */
+  status: varchar('status', { length: 16 }).default('READY').notNull(),
+  /** 失败原因（如端点不支持 /embeddings） */
+  errorMessage: varchar('error_message', { length: 500 }),
+  /** 入库时使用的 embedding 模型，检索时做口径对齐 */
+  embeddingModel: varchar('embedding_model', { length: 64 }),
+  /** 软删除时间 */
+  deletedAt: datetime('deleted_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  idxRagDocUser: index('idx_rag_doc_user').on(table.userId, table.deletedAt),
+}));
+
+/**
+ * RAG 知识分块 rag_chunks
+ * 正文 + 向量（JSON number[]）；检索在应用层算余弦相似度
+ */
+export const ragChunks = mysqlTable('rag_chunks', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  documentId: bigint('document_id', { mode: 'number' }).notNull(),
+  /** 冗余用户 id，便于检索直接过滤 */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 块序号（从 0 开始） */
+  chunkIndex: int('chunk_index').notNull(),
+  /** 块正文（≤600 字） */
+  content: text('content').notNull(),
+  /** 正文字符数 */
+  charCount: int('char_count').default(0).notNull(),
+  /** 向量（number[]） */
+  embedding: json('embedding'),
+  /** 向量所属模型，检索只比对同模型 */
+  embeddingModel: varchar('embedding_model', { length: 64 }).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  idxRagChunkDoc: index('idx_rag_chunk_doc').on(table.documentId),
+  idxRagChunkUserModel: index('idx_rag_chunk_user_model').on(table.userId, table.embeddingModel),
+}));
+
+/**
  * 智能体表 ai_modes
  * 大模型 + Skills 调试台的调试配置（名称/说明/系统提示词/绑定技能/启停）
  * 技能绑定关系在中间表 ai_mode_skills（117 起）；本表 skill_ids 旧列保留不删，代码不再写入
@@ -1412,33 +1492,71 @@ export const investmentEventStocks = mysqlTable('investment_event_stocks', {
 
 /**
  * 备忘录表 memos
- * 个人复盘「添加计划」中的「备忘」类型：无固定日期的留存记录，与 weekly_plans（计划）分离。
- * 备忘靠「已完成/未完成」状态管理，不参与计划日历。
+ * 记录「可能影响股票交易的事件」，在复盘时注入智能体统一分析。
+ * 与 weekly_plans（计划）分离，备忘不参与计划日历。
+ * 多标的存放在 memo_targets（股票/板块可多选），旧 stock_code/stock_name/sector_name 保留兼容展示与关键词搜索。
  */
 export const memos = mysqlTable('memos', {
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
   uuid: varchar('uuid', { length: 36 }).notNull().unique(),
   /** 所属用户ID */
   userId: bigint('user_id', { mode: 'number' }).notNull(),
-  /** 关联证券代码（可选，可为空） */
+  /** 关联证券代码（兼容旧数据/首只股票标的镜像） */
   stockCode: varchar('stock_code', { length: 10 }).notNull().default(''),
-  /** 关联证券名称（可选） */
+  /** 关联证券名称（兼容旧数据/首只股票标的镜像） */
   stockName: varchar('stock_name', { length: 32 }).notNull().default(''),
+  /** 规则类型：SEASONAL 季节性潜伏 / EVENT 事件驱动 / POLICY 政策驱动 / CAPITAL 资金面 / RISK 风险提醒 / OTHER 其他；空表示普通备忘 */
+  ruleType: varchar('rule_type', { length: 32 }).notNull().default(''),
+  /** 适用月份：1-12，逗号分隔（如 '3,9'）；空表示不限月份 */
+  months: varchar('months', { length: 64 }).notNull().default(''),
+  /** 动作：BUY 买入 / WATCH 关注 / SELL 卖出；空表示未指定 */
+  action: varchar('action', { length: 16 }).notNull().default(''),
+  /** 关联板块名称（兼容旧数据/首个板块标的镜像） */
+  sectorName: varchar('sector_name', { length: 64 }).notNull().default(''),
+  /** 事件/影响生效开始日（YYYY-MM-DD，可空） */
+  eventStartDate: date('event_start_date', { mode: 'string' }),
+  /** 事件/影响生效结束日（YYYY-MM-DD，可空=长期有效） */
+  eventEndDate: date('event_end_date', { mode: 'string' }),
+  /** 影响方向：POSITIVE 利好 / NEGATIVE 利空 / NEUTRAL 中性；空表示未指定 */
+  impactDirection: varchar('impact_direction', { length: 16 }).notNull().default(''),
+  /** 影响说明（一句话） */
+  impactNote: varchar('impact_note', { length: 255 }).notNull().default(''),
   /** 备忘标题（可选） */
   title: varchar('title', { length: 128 }).notNull().default(''),
   /** 备忘内容 */
   content: text('content'),
   /** 优先级：1高 2中 3低 */
   priority: int('priority').default(2).notNull(),
-  /** 是否已完成 */
-  isDone: boolean('is_done').notNull().default(false),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
 }, (table) => ({
   idxUser: index('idx_memos_user').on(table.userId),
-  idxUserDone: index('idx_memos_user_done').on(table.userId, table.isDone),
+}));
+
+/**
+ * 备忘录影响标的表 memo_targets
+ * 一条备忘可关联多只股票 / 多个板块，用于复盘时判断「本次相关备忘」。
+ */
+export const memoTargets = mysqlTable('memo_targets', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 关联 memos.id */
+  memoId: bigint('memo_id', { mode: 'number' }).notNull(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 标的类型：STOCK 股票 / SECTOR 板块 */
+  targetType: varchar('target_type', { length: 16 }).notNull().default('STOCK'),
+  /** 股票 6 位代码或板块名称 */
+  targetCode: varchar('target_code', { length: 64 }).notNull().default(''),
+  /** 标的展示名称（股票名称或板块名称） */
+  targetName: varchar('target_name', { length: 64 }).notNull().default(''),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukMemoTarget: unique('uk_memo_target').on(table.memoId, table.targetType, table.targetCode),
+  idxUser: index('idx_memo_targets_user').on(table.userId),
+  idxMemo: index('idx_memo_targets_memo').on(table.memoId),
 }));
 
 /**
@@ -2138,6 +2256,10 @@ export const aiWorkflowRuns = mysqlTable('ai_workflow_runs', {
   fallbackUsed: boolean('fallback_used').default(false).notNull(),
   /** C-D5 影子执行：1=只 propose、不写库；老 run 默认 0 */
   shadowMode: boolean('shadow_mode').default(false).notNull(),
+  /** 父 run id：子工作流调用时写入，供跨层等待的父子续跑与追溯使用 */
+  parentRunId: bigint('parent_run_id', { mode: 'number' }),
+  /** 父 run 中发起调用的 workflow 节点 key */
+  parentNodeKey: varchar('parent_node_key', { length: 64 }),
   startedAt: localDateTime('started_at').notNull(),
   finishedAt: localDateTime('finished_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -2147,6 +2269,7 @@ export const aiWorkflowRuns = mysqlTable('ai_workflow_runs', {
   idxAiWfRunWfStarted: index('idx_ai_wf_run_wf_started').on(table.workflowId, table.startedAt),
   idxAiWfRunUserStatusStarted: index('idx_ai_wf_run_user_status_started').on(table.triggerUserId, table.status, table.startedAt),
   idxAiWfRunStatusStarted: index('idx_ai_wf_run_status_started').on(table.status, table.startedAt),
+  idxAiWfRunParent: index('idx_ai_wf_run_parent').on(table.parentRunId),
 }));
 
 /**
@@ -2416,13 +2539,13 @@ export const aiTools = mysqlTable('ai_tools', {
   toolName: varchar('tool_name', { length: 128 }).notNull(),
   /** QUOTE / PORTFOLIO / SECTOR / FUNDAMENTAL / STRATEGY / REVIEW */
   toolGroup: varchar('tool_group', { length: 32 }).notNull(),
-  /** P0 只允许 READ */
+  /** READ=只读工具（模型可自选）；WRITE=需确认的写接口（强制 approval 闸门） */
   riskLevel: varchar('risk_level', { length: 16 }).default('READ').notNull(),
   /** ACTIVE / DISABLED / RESERVED */
   status: varchar('status', { length: 16 }).default('ACTIVE').notNull(),
   /** 白名单开关，默认关 */
   aiEnabled: boolean('ai_enabled').default(false).notNull(),
-  /** P0 恒为 true；WRITE 工具必须为 false */
+  /** READ 恒为 true；WRITE 工具必须为 false */
   readOnly: boolean('read_only').default(true).notNull(),
   /** 登记即可审计可见 */
   auditVisible: boolean('audit_visible').default(true).notNull(),
@@ -2430,6 +2553,8 @@ export const aiTools = mysqlTable('ai_tools', {
   /** 只含 key/name/summary/inputSchema，不含 url/method */
   capabilityBrief: json('capability_brief'),
   inputSchema: json('input_schema'),
+  /** 确认表单 UI 配置（FieldConfig 数组）；WRITE 工具必填，大模型只引用不发明字段 */
+  formSchema: json('form_schema'),
   outputSummary: varchar('output_summary', { length: 500 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
@@ -2438,6 +2563,41 @@ export const aiTools = mysqlTable('ai_tools', {
   ukAiToolKey: unique('uk_ai_tool_key').on(table.toolKey),
   idxAiToolGroupEnabled: index('idx_ai_tool_group_enabled').on(table.toolGroup, table.aiEnabled),
   idxAiToolStatus: index('idx_ai_tool_status').on(table.status),
+}));
+
+/**
+ * 聊天写接口确认单 ai_chat_confirmations（聊天动态化：独立确认单，解耦工作流 runId）
+ *
+ * 写接口（ai_tools riskLevel=WRITE）必须先走本表确认：大模型只产出 toolKey + draft，
+ * formSchema 由工具预声明，用户回填 payload 后确认，才由 chatWriteActionService 调写 handler 落库。
+ */
+export const aiChatConfirmations = mysqlTable('ai_chat_confirmations', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 写工具 key（对应 ai_tools.tool_key / writeCatalog.writeKey） */
+  toolKey: varchar('tool_key', { length: 64 }).notNull(),
+  /** 会话业务键（conversationUuid），用于按会话找回未决确认单 */
+  bizKey: varchar('biz_key', { length: 64 }),
+  /** 触发确认的聊天消息 uuid */
+  messageUuid: varchar('message_uuid', { length: 36 }),
+  /** 大模型意图解析的预填值 */
+  draft: json('draft'),
+  /** 确认表单 UI 配置快照（FieldConfig 数组，建单时从工具复制，避免工具改版后错乱） */
+  formSchema: json('form_schema'),
+  /** 用户最终回填结果 */
+  payload: json('payload'),
+  /** PENDING / APPROVED / REJECTED / EXPIRED */
+  status: varchar('status', { length: 16 }).default('PENDING').notNull(),
+  expiresAt: datetime('expires_at').notNull(),
+  decidedAt: datetime('decided_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukAiChatConfUuid: unique('uk_ai_chat_conf_uuid').on(table.uuid),
+  idxAiChatConfUserStatus: index('idx_ai_chat_conf_user_status').on(table.userId, table.status, table.expiresAt),
+  idxAiChatConfBiz: index('idx_ai_chat_conf_biz').on(table.bizKey),
+  idxAiChatConfMessage: index('idx_ai_chat_conf_message').on(table.messageUuid),
 }));
 
 // ============================================================

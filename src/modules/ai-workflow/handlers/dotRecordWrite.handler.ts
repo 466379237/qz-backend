@@ -44,6 +44,15 @@ function parseJson(raw: any): any {
 }
 
 async function resolvePayload(ctx: NodeContext): Promise<{ draft: any; records: any[]; source: string }> {
+  // 聊天确认单直接执行路径：优先读注入的最终回填载荷，绕过 approval/工作流 run
+  if (ctx.confirmPayload) {
+    const p = ctx.confirmPayload as any;
+    const records = Array.isArray(p.records) ? p.records : [];
+    const draft = p.draft ?? (records.length === 1 ? records[0] : null);
+    const text = String(p.text ?? p.question ?? '').slice(0, 60);
+    return { draft, records, source: `聊天登记：${text}` };
+  }
+
   const approval = await aiWorkflowApprovalService.findLatestByRun(ctx.runId);
   const override = approval?.decisionPayloadJson ? parseJson(approval.decisionPayloadJson) : null;
   const preview = (ctx.vars?.dotPreview ?? ctx.prevOutput ?? ctx.input) as any;

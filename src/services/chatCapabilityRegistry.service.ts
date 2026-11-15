@@ -1,33 +1,19 @@
-import { and, eq, isNull } from 'drizzle-orm';
-import { getDb } from '../config/database.js';
-import { aiWorkflows, aiWorkflowVersions } from '../db/schema.js';
 import { aiToolService } from './aiTool.service.js';
-import { sysConfigService } from './sysConfig.service.js';
+import { channelService } from './channel.service.js';
 import { logger } from '../utils/logger.js';
-import type { WorkflowDefinition } from '../modules/ai-workflow/types.js';
 
 /**
- * 聊天可调用能力注册表
+ * 聊天可调用能力注册表（聊天动态化）
  *
- * 口径（与方案一致）：
- *   1) 工作流：PUBLISHED + 有 currentVersionId + 未删除 + bizScene='CHAT'；排除 bizScene=SYSTEM 与排除清单；
- *      为什么只收 CHAT：业务链路（stock_eval_v1 / investment_event_v1 / review_* / hotspot_* 等）
- *      的入参由各自 service 组装（prompt / modeId / modelId）并自行传 expectedLlmCalls，
- *      聊天只带 question/text 调用时既满足不了入参契约，也会因静态预检按保守上界被拒；
- *      把它们放进候选只会变成「可路由、跑不了」。
- *      bizScene='CHAT' 就是「登记为可被聊天调用」的标记，新增聊天能力必须以该场景 seed。
- *   2) 工具：ai_enabled=1 + ACTIVE + READ + read_only=1（复用 aiToolService）；
- *   3) 安全闸：含 writeEffect 节点的工作流，必须存在 approval 节点，且所有写节点都能从某条 approval 可达；
- *      不满足的一律不进候选（宁可少用，也不让聊天绕过写确认）。
+ * 口径：
+ *   1) 只读工具：ai_enabled=1 + ACTIVE + READ + read_only=1（复用 aiToolService.getAllowedTools）；
+ *   2) 写接口：ai_enabled=1 + ACTIVE + WRITE + read_only=0 + formSchema 非空（复用 aiToolService.getAllowedWriteTools）；
+ *      写接口不直接执行，必须由 chatWriteActionService 建确认单、用户回填后确认；
+ *   3) 不再把「工作流」作为聊天能力暴露：写操作统一登记为 ai_tools 的 WRITE 工具，
+ *      由大模型按意图路由到具体 toolKey，前端按 formSchema 渲染通用动态表单；
+ *   4) 渠道商 id 无法由模型推断，随目录下发当前用户的渠道商清单（id + 名称），
+ *      写接口的 channelId 只能从该清单选择，避免模型编造 id。
  */
-
-export interface ChatWorkflowCapability {
-  key: string;
-  name: string;
-  description: string;
-  versionId: number;
-  definition: WorkflowDefinition;
-}
 
 export interface ChatToolCapability {
   key: string;
@@ -36,107 +22,34 @@ export interface ChatToolCapability {
   inputSchema: any;
 }
 
+/** 可被聊天路由到的写接口（需确认），含 formSchema 供前端渲染确认表单 */
+export interface ChatWriteToolCapability {
+  key: string;
+  name: string;
+  description: string;
+  inputSchema: any;
+  formSchema: any;
+}
+
+/** 路由提示词用的渠道商字典项（只暴露 id 与名称） */
+export interface ChatChannelOption {
+  id: number;
+  name: string;
+}
+
 export interface ChatCapabilityCatalog {
-  workflows: ChatWorkflowCapability[];
   tools: ChatToolCapability[];
+  writeTools: ChatWriteToolCapability[];
+  /** 当前用户的渠道商清单：仅当本次有 channel 类写接口时才查 */
+  channels: ChatChannelOption[];
 }
 
-function splitKeys(raw: unknown): string[] {
-  return String(raw ?? '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
-/** 从 from 出发能到达的节点集合（含 from 自身） */
-function reachableFrom(startKey: string, edges: Array<{ from: string; to: string }>): Set<string> {
-  const adj = new Map<string, string[]>();
-  for (const edge of edges) {
-    const list = adj.get(edge.from) ?? [];
-    list.push(edge.to);
-    adj.set(edge.from, list);
-  }
-  const visited = new Set<string>([startKey]);
-  const queue = [startKey];
-  while (queue.length) {
-    const current = queue.shift() as string;
-    for (const next of adj.get(current) ?? []) {
-      if (visited.has(next)) continue;
-      visited.add(next);
-      queue.push(next);
-    }
-  }
-  return visited;
-}
-
-/** 写安全校验：有写节点时，必须能从某个 approval 节点到达所有写节点 */
-function isWriteSafe(definition: WorkflowDefinition): boolean {
-  const nodes = definition.nodes ?? [];
-  const edges = definition.edges ?? [];
-  const writeNodes = nodes.filter((node) => node.writeEffect === true);
-  if (!writeNodes.length) return true;
-  const approvals = nodes.filter((node) => node.nodeType === 'approval');
-  if (!approvals.length) return false;
-  const reachable = new Set<string>();
-  for (const approval of approvals) {
-    for (const key of reachableFrom(approval.nodeKey, edges)) reachable.add(key);
-  }
-  return writeNodes.every((node) => reachable.has(node.nodeKey));
-}
+/** 渠道商写接口前缀：命中才需要下发渠道商清单 */
+const CHANNEL_WRITE_PREFIX = 'write.channel.';
 
 class ChatCapabilityRegistryService {
-  /** 读取排除清单：chat_excluded_workflow_keys（逗号分隔） */
-  private async excludedWorkflowKeys(): Promise<Set<string>> {
-    const row: any = await sysConfigService.getByKey('chat_excluded_workflow_keys');
-    const raw = row && !row.deletedAt ? row.configValue : '';
-    return new Set(splitKeys(raw));
-  }
-
-  /** 汇总当前可被聊天调用的工作流与工具 */
-  async list(): Promise<ChatCapabilityCatalog> {
-    const db = getDb();
-    const excluded = await this.excludedWorkflowKeys();
-
-    const workflowRows = await db
-      .select({
-        workflowKey: aiWorkflows.workflowKey,
-        workflowName: aiWorkflows.workflowName,
-        description: aiWorkflows.description,
-        bizScene: aiWorkflows.bizScene,
-        currentVersionId: aiWorkflows.currentVersionId,
-      })
-      .from(aiWorkflows)
-      .where(and(eq(aiWorkflows.status, 'PUBLISHED'), isNull(aiWorkflows.deletedAt)));
-
-    const workflows: ChatWorkflowCapability[] = [];
-    for (const row of workflowRows) {
-      const versionId = row.currentVersionId == null ? null : Number(row.currentVersionId);
-      if (!versionId) continue;
-      if (String(row.bizScene ?? '') !== 'CHAT') continue;
-      if (excluded.has(row.workflowKey)) continue;
-
-      const [version] = await db
-        .select({ definition: aiWorkflowVersions.definition })
-        .from(aiWorkflowVersions)
-        .where(eq(aiWorkflowVersions.id, versionId))
-        .limit(1);
-      if (!version) continue;
-      const definition = version.definition as WorkflowDefinition;
-      if (!definition || !Array.isArray(definition.nodes)) continue;
-      if (!isWriteSafe(definition)) {
-        logger.warn(`[chat-capability] 工作流 ${row.workflowKey} 含未受 approval 保护的写节点，已从聊天候选中排除`);
-        continue;
-      }
-
-      workflows.push({
-        key: row.workflowKey,
-        name: row.workflowName,
-        description: String(row.description ?? '').trim(),
-        versionId,
-        definition,
-      });
-    }
-
+  /** 汇总当前可被聊天调用的只读工具、写接口与渠道商字典 */
+  async list(params: { userId?: number } = {}): Promise<ChatCapabilityCatalog> {
     const toolList = await aiToolService.getList({ pageSize: 200, aiEnabled: true, status: 'ACTIVE' });
     const tools: ChatToolCapability[] = (toolList.list ?? [])
       .filter((tool) => tool.riskLevel === 'READ' && tool.readOnly)
@@ -153,7 +66,36 @@ class ChatCapabilityRegistryService {
       tool.inputSchema = detail?.inputSchema ?? {};
     }
 
-    return { workflows, tools };
+    const writeTools: ChatWriteToolCapability[] = (await aiToolService.getAllowedWriteTools()).map((tool) => ({
+      key: tool.toolKey,
+      name: tool.toolName,
+      description: String(tool.formSchema?.title ?? tool.toolName ?? '').trim(),
+      inputSchema: tool.inputSchema ?? {},
+      formSchema: tool.formSchema,
+    }));
+
+    return { tools, writeTools, channels: await this.loadChannels(params.userId, writeTools) };
+  }
+
+  /**
+   * 渠道商字典：只在「有渠道商写接口 + 有 userId」时查询。
+   * 查询失败降级为空清单（聊天不因此报错，模型会留空由用户手填）。
+   */
+  private async loadChannels(
+    userId: number | undefined,
+    writeTools: ChatWriteToolCapability[],
+  ): Promise<ChatChannelOption[]> {
+    if (!userId) return [];
+    if (!writeTools.some((tool) => tool.key.startsWith(CHANNEL_WRITE_PREFIX))) return [];
+    try {
+      const rows = await channelService.listOptions(Number(userId));
+      return (rows ?? [])
+        .map((item: any) => ({ id: Number(item.id), name: String(item.name ?? '') }))
+        .filter((item) => Number.isFinite(item.id) && item.id > 0);
+    } catch (error: any) {
+      logger.warn(`[chat] 渠道商清单加载失败，路由将不下发渠道商字典: ${error?.message || error}`);
+      return [];
+    }
   }
 }
 

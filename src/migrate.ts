@@ -2102,6 +2102,194 @@ async function runMigrations() {
       throw error;
     }
 
+    // 204：备忘录潜伏规则字段（规则类型 / 适用月份 / 动作 / 板块）
+    try {
+      const memoRuleStatements = parseSqlFile(join(__dirname, '..', 'migrations', '204AddMemoRuleFields.sql'));
+      for (const stmt of memoRuleStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时列已存在（1060），视为已落地跳过
+          if (error?.errno === 1060) continue;
+          throw error;
+        }
+      }
+      logger.info('204AddMemoRuleFields.sql 迁移完成（memos 潜伏规则字段）');
+    } catch (error: any) {
+      logger.error('204 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 201（聊天动态化）：ai_tools.form_schema + ai_chat_confirmations + 6 个 WRITE 写工具
+    try {
+      const chatWriteStatements = parseSqlFile(join(__dirname, '..', 'migrations', '201SeedChatWriteTools.sql'));
+      for (const stmt of chatWriteStatements) {
+        try {
+          // 该文件包含 SET @变量 / PREPARE / EXECUTE，prepared statement 协议不支持，
+          // 必须用文本协议 query；否则后续所有迁移（含备忘录事件字段）都会被阻断。
+          await connection.query(stmt);
+        } catch (error: any) {
+          // 重复执行时列/表已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('201SeedChatWriteTools.sql 迁移完成（WRITE 写工具 + 确认单表）');
+    } catch (error: any) {
+      logger.error('201SeedChatWriteTools 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 205：归档旧固定聊天工作流（dot/channel/investment_event），改走写接口 + 确认单
+    try {
+      const disableLegacyStatements = parseSqlFile(join(__dirname, '..', 'migrations', '205DisableLegacyChatWorkflows.sql'));
+      for (const stmt of disableLegacyStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('205DisableLegacyChatWorkflows.sql 迁移完成（归档旧聊天工作流）');
+    } catch (error: any) {
+      logger.error('205DisableLegacyChatWorkflows 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 206：关注列表业务标识（止损破位自动转入关注打标）
+    try {
+      const watchlistTagStatements = parseSqlFile(join(__dirname, '..', 'migrations', '206AddWatchlistTag.sql'));
+      for (const stmt of watchlistTagStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时列/索引已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('206AddWatchlistTag.sql 迁移完成（watchlist.watch_tag）');
+    } catch (error: any) {
+      logger.error('206AddWatchlistTag 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 207：移除备忘录完成状态（is_done 列与索引）
+    try {
+      const memoIsDoneDropStatements = parseSqlFile(join(__dirname, '..', 'migrations', '207DropMemoIsDone.sql'));
+      for (const stmt of memoIsDoneDropStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时索引/列已不存在（1091），视为已落地跳过
+          if (error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('207DropMemoIsDone.sql 迁移完成（移除 memos.is_done）');
+    } catch (error: any) {
+      logger.error('207DropMemoIsDone 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 208：备忘录重定义为「影响交易的事件」（事件日期区间 + 影响方向/说明 + 多标的表）
+    try {
+      const memoEventStatements = parseSqlFile(join(__dirname, '..', 'migrations', '208AddMemoEventFields.sql'));
+      for (const stmt of memoEventStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时列/表已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('208AddMemoEventFields.sql 迁移完成（memos 事件字段 + memo_targets）');
+    } catch (error: any) {
+      logger.error('208AddMemoEventFields 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 209：复盘总览新增「备忘录上下文」节点（review_overview_v1 v2 发布）
+    try {
+      const reviewMemoNodeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '209SeedReviewOverviewMemoNode.sql'));
+      for (const stmt of reviewMemoNodeStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时节点行已存在（1060/1061）等，视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('209SeedReviewOverviewMemoNode.sql 迁移完成（review_overview_v1 v2 + 备忘录上下文节点）');
+    } catch (error: any) {
+      logger.error('209SeedReviewOverviewMemoNode 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 210：子工作流调用关系（父子 run 关联，跨层等待续跑用）
+    try {
+      const parentRunStatements = parseSqlFile(join(__dirname, '..', 'migrations', '210AddWorkflowParentRun.sql'));
+      for (const stmt of parentRunStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时列/索引已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('210AddWorkflowParentRun.sql 迁移完成（父子 run 关联）');
+    } catch (error: any) {
+      logger.error('210AddWorkflowParentRun 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 211：聊天总工作流 chat_master_v1 + 示例子流程 chat_dot_confirm_v1 + 入口开关
+    try {
+      const chatMasterStatements = parseSqlFile(join(__dirname, '..', 'migrations', '211SeedChatMasterWorkflow.sql'));
+      for (const stmt of chatMasterStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时列/表已存在（1060/1061），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('211SeedChatMasterWorkflow.sql 迁移完成（chat_master_v1 / chat_dot_confirm_v1）');
+    } catch (error: any) {
+      logger.error('211SeedChatMasterWorkflow 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 212：聊天读写全部切换工作流（6 条写子流程 + chat_master_v1 v3 + 写开关 + 入口启用）
+    try {
+      const chatAllWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '212SeedChatAllWorkflows.sql'));
+      for (const stmt of chatAllWorkflowStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时列/索引已存在（1060/1061/1091），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('212SeedChatAllWorkflows.sql 迁移完成（聊天读写全部走工作流）');
+    } catch (error: any) {
+      logger.error('212SeedChatAllWorkflows 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 213：RAG 个人知识库（rag_configs / rag_documents / rag_chunks + knowledge.search 只读工具登记）
+    try {
+      const ragStatements = parseSqlFile(join(__dirname, '..', 'migrations', '213CreateRagKnowledge.sql'));
+      for (const stmt of ragStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('213CreateRagKnowledge.sql 迁移完成（RAG 个人知识库 + knowledge.search 工具）');
+    } catch (error: any) {
+      logger.error('213CreateRagKnowledge 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

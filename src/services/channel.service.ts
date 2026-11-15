@@ -1,4 +1,4 @@
-import { eq, and, isNull, like, desc, count, inArray, ne, sql } from 'drizzle-orm';
+import { eq, and, isNull, like, desc, asc, count, inArray, ne, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import {
@@ -252,6 +252,24 @@ export class ChannelService {
       page,
       pageSize,
     };
+  }
+
+  /**
+   * 渠道商下拉选项（轻量投影）
+   * 聊天确认表单 / 路由目录只需要 id + 名称，不能复用 getList（它会算股票数与盈亏，多跑几条聚合）。
+   */
+  async listOptions(userId: number, limit = 200) {
+    const db = getDb();
+    return db
+      .select({
+        id: channels.id,
+        name: channels.name,
+        enabled: channels.enabled,
+      })
+      .from(channels)
+      .where(and(eq(channels.userId, userId), isNull(channels.deletedAt)))
+      .orderBy(asc(channels.name))
+      .limit(limit);
   }
 
   /** 按 ID 获取渠道商（含股票数） */

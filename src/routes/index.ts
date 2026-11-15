@@ -113,6 +113,8 @@ import { registerTrackRoutes } from './track.routes.js';
 import { registerDoTRoutes } from './doT.routes.js';
 // 导入交易前复习路由注册函数
 import { registerPreTradeReviewRoutes } from './preTradeReview.routes.js';
+// 导入 RAG 个人知识库路由注册函数
+import { registerRagRoutes } from './rag.routes.js';
 
 /**
  * 路由汇总注册
@@ -245,4 +247,7 @@ export function registerRoutes(app: Hono) {
 
   // 交易前复习（状态 / 已读确认）
   registerPreTradeReviewRoutes(app);
+
+  // RAG 个人知识库（配置 / 文档 / 分块 / 检索测试）
+  registerRagRoutes(app);
 }

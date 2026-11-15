@@ -13,6 +13,7 @@ import { stockLookupService } from '../../data-fetch/providers/stockLookup.provi
 import { strategyIndicatorService } from '../../data-analysis/providers/strategyIndicator.provider.js';
 import { reviewService } from '../../data-analysis/providers/business/review.provider.js';
 import { marketBreadthService } from '../../data-fetch/providers/marketBreadth.provider.js';
+import { ragService } from '../../../services/rag.service.js';
 import { getDb } from '../../../config/database.js';
 import { aiWorkflowStepRuns } from '../../../db/schema.js';
 import { generateUuid } from '../../../utils/uuid.js';
@@ -237,6 +238,19 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
       items: [...quoteMap.entries()].map(([stockCode, quote]) => ({ stockCode, ...quote })),
     };
   },
+
+  /** 个人知识检索：从当前用户的 RAG 知识库召回相关片段（不做对话生成） */
+  'knowledge.search': async (params, ctx) => {
+    const query = String(params.query ?? '').trim();
+    if (!query) {
+      throw new ToolCallError(1001, 'INVALID_PARAMS', 'query 不能为空');
+    }
+    return ragService.searchForTool(ctx.userId, {
+      query,
+      topK: Math.min(Number(params.topK ?? 5) || 5, 20),
+      minScore: params.minScore != null ? Number(params.minScore) : 0.25,
+    });
+  },
 };
 
 /** 启动自检状态：未通过门禁时全部工具拒绝执行 */
@@ -363,8 +377,8 @@ export interface ExecuteToolInput {
   toolKey: string;
   params?: Record<string, any>;
   userId: number;
-  /** 所属工作流执行 id：审计必须落 step_runs，因此必填 */
-  runId: number;
+  /** 所属工作流执行 id：工作流引擎调用时必填（审计落 step_runs）；chat 工具路由直调时不传、走 audit:false */
+  runId?: number;
   nodeKey?: string;
   seq?: number;
   /**
@@ -415,11 +429,11 @@ export async function executeTool(input: ExecuteToolInput): Promise<any> {
       throw new ToolCallError(1001, 'INVALID_PARAMS', validation.message || '参数校验失败');
     }
 
-    const data = await handler(params, { userId: input.userId, runId: input.runId });
+    const data = await handler(params, { userId: input.userId, runId: input.runId ?? 0 });
     const cleanResult = stripRouteFields(data);
     if (input.audit !== false) {
       await writeToolTrace({
-        runId: input.runId,
+        runId: input.runId ?? 0,
         nodeKey,
         toolKey,
         seq,
@@ -435,7 +449,7 @@ export async function executeTool(input: ExecuteToolInput): Promise<any> {
     const toolError = normalizeToolError(error);
     if (input.audit !== false) {
       await writeToolTrace({
-        runId: input.runId,
+        runId: input.runId ?? 0,
         nodeKey,
         toolKey,
         seq,

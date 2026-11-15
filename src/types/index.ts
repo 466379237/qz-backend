@@ -675,6 +675,8 @@ export interface WatchlistItem {
   aiRaw: string | null;
   evaluatedAt: string | null;
   status: 'WATCHING' | 'HOLDING' | 'PAST_HOLDING';
+  /** 关注标识：STOP_LOSS_BREAK=止损破位（复盘自动打标） */
+  watchTag: string | null;
   promotedTradeId: number | null;
   promotedAt: string | null;
   createdAt: string;
@@ -695,6 +697,8 @@ export interface CreateWatchlistDto {
   aiSummary?: string;
   aiRaw?: string;
   evaluatedAt?: string;
+  /** 关注标识：STOP_LOSS_BREAK=止损破位 */
+  watchTag?: string;
 }
 
 /** 更新关注列表请求 */
@@ -859,6 +863,16 @@ export interface SaveAiModelDto {
   priceOutput?: number | null;
   remark?: string;
   enabled?: boolean;
+}
+
+// --- RAG 个人知识库 ---
+
+/** RAG 配置保存请求（apiKey 留空表示不修改） */
+export interface SaveRagConfigDto {
+  baseUrl?: string;
+  embeddingModel?: string;
+  apiKey?: string;
+  timeout?: number;
 }
 
 // --- 智能体模块（大模型 + Skills 调试台） ---
@@ -1689,15 +1703,46 @@ export interface BatchCreateInvestmentEventsResult {
 }
 
 // ---------- 备忘录 ----------
+/** 备忘规则类型：季节性潜伏 / 事件驱动 / 政策驱动 / 资金面 / 风险提醒 / 其他 */
+export type MemoRuleType = 'SEASONAL' | 'EVENT' | 'POLICY' | 'CAPITAL' | 'RISK' | 'OTHER';
+/** 备忘动作：买入 / 关注 / 卖出 */
+export type MemoAction = 'BUY' | 'WATCH' | 'SELL';
+/** 备忘影响方向：利好 / 利空 / 中性 */
+export type MemoImpactDirection = 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL';
+
+/** 备忘影响标的：股票或板块 */
+export interface MemoTargetDto {
+  targetType: 'STOCK' | 'SECTOR';
+  /** 股票 6 位代码或板块名称 */
+  targetCode: string;
+  /** 股票名称或板块名称 */
+  targetName?: string;
+}
+
 export interface Memo {
   id: number;
   uuid: string;
   stockCode?: string;
   stockName?: string;
+  ruleType?: MemoRuleType;
+  /** 适用月份：1-12，逗号分隔（如 '3,9'） */
+  months?: string;
+  action?: MemoAction;
+  /** 关联板块名称（兼容旧数据） */
+  sectorName?: string;
+  /** 事件/影响生效开始日（YYYY-MM-DD） */
+  eventStartDate?: string | null;
+  /** 事件/影响生效结束日（YYYY-MM-DD，空=长期有效） */
+  eventEndDate?: string | null;
+  /** 影响方向 */
+  impactDirection?: MemoImpactDirection | '';
+  /** 影响说明 */
+  impactNote?: string;
+  /** 影响标的（股票/板块可多选） */
+  targets: MemoTargetDto[];
   title?: string;
   content?: string | null;
   priority?: number;
-  isDone: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1708,6 +1753,15 @@ export interface CreateMemoDto {
   priority?: number;
   stockCode?: string;
   stockName?: string;
+  ruleType?: string;
+  months?: string;
+  action?: string;
+  sectorName?: string;
+  eventStartDate?: string | null;
+  eventEndDate?: string | null;
+  impactDirection?: string;
+  impactNote?: string;
+  targets?: MemoTargetDto[];
 }
 
 export interface UpdateMemoDto {
@@ -1716,12 +1770,27 @@ export interface UpdateMemoDto {
   priority?: number;
   stockCode?: string;
   stockName?: string;
+  ruleType?: string;
+  months?: string;
+  action?: string;
+  sectorName?: string;
+  eventStartDate?: string | null;
+  eventEndDate?: string | null;
+  impactDirection?: string;
+  impactNote?: string;
+  targets?: MemoTargetDto[];
 }
 
 export interface MemoListQuery {
   page?: number;
   pageSize?: number;
-  /** 0=未完成 1=已完成；缺省返回全部 */
-  isDone?: 0 | 1;
+  /** 优先级：1=高 2=中 3=低；缺省返回全部 */
+  priority?: 1 | 2 | 3;
+  /** 规则类型筛选 */
+  ruleType?: MemoRuleType;
+  /** 适用月份筛选（1-12） */
+  month?: number;
+  /** 动作筛选 */
+  action?: MemoAction;
   keyword?: string;
 }

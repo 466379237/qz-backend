@@ -46,7 +46,10 @@ import {
 import { isLikelyGarbledName } from '../../../data-fetch/providers/stockPrice.provider.js';
 import { channelService } from '../../../../services/channel.service.js';
 import { investmentEventService } from '../../../../services/investmentEvent.service.js';
+import { memosService } from '../../../../services/memos.service.js';
+import { appendMemoContext, buildMemoContextBlock } from '../../../ai-workflow/reviewMemoContext.js';
 import { watchlistService } from '../../../../services/watchlist.service.js';
+import { stopLossWatchService } from '../../../../services/stopLossWatch.service.js';
 import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from '../strategyIndicator.provider.js';
 import { boardMa38ScoreService } from './boardMa38Score.provider.js';
 import { runWorkflow } from '../../../ai-workflow/engine.js';
@@ -702,7 +705,7 @@ export class ReviewService {
     // 一次性预取 stock_pool 中本批股票的 股票来源 + 渠道商 3 字段
     // 创建复盘时以"快照固化"方式写入 review_holdings，避免后续完全依赖前端兜底
     const validCodes = validSnapshots.map(s => String(s.stockCode || '').trim()).filter(Boolean);
-    let stockSourceMap = new Map<string, { stockSource?: string | null; channelBuyRange?: string | null; channelStopLossRange?: string | null; channelPosition?: string | null; }>();
+    let stockSourceMap = new Map<string, { stockSource?: string | null; channelBuyRange?: string | null; channelStopLossRange?: string | null; channelPosition?: string | null; stopLossPrice?: unknown; }>();
     if (validCodes.length) {
       const poolSrcRows = await db
         .select({
@@ -711,6 +714,8 @@ export class ReviewService {
           channelBuyRange: stockPool.channelBuyRange,
           channelStopLossRange: stockPool.channelStopLossRange,
           channelPosition: stockPool.channelPosition,
+          // 止损价用于“跌破止损价自动转入关注并打标”
+          stopLossPrice: stockPool.stopLossPrice,
         })
         .from(stockPool)
         .where(and(
@@ -723,6 +728,14 @@ export class ReviewService {
       });
     }
 
+    // 本次创建复盘检测到的跌破止损价股票（循环内收集，循环后统一转入关注并打标）
+    const stopLossBreaks: Array<{
+      stockCode: string;
+      stockName: string;
+      latestPrice: number;
+      stopLossPrice: number;
+    }> = [];
+
     for (const snap of validSnapshots) {
       const qty = Number(snap.quantity) || 0;
       const costPrice = Number(snap.costPrice) || 0;
@@ -734,6 +747,17 @@ export class ReviewService {
         );
       }
       const latestPrice = closeQuote.close;
+      // 跌破止损价检测：现价低于股池止损价时，记录待转入关注并打标（best-effort，不阻断复盘创建）
+      const poolRow = stockSourceMap.get(snap.stockCode);
+      const stopLossPrice = Number(poolRow?.stopLossPrice) || 0;
+      if (stopLossPrice > 0 && Number(latestPrice) < stopLossPrice) {
+        stopLossBreaks.push({
+          stockCode: snap.stockCode,
+          stockName: snap.stockName,
+          latestPrice: Number(latestPrice),
+          stopLossPrice,
+        });
+      }
       const marketValue = Math.round(qty * latestPrice * 100) / 100;
       // 优先用快照已摊入的 totalCost，否则退回 成本×数量
       const totalCost = Number(snap.totalCost) > 0
@@ -769,6 +793,27 @@ export class ReviewService {
     }
 
     logger.info(`复盘持股明细已写入: reviewId=${reviewId}, 共 ${validSnapshots.length} 条`);
+
+    // 跌破止损价的仍持仓股票：自动转入关注列表并打「止损破位」标识，
+    // 供环节3「止损破位 · 38战法跟踪」每次复盘做38战法复盘并在趋势向上时提醒。
+    // best-effort：任一只失败只记日志，不阻断复盘创建主流程。
+    if (stopLossBreaks.length) {
+      const breakTradeDate = tradeDateHint || toDateStr(reviewTime) || '';
+      for (const b of stopLossBreaks) {
+        try {
+          await watchlistService.upsertStopLossBreak({
+            stockCode: b.stockCode,
+            stockName: b.stockName,
+            note: `${breakTradeDate} 复盘检测：现价 ${b.latestPrice} 跌破止损价 ${b.stopLossPrice}`,
+          }, userId);
+        } catch (error: any) {
+          logger.warn(
+            `跌破止损价转入关注失败(不阻断): reviewId=${reviewId}, ${b.stockCode}, error=${error?.message || error}`
+          );
+        }
+      }
+      logger.info(`复盘检测到 ${stopLossBreaks.length} 只跌破止损价，已转入关注并打标: reviewId=${reviewId}`);
+    }
 
     // 持仓清零（quantity=0）的股票：
     //   1) 若 stock_pool 仍有启动中条件交易 → 写入 cleared_holdings_history(含cleared_condition_types + condition_backup)
@@ -1934,10 +1979,15 @@ export class ReviewService {
     mode: { id: number; modeName: string },
     model: { id: number; modelName: string },
     prompt: string,
+    memos: any[] = [],
+    reviewDate = '',
   ) {
+    // 备忘录块由 legacy 与工作流节点共用同一格式化函数，保证两条路径送进模型的文本一致
+    const memoBlock = buildMemoContextBlock(memos);
+    const promptWithMemos = appendMemoContext(prompt, memoBlock);
     const rollout = await resolveReviewOverviewRollout(userId);
     if (!rollout.useWorkflow) {
-      return aiModeService.run(mode.id, { modelId: model.id, input: prompt });
+      return aiModeService.run(mode.id, { modelId: model.id, input: promptWithMemos });
     }
 
     let outcome: WorkflowRunOutcome | null = null;
@@ -1949,7 +1999,8 @@ export class ReviewService {
         workflowKey: REVIEW_OVERVIEW_WORKFLOW_KEY,
         userId,
         triggerType: 'API',
-        input: { modeId: mode.id, modelId: model.id, input: prompt },
+        // memoContext 节点读取 input.memos 自行拼装，prompt 保持未拼接状态，避免重复注入
+        input: { modeId: mode.id, modelId: model.id, input: prompt, memos, reviewDate },
         expectedLlmCalls: modeFactor.factor,
         bizKey: `review_overview:${reviewId}`,
       });
@@ -1984,7 +2035,67 @@ export class ReviewService {
       });
     }
     logger.warn(`[ai-workflow] 复盘总览工作流失败，回落 legacy: reviewId=${reviewId}, error=${errorMessage}`);
-    return aiModeService.run(mode.id, { modelId: model.id, input: prompt });
+    return aiModeService.run(mode.id, { modelId: model.id, input: promptWithMemos });
+  }
+
+  /**
+   * 筛选本次复盘相关备忘：命中复盘日期 + 持仓股票代码/持仓所属行业。
+   * 失败不阻断复盘（返回空数组），避免备忘模块故障影响主链路。
+   */
+  private async listReviewMemos(userId: number, holdings: AiHoldingRow[], tradeDateHint: string) {
+    try {
+      const stockCodes = holdings
+        .map((h) => String(h.stockCode || '').trim())
+        .filter(Boolean);
+      const industries = await this.getHoldingIndustries(stockCodes);
+      return await memosService.listRelevantForReview(userId, {
+        reviewDate: tradeDateHint || toDateStr(new Date()),
+        stockCodes,
+        industries,
+        limit: 20,
+      });
+    } catch (error: any) {
+      logger.warn(`[review-memo] 读取本次相关备忘失败（不阻断复盘）: ${error?.message || error}`);
+      return [];
+    }
+  }
+
+  /** 批量读取持仓股票所属行业（stock_pool.industry），用于板块级备忘匹配 */
+  private async getHoldingIndustries(codes: string[]): Promise<string[]> {
+    const unique = Array.from(new Set((codes || []).map((code) => String(code || '').trim()).filter(Boolean)));
+    if (!unique.length) return [];
+    try {
+      const rows = await getDb()
+        .select({ industry: stockPool.industry })
+        .from(stockPool)
+        .where(inArray(stockPool.stockCode, unique));
+      return Array.from(new Set(rows.map((row) => String(row.industry || '').trim()).filter(Boolean)));
+    } catch {
+      return [];
+    }
+  }
+
+  /** 备忘 → 轻量引用（前端「本次参考备忘录」展示用） */
+  private toMemoRef(memo: any): Record<string, any> {
+    const targets = Array.isArray(memo?.targets) ? memo.targets : [];
+    const targetsText = targets
+      .map((target: any) => {
+        if (target?.targetType === 'STOCK') {
+          return target.targetName ? `${target.targetName}(${target.targetCode})` : String(target.targetCode || '');
+        }
+        return target?.targetName ? `板块：${target.targetName}` : '';
+      })
+      .filter(Boolean)
+      .join('、');
+    const start = memo?.eventStartDate ? String(memo.eventStartDate).slice(0, 10) : '';
+    const end = memo?.eventEndDate ? String(memo.eventEndDate).slice(0, 10) : '';
+    return {
+      id: Number(memo?.id ?? 0),
+      title: String(memo?.title || String(memo?.content || '').slice(0, 40) || `备忘#${memo?.id ?? ''}`),
+      impactDirection: String(memo?.impactDirection || ''),
+      eventPeriod: start && end ? `${start}~${end}` : (start ? `${start} 起` : (end ? `至 ${end}` : '')),
+      targets: targetsText,
+    };
   }
 
   /**
@@ -2054,6 +2165,8 @@ export class ReviewService {
     let eventReview: Array<{ title: string; review: string }> = Array.isArray(existing.eventReview)
       ? existing.eventReview
       : [];
+    /** 本次实际注入的备忘引用（由后端按复盘日期 + 持仓标的筛选，非模型产出） */
+    let memoRefs: Array<Record<string, any>> = Array.isArray(existing.memoRefs) ? [...existing.memoRefs] : [];
     const stocks: any[] = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
     /** 各证券类型实际使用的 智能体快照（按 type 一条，供前端展示三模式分流） */
     let usedAiModes: Array<{ type: 'STOCK' | 'ETF' | 'CB'; id: number; modeName: string }> =
@@ -2066,6 +2179,7 @@ export class ReviewService {
       summary,
       overallAnalysis,
       eventReview,
+      memoRefs,
       suggestions,
       stocks,
       usedAiMode,
@@ -2112,6 +2226,9 @@ export class ReviewService {
           );
           // 关注事件复盘上下文（用户全部关注中的事件，不限持仓股关联）
           const followingEventsContext = await this.buildFollowingEventsContext(userId);
+          // 本次相关备忘：命中复盘日期 + 持仓股/持仓板块的备忘（legacy 与工作流共用同一份数据）
+          const relatedMemos = await this.listReviewMemos(userId, holdings, tradeDateHint);
+          memoRefs = relatedMemos.map((memo) => this.toMemoRef(memo));
 
           const input = [
             '【任务】持仓总览复盘。只输出总览，不要逐股长文。',
@@ -2129,7 +2246,7 @@ export class ReviewService {
           ].filter(Boolean).join('\n');
 
           // M3 第 1 条：总览是单次聚合调用（非 1+N），灰度命中走工作流，否则原路径
-          const result = await this.runOverviewAiStep(userId, reviewId, mode, model, input);
+          const result = await this.runOverviewAiStep(userId, reviewId, mode, model, input, relatedMemos, tradeDateHint);
           if (result.parseStatus !== 'success' || !result.parseResult) {
             throw new Error(result.errorMessage || '总览解析失败');
           }
@@ -2742,6 +2859,8 @@ export class ReviewService {
         ? stockHolderService.buildChipContextBlock(holderTrend)
         : '',
       stockEventsContext,
+      // 该股相关备忘（命中本股代码或全局备忘；行业级备忘已在总览层覆盖）
+      await this.buildStockMemoContext(userId, code, tradeDateHint),
       // 上次复盘对照（有历史记录才生成；要求 AI 先评估上次建议兑现情况，再做本次判断）
       await this.buildPreviousReviewContext(userId, code, reviewId, h.latestPrice),
       // 大盘环境（所有证券类型注入；getOrRefresh 自带新鲜度控制，逐股复用同一份快照不重复请求）
@@ -2756,6 +2875,26 @@ export class ReviewService {
     ].filter(Boolean).join('\n');
 
     return { prompt, indicator };
+  }
+
+  /**
+   * 逐股备忘上下文：只取命中该股代码的备忘（+ 无标的的全局备忘）。
+   * 行业级备忘在总览层统一注入，逐股不重复，避免提示词膨胀。
+   * 失败不阻断逐股复盘，返回空串。
+   */
+  private async buildStockMemoContext(userId: number, code: string, tradeDateHint: string): Promise<string> {
+    try {
+      const stockMemos = await memosService.listRelevantForReview(userId, {
+        reviewDate: tradeDateHint || toDateStr(new Date()),
+        stockCodes: [code],
+        industries: [],
+        limit: 5,
+      });
+      return buildMemoContextBlock(stockMemos);
+    } catch (error: any) {
+      logger.warn(`[review-memo] 逐股读取相关备忘失败（不阻断）: code=${code}, ${error?.message || error}`);
+      return '';
+    }
   }
 
   /**
@@ -3378,6 +3517,25 @@ export class ReviewService {
     };
     const saved = await this.saveWatchlistPurchaseCheck(reviewId, check);
     return { ...saved, todayClearedReminders };
+  }
+
+  /**
+   * 止损破位关注股 38 战法复盘（环节3「止损破位 · 38战法跟踪」）
+   * 轻量校验复盘归属，避免复用 getReviewById 的全量 JOIN / 自愈逻辑。
+   */
+  async getStopLossWatchAnalysis(userId: number, reviewId: number) {
+    const db = getDb();
+    const [review] = await db
+      .select({ id: reviewRecords.id })
+      .from(reviewRecords)
+      .where(and(
+        eq(reviewRecords.id, reviewId),
+        eq(reviewRecords.userId, userId),
+        isNull(reviewRecords.deletedAt),
+      ))
+      .limit(1);
+    if (!review) throw new Error('复盘记录不存在');
+    return stopLossWatchService.analyze(userId);
   }
 
   /**

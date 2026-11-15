@@ -1,4 +1,4 @@
-import { and, asc, count, eq, like, ne, or } from 'drizzle-orm';
+import { and, asc, count, eq, like, or } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { aiTools } from '../db/schema.js';
 
@@ -30,6 +30,18 @@ export interface AiToolDetail extends AiToolListItem {
   capabilityBrief: any;
   inputSchema: any;
   outputSummary: string | null;
+  /** 确认表单 UI 配置（FieldConfig 数组），WRITE 工具必填 */
+  formSchema: any;
+}
+
+/** AI 可调用写工具（需确认，内部执行入口使用，含 formSchema 以便下发确认表单） */
+export interface AllowedWriteTool {
+  toolKey: string;
+  toolName: string;
+  toolGroup: string;
+  riskLevel: string;
+  inputSchema: any;
+  formSchema: any;
 }
 
 /** AI 可调用工具（内部执行入口使用，含 schema 以便一次查询完成校验） */
@@ -169,7 +181,35 @@ class AiToolService {
       capabilityBrief: row.capabilityBrief,
       inputSchema: row.inputSchema,
       outputSummary: row.outputSummary,
+      formSchema: row.formSchema,
     };
+  }
+
+  /**
+   * AI 可调用写工具集合（需确认）。
+   * 硬条件：ai_enabled=1、status=ACTIVE、risk_level=WRITE、read_only=0、formSchema 非空。
+   * 写工具不可直接执行，必须由 chatWriteActionService 建确认单、用户回填后确认。
+   */
+  async getAllowedWriteTools(): Promise<AllowedWriteTool[]> {
+    const db = getDb();
+    const rows = await db
+      .select({
+        toolKey: aiTools.toolKey,
+        toolName: aiTools.toolName,
+        toolGroup: aiTools.toolGroup,
+        riskLevel: aiTools.riskLevel,
+        inputSchema: aiTools.inputSchema,
+        formSchema: aiTools.formSchema,
+      })
+      .from(aiTools)
+      .where(and(
+        eq(aiTools.aiEnabled, true),
+        eq(aiTools.status, 'ACTIVE'),
+        eq(aiTools.riskLevel, 'WRITE'),
+        eq(aiTools.readOnly, false),
+      ))
+      .orderBy(asc(aiTools.toolGroup), asc(aiTools.toolKey));
+    return rows.filter((row) => row.formSchema != null) as AllowedWriteTool[];
   }
 
   /**
@@ -200,14 +240,18 @@ class AiToolService {
 
   /**
    * 切换工具开放状态（仅超管路由调用）
-   * 写工具（risk_level<>READ 或 read_only<>1）一律拒绝开启。
+   * READ：维持原约束；WRITE：必须已声明 formSchema（确认表单），否则拒绝开放。
    */
   async toggleAiEnabled(toolKey: string): Promise<{ toolKey: string; aiEnabled: boolean } | null> {
     const db = getDb();
     const row = await this.getDetail(toolKey);
     if (!row) return null;
-    if (row.riskLevel !== 'READ' || !row.readOnly) {
-      throw new Error('WRITE 工具不允许开放给模型调用');
+    if (row.riskLevel === 'WRITE') {
+      if (!row.formSchema) {
+        throw new Error('WRITE 工具缺少 formSchema（确认表单），不允许开放');
+      }
+    } else if (row.riskLevel !== 'READ' || !row.readOnly) {
+      throw new Error('非法风险等级的工具不允许开放给模型调用');
     }
     const next = !row.aiEnabled;
     await db
@@ -218,23 +262,32 @@ class AiToolService {
   }
 
   /**
-   * 写工具硬门禁：启动时自检
-   * 只要库里出现 risk_level 非 READ 或 read_only<>1 的行，就拒绝注册工具并告警。
+   * 工具风险门禁：启动时自检
+   * 合法口径：READ 必须 read_only=1；WRITE 必须 read_only=0 且声明 formSchema。
+   * 其余（未知风险等级 / WRITE 缺 formSchema / WRITE 标成只读）一律拒绝并告警。
    */
   async inspectReadOnlyGate(): Promise<ReadOnlyGateResult> {
     const db = getDb();
     const totalRows = await db.select({ total: count() }).from(aiTools);
     const total = Number(totalRows[0]?.total) || 0;
 
-    const offending = await db
+    const rows = await db
       .select({
         toolKey: aiTools.toolKey,
         riskLevel: aiTools.riskLevel,
         readOnly: aiTools.readOnly,
         status: aiTools.status,
+        formSchema: aiTools.formSchema,
       })
-      .from(aiTools)
-      .where(or(ne(aiTools.riskLevel, 'READ'), eq(aiTools.readOnly, false)));
+      .from(aiTools);
+
+    const offending = rows
+      .filter((row) => {
+        if (row.riskLevel === 'READ') return !row.readOnly;
+        if (row.riskLevel === 'WRITE') return row.readOnly || row.formSchema == null;
+        return true; // 未知风险等级
+      })
+      .map(({ formSchema: _fs, ...rest }) => rest);
 
     return { ok: offending.length === 0, total, offending };
   }

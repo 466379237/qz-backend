@@ -255,6 +255,14 @@ export interface NodeExecutionResult {
   notes?: string[];
   /** C-C：容器内影子写守卫拦截次数（子节点 trace 已各自记录） */
   shadowBlockedCount?: number;
+  /**
+   * 跨层等待：子工作流挂起在人工确认时，本节点把子 run 交给引擎，
+   * 由引擎把父 run 也挂成 WAITING_APPROVAL（而不是直接判失败）。
+   */
+  suspend?: {
+    childRunId: number;
+    approvalId: number | null;
+  };
 }
 
 /** 传给各节点 handler 的运行上下文 */
@@ -286,6 +294,11 @@ export interface NodeContext {
   vars?: Record<string, any>;
   /** 本节点 inputs 白名单映射解析后的别名 -> 值（VAR_MISSING 在进入 handler 前抛出） */
   resolvedInputs?: Record<string, any>;
+  /**
+   * 聊天写接口确认单的最终回填载荷（无工作流 run 的直接执行路径注入）。
+   * 写 handler 优先读它，读不到才回落到旧的 approval/vars 路径，兼容既有工作流链路。
+   */
+  confirmPayload?: Record<string, any>;
   /** 迭代作用域（C-C 批量容器写入；单节点执行为空对象） */
   iteration?: { item?: any; index?: number; key?: string };
   /** 影子执行：为 true 时所有 writeEffect 节点只 propose、不真正写库 */

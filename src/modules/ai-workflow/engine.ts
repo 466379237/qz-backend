@@ -906,6 +906,14 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
           const container = resolveBatchContainer(node.nodeKey, definition);
           const exitNode = nodeMap.get(container.exitKey);
           cursor = exitNode ? nextNodeKey(exitNode, nextMap) : null;
+        } else if (node.nodeType === 'branch') {
+          /**
+           * branch 是「决策节点」：resume 必须沿用上次记录的命中边，
+           * 不能退回 nextMap 的第一条边，否则多分支流程续跑会走错分支
+           * （例如总工作流拒绝渠道商子流程后错误地跑到做T子流程）。
+           */
+          const recorded = String((resumeOutputs[node.nodeKey] as any)?.branch?.nextNodeKey ?? '').trim();
+          cursor = recorded || nextNodeKey(node, nextMap);
         } else {
           cursor = node.nodeType === 'end' ? null : nextNodeKey(node, nextMap);
         }
@@ -1116,6 +1124,44 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
 
       visited.add(node.nodeKey);
       applyMetrics(counters, result.metrics);
+
+      /**
+       * 跨层等待：子工作流挂起在人工确认。
+       * 这里必须抢在 prevOutput / 变量写入之前返回，否则父流程会把「未完成」当成正常输出继续往下走。
+       * step 记 WAITING（不是 SUCCESS），所以父 run resume 时该节点会重新执行，
+       * 由 workflow handler 复用已完成的子 run，不会重复建 run / 重复扣费。
+       */
+      if (result.suspend) {
+        const suspendStartedAt = new Date();
+        const summary = `等待子工作流确认（childRunId=${result.suspend.childRunId}）`;
+        await aiWorkflowRunService.createStepRun({
+          runId,
+          nodeKey: node.nodeKey,
+          nodeType: node.nodeType,
+          handlerKey: node.handlerKey ?? null,
+          seq: stepSeq,
+          status: 'WAITING',
+          attemptNo: 1,
+          inputSummary: '等待子工作流确认',
+          outputSummary: summary,
+          outputJson: safeJson({
+            childRunId: result.suspend.childRunId,
+            approvalId: result.suspend.approvalId,
+            status: 'WAITING_APPROVAL',
+          }),
+          durationMs: Date.now() - suspendStartedAt.getTime(),
+          startedAt: suspendStartedAt,
+          finishedAt: new Date(),
+        });
+        await aiWorkflowRunService.updateProgress(runId, snapshotProgress(counters, node.nodeKey));
+        logger.info(`[ai-workflow] run ${runNo} 等待子工作流: node=${node.nodeKey} childRunId=${result.suspend.childRunId}`);
+        return await finishOutcome({
+          runId, runNo, loaded, counters, runStartedAt, status: 'WAITING_APPROVAL',
+          currentNodeKey: node.nodeKey, output: result.output, error: null, config: effectiveConfig,
+          cycleDetected, notes: partialNotes, shadowBlocked,
+        });
+      }
+
       if (result.partial) {
         partial = true;
         if (result.notes?.length) partialNotes.push(...result.notes);
@@ -1467,6 +1513,9 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         });
         break;
       }
+      // 跨层等待：suspend 的节点不能落 SUCCESS trace，否则 resume 会把它当成已完成节点跳过，
+      // 父流程就拿不到子流程的最终结果；WAITING trace 由 executeCore 统一记录。
+      if (result?.suspend) return result;
       await aiWorkflowRunService.createStepRun({
         runId: params.runId,
         nodeKey: node.nodeKey,
@@ -1657,6 +1706,10 @@ export interface RunWorkflowOptions {
    * 传了就以它为准；不传则由引擎按图静态推算，推算不出则跳过预检。
    */
   expectedLlmCalls?: number | null;
+  /** 父 run id：子工作流调用时写入，供跨层等待的父子续跑与追溯使用 */
+  parentRunId?: number | null;
+  /** 父 run 中发起调用的 workflow 节点 key */
+  parentNodeKey?: string | null;
 }
 
 /** 幂等命中：返回既有 run 的最小结果（不重跑、不新增写库） */
@@ -1723,6 +1776,8 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       userId: options.userId,
       bizKey: options.bizKey ?? null,
       shadowMode: options.shadowMode,
+      parentRunId: options.parentRunId ?? null,
+      parentNodeKey: options.parentNodeKey ?? null,
     });
   } catch (error) {
     if (idemKey) await aiWorkflowRunService.releaseIdempotency(loaded.workflowId, idemKey);

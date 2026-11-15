@@ -4,6 +4,7 @@ import { getDb } from '../config/database.js';
 import { watchlist, stockPrices, stockAssessmentConditions, dataDicts } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { doTQuoteService } from './doTQuote.service.js';
+import { WATCH_TAG_STOP_LOSS_BREAK } from '../constants/watchlistTag.js';
 import type { CreateWatchlistDto, UpdateWatchlistDto, PromoteDto } from '../types/index.js';
 
 /** 关注列表状态枚举（与 schema 的 mysqlEnum('status', [...]) 保持一致） */
@@ -177,6 +178,7 @@ export class WatchlistService {
         aiRaw: data.aiRaw || null,
         evaluatedAt,
         status: 'WATCHING',
+        watchTag: data.watchTag || null,
       })
       .$returningId();
 
@@ -235,6 +237,56 @@ export class WatchlistService {
 
     const created = await this.create(data, userId);
     return { id: created.id, stockCode, existed: false };
+  }
+
+  /**
+   * 止损破位打标（复盘创建时调用）
+   * 为什么单独提供：createIfAbsent 会把仍持仓的 HOLDING 降级为 PAST_HOLDING，
+   * 而“跌破止损价”的股票可能仍在持仓中，不能破坏关注转持有的状态语义。
+   *
+   * 语义：
+   * - 已存在（未软删）→ 仅更新 watchTag/note，不改 status；
+   * - 不存在 → 新建为 WATCHING 并按 REVIEW 来源打标。
+   */
+  async upsertStopLossBreak(
+    data: { stockCode: string; stockName: string; note?: string | null },
+    userId: number,
+  ) {
+    const db = getDb();
+    const stockCode = String(data.stockCode || '').trim();
+    if (!stockCode) throw new Error('股票代码不能为空');
+
+    const [existing] = await db
+      .select({ id: watchlist.id })
+      .from(watchlist)
+      .where(and(
+        eq(watchlist.userId, userId),
+        eq(watchlist.stockCode, stockCode),
+        isNull(watchlist.deletedAt),
+      ))
+      .limit(1);
+
+    if (existing) {
+      await db
+        .update(watchlist)
+        .set({
+          watchTag: WATCH_TAG_STOP_LOSS_BREAK,
+          note: data.note || null,
+          updatedAt: new Date(),
+        })
+        .where(eq(watchlist.id, existing.id));
+      logger.info(`止损破位打标：watchlist ${existing.id} (${stockCode})`);
+      return { id: existing.id, existed: true };
+    }
+
+    const created = await this.create({
+      stockCode,
+      stockName: data.stockName,
+      source: 'REVIEW',
+      note: data.note || null,
+      watchTag: WATCH_TAG_STOP_LOSS_BREAK,
+    }, userId);
+    return { id: created.id, existed: false };
   }
 
   /**

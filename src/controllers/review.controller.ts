@@ -372,6 +372,21 @@ export const reviewController = {
     }
   },
 
+  async getStopLossWatchAnalysis(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const result = await reviewService.getStopLossWatchAnalysis(userId, id);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('获取止损破位38战法分析失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
   async runWatchlistPurchaseCheckAi(c: Context) {
     try {
       const userId = getCurrentUserId(c);
