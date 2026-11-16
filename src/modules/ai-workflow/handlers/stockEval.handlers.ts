@@ -124,7 +124,12 @@ export const stockEvalAuthorityBackfillHandler: NodeHandler = async (_node, ctx)
     for (const stock of bundle.stocks) normalizeStockEvalEnums(stock);
   }
 
-  const authority = isPlainObject(ctx.input.authority) ? ctx.input.authority : {};
+  // 流程内若经过 stockEvalDataGuard 补齐，优先用补齐后的快照；
+  // 未加守卫时 dataAuthority 不存在，退化到 run 入参，行为与改造前完全一致
+  const guardedAuthority = isPlainObject((prev as Record<string, any>).dataAuthority)
+    ? (prev as Record<string, any>).dataAuthority as Record<string, any>
+    : null;
+  const authority = guardedAuthority ?? (isPlainObject(ctx.input.authority) ? ctx.input.authority : {});
   const identity = isPlainObject(authority.identity) ? authority.identity : null;
   const quote = isPlainObject(authority.quote) ? authority.quote : null;
   const holder = isPlainObject(authority.holder) ? authority.holder : null;

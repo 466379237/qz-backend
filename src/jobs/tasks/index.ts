@@ -5,6 +5,7 @@ import { doTMonitorTask } from './doTMonitor.task.js';
 import { analyticsCleanupTask } from './analyticsCleanup.task.js';
 import { aiWorkflowWriteClaimsCleanupTask } from './aiWorkflowWriteClaimsCleanup.task.js';
 import { aiWorkflowAuditCleanupTask } from './aiWorkflowAuditCleanup.task.js';
+import { marketDataRunCleanupTask } from './marketDataRunCleanup.task.js';
 
 /**
  * 调度任务注册表
@@ -19,4 +20,5 @@ export const SCHEDULER_TASKS: SchedulerTask[] = [
   analyticsCleanupTask,
   aiWorkflowWriteClaimsCleanupTask,
   aiWorkflowAuditCleanupTask,
+  marketDataRunCleanupTask,
 ];

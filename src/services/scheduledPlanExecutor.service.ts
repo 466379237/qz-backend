@@ -3,18 +3,13 @@ import { getDb } from '../config/database.js';
 import { scheduledPlans, weeklyPlans, scheduledAiRuns, weeklyAnalysisRuns } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
-import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import { weeklyPlanService } from './weeklyPlan.service.js';
 import { hotspotService, WeeklyReviewReplayError } from './hotspot.service.js';
 import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { marketBreadthService } from '../modules/data-fetch/providers/marketBreadth.provider.js';
-import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
-import {
-  SCHEDULED_AI_WATCH_WORKFLOW_KEY,
-  resolveScheduledAiWatchRollout,
-} from '../modules/ai-workflow/rollout.service.js';
+import { SCHEDULED_AI_WATCH_WORKFLOW_KEY } from '../modules/ai-workflow/rollout.service.js';
 import { isTradingDay } from '../utils/tradingDays.js';
 import type { ScheduledRecurType, ScheduledTaskType } from '../types/index.js';
 import type { HotspotPeriod } from './hotspot.service.js';
@@ -421,95 +416,43 @@ export class ScheduledPlanExecutorService {
 
     const userInput = hotspotSnapshotService.enrichUserInput(question, 'today');
 
-    // ── M1 第 2 条：定时 AI 盯盘迁入工作流 ────────────────────────────────
+    // ── M1 第 2 条：定时 AI 盯盘全量走工作流 ──────────────────────────────
     // 触发（60s 扫描）与前置刷新/后置落库仍留在本条链路：
     //   Job → executeAiAnalysis → [工作流：buildContext→llm→normalize] → insertAiRun
-    // 工作流内无写副作用节点，影子执行不写 scheduled_ai_runs / 不写业务表。
-    const rollout = await resolveScheduledAiWatchRollout(userId);
-    if (rollout.useWorkflow) {
-      const outcome = await this.runAiWatchWorkflow(userId, rule, {
-        userInput,
-        template: aiTemplate,
-        modelId: Number(model.id),
-        ruleName: rule.name,
-        planDate: todayStr,
-      });
-      if (outcome.replay) {
-        // 同一 (workflow, idemKey) 已有 run：说明本窗口已执行过，直接跳过，避免重复落库
-        logger.info(`[scheduledPlanExecutor] AI 盯盘工作流幂等命中，跳过落库 ruleId=${rule.id}, date=${todayStr}`);
-        return { status: 'SKIP', reason: '工作流幂等命中' };
-      }
-      if (outcome.ok && outcome.data) {
-        const data = outcome.data;
-        const written = await this.insertAiRun(
-          userId,
-          rule,
-          data.direction,
-          userInput,
-          data.resultText,
-          data.parseResult,
-          data.status,
-          data.status === 'ERROR' ? 'AI 返回为空' : null,
-        );
-        // 并发下另一路已写入同日有效行：本次结果作废，按「今日已分析」跳过
-        if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
-        return { status: data.status, parseResult: data.parseResult };
-      }
-      const msg = outcome.errorMessage || '工作流执行失败';
-      logger.warn(`[scheduledPlanExecutor] AI 盯盘工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
-      if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
-        const written = await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
-        if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
-        return { status: 'ERROR', errorMessage: msg };
-      }
-      // legacy_on_error：继续走下面的老路径（与投资事件链路口径一致）
-      // 回落前先给 run 打 fallback_used，否则回落次数在库上不可见
-      if (outcome.runId) {
-        await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((markError: any) => {
-          logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${outcome.runId}, error=${markError?.message || markError}`);
-        });
-      }
+    // 工作流内无写副作用节点，失败直接记 ERROR，不回退 legacy 直连。
+    const outcome = await this.runAiWatchWorkflow(userId, rule, {
+      userInput,
+      template: aiTemplate,
+      modelId: Number(model.id),
+      ruleName: rule.name,
+      planDate: todayStr,
+    });
+    if (outcome.replay) {
+      // 同一 (workflow, idemKey) 已有 run：说明本窗口已执行过，直接跳过，避免重复落库
+      logger.info(`[scheduledPlanExecutor] AI 盯盘工作流幂等命中，跳过落库 ruleId=${rule.id}, date=${todayStr}`);
+      return { status: 'SKIP', reason: '工作流幂等命中' };
     }
-
-    return this.runAiWatchLegacy(userId, rule, aiTemplate, userInput, model);
-  }
-
-  /**
-   * 定时 AI 盯盘老路径（工作流关闭、或工作流失败且策略为 legacy_on_error 时执行）
-   * 行为与迁移前逐字段一致：一次直连 LLM + 一条 scheduled_ai_runs 记录。
-   */
-  private async runAiWatchLegacy(
-    userId: number,
-    rule: ScheduledPlanRow,
-    aiTemplate: string,
-    userInput: string,
-    model: any,
-  ) {
-    try {
-      const { content, parsed } = await aiModeService.runDirectLlmJson(model, aiTemplate, userInput);
-      const text = String(content || '').trim();
-      const status = text ? 'DONE' : 'ERROR';
-      const direction = (parsed && typeof parsed === 'object' && parsed.direction)
-        ? String(parsed.direction)
-        : rule.name;
+    if (outcome.ok && outcome.data) {
+      const data = outcome.data;
       const written = await this.insertAiRun(
         userId,
         rule,
-        direction,
+        data.direction,
         userInput,
-        text,
-        parsed || null,
-        status,
-        status === 'ERROR' ? 'AI 返回为空' : null,
+        data.resultText,
+        data.parseResult,
+        data.status,
+        data.status === 'ERROR' ? 'AI 返回为空' : null,
       );
+      // 并发下另一路已写入同日有效行：本次结果作废，按「今日已分析」跳过
       if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
-      return { status, parseResult: parsed || null };
-    } catch (e: any) {
-      const msg = e?.message || String(e);
-      const written = await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
-      if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
-      return { status: 'ERROR', errorMessage: msg };
+      return { status: data.status, parseResult: data.parseResult };
     }
+    const msg = outcome.errorMessage || '工作流执行失败';
+    logger.warn(`[scheduledPlanExecutor] AI 盯盘工作流失败（fail_fast）: ${msg}`);
+    const written = await this.insertAiRun(userId, rule, rule.name, userInput, null, null, 'ERROR', msg);
+    if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
+    return { status: 'ERROR', errorMessage: msg };
   }
 
   /**

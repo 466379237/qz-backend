@@ -52,6 +52,7 @@ const DEFAULT_TYPES: Record<string, FieldType> = {
   suggest: 'string',
   reason: 'string',
   roleViews: 'object|null',
+  indicatorAnalysis: 'array|null',
   strategyAnalysis: 'array|null',
   holderNum: 'number|null',
   holderNumChange: 'number|null',

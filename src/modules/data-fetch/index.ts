@@ -20,9 +20,35 @@ import { sectorProvider } from './providers/sector.provider.js';
 import { boardKlineProvider } from './providers/boardKline.provider.js';
 import { DATA_SOURCES, resolveSource } from './sources.js';
 
+/**
+ * 懒加载编排器
+ *
+ * 为什么不用静态 import：orchestrator → engine → tool.handler → data-analysis providers
+ * → 本文件 形成模块环。静态引用时 `dataFetchOrchestrator` 可能在本模块求值阶段尚未初始化；
+ * 改成动态 import（模块缓存只加载一次）可彻底避开启动期 TDZ，同时保留原生 ESM 语义。
+ */
+type OrchestratorModule = typeof import('../../services/dataFetchOrchestrator.service.js');
+let orchestratorPromise: Promise<OrchestratorModule> | null = null;
+function loadOrchestrator(): Promise<OrchestratorModule> {
+  orchestratorPromise ??= import('../../services/dataFetchOrchestrator.service.js');
+  return orchestratorPromise;
+}
+
 export const dataFetch = {
-  quote: quoteProvider,
-  kline: klineProvider,
+  /**
+   * 实时行情
+   * 门面委托 orchestrator：开关关闭时行为与原来完全一致（走 provider legacy 链），
+   * 打开后按数据获取工作流编排源顺序。
+   */
+  quote: {
+    get: async (query: Parameters<typeof quoteProvider.get>[0]) => (await loadOrchestrator()).dataFetchOrchestrator.getQuote(query),
+    getBatch: async (codes: string[]) => (await loadOrchestrator()).dataFetchOrchestrator.getQuoteBatch(codes),
+  },
+  /** 日K线 / 收盘价（同上） */
+  kline: {
+    getDaily: async (query: Parameters<typeof klineProvider.getDaily>[0]) => (await loadOrchestrator()).dataFetchOrchestrator.getDailyKline(query),
+    getClose: async (code: string, tradeDate: string) => (await loadOrchestrator()).dataFetchOrchestrator.getClosePrice(code, tradeDate),
+  },
   /** 股东户数/筹码概览 */
   holder: holderProvider,
   /** 融资融券 */
@@ -36,7 +62,12 @@ export const dataFetch = {
   /** 个股所属板块 */
   sector: sectorProvider,
   /** 板块K线/成分股/妙想涨跌幅/合成K线（纯获取，评分由 data-analysis 负责） */
-  boardKline: boardKlineProvider,
+  boardKline: {
+    ...boardKlineProvider,
+    /** 板块日K：开关打开后走 market_sector_v1，否则回落 provider legacy 链 */
+    getEastmoneyBoardKline: async (boardCode: string) =>
+      (await loadOrchestrator()).dataFetchOrchestrator.getBoardKline(boardCode),
+  },
   /** 数据源等级注册表（只读元信息） */
   sources: {
     list: () => DATA_SOURCES,

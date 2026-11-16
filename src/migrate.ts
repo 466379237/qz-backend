@@ -2290,6 +2290,75 @@ async function runMigrations() {
       throw error;
     }
 
+    // 214：清理智能体-技能绑定中的悬空技能 ID（技能表历史重建残留，幂等）
+    try {
+      const orphanStatements = parseSqlFile(join(__dirname, '..', 'migrations', '214CleanAiModeSkillOrphans.sql'));
+      for (const stmt of orphanStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('214CleanAiModeSkillOrphans.sql 迁移完成（清理 ai_mode_skills 悬空绑定）');
+    } catch (error: any) {
+      logger.warn('214CleanAiModeSkillOrphans 迁移执行失败，跳过:', error.message);
+    }
+
+    // 215：行情数据源注册表（页面负责增删启停，工作流只负责顺序）
+    try {
+      const dataSourcesStatements = parseSqlFile(join(__dirname, '..', 'migrations', '215CreateDataSources.sql'));
+      for (const stmt of dataSourcesStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('215CreateDataSources.sql 迁移完成（data_sources + 7 条本域种子）');
+    } catch (error: any) {
+      logger.error('215CreateDataSources 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 216：行情数据获取只读工具（data.quote.fetch / data.kline.fetch / data.sector.fetch）
+    try {
+      const marketToolsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '216SeedMarketDataTools.sql'));
+      for (const stmt of marketToolsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('216SeedMarketDataTools.sql 迁移完成（3 个 data.* 只读工具）');
+    } catch (error: any) {
+      logger.error('216SeedMarketDataTools 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 217：行情数据获取工作流（market_quote_v1 / market_kline_v1 / market_sector_v1）
+    try {
+      const marketWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '217SeedMarketDataWorkflows.sql'));
+      for (const stmt of marketWorkflowStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('217SeedMarketDataWorkflows.sql 迁移完成（三条数据获取工作流，已发布）');
+    } catch (error: any) {
+      logger.error('217SeedMarketDataWorkflows 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 218：纠正股票智能体配置误选为 ETF/可转债智能体（幂等）
+    try {
+      const stockAiModeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '218FixStockAiModeConfig.sql'));
+      for (const stmt of stockAiModeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('218FixStockAiModeConfig.sql 迁移完成（股票智能体配置纠正）');
+    } catch (error: any) {
+      logger.error('218FixStockAiModeConfig 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

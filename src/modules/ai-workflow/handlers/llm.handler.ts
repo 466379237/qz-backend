@@ -42,6 +42,18 @@ function buildInput(config: Record<string, any>, ctx: NodeContext): string {
   }
 }
 
+/**
+ * 契约失败回退时的纠偏提示：把字段级失败原因追加到用户输入。
+ * 只在引擎标记了 rewindFeedback 的轮次生效，普通执行保持原提示词不变。
+ */
+function buildRewindCorrection(feedback: NodeContext['rewindFeedback']): string {
+  if (!feedback) return '';
+  return `\n\n【上一次输出未通过「${feedback.sourceNodeKey}」校验，请严格修正后重新输出完整 JSON】\n`
+    + `错误码：${feedback.errorCode}\n`
+    + `失败原因：${String(feedback.message ?? '').slice(0, 1000)}\n`
+    + '只输出修正后的 JSON，不要解释。';
+}
+
 /** 从本次执行入参的指定字段取字符串（字段名由 config 指定，config 本身只带标量 key） */
 function readFromInput(config: Record<string, any>, configKey: string, ctx: NodeContext): string | undefined {
   const field = typeof config[configKey] === 'string' ? String(config[configKey]).trim() : '';
@@ -131,7 +143,7 @@ export async function executeLlmNode(
         ? String(config.systemPrompt)
         : readFromInput(config, 'systemPromptFromInput', ctx) ?? '',
     ) ?? '';
-    const input = resolveInput();
+    const input = resolveInput() + buildRewindCorrection(ctx.rewindFeedback);
     try {
       const direct = await aiModeService.runDirectLlmJson(model, systemPrompt, input, {
         ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
@@ -186,7 +198,7 @@ export async function executeLlmNode(
     throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `llm 节点 ${node.nodeKey} 未解析到可用的模式或模型`);
   }
 
-  const input = resolveInput();
+  const input = resolveInput() + buildRewindCorrection(ctx.rewindFeedback);
   const systemPrompt = resolveSystemPrompt(config.systemPrompt != null ? String(config.systemPrompt) : undefined);
   // M2 热点风向逐股分析：legacy 明确 skipSnapshotEnrich 且不挂技能，
   // 工作流里必须能把这两个开关透传下去，否则逐股提示词会被再注入一份热点快照。

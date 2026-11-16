@@ -2,19 +2,14 @@ import { eq, and, isNull, like, desc, count, or, inArray, notInArray } from 'dri
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { investmentEvents, investmentEventStocks, aiModes, aiModels, aiModeRuns } from '../db/schema.js';
-import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
 import { aiModelService } from '../modules/data-analysis/providers/aiModel.provider.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { resolveModeLlmCallFactor } from '../modules/ai-workflow/llmCallFactor.js';
-import {
-  INVESTMENT_EVENT_WORKFLOW_KEY,
-  resolveInvestmentEventRollout,
-} from '../modules/ai-workflow/rollout.service.js';
+import { INVESTMENT_EVENT_WORKFLOW_KEY } from '../modules/ai-workflow/rollout.service.js';
 import {
   buildInvestmentEventAiSuggest,
   buildInvestmentEventPrompt,
   normalizeInvestmentEventStockCode,
-  parseAndEnrichInvestmentEventResult,
   type InvestmentEventAiParsed,
 } from '../modules/data-analysis/providers/business/investmentEventNormalize.js';
 import {
@@ -23,7 +18,6 @@ import {
   sysConfigService,
 } from './sysConfig.service.js';
 import { logger } from '../utils/logger.js';
-import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import type {
   CreateInvestmentEventDto,
   UpdateInvestmentEventDto,
@@ -518,10 +512,10 @@ export class InvestmentEventService {
   }
 
   /**
-   * 执行事件解读：命中工作流走工作流，否则走旧路径；工作流失败按 fallbackPolicy 处理。
+   * 执行事件解读：全部走投资事件解读工作流（无灰度开关）。
    *
    * 两条路径返回同一形状 `{ parsed, result }`，后续落库（event 回写 + syncEventStocks）
-   * 完全共用，因此「开关只切执行路径，不改业务结果」。
+   * 完全共用；失败直接抛错（fail_fast），不再回落 legacy 直连。
    * 工作流内没有写副作用节点，影子执行天然零写业务表。
    */
   private async runEventAiEval(params: {
@@ -531,70 +525,36 @@ export class InvestmentEventService {
     modeId: number;
     modelId: number;
   }): Promise<{ parsed: InvestmentEventAiParsed; result: { parseResult?: unknown; responseLog?: string } }> {
-    const rollout = await resolveInvestmentEventRollout(params.userId);
+    // 1 个 llm 节点按模式真实调用次数（多角色 = 角色数+1）预检
+    const modeFactor = await resolveModeLlmCallFactor(params.modeId);
+    const outcome = await runWorkflow({
+      workflowKey: INVESTMENT_EVENT_WORKFLOW_KEY,
+      userId: params.userId,
+      // 模式/模型沿用 service 的解析结果（等价于 legacy 的 mode.id / model.id）
+      input: {
+        prompt: params.prompt,
+        aiModeId: params.modeId,
+        aiModelId: params.modelId,
+        eventId: params.eventId,
+      },
+      bizKey: `investment_event:${params.eventId}`,
+      triggerType: 'API',
+      expectedLlmCalls: modeFactor.factor,
+    });
 
-    if (!rollout.useWorkflow) {
-      const result = await aiModeService.run(params.modeId, {
-        modelId: params.modelId,
-        input: params.prompt,
-      });
-      return { parsed: await parseAndEnrichInvestmentEventResult(result), result };
-    }
-
-    let fallbackBlocked: 'quota_exceeded' | 'quota_preflight' | null = null;
-    // 回落到 legacy 前要标记 fallback_used，runId 必须块外可见
-    let workflowRunId: number | null = null;
-    try {
-      // 1 个 llm 节点按模式真实调用次数（多角色 = 角色数+1）预检
-      const modeFactor = await resolveModeLlmCallFactor(params.modeId);
-      const outcome = await runWorkflow({
-        workflowKey: INVESTMENT_EVENT_WORKFLOW_KEY,
-        userId: params.userId,
-        // 模式/模型沿用 service 的解析结果（等价于 legacy 的 mode.id / model.id）
-        input: {
-          prompt: params.prompt,
-          aiModeId: params.modeId,
-          aiModelId: params.modelId,
-          eventId: params.eventId,
-        },
-        bizKey: `investment_event:${params.eventId}`,
-        triggerType: 'API',
-        expectedLlmCalls: modeFactor.factor,
-      });
-      fallbackBlocked = outcome.fallbackBlocked ?? null;
-      workflowRunId = outcome.runId ?? null;
-
-      const output = (outcome.output ?? {}) as Record<string, any>;
-      if (outcome.status !== 'SUCCESS' || !output.parsed || typeof output.parsed !== 'object') {
-        throw new Error(
-          `投资事件解读工作流未产出可用结果: status=${outcome.status}, error=${outcome.errorMessage || '-'}`,
-        );
-      }
-
-      // 摘要回退需要完整 responseLog，从 ai_mode_runs 回读（llm 节点只留 2000 字摘要）
-      const responseLog = await this.loadAiModeRunResponseLog(output.aiModeRunId);
-      return {
-        parsed: output.parsed as InvestmentEventAiParsed,
-        result: { parseResult: output.parsed, responseLog },
-      };
-    } catch (error: any) {
-      // 配额类失败不回落：legacy 会再花一整轮，等于双倍付费
-      if (rollout.fallbackPolicy === 'fail_fast' || fallbackBlocked) throw error;
-      // 回落前先给 run 打 fallback_used，否则回落次数在库上不可见
-      if (workflowRunId) {
-        await aiWorkflowRunService.markFallbackUsed(workflowRunId).catch((markError: any) => {
-          logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${workflowRunId}, error=${markError?.message || markError}`);
-        });
-      }
-      logger.warn(
-        `[ai-workflow] 投资事件解读工作流失败，回落旧路径: eventId=${params.eventId}, error=${error?.message || error}`,
+    const output = (outcome.output ?? {}) as Record<string, any>;
+    if (outcome.status !== 'SUCCESS' || !output.parsed || typeof output.parsed !== 'object') {
+      throw new Error(
+        `投资事件解读工作流未产出可用结果: status=${outcome.status}, error=${outcome.errorMessage || '-'}`,
       );
-      const result = await aiModeService.run(params.modeId, {
-        modelId: params.modelId,
-        input: params.prompt,
-      });
-      return { parsed: await parseAndEnrichInvestmentEventResult(result), result };
     }
+
+    // 摘要回退需要完整 responseLog，从 ai_mode_runs 回读（llm 节点只留 2000 字摘要）
+    const responseLog = await this.loadAiModeRunResponseLog(output.aiModeRunId);
+    return {
+      parsed: output.parsed as InvestmentEventAiParsed,
+      result: { parseResult: output.parsed, responseLog },
+    };
   }
 
   /** 按 run id 回读 LLM 原始响应（工作流路径的摘要回退需要完整文本） */

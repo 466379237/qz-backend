@@ -29,6 +29,8 @@ const NODE_V2_DEFAULTS = {
   fallbackOutput: null as any,
   writeEffect: false,
   parentBatchKey: null as string | null,
+  rewindTo: null as string | null,
+  maxRewindAttempts: null as number | null,
 };
 
 /** v2 limits 默认值：全部 null = 继承全局 sys_configs */
@@ -367,7 +369,7 @@ export function assertNodeSemantics(node: WorkflowNodeDef): void {
 }
 
 /** v2 节点字段名（规范化时补默认值；剥离时整体移除） */
-const NODE_V2_KEYS = ['outputs', 'inputs', 'onError', 'maxAttempts', 'fallbackOutput', 'writeEffect', 'parentBatchKey'] as const;
+const NODE_V2_KEYS = ['outputs', 'inputs', 'onError', 'maxAttempts', 'fallbackOutput', 'writeEffect', 'parentBatchKey', 'rewindTo', 'maxRewindAttempts'] as const;
 /** v2 边字段名（同上） */
 const EDGE_V2_KEYS = ['edgeKey', 'label', 'priority', 'conditionKey', 'conditionArgs', 'isDefault'] as const;
 
@@ -527,6 +529,11 @@ function normalizeNodeV2(raw: any, nodeKey: string): Record<string, any> {
     parentBatchKey = String(raw.parentBatchKey).trim();
   }
 
+  let rewindTo: string | null = null;
+  if (raw?.rewindTo !== undefined && raw?.rewindTo !== null && String(raw.rewindTo).trim()) {
+    rewindTo = String(raw.rewindTo).trim();
+  }
+
   return {
     ...raw,
     nodeKey,
@@ -537,6 +544,8 @@ function normalizeNodeV2(raw: any, nodeKey: string): Record<string, any> {
     fallbackOutput: raw?.fallbackOutput === undefined ? NODE_V2_DEFAULTS.fallbackOutput : raw.fallbackOutput,
     writeEffect,
     parentBatchKey,
+    rewindTo,
+    maxRewindAttempts: normalizeOptionalPositiveInt(raw?.maxRewindAttempts, '节点 ' + nodeKey + ' 的 maxRewindAttempts', 1),
   };
 }
 
@@ -1015,6 +1024,133 @@ export function validateGraphShape(def: WorkflowDefinition): void {
       ENGINE_ERRORS.INVALID_DEFINITION,
       '存在从 start 不可达的节点: ' + unreachable.join(', '),
     );
+  }
+
+  validateNodeRewind(def);
+}
+
+/** 允许发起失败回退的节点类型 */
+const REWIND_SOURCE_TYPES = new Set(['llm', 'rule', 'tool', 'validate', 'branch']);
+/** 允许作为失败回退目标的节点类型（start 允许作为回到流程起点的兜底） */
+const REWIND_TARGET_TYPES = new Set(['start', 'llm', 'rule', 'tool', 'validate', 'branch']);
+
+/** 沿 nextOf 方向收集可达节点（不含起点自身） */
+function collectReachable(startKey: string, nextOf: Map<string, string[]>): Set<string> {
+  const seen = new Set<string>();
+  const queue = [...(nextOf.get(startKey) ?? [])];
+  while (queue.length) {
+    const key = queue.shift() as string;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    queue.push(...(nextOf.get(key) ?? []));
+  }
+  return seen;
+}
+
+/**
+ * 失败回退配置校验（与前端 useGraphValidation 同口径）。
+ *
+ * 为什么限制这么严：回退会重新执行一段图，若段内存在写副作用或变量写入，
+ * 重复执行会破坏「写一次不可变」与业务幂等；一期只允许纯读/纯计算段回退。
+ */
+function validateNodeRewind(def: WorkflowDefinition): void {
+  const nodeMap = new Map(def.nodes.map((node) => [node.nodeKey, node]));
+  const outgoing = new Map<string, string[]>();
+  const incoming = new Map<string, string[]>();
+  for (const edge of def.edges) {
+    outgoing.set(edge.from, [...(outgoing.get(edge.from) ?? []), edge.to]);
+    incoming.set(edge.to, [...(incoming.get(edge.to) ?? []), edge.from]);
+  }
+
+  for (const node of def.nodes) {
+    const rewindTo = String(node.rewindTo ?? '').trim();
+    if (!rewindTo) {
+      if (node.maxRewindAttempts !== null && node.maxRewindAttempts !== undefined) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '节点 ' + node.nodeKey + ' 配置了 maxRewindAttempts 但没有配置 rewindTo',
+        );
+      }
+      continue;
+    }
+    if (!REWIND_SOURCE_TYPES.has(String(node.nodeType))) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' (' + node.nodeType + ') 不支持失败回退；仅支持 llm / rule / tool / validate / branch',
+      );
+    }
+    if (node.parentBatchKey) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 属于批量容器，一期不支持容器内失败回退',
+      );
+    }
+    const maxAttempts = node.maxRewindAttempts ?? 1;
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 3) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 maxRewindAttempts 必须是 1~3 的整数（当前 ' + String(maxAttempts) + '）',
+      );
+    }
+
+    const target = nodeMap.get(rewindTo);
+    if (!target) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 rewindTo 指向不存在的节点: ' + rewindTo,
+      );
+    }
+    if (target.nodeKey === node.nodeKey) {
+      throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, '节点 ' + node.nodeKey + ' 的 rewindTo 不能指向自身');
+    }
+    if (!REWIND_TARGET_TYPES.has(String(target.nodeType))) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 rewindTo 不能是 ' + target.nodeType + ' 节点: ' + rewindTo,
+      );
+    }
+    if (target.parentBatchKey) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 rewindTo 目标属于批量容器，一期不支持容器内失败回退: ' + rewindTo,
+      );
+    }
+
+    const downstreamOfTarget = collectReachable(target.nodeKey, outgoing);
+    if (!downstreamOfTarget.has(node.nodeKey)) {
+      throw WorkflowError.from(
+        ENGINE_ERRORS.INVALID_DEFINITION,
+        '节点 ' + node.nodeKey + ' 的 rewindTo 必须是上游节点（' + rewindTo + ' 无法到达 ' + node.nodeKey + '）',
+      );
+    }
+    // 回退段 = target 的下游 ∩ node 的上游（含两端），只校验真正会被重跑的节点
+    const upstreamOfNode = collectReachable(node.nodeKey, incoming);
+    const segment = new Set<string>([target.nodeKey, node.nodeKey]);
+    for (const key of downstreamOfTarget) {
+      if (upstreamOfNode.has(key)) segment.add(key);
+    }
+    for (const key of segment) {
+      const item = nodeMap.get(key);
+      if (!item) continue;
+      if (item.nodeType === 'batch' || item.nodeType === 'approval' || item.nodeType === 'workflow') {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '节点 ' + node.nodeKey + ' 的回退段包含不支持的节点类型 ' + item.nodeType + ': ' + key,
+        );
+      }
+      if (item.writeEffect === true) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '节点 ' + node.nodeKey + ' 的回退段包含写副作用节点，重复执行会破坏幂等: ' + key,
+        );
+      }
+      if ((item.outputs?.length ?? 0) > 0) {
+        throw WorkflowError.from(
+          ENGINE_ERRORS.INVALID_DEFINITION,
+          '节点 ' + node.nodeKey + ' 的回退段包含变量写入节点，重复执行语义不明确: ' + key,
+        );
+      }
+    }
   }
 }
 

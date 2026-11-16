@@ -1,16 +1,12 @@
-import { loadEngineConfig } from './engine.js';
 import { sysConfigService } from '../../services/sysConfig.service.js';
-import { logger } from '../../utils/logger.js';
 
 /**
- * 灰度判定与回落策略（拆解 T21 / T23 / T24）
+ * 工作流配置与行情工作流映射
  *
- * 硬约束：
- *   1) 三种行为（旧路径 / 工作流 / 失败回落旧路径）只由 sys_configs 决定，
- *      **不把开关硬编码进任何业务分支**；
- *   2) 每次请求都重新读配置（loadEngineConfig 无进程缓存），改配置即生效，无需发版/重启（AC-12）；
- *   3) 判定为「与」关系：总开关 AND 白名单命中 AND 单流程开关；
- *   4) 脏值容错：布尔/整数脏值按默认值处理（engine 已告警），白名单脏 token 丢弃并告警。
+ * 2026-11 决策：已迁移的链路（9 条 LLM 链路 + 行情数据域）**全量走工作流**，
+ * 不再读取总开关 / 灰度白名单 / 单链路开关，失败一律 fail_fast（不回落 legacy）。
+ * sys_configs 里的 ai_workflow_* 键与 GET/PUT /ai-workflows/configs 接口保留（仅回显与写参数），
+ * 但不再参与任何路由判定。
  */
 
 /** 股票测评工作流的稳定业务键（代码只认这个，不认 workflowName） */
@@ -55,116 +51,115 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
     key: 'ai_workflow_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: 'AI 工作流总开关',
-    description: 'false=所有链路走旧路径；true=按灰度白名单与单流程开关放行（三者为「与」关系）',
+    configName: 'AI 工作流总开关（已废弃）',
+    description: '已废弃：链路全量常开，本键仅保留回显，不再参与判定',
   },
   {
     key: 'ai_workflow_rollout_user_ids',
     defaultValue: '',
     type: 'csv',
-    configName: 'AI 工作流灰度用户白名单',
-    description: '逗号分隔 userId；空=全关，* = 全量开启；脏值丢弃并告警',
+    configName: 'AI 工作流灰度用户白名单（已废弃）',
+    description: '已废弃：不再有灰度分流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_stock_eval_v1_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '股票测评工作流开关（stock_eval_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效',
+    configName: '股票测评工作流开关（stock_eval_v1，已废弃）',
+    description: '已废弃：股票测评恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_investment_event_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '投资事件解读工作流开关（investment_event_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时该链路走原 service 路径',
+    configName: '投资事件解读工作流开关（investment_event_v1，已废弃）',
+    description: '已废弃：投资事件解读恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_scheduled_ai_watch_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '定时AI盯盘工作流开关（scheduled_ai_watch_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时定时任务走原 service 路径',
+    configName: '定时AI盯盘工作流开关（scheduled_ai_watch_v1，已废弃）',
+    description: '已废弃：定时 AI 盯盘恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_weekly_review_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '热点周度复盘工作流开关（hotspot_weekly_review_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时周报走原 service 路径',
+    configName: '热点周度复盘工作流开关（hotspot_weekly_review_v1，已废弃）',
+    description: '已废弃：热点周度复盘恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_hotspot_query_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '热点风向查询工作流开关（hotspot_query_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时热点查询走原 service 路径',
+    configName: '热点风向查询工作流开关（hotspot_query_v1，已废弃）',
+    description: '已废弃：热点风向查询恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_watchlist_purchase_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '关注股购入检查工作流开关（watchlist_purchase_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时关注股购入检查走原 service 路径',
+    configName: '关注股购入检查工作流开关（watchlist_purchase_v1，已废弃）',
+    description: '已废弃：关注股购入检查恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_channel_holding_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '渠道商持仓检查工作流开关（channel_holding_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时渠道商持仓检查走原 service 路径',
+    configName: '渠道商持仓检查工作流开关（channel_holding_v1，已废弃）',
+    description: '已废弃：渠道商持仓检查恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_review_overview_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '复盘总览工作流开关（review_overview_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时复盘总览走原 review.provider 路径',
+    configName: '复盘总览工作流开关（review_overview_v1，已废弃）',
+    description: '已废弃：复盘总览恒走工作流，本键仅保留回显',
   },
   {
     key: 'ai_workflow_review_stock_enabled',
     defaultValue: 'false',
     type: 'bool',
-    configName: '复盘逐股工作流开关（review_stock_v1）',
-    description: '单流程开关，仅当总开关与白名单同时命中时才生效；关闭时逐股复盘走原 review.provider 串行路径',
+    configName: '复盘逐股工作流开关（review_stock_v1，已废弃）',
+    description: '已废弃：复盘逐股恒走工作流，本键仅保留回显',
   },
-  // ---- M2 缺口 4：写开关（第三层，默认关） ----
-  // 三层关系：总开关 → 链路开关 → 写开关，任一为关都不许真写业务表。
-  // 写开关关闭时链路照常执行，但 writeEffect 节点只产 would_write 提案。
+  // ---- M2 缺口 4：写开关（唯一还在生效的开关层） ----
+  // 链路已全量常开，写开关仍独立判定：关闭时链路照常执行，但 writeEffect 节点只产 would_write 提案。
   {
     key: 'ai_workflow_stock_eval_v1_write_enabled',
     defaultValue: 'false',
     type: 'bool',
     configName: '股票测评写开关（stock_eval_v1）',
-    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+    description: 'false=写节点只产提案；true=允许落业务表（仅本开关判定）',
   },
   {
     key: 'ai_workflow_investment_event_v1_write_enabled',
     defaultValue: 'false',
     type: 'bool',
     configName: '投资事件解读写开关（investment_event_v1）',
-    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+    description: 'false=写节点只产提案；true=允许落业务表（仅本开关判定）',
   },
   {
     key: 'ai_workflow_scheduled_ai_watch_v1_write_enabled',
     defaultValue: 'false',
     type: 'bool',
     configName: '定时AI盯盘写开关（scheduled_ai_watch_v1）',
-    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+    description: 'false=写节点只产提案；true=允许落业务表（仅本开关判定）',
   },
   {
     key: 'ai_workflow_hotspot_weekly_review_v1_write_enabled',
     defaultValue: 'false',
     type: 'bool',
     configName: '热点周度复盘写开关（hotspot_weekly_review_v1）',
-    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+    description: 'false=写节点只产提案；true=允许落业务表（仅本开关判定）',
   },
   {
     key: 'ai_workflow_hotspot_query_v1_write_enabled',
     defaultValue: 'false',
     type: 'bool',
     configName: '热点风向查询写开关（hotspot_query_v1）',
-    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+    description: 'false=写节点只产提案；true=允许落业务表（仅本开关判定）',
   },
   {
     key: 'ai_workflow_node_timeout_ms',
@@ -196,11 +191,46 @@ export const AI_WORKFLOW_CONFIG_DEFS: readonly WorkflowConfigDef[] = [
   },
   {
     key: 'ai_workflow_fallback_policy',
-    defaultValue: 'legacy_on_error',
+    defaultValue: 'fail_fast',
     type: 'enum',
     enumValues: ['legacy_on_error', 'fail_fast'],
-    configName: '工作流失败回落策略',
-    description: 'legacy_on_error=失败自动回落旧路径并标记 fallback_used；fail_fast=直接返回错误',
+    configName: '工作流失败回落策略（已废弃）',
+    description: '已废弃：业务侧恒为 fail_fast（失败直接报错，不回落 legacy），本键仅保留回显',
+  },
+  {
+    key: 'ai_workflow_market_data_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '行情数据获取域总开关（已废弃）',
+    description: '已废弃：行情数据恒走工作流，本键仅保留回显',
+  },
+  {
+    key: 'ai_workflow_market_quote_v1_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '实时行情工作流开关（market_quote_v1，已废弃）',
+    description: '已废弃：实时行情恒走工作流，本键仅保留回显',
+  },
+  {
+    key: 'ai_workflow_market_kline_v1_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '日K工作流开关（market_kline_v1，已废弃）',
+    description: '已废弃：日K数据恒走工作流，本键仅保留回显',
+  },
+  {
+    key: 'ai_workflow_market_sector_v1_enabled',
+    defaultValue: 'false',
+    type: 'bool',
+    configName: '板块工作流开关（market_sector_v1，已废弃）',
+    description: '已废弃：板块数据恒走工作流，本键仅保留回显',
+  },
+  {
+    key: 'market_data_run_retention_days',
+    defaultValue: '3',
+    type: 'int',
+    configName: '行情工作流执行记录保留天数',
+    description: '数据获取工作流 run/step/vars 的保留天数；清理任务只作用于 market_* 三条工作流',
   },
 ];
 
@@ -219,149 +249,34 @@ export interface WorkflowConfigItem {
   description: string;
 }
 
-export type RolloutReason =
-  | 'workflow_disabled'
-  | 'rollout_empty'
-  | 'not_in_rollout'
-  | 'stock_eval_v1_disabled'
-  | 'investment_event_disabled'
-  | 'scheduled_ai_watch_disabled'
-  | 'weekly_review_disabled'
-  | 'hotspot_query_disabled'
-  | 'watchlist_purchase_disabled'
-  | 'channel_holding_disabled'
-  | 'review_overview_disabled'
-  | 'review_stock_disabled'
-  | 'enabled';
+/** 行情数据获取类型 */
+export type MarketDataType = 'QUOTE' | 'KLINE' | 'SECTOR';
 
-export interface RolloutDecision {
-  /** true=本次请求走工作流；false=原样走旧路径 */
-  useWorkflow: boolean;
-  reason: RolloutReason;
-  /** 工作流失败后的动作：legacy_on_error=回落旧路径；fail_fast=直接抛错 */
-  fallbackPolicy: 'legacy_on_error' | 'fail_fast';
+export interface MarketDataRolloutDecision {
+  /** 本次类型对应的数据获取工作流 */
+  workflowKey: string;
+  reason: 'enabled';
+  /** 固定 fail_fast：工作流失败直接返回失败，不再回落 legacy 链 */
+  fallbackPolicy: 'fail_fast';
 }
 
+const MARKET_DATA_WORKFLOW_BY_TYPE: Record<MarketDataType, string> = {
+  QUOTE: 'market_quote_v1',
+  KLINE: 'market_kline_v1',
+  SECTOR: 'market_sector_v1',
+};
+
 /**
- * 灰度判定：与关系（总开关 AND 白名单 AND 单流程开关）
+ * 行情数据获取工作流映射（系统级，无开关）
  *
- * 单流程差异只有最后一道：由各自开关 + 各自的 reason 决定，
- * 前三道（总开关/白名单）全链路共用，避免两条链路判定口径漂移。
+ * 只保留 type → workflowKey 映射供调用方选择工作流；域开关与单类型开关不再参与判定。
  */
-async function resolveRollout(
-  userId: number,
-  isSingleChainEnabled: (config: EngineConfigLike) => boolean,
-  singleDisabledReason: RolloutReason,
-): Promise<RolloutDecision> {
-  const config = await loadEngineConfig();
-  const base = { fallbackPolicy: config.fallbackPolicy } as const;
-
-  if (!config.enabled) {
-    return { ...base, useWorkflow: false, reason: 'workflow_disabled' };
-  }
-
-  const raw = String(config.rolloutUserIds ?? '').trim();
-  if (!raw) {
-    return { ...base, useWorkflow: false, reason: 'rollout_empty' };
-  }
-
-  const hitRollout = matchesRollout(raw, userId);
-  if (!hitRollout) {
-    return { ...base, useWorkflow: false, reason: 'not_in_rollout' };
-  }
-
-  if (!isSingleChainEnabled(config)) {
-    return { ...base, useWorkflow: false, reason: singleDisabledReason };
-  }
-
-  return { ...base, useWorkflow: true, reason: 'enabled' };
-}
-
-/** loadEngineConfig 的返回类型（仅取本文件需要的字段） */
-type EngineConfigLike = Awaited<ReturnType<typeof loadEngineConfig>>;
-
-/**
- * 股票测评链路灰度判定
- * @param userId 当前请求用户（JWT 解析出的 userId）
- */
-export async function resolveStockEvalRollout(userId: number): Promise<RolloutDecision> {
-  return resolveRollout(userId, (config) => config.stockEvalV1Enabled, 'stock_eval_v1_disabled');
-}
-
-/** 投资事件解读链路灰度判定（M1 第 1 条） */
-export async function resolveInvestmentEventRollout(userId: number): Promise<RolloutDecision> {
-  return resolveRollout(userId, (config) => config.investmentEventEnabled, 'investment_event_disabled');
-}
-
-/** 定时 AI 盯盘链路灰度判定（M1 第 2 条） */
-export async function resolveScheduledAiWatchRollout(userId: number): Promise<RolloutDecision> {
-  return resolveRollout(userId, (config) => config.scheduledAiWatchEnabled, 'scheduled_ai_watch_disabled');
-}
-
-/** 热点周度复盘链路灰度判定（M1 第 3 条） */
-export async function resolveWeeklyReviewRollout(userId: number): Promise<RolloutDecision> {
-  return resolveRollout(userId, (config) => config.weeklyReviewEnabled, 'weekly_review_disabled');
-}
-
-/**
- * 热点风向查询链路灰度判定（M2 第 1 条）
- *
- * 该链路是新增的第五条，不复用 EngineConfig 里已有的单流程开关字段，
- * 直接按配置键读一次（sys_configs 单行索引），避免为一条新链路改动 engine.ts / types.ts
- * 里与并行分支重叠的文件。
- */
-export async function resolveHotspotQueryRollout(userId: number): Promise<RolloutDecision> {
-  const row: any = await sysConfigService.getByKey('ai_workflow_hotspot_query_enabled');
-  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
-  const enabled = text === 'true' || text === '1';
-  return resolveRollout(userId, () => enabled, 'hotspot_query_disabled');
-}
-
-/** 关注股购入检查链路灰度判定（M2 第 2 条，与 hotspot_query 同一读法） */
-export async function resolveWatchlistPurchaseRollout(userId: number): Promise<RolloutDecision> {
-  const row: any = await sysConfigService.getByKey('ai_workflow_watchlist_purchase_enabled');
-  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
-  const enabled = text === 'true' || text === '1';
-  return resolveRollout(userId, () => enabled, 'watchlist_purchase_disabled');
-}
-
-/** 渠道商持仓检查链路灰度判定（M2 第 3 条，与 hotspot_query 同一读法） */
-export async function resolveChannelHoldingRollout(userId: number): Promise<RolloutDecision> {
-  const row: any = await sysConfigService.getByKey('ai_workflow_channel_holding_enabled');
-  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
-  const enabled = text === 'true' || text === '1';
-  return resolveRollout(userId, () => enabled, 'channel_holding_disabled');
-}
-
-/** 复盘总览链路灰度判定（M3 第 1 条，与 hotspot_query 同一读法） */
-export async function resolveReviewOverviewRollout(userId: number): Promise<RolloutDecision> {
-  const row: any = await sysConfigService.getByKey('ai_workflow_review_overview_enabled');
-  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
-  const enabled = text === 'true' || text === '1';
-  return resolveRollout(userId, () => enabled, 'review_overview_disabled');
-}
-
-/** 复盘逐股链路灰度判定（M3 第 2 条，与 hotspot_query 同一读法） */
-export async function resolveReviewStockRollout(userId: number): Promise<RolloutDecision> {
-  const row: any = await sysConfigService.getByKey('ai_workflow_review_stock_enabled');
-  const text = row && !row.deletedAt ? String(row.configValue ?? '').trim().toLowerCase() : '';
-  const enabled = text === 'true' || text === '1';
-  return resolveRollout(userId, () => enabled, 'review_stock_disabled');
-}
-
-/**
- * 白名单匹配：'*' = 全量；逗号分隔 userId。
- * 脏 token（非数字）丢弃并告警；若一个有效 token 都没有，按「全关」处理。
- */
-function matchesRollout(raw: string, userId: number): boolean {
-  if (raw === '*') return true;
-  const tokens = raw.split(',').map((item) => item.trim()).filter(Boolean);
-  const valid = tokens.filter((item) => /^\d+$/.test(item));
-  if (valid.length !== tokens.length) {
-    logger.warn(`[ai-workflow] 灰度白名单含非法 userId，已按关闭处理这些项: ${raw}`);
-  }
-  if (!valid.length) return false;
-  return valid.some((item) => Number(item) === Number(userId));
+export function resolveMarketDataRollout(type: MarketDataType): MarketDataRolloutDecision {
+  return {
+    workflowKey: MARKET_DATA_WORKFLOW_BY_TYPE[type],
+    reason: 'enabled',
+    fallbackPolicy: 'fail_fast',
+  };
 }
 
 /** 读取 8 个灰度/执行参数（以 DB 为准，缺失时回落到默认值） */
@@ -425,7 +340,7 @@ function dynamicWriteSwitchDef(key: string): WorkflowConfigDef | null {
     defaultValue: 'false',
     type: 'bool',
     configName: `写开关（${workflowKey}）`,
-    description: 'false=写节点只产提案；true=允许落业务表（仍需总开关、链路开关同时为开）',
+    description: 'false=写节点只产提案；true=允许落业务表（仅本开关判定）',
   };
 }
 

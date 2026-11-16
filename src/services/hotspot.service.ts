@@ -2,7 +2,6 @@ import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { aiModes, aiModels, stockPool, weeklyAnalysisRuns } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
-import { aiModeService } from '../modules/data-analysis/providers/aiMode.provider.js';
 import { aiModelService } from '../modules/data-analysis/providers/aiModel.provider.js';
 import {
   HOTSPOT_AI_MODE_CONFIG_KEY,
@@ -14,7 +13,6 @@ import {
 import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { hotspotPoolSyncService, type HotspotPoolSyncResult } from './hotspotPoolSync.service.js';
-import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
 import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
@@ -22,8 +20,6 @@ import { resolveModeLlmCallFactor } from '../modules/ai-workflow/llmCallFactor.j
 import {
   HOTSPOT_QUERY_WORKFLOW_KEY,
   HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
-  resolveHotspotQueryRollout,
-  resolveWeeklyReviewRollout,
 } from '../modules/ai-workflow/rollout.service.js';
 import { HOTSPOT_POOL_NOTE, resolveHotspotTradeDate } from '../modules/ai-workflow/hotspotQueryText.js';
 import { logger } from '../utils/logger.js';
@@ -307,44 +303,22 @@ export class HotspotService {
       liveError: refresh.liveError,
     });
 
-    let result: AiModeRunResult | null = null;
-
-    const rollout = await resolveWeeklyReviewRollout(userId);
-    if (rollout.useWorkflow) {
-      const outcome = await this.runWeeklyAnalysisWorkflow(
-        userId,
-        { modeId: mode.id, modelId: model.id, input },
-        options,
-      );
-      if (outcome.replay) {
-        // 同 (workflow, idemKey) 已有 run：本次不再调 LLM，调用方按 SKIP 处理
-        throw new WeeklyReviewReplayError();
-      }
-      if (outcome.ok && outcome.data) {
-        result = outcome.data;
-      } else {
-        const msg = outcome.errorMessage || '周度复盘工作流执行失败';
-        logger.warn(`[hotspot] 周度复盘工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
-        // 配额类失败不回落：legacy 会再花一轮，等于双倍付费
-        if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
-          throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
-        }
-        // legacy_on_error：回落前先给 run 打 fallback_used，否则回落次数在库上不可见
-        if (outcome.runId) {
-          await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
-            logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${outcome.runId}, error=${error?.message || error}`);
-          });
-        }
-        // 落到下面的老路径，行为与迁移前一致
-      }
+    // 全量走工作流（hotspot_weekly_review_v1），失败直接抛错（fail_fast）
+    const outcome = await this.runWeeklyAnalysisWorkflow(
+      userId,
+      { modeId: mode.id, modelId: model.id, input },
+      options,
+    );
+    if (outcome.replay) {
+      // 同 (workflow, idemKey) 已有 run：本次不再调 LLM，调用方按 SKIP 处理
+      throw new WeeklyReviewReplayError();
     }
-
-    if (!result) {
-      result = await aiModeService.run(mode.id, {
-        modelId: model.id,
-        input,
-      });
+    if (!outcome.ok || !outcome.data) {
+      const msg = outcome.errorMessage || '周度复盘工作流执行失败';
+      logger.warn(`[hotspot] 周度复盘工作流失败（fail_fast）: ${msg}`);
+      throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
     }
+    const result: AiModeRunResult = outcome.data;
 
     return {
       period: 'week',
@@ -443,118 +417,6 @@ export class HotspotService {
         '数据日期：null',
       ];
     }
-  }
-
-  /** 从 AI 运行结果抽取短评文本 */
-  private extractStockAnalysis(result: AiModeRunResult): string | null {
-    const runStatus = result?.run?.status;
-    if (runStatus === 'error' || result.errorMessage) {
-      return null;
-    }
-    const parsed = result.parseResult;
-    if (parsed && typeof parsed === 'object') {
-      for (const key of ['analysis', 'summary', 'assessment', '点评', '分析']) {
-        const v = (parsed as Record<string, unknown>)[key];
-        if (typeof v === 'string' && v.trim()) return v.trim();
-      }
-    }
-    let text = String(result.responseLog || '').trim();
-    if (!text) return null;
-    // 去掉围栏，取纯文本
-    text = text
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-    try {
-      const obj = JSON.parse(text);
-      if (obj && typeof obj.analysis === 'string' && obj.analysis.trim()) {
-        return obj.analysis.trim();
-      }
-    } catch {
-      // 非 JSON，当作正文
-    }
-    return text || null;
-  }
-
-  /**
-   * 行情推荐落盘后：按常用设置中的热点模式/模型，对推荐股票逐只串行写 analysis
-   */
-  async enrichRecommendAnalysis(period: HotspotPeriod): Promise<{
-    analyzed: number;
-    failed: number;
-    usedAiMode: { id: number; modeName: string };
-    usedAiModel: { id: number; modelName: string };
-  }> {
-    const mode = await this.resolveHotspotAiMode({ requireEnabled: true });
-    const model = await this.resolveHotspotAiModel();
-    const bundle = hotspotFetchService.readRecommendBundle();
-    if (!bundle) {
-      throw new Error('推荐快照不存在，无法进行股票分析');
-    }
-
-    const periodLabel = period === 'week' ? '本周' : period === 'month' ? '本月' : '今天';
-    const items = hotspotFetchService.normalizePeriodRecommends(bundle[period]);
-    let analyzed = 0;
-    let failed = 0;
-
-    for (const sector of items) {
-      for (const stock of sector.stocks) {
-        logger.info(
-          `[hotspot:stockAnalysis] 串行分析 ${period} ${sector.sectorName}(${sector.sectorCode || '-'}) ${stock.code} ${stock.name}`,
-        );
-        const quoteLines = await this.buildStockQuoteLines(stock.code);
-        const pctText = stock.changePct == null ? 'null' : `${stock.changePct}%`;
-        const input = [
-          `周期：${periodLabel}（${period}）`,
-          `请判断以下一只热点推荐股票当前是否值得投资（仅此一只）：`,
-          `板块：${sector.sectorName}${sector.sectorCode ? ` ${sector.sectorCode}` : ''}`,
-          `股票代码：${stock.code}`,
-          `股票名称：${stock.name}`,
-          `推荐涨跌幅：${pctText}`,
-          ...quoteLines,
-          '要求：首句给出「值得投资/观望/暂不值得投资」结论；只依据上述字段；禁止编造其它行情数字；禁止写板块套话；输出 JSON {"analysis":"..."} 或纯点评正文。',
-        ].join('\n');
-
-        try {
-          const result = await aiModeService.run(mode.id, {
-            modelId: model.id,
-            input,
-            skillIds: [],
-            systemPrompt: STOCK_ANALYSIS_SYSTEM_PROMPT,
-            skipSnapshotEnrich: true,
-          });
-          const analysis = this.extractStockAnalysis(result);
-          stock.analysis = analysis;
-          if (analysis) analyzed += 1;
-          else failed += 1;
-        } catch (e: any) {
-          failed += 1;
-          stock.analysis = null;
-          logger.warn(
-            `[hotspot:stockAnalysis] 失败 ${stock.code}: ${e?.message || e}`,
-          );
-        }
-
-        // 每只写盘，便于长任务中断后保留部分结果
-        const nextBundle = {
-          ...bundle,
-          [period]: items,
-          fetchedAt: bundle.fetchedAt,
-          source: bundle.source || 'mx-xuangu+mx-data',
-        };
-        hotspotFetchService.writeRecommendBundle(nextBundle);
-      }
-    }
-
-    logger.info(
-      `[hotspot:stockAnalysis] 完成 ${period} analyzed=${analyzed} failed=${failed} mode=${mode.modeName} model=${model.modelName}`,
-    );
-    return {
-      analyzed,
-      failed,
-      usedAiMode: { id: mode.id, modeName: mode.modeName },
-      usedAiModel: { id: model.id, modelName: model.modelName },
-    };
   }
 
   /**
@@ -819,114 +681,29 @@ export class HotspotService {
 
     const refresh = await hotspotFetchService.refreshForAiQuery(period);
 
-    // M2 第 1 条：LLM 逐股分析 + 股池写节点可切到 hotspot_query_v1；
-    // 刷新快照 / 概念板块 / 快照回写仍在 service，切换边界不影响返给前端的结构。
-    const rollout = await resolveHotspotQueryRollout(userId);
-    if (rollout.useWorkflow) {
-      const prepared = await this.prepareHotspotQueryWorkflowInput(userId, period, dto, refresh);
-      if (prepared.poolCandidateCount > 0) {
-        const outcome = await this.runHotspotQueryWorkflow(userId, {
-          period,
-          periodLabel: prepared.periodLabel,
-          tradeDate: prepared.tradeDate,
-          sectors: prepared.sectors,
-          stocks: prepared.stocks,
-          industryByCode: prepared.industryByCode,
-          poolNote: HOTSPOT_POOL_NOTE,
-          // 逐股提示词与 master 提示均由 service 持有，工作流只负责透传，避免提示词双份漂移
-          stockSystemPrompt: STOCK_ANALYSIS_SYSTEM_PROMPT,
-          modeId: mode.id,
-          modelId: model.id,
-          mainInput: prepared.mainInput,
-        }, options);
-        if (outcome.ok && outcome.data) {
-          return this.finishHotspotQueryWorkflow(userId, period, mode, model, refresh, outcome, prepared);
-        }
-        const msg = outcome.errorMessage || '热点风向工作流执行失败';
-        logger.warn(`[hotspot] 热点风向工作流失败，策略=${rollout.fallbackPolicy}: ${msg}`);
-        // 配额类失败（含开跑前预检不足）不回落：legacy 会再花一整轮，等于双倍付费
-        if (rollout.fallbackPolicy === 'fail_fast' || outcome.fallbackBlocked) {
-          throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
-        }
-        // legacy_on_error：回落前先给 run 打 fallback_used，否则回落次数在库上不可见
-        if (outcome.runId) {
-          await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
-            logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${outcome.runId}, error=${error?.message || error}`);
-          });
-        }
-        // 落到下面老路径，行为与迁移前一致
-      } else {
-        logger.info('[hotspot] 本周期无股池候选（推荐为空），直接走 legacy 路径');
-      }
-    }
-
-    let stockAnalysis: {
-      analyzed: number;
-      failed: number;
-    } | null = null;
-    try {
-      const enrich = await this.enrichRecommendAnalysis(period);
-      stockAnalysis = { analyzed: enrich.analyzed, failed: enrich.failed };
-    } catch (e: any) {
-      logger.warn(`推荐股串行分析跳过/失败: ${e?.message || e}`);
-    }
-
-    let poolSync: HotspotPoolSyncResult | null = null;
-    try {
-      poolSync = await hotspotPoolSyncService.syncPeriodRecommends(userId, period);
-    } catch (e: any) {
-      logger.warn(`热点推荐落库股池失败: ${e?.message || e}`);
-      poolSync = {
-        conceptsCreated: 0,
-        conceptsUpdated: 0,
-        conceptStocksAdded: 0,
-        poolStocksCreated: 0,
-        poolEtfsCreated: 0,
-        poolSkipped: 0,
-        errors: [e?.message || String(e)],
-      };
-    }
-
-    // 今日榜额外补充：涨幅前10+跌幅前10 板块进概念板块库（month-sectors 补全，upsert 去重）
-    if (period === 'today') {
-      try {
-        const heatSync = await hotspotPoolSyncService.syncHeatRanking(userId);
-        if (poolSync) {
-          poolSync.conceptsCreated += heatSync.conceptsCreated;
-          poolSync.conceptsUpdated += heatSync.conceptsUpdated;
-          poolSync.errors.push(...heatSync.errors);
-        }
-      } catch (e: any) {
-        logger.warn(`热度榜概念板块补充失败: ${e?.message || e}`);
-      }
-    }
-
-    const input = this.buildUserInput(dto, {
-      dataSource: refresh.dataSource,
-      liveError: refresh.liveError,
-    });
-    const result = await aiModeService.run(mode.id, {
-      modelId: model.id,
-      input,
-    });
-
-    const recommendBundle = hotspotFetchService.readRecommendBundle();
-    const recommends = hotspotFetchService.normalizePeriodRecommends(
-      recommendBundle?.[period],
-    );
-
-    return {
+    // M2 第 1 条：全量走 hotspot_query_v1（逐股扇出 → 聚合 → 股池写 → 主查询）
+    // 刷新快照 / 概念板块 / 快照回写仍在 service；失败直接抛错（fail_fast），不回落 legacy。
+    const prepared = await this.prepareHotspotQueryWorkflowInput(userId, period, dto, refresh);
+    const outcome = await this.runHotspotQueryWorkflow(userId, {
       period,
-      dataFetchedAt: refresh.dataFetchedAt,
-      dataSource: refresh.dataSource,
-      liveError: refresh.liveError || null,
-      stockAnalysis,
-      poolSync,
-      recommends,
-      usedAiMode: { id: mode.id, modeName: mode.modeName },
-      usedAiModel: { id: model.id, modelName: model.modelName },
-      result,
-    };
+      periodLabel: prepared.periodLabel,
+      tradeDate: prepared.tradeDate,
+      sectors: prepared.sectors,
+      stocks: prepared.stocks,
+      industryByCode: prepared.industryByCode,
+      poolNote: HOTSPOT_POOL_NOTE,
+      // 逐股提示词与 master 提示均由 service 持有，工作流只负责透传，避免提示词双份漂移
+      stockSystemPrompt: STOCK_ANALYSIS_SYSTEM_PROMPT,
+      modeId: mode.id,
+      modelId: model.id,
+      mainInput: prepared.mainInput,
+    }, options);
+    if (outcome.ok && outcome.data) {
+      return this.finishHotspotQueryWorkflow(userId, period, mode, model, refresh, outcome, prepared);
+    }
+    const msg = outcome.errorMessage || '热点风向工作流执行失败';
+    logger.warn(`[hotspot] 热点风向工作流失败（fail_fast）: ${msg}`);
+    throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
   }
 
   /**

@@ -62,6 +62,11 @@ export const ENGINE_ERRORS = {
   LLM_OUTPUT_INVALID: { code: 2001, errorCode: 'LLM_OUTPUT_INVALID' },
   /** 输出契约校验不通过（字段级报错写进 message） */
   OUTPUT_CONTRACT_INVALID: { code: 2001, errorCode: 'OUTPUT_CONTRACT_INVALID' },
+  /**
+   * 数据守卫判定权威数据仍不齐（重取已用尽且 onIncomplete=fail）。
+   * 与 OUTPUT_CONTRACT_INVALID 分开命名，便于区分「模型输出不合规」与「服务端取数不全」。
+   */
+  DATA_INCOMPLETE: { code: 2001, errorCode: 'DATA_INCOMPLETE' },
   /** 纠偏重做后仍存在占位内容：已净化置空但不放行 */
   PLACEHOLDER_REMAINS: { code: 2001, errorCode: 'PLACEHOLDER_REMAINS' },
   CANCELLED: { code: 2001, errorCode: 'RUN_CANCELLED' },
@@ -191,6 +196,11 @@ export interface WorkflowNodeDef {
   writeEffect?: boolean;
   /** 归属的批量容器 nodeKey；null 表示不在容器内 */
   parentBatchKey?: string | null;
+  // —— 失败回退（引擎运行时行为，不改变图的 DAG 约束） ——
+  /** 失败回退目标：命中可回退错误时从该上游节点重新执行；null 表示不回退 */
+  rewindTo?: string | null;
+  /** 最大回退次数（不含首次执行）；null 等价 1，允许范围 1~3 */
+  maxRewindAttempts?: number | null;
 }
 
 export interface WorkflowEdgeDef {
@@ -312,6 +322,25 @@ export interface NodeContext {
    * 失败路径同样保留，保证「这次 run 用了哪版提示词」可回答。
    */
   promptUsage?: PromptAssetUsage | null;
+  /**
+   * 失败回退纠偏信息：当前执行处于某次回退后的重跑轮次。
+   * 仅 llm handler 消费（把字段级失败原因追加到用户输入），其他 handler 忽略。
+   */
+  rewindFeedback?: NodeRewindFeedback | null;
+}
+
+/** 触发失败回退时传给重跑节点的纠偏上下文 */
+export interface NodeRewindFeedback {
+  /** 触发回退的节点（如 contract） */
+  sourceNodeKey: string;
+  /** 触发回退的错误码（如 OUTPUT_CONTRACT_INVALID） */
+  errorCode: string;
+  /** 字段级失败信息，直接作为纠偏提示 */
+  message: string;
+  /** 第几次回退，从 1 起 */
+  attempt: number;
+  /** 回退目标节点 */
+  rewindTo: string;
 }
 
 /** 一次提示词资产引用的事实记录（落 ai_workflow_step_runs.prompt_asset_*） */
@@ -357,16 +386,6 @@ export interface NodeHandler {
 
 /** 引擎可调参数（来自 sys_configs，全部有默认值；脏值按默认值处理并告警） */
 export interface EngineConfig {
-  enabled: boolean;
-  rolloutUserIds: string;
-  /** 单流程开关（stock_eval_v1）；与总开关、白名单为「与」关系 */
-  stockEvalV1Enabled: boolean;
-  /** 单流程开关（investment_event_v1 投资事件解读）；同上 */
-  investmentEventEnabled: boolean;
-  /** 单流程开关（scheduled_ai_watch_v1 定时 AI 盯盘）；同上 */
-  scheduledAiWatchEnabled: boolean;
-  /** 单流程开关（hotspot_weekly_review_v1 热点周度复盘）；同上 */
-  weeklyReviewEnabled: boolean;
   nodeTimeoutMs: number;
   nodeMaxRetry: number;
   maxSteps: number;

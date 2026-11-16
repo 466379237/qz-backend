@@ -210,7 +210,7 @@ class AiWorkflowRegistryService {
         defNodeMap.set(String(item.nodeKey), item as Record<string, any>);
       }
       /** v2 节点字段：只在 definition 中显式存在时才合并（不凭空补默认值，已发布版本读回保持原样） */
-      const NODE_V2_MERGE_KEYS = ['outputs', 'inputs', 'onError', 'maxAttempts', 'fallbackOutput', 'writeEffect', 'parentBatchKey'] as const;
+      const NODE_V2_MERGE_KEYS = ['outputs', 'inputs', 'onError', 'maxAttempts', 'fallbackOutput', 'writeEffect', 'parentBatchKey', 'rewindTo', 'maxRewindAttempts'] as const;
       const nodeRows = await db
         .select({
           nodeKey: aiWorkflowNodes.nodeKey,

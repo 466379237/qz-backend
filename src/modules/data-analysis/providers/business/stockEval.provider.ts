@@ -2,7 +2,6 @@ import { eq, and, isNull, like, or } from 'drizzle-orm';
 import { getDb } from '../../../../config/database.js';
 import { aiModes, aiModels, aiModeRuns, stockPrices } from '../../../../db/schema.js';
 import { stockPool } from '../../../../db/schema.js';
-import { aiModeService } from '../aiMode.provider.js';
 import { aiModelService } from '../aiModel.provider.js';
 import { stockPriceService, isLikelyGarbledName, type StockRealtimeQuote } from '../../../data-fetch/providers/stockPrice.provider.js';
 import { stockHolderService, type StockHolderInfo, type StockHolderTrend } from '../../../data-fetch/providers/stockHolder.provider.js';
@@ -10,18 +9,22 @@ import { stockMarginService, type StockMarginInfo } from '../../../data-fetch/pr
 import { dataFetch } from '../../../data-fetch/index.js';
 import { hotspotSnapshotService } from '../../../data-fetch/providers/hotspotSnapshot.provider.js';
 import { strategyIndicatorService } from '../strategyIndicator.provider.js';
+import {
+  buildTechIndicatorSnapshot,
+  FUNCTIONAL_DIMENSION_HINT,
+  FUNCTIONAL_DIMENSION_KEYS,
+} from '../techIndicatorSnapshot.provider.js';
 import { dataAnalysis } from '../../index.js';
 // 权威回写纯函数（拆解 T18）：legacy 链路与本文件调用同一份实现，`rule` 节点 handler 也复用它
 import * as stockEvalAuthority from './stockEvalAuthority.js';
 import { calcVolumeStats, calcMa3Ma8 } from '../../../../utils/techIndicators.js';
 import { type StrategySignalResult } from '../../../../constants/strategyContract.js';
-import { roundPriceByType } from '../../../../utils/securityType.js';
+import { roundPriceByType, inferAiModeSecurityType } from '../../../../utils/securityType.js';
 import { logger } from '../../../../utils/logger.js';
 // B5 灰度分流：开关只读 sys_configs，工作流入口复用 P0 引擎（不在业务分支里硬编码开关）
 import { runWorkflow } from '../../../ai-workflow/engine.js';
 import { resolveModeLlmCallFactor } from '../../../ai-workflow/llmCallFactor.js';
-import { resolveStockEvalRollout, STOCK_EVAL_WORKFLOW_KEY } from '../../../ai-workflow/rollout.service.js';
-import { aiWorkflowRunService } from '../../../../services/aiWorkflowRun.service.js';
+import { STOCK_EVAL_WORKFLOW_KEY } from '../../../ai-workflow/rollout.service.js';
 import type { WorkflowRunOutcome } from '../../../ai-workflow/types.js';
 import { ENGINE_ERRORS, WorkflowError } from '../../../ai-workflow/types.js';
 import {
@@ -88,6 +91,12 @@ export interface StockAiRoleViews {
   volume?: string;
 }
 
+/** 功能维度指标分析项（固定键 dimension + 白话分析 analysis） */
+export interface StockEvalIndicatorItem {
+  dimension: string;
+  analysis: string | null;
+}
+
 /** 测评/复盘共用的单股结构化结果 */
 export interface StockEvalParsed {
   code: string;
@@ -110,6 +119,8 @@ export interface StockEvalParsed {
   suggest: StockEvalSuggest | string;
   reason: string;
   roleViews: StockAiRoleViews | null;
+  /** 按功能维度的指标分析（trend|support|reversal|volatility|volume|divergence，AI 只写白话） */
+  indicatorAnalysis: StockEvalIndicatorItem[] | null;
   /** 按战法维度的指标分析（统一信号契约，signal/values 由服务端权威回写，AI 只写 analysis） */
   strategyAnalysis: StrategySignalResult[] | null;
   /** 股东户数（权威回写）：本次户数 */
@@ -214,17 +225,29 @@ export class StockEvalService {
 
   /**
    * 解析测评 智能体：stock_ai_mode_id → stock_eval_ai_mode_id → 共用模式名 → 旧测评名
+   * 名称能识别出证券类型且不是股票时，回退到标准股票智能体，避免股票测评按 ETF/可转债口径分析
    */
   async resolveStockEvalAiMode(options?: { requireEnabled?: boolean }) {
-    const shared = await this.resolveModeByConfigKey(STOCK_AI_MODE_CONFIG_KEY, options);
-    if (shared) return shared;
-    const legacyCfg = await this.resolveModeByConfigKey(STOCK_EVAL_AI_MODE_CONFIG_KEY, options);
-    if (legacyCfg) return legacyCfg;
-    const sharedName = await this.resolveModeByName(SHARED_STOCK_AI_MODE_NAME, options);
-    if (sharedName) return sharedName;
-    const legacyName = await this.resolveModeByName(LEGACY_STOCK_EVAL_MODE_NAME, options);
-    if (legacyName) return legacyName;
-    throw new Error('未配置股票智能体，请在常用设置中选择「股票智能体（复盘/测评共用）」');
+    const candidate =
+      (await this.resolveModeByConfigKey(STOCK_AI_MODE_CONFIG_KEY, options)) ??
+      (await this.resolveModeByConfigKey(STOCK_EVAL_AI_MODE_CONFIG_KEY, options)) ??
+      (await this.resolveModeByName(SHARED_STOCK_AI_MODE_NAME, options)) ??
+      (await this.resolveModeByName(LEGACY_STOCK_EVAL_MODE_NAME, options));
+    if (!candidate) {
+      throw new Error('未配置股票智能体，请在常用设置中选择「股票智能体（复盘/测评共用）」');
+    }
+    const actual = inferAiModeSecurityType(candidate.modeName);
+    if (!actual || actual === 'STOCK') return candidate;
+    logger.warn(
+      `[测评] 智能体类型不匹配：股票标的，配置智能体=「${candidate.modeName}」（${actual}），尝试回退`,
+    );
+    const fallback = await this.resolveModeByName(SHARED_STOCK_AI_MODE_NAME, options).catch(() => null);
+    if (fallback) {
+      logger.warn(`[测评] 已回退为「${fallback.modeName}」`);
+      return fallback;
+    }
+    logger.warn(`[测评] 未找到启用中的股票智能体，继续使用「${candidate.modeName}」`);
+    return candidate;
   }
 
   async resolveStockEvalAiModel() {
@@ -781,6 +804,26 @@ export class StockEvalService {
   }
 
   /**
+   * 归一功能维度指标分析（trend|support|reversal|volatility|volume|divergence）
+   * 只保留固定键项；analysis 为空或占位文案置 null（与复盘侧 sanitizeAiAnalysisFields 同口径），
+   * 避免「暂无权威XX数据」被当成有效分析展示。
+   */
+  private normalizeIndicatorAnalysis(raw: unknown): StockEvalIndicatorItem[] | null {
+    if (!Array.isArray(raw) || !raw.length) return null;
+    const allowed = new Set<string>(FUNCTIONAL_DIMENSION_KEYS);
+    const items: StockEvalIndicatorItem[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const dimension = String((item as any).dimension ?? '').trim();
+      if (!dimension || !allowed.has(dimension)) continue;
+      const text = (item as any).analysis == null ? '' : String((item as any).analysis).trim();
+      const isPlaceholder = !text || /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用)/.test(text);
+      items.push({ dimension, analysis: isPlaceholder ? null : text });
+    }
+    return items.length ? items : null;
+  }
+
+  /**
    * 将单股原始对象规范为统一展示字段
    */
   normalizeParsed(raw: Record<string, any> | null | undefined, keyword = ''): {
@@ -843,6 +886,8 @@ export class StockEvalService {
       suggest,
       reason: reason || advice,
       roleViews,
+      // 功能维度透传：AI 原始 indicatorAnalysis（每项 { dimension, analysis }），仅保留固定键
+      indicatorAnalysis: this.normalizeIndicatorAnalysis(raw.indicatorAnalysis),
       // 战法维度透传：AI 原始 strategyAnalysis（每项 { dimension, analysis }），signal/values 由服务端权威回写
       strategyAnalysis:
         Array.isArray(raw.strategyAnalysis) && raw.strategyAnalysis.length ? raw.strategyAnalysis : null,
@@ -892,16 +937,12 @@ export class StockEvalService {
     const mode = await this.resolveStockEvalAiMode({ requireEnabled: true });
     const model = await this.resolveStockEvalAiModel();
 
-    // 灰度判定每次请求重读 sys_configs（无进程缓存）；未命中就是原样走旧路径（AC-01 / AC-03）
-    const rollout = await resolveStockEvalRollout(userId);
-    if (!rollout.useWorkflow) {
-      return this.runEval(keyword, mode, model, undefined, userId);
-    }
-    return this.runWorkflowEval(keyword, mode, model, userId, rollout.fallbackPolicy);
+    // 全量走工作流：不再判定总开关/白名单/单链路开关，失败直接报错（fail_fast）
+    return this.runWorkflowEval(keyword, mode, model, userId);
   }
 
   /**
-   * 工作流路径（灰度命中时唯一分流分支）
+   * 工作流路径（唯一执行路径）
    * 上下文取数与提示词拼装与 legacy 完全共用（buildWorkflowInput），差异只在执行载体。
    */
   private async runWorkflowEval(
@@ -909,9 +950,8 @@ export class StockEvalService {
     mode: { id: number; modeName: string },
     model: { id: number; modelName: string },
     userId: number,
-    fallbackPolicy: 'legacy_on_error' | 'fail_fast',
   ) {
-    const prepared = await this.buildWorkflowInput(keyword, userId);
+    const prepared = await this.buildWorkflowInput(keyword, userId, { withFunctionalIndicator: true });
     const input = {
       keyword,
       prompt: prepared.prompt,
@@ -942,7 +982,7 @@ export class StockEvalService {
         expectedLlmCalls: modeFactor.factor,
       });
     } catch (error: any) {
-      // 定义缺失 / handler 未注册等「建 run 之前」的失败也按同一回落策略处理
+      // 定义缺失 / handler 未注册等「建 run 之前」的失败同样按 fail_fast 直接抛错
       thrown = error;
       logger.warn(`[ai-workflow] 工作流执行异常: keyword=${keyword}, error=${error?.message || error}`);
     }
@@ -956,41 +996,28 @@ export class StockEvalService {
       return response;
     }
 
-    const errorCode = outcome?.errorCode
-      ?? (Number.isFinite(Number(thrown?.code)) ? Number(thrown.code) : null);
     const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
 
-    // 配额类失败（MAX_STEPS / MAX_LLM_CALLS / MAX_COST_YUAN / 预检不足）不回落：
-    // legacy 会再花一整轮，等于双倍付费
-    if (fallbackPolicy === 'fail_fast' || outcome?.fallbackBlocked) {
-      if (thrown) throw thrown;
-      // 用引擎错误类型抛出，保留 2001 + errorCode，避免控制器把业务失败当 5000
-      throw WorkflowError.from(
-        ENGINE_ERRORS.MAX_STEPS,
-        `AI 工作流执行失败（${outcome?.fallbackBlocked ?? 'fail_fast'}）: ${errorMessage || '未知原因'}`,
-      );
-    }
-
-    // legacy_on_error：自动回落旧路径，run 记 fallback_used=1 且保留原 error_code（拆解 T23）
-    if (outcome) {
-      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
-        logger.warn(`[ai-workflow] 标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`);
-      });
-    }
-    const legacy = await this.runEval(keyword, mode, model, undefined, userId);
-    return {
-      ...legacy,
-      fallbackUsed: true,
-      workflowRunId: outcome?.runId ?? null,
-      workflowError: { code: errorCode, message: errorMessage || null },
-    };
+    // fail_fast：任何失败都直接抛错，不再回落 legacy（避免双跑与双倍付费）
+    if (thrown) throw thrown;
+    // 用引擎错误类型抛出，保留 2001 + errorCode，避免控制器把业务失败当 5000
+    throw WorkflowError.from(
+      ENGINE_ERRORS.MAX_STEPS,
+      `AI 工作流执行失败（fail_fast）: ${errorMessage || '未知原因'}`,
+    );
   }
 
   /**
    * 工作流入参与 legacy 共用的上下文构建（同一份取数/拼装，避免两条路径口径漂移）
    * 只读快照，不写库；副作用统一放在 query() 外层与 persistStrategySideEffects。
+   * @param options.withFunctionalIndicator 是否注入「功能维度」权威技术指标快照与 indicatorAnalysis 输出要求
+   *   （仅股票测评/个人复盘的单股 AI 分析需要；关注股/渠道商检查契约不含该字段，默认不注入）
    */
-  private async buildWorkflowInput(keyword: string, userId: number) {
+  private async buildWorkflowInput(
+    keyword: string,
+    userId: number,
+    options: { withFunctionalIndicator?: boolean } = {},
+  ) {
     // 硬前置 2：未知代码在取数与建 run 之前拒绝，避免白花一次 LLM 调用
     await this.assertResolvableSecurity(keyword);
     const market = await this.resolveMarketSnapshot(keyword);
@@ -1024,6 +1051,19 @@ export class StockEvalService {
         `strategyAnalysis 为数组：${strategyMetas.length} 个战法维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }（统一信号契约，signal 与 values 字段由服务端回填，你无需输出）；dimension 仅限固定键 ${keyList}（含义见「战法维度说明」）；仅基于输入【战法维度权威快照】判断，快照缺失或数值缺失时该项 analysis 输出 null；数值由服务端权威回写，AI 禁止编造。`,
       );
       prompt = `${prompt}\n${strategyLines.join('\n')}`;
+    }
+
+    // 功能维度：注入与复盘同一份权威技术指标快照，并要求输出 6 个固定键的 indicatorAnalysis
+    // 不注入时模型无据可依，只能输出 null 或占位文案，前端「股票指标分析（按功能维度）」会整块缺失
+    if (options.withFunctionalIndicator) {
+      const keyList = FUNCTIONAL_DIMENSION_KEYS.join('|');
+      const snapshot = code ? await buildTechIndicatorSnapshot(code) : '';
+      const functionalLines = [
+        FUNCTIONAL_DIMENSION_HINT,
+        `indicatorAnalysis 为数组：${FUNCTIONAL_DIMENSION_KEYS.length} 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 ${keyList}（含义见「指标维度说明」）；仅基于输入【权威技术指标快照】判断，某维度快照不可用时该项 analysis 输出 null，禁止编造；禁止输出「暂无权威XX数据」「暂无法确认」等占位文案，快照可用时必须基于数值判断。`,
+        snapshot || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 各维度 analysis 请输出 null。',
+      ];
+      prompt = `${prompt}\n${functionalLines.join('\n')}`;
     }
 
     return { market, holderTrend, holder, margin, strategyMetas, strategyBlock, prompt };
@@ -1074,19 +1114,34 @@ export class StockEvalService {
       ? bundle.stocks[0]
       : (out.parsed && typeof out.parsed === 'object' ? out.parsed : null);
 
+    // 工作流里若经过 stockEvalDataGuard，重取补齐的权威快照要优先于开跑前的 prepared，
+    // 否则会出现「parsed 已回写、响应 marketQuote/holderInfo/marginInfo 仍为 null」的不一致
+    const guardedRaw = (out as Record<string, any>).dataAuthority;
+    const guarded = guardedRaw && typeof guardedRaw === 'object' && !Array.isArray(guardedRaw)
+      ? guardedRaw as Record<string, any>
+      : null;
+    const identity = guarded?.identity ?? prepared.market?.identity ?? null;
+    const marketQuote = guarded?.quote ?? prepared.market?.quote ?? null;
+    const holder = guarded?.holder ?? prepared.holder ?? null;
+    const margin = guarded?.margin ?? prepared.margin ?? null;
+    const strategyMetas = Array.isArray(guarded?.strategy?.metas)
+      ? guarded.strategy.metas
+      : prepared.strategyMetas;
+    const strategySignals = guarded?.strategy?.signals ?? prepared.strategyBlock?.signals ?? null;
+
     // B6 逻辑分叉修复：legacy 的 parsed 是 normalizeParsed 产出的固定 33 字段骨架，
     // 工作流图的 backfill 节点只做权威回写、不做展示骨架归一。此处必须复用同一套
     // normalizeParsed + 同序权威回写，否则 parsed 语义（字段集合/parseOk/parseMessage）会分叉。
     const normalized = this.normalizeParsed(stockRaw, keyword);
-    const quoted = this.applyQuoteToParsed(normalized.parsed, prepared.market?.quote ?? null, prepared.market?.identity);
-    const withHolder = this.applyHolderToParsed(quoted, prepared.holder);
-    const withMargin = this.applyMarginToParsed(withHolder, prepared.margin);
-    if (withMargin && prepared.strategyMetas.length && prepared.strategyBlock?.signals) {
+    const quoted = this.applyQuoteToParsed(normalized.parsed, marketQuote, identity);
+    const withHolder = this.applyHolderToParsed(quoted, holder);
+    const withMargin = this.applyMarginToParsed(withHolder, margin);
+    if (withMargin && strategyMetas.length && strategySignals) {
       stockEvalAuthority.backfillStrategy(
         withMargin,
         bundle,
-        prepared.strategyMetas,
-        prepared.strategyBlock.signals,
+        strategyMetas,
+        strategySignals,
       );
     }
 
@@ -1098,9 +1153,9 @@ export class StockEvalService {
       keyword,
       usedAiMode: { id: mode.id, modeName: mode.modeName },
       usedAiModel: { id: model.id, modelName: model.modelName },
-      marketQuote: prepared.market?.quote ?? null,
-      holderInfo: prepared.holder,
-      marginInfo: prepared.margin,
+      marketQuote,
+      holderInfo: holder,
+      marginInfo: margin,
       result,
       parsed: withMargin,
       bundle,
@@ -1142,35 +1197,7 @@ export class StockEvalService {
     }
   }
 
-  /**
-   * 关注股购入检查：按专用模式跑 AI，并将 suggest 归一为 建议购入/观望/不购入
-   */
-  async queryWatchlistPurchase(keyword: string, userId: number) {
-    const kw = String(keyword || '').trim();
-    if (!kw) {
-      throw new Error('请输入股票名称或代码');
-    }
-    const mode = await this.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
-    const model = await this.resolveWatchlistPurchaseAiModel();
-    const extraLines = this.watchlistPurchaseExtraLines();
-    // 仅当所选模式为关注股「多维智库」时注入增强三维度数据（量能/战法/板块热度），与渠道商持仓检查同构；原模式行为保持不变
-    if (mode?.modeName === ENHANCED_WATCHLIST_PURCHASE_AI_MODE_NAME) {
-      const enhanced = await this.buildEnhancedThreeDimContext(kw, 'watchlist-purchase');
-      extraLines.push(...enhanced);
-    }
-    const result = await this.runEval(kw, mode, model, {
-      extraLines,
-    }, userId);
-    if (result.parsed) {
-      const mapped = this.normalizePurchaseSuggest(
-        String(result.parsed.suggest || result.parsed.advice || ''),
-      );
-      result.parsed.suggest = mapped || result.parsed.suggest;
-    }
-    return result;
-  }
-
-  /** 关注股购入检查的固定任务提示词（legacy 与工作流逐项入参共用一份，避免口径漂移） */
+  /** 关注股购入检查的固定任务提示词（工作流逐项入参使用，避免口径漂移） */
   private watchlistPurchaseExtraLines(): string[] {
     return [
       '【任务】评估该关注股当前是否有购入必要。',
@@ -1265,38 +1292,7 @@ export class StockEvalService {
     };
   }
 
-  /**
-   * 渠道商持仓检查：按渠道商专属模式跑 AI，并将 suggest 归一为 继续持有/减仓/卖出
-   * 匹配「渠道商持仓检查（多维智库）」模式时注入量能/战法/板块热度增强数据
-   * @param keyword 股票名称或代码
-   * @param contextName 渠道商名称（注入 AI 上下文，帮助判断是否继续持有）
-   */
-  async queryChannelHolding(keyword: string, contextName: string | undefined, userId: number) {
-    const kw = String(keyword || '').trim();
-    if (!kw) {
-      throw new Error('请输入股票名称或代码');
-    }
-    const mode = await this.resolveChannelHoldingAiMode({ requireEnabled: true });
-    const model = await this.resolveChannelHoldingAiModel();
-    const extraLines = this.channelHoldingExtraLines(contextName);
-    // 仅当所选模式为「多维智库」时注入增强三维度数据（量能/战法/板块热度），原模式行为保持不变
-    if (mode?.modeName === ENHANCED_CHANNEL_HOLDING_AI_MODE_NAME) {
-      const enhanced = await this.buildEnhancedThreeDimContext(kw, 'channel-holding');
-      extraLines.push(...enhanced);
-    }
-    const result = await this.runEval(kw, mode, model, {
-      extraLines,
-    }, userId);
-    if (result.parsed) {
-      const mapped = this.normalizeChannelHoldingSuggest(
-        String(result.parsed.suggest || result.parsed.advice || ''),
-      );
-      result.parsed.suggest = mapped || result.parsed.suggest;
-    }
-    return result;
-  }
-
-  /** 渠道商持仓检查的固定任务提示词（legacy 与工作流逐项入参共用一份，避免口径漂移） */
+  /** 渠道商持仓检查的固定任务提示词（工作流逐项入参使用，避免口径漂移） */
   private channelHoldingExtraLines(contextName: string | undefined): string[] {
     return [
       `【背景】该股票为渠道商「${contextName || '未知'}」推荐的持仓，复盘时检查是否继续持有。`,
@@ -1524,122 +1520,7 @@ export class StockEvalService {
     return '【资金流向】主力资金净流入：暂无本项目可依赖的权威数据源，须在输出中标注「暂无法获取」，禁止编造净流入数值。融资融券维度沿用上方权威融资融券快照。';
   }
 
-  /** 核心测评执行：指定模式/模型 + 权威行情覆盖 + 战法维度权威回写 */
-  private async runEval(
-    keyword: string,
-    mode: { id: number; modeName: string },
-    model: { id: number; modelName: string },
-    options?: { extraLines?: string[] },
-    userId?: number,
-  ) {
-    // 硬前置 2：legacy 与工作流共用同一道校验，未知代码在此拒绝（0 次 LLM、不建 run）
-    await this.assertResolvableSecurity(keyword);
-    const market = await this.resolveMarketSnapshot(keyword);
-    // 并行拉取筹码概览趋势（多期股东户数，季度披露）与融资融券（交易日更新），失败/缺失时为空，不阻断分析
-    let holderTrend: StockHolderTrend | null = null;
-    let margin: StockMarginInfo | null = null;
-    if (market?.identity?.code) {
-      [holderTrend, margin] = await Promise.all([
-        stockHolderService.getHolderTrend(market.identity.code).catch(() => null),
-        stockMarginService.getMarginInfo(market.identity.code, market.identity.name).catch(() => null),
-      ]);
-    }
-    const holder = holderTrend?.latest ?? null;
-    // 战法维度：启用战法清单 + 权威快照（回跌线/38战法/MACD/MACD快速），与复盘口径一致、一处修改处处同步
-    const strategyMetas = userId ? await strategyIndicatorService.getEnabledStrategyMetas(userId) : [];
-    const code = market?.identity?.code || '';
-    // 统一经 data-analysis 门面获取战法权威快照（text + signals），与原 buildStrategyAuthorityBlock 语义等价
-    const strategyBlock = code
-      ? (await dataAnalysis.strategy.analyzeBlock({
-          code,
-          userId: userId || 0,
-          strategyKeys: strategyMetas,
-        }))
-      : { text: '', signals: null };
-
-    let input = this.buildUserInput({ keyword }, market, holderTrend, margin);
-    // 战法维度提示词：快照 + 维度说明 + 输出约束（无启用战法时整段剔除）
-    if (strategyMetas.length) {
-      const keyList = strategyMetas.map((s) => s.strategyKey).join('|');
-      const strategyLines: string[] = [];
-      if (strategyBlock.text) strategyLines.push(strategyBlock.text);
-      const dimHint = strategyIndicatorService.buildStrategyDimHint(strategyMetas);
-      if (dimHint) strategyLines.push(dimHint);
-      strategyLines.push(
-        `strategyAnalysis 为数组：${strategyMetas.length} 个战法维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }（统一信号契约，signal 与 values 字段由服务端回填，你无需输出）；dimension 仅限固定键 ${keyList}（含义见「战法维度说明」）；仅基于输入【战法维度权威快照】判断，快照缺失或数值缺失时该项 analysis 输出 null；数值由服务端权威回写，AI 禁止编造。`,
-      );
-      input = `${input}\n${strategyLines.join('\n')}`;
-    }
-    if (options?.extraLines?.length) {
-      input = `${input}\n${options.extraLines.join('\n')}`;
-    }
-    const result = await aiModeService.run(mode.id, {
-      modelId: model.id,
-      input,
-    });
-
-    const fromParse = result?.parseResult && typeof result.parseResult === 'object'
-      ? (result.parseResult as Record<string, any>)
-      : null;
-    const fromText = this.extractJsonObject(result?.responseLog || '');
-    const rawRoot = (fromParse && Array.isArray(fromParse.stocks)) ? fromParse : (fromText || fromParse);
-    const { bundle: rawBundle, stockRaw } = this.extractBundleAndStock(rawRoot, keyword);
-    const { parsed: rawParsed, parseOk, parseMessage } = this.normalizeParsed(
-      stockRaw,
-      market.identity?.code || keyword,
-    );
-    const parsed = this.applyQuoteToParsed(rawParsed, market.quote, market.identity);
-    const bundle = this.applyQuoteToBundle(rawBundle, market.quote, market.identity);
-    const parsedWithHolder = this.applyHolderToParsed(parsed, holder);
-    const bundleWithHolder = this.applyHolderToBundle(bundle, holder);
-    const parsedWithMargin = this.applyMarginToParsed(parsedWithHolder, margin);
-    const bundleWithMargin = this.applyMarginToBundle(bundleWithHolder, margin);
-
-    // 战法维度权威回写（AI 只写 analysis，signal/values 由服务端回写；与复盘口径一致）
-    // 拉取失败/无 code/无启用战法时 strategyAnalysis 保持 null，不阻断 AI 主流程
-    if (strategyBlock?.signals && parsedWithMargin && strategyMetas.length) {
-      stockEvalAuthority.backfillStrategy(
-        parsedWithMargin,
-        bundleWithMargin,
-        strategyMetas,
-        strategyBlock.signals,
-      );
-      // 战法方向落库（每股×每战法最新一条，供个股详情/首页多空模块复用；best-effort）
-      await strategyIndicatorService.persistStrategyDirections(
-        userId || 0,
-        code || parsedWithMargin.code || '',
-        market.identity?.name || parsedWithMargin.name || '',
-        strategyMetas,
-        strategyBlock.signals,
-        market.quote?.dataDate || null,
-      );
-      // 38战法 MA3/MA8 相差历史持久化（best-effort，失败不阻塞）
-      const enabledKeys = new Set(strategyMetas.map((s) => s.strategyKey));
-      if (enabledKeys.has('ma3ma8') && strategyBlock.signals.ma3 != null && market?.quote?.dataDate) {
-        await strategyIndicatorService.persistMaDiffHistory(
-          userId || 0,
-          code || parsedWithMargin.code,
-          market.identity?.name || parsedWithMargin.name,
-          market.quote.dataDate,
-          strategyBlock.signals,
-        );
-      }
-    }
-
-    return {
-      keyword,
-      usedAiMode: { id: mode.id, modeName: mode.modeName },
-      usedAiModel: { id: model.id, modelName: model.modelName },
-      marketQuote: market.quote,
-      holderInfo: holder,
-      marginInfo: margin,
-      result,
-      parsed: parsedWithMargin,
-      bundle: bundleWithMargin,
-      parseOk,
-      parseMessage,
-    };
-  }
+  /** 核心测评执行辅助已随 legacy 路径移除：所有测评统一走 stock_eval_v1 工作流 */
 }
 
 export const stockEvalService = new StockEvalService();

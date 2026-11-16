@@ -181,6 +181,12 @@ interface AgentTrace {
   usage?: LlmUsage;
 }
 
+/** 汇总步必须保留的权威上下文块头（这些行不含股票代码，不能按代码行过滤） */
+const SYNTH_DIGEST_KEEP_HEADERS =
+  /^【(权威行情|权威筹码概览快照|权威技术指标快照|战法维度权威快照|指标维度说明|战法维度说明|大盘广度|今日板块涨幅榜|个股板块归属|上次复盘对照|关联事件)/;
+/** 摘要上限（字符）：单股复盘提示词约 4K，留余量避免多股场景无限膨胀 */
+const SYNTH_DIGEST_MAX_CHARS = 6000;
+
 /**
  * 智能体服务 — 大模型 + Skills 调试台
  * 模式（ai_modes）：可复用的调试配置（名称/说明/系统提示词/绑定技能/启停）
@@ -286,13 +292,14 @@ export class AiModeService {
     }
   }
 
-  /** 读取模式绑定的技能 ID（中间表，按 sort 顺序） */
+  /** 读取模式绑定的技能 ID（中间表，按 sort 顺序；内连接技能表过滤悬空/已软删技能） */
   private async getModeSkillIds(modeId: number): Promise<number[]> {
     const db = getDb();
     const rows = await db
       .select({ skillId: aiModeSkills.skillId })
       .from(aiModeSkills)
-      .where(eq(aiModeSkills.modeId, modeId))
+      .innerJoin(aiSkills, eq(aiSkills.id, aiModeSkills.skillId))
+      .where(and(eq(aiModeSkills.modeId, modeId), isNull(aiSkills.deletedAt)))
       .orderBy(aiModeSkills.sort);
     return rows.map((r) => r.skillId);
   }
@@ -750,7 +757,7 @@ export class AiModeService {
     }));
     // 汇总步默认只发输入摘要（含股票代码清单），不重复发送完整输入，降低 token 成本
     const synthInputDigest = this.buildSynthInputDigest(dto.input, agentConfig);
-    const synthUser = `${synthInputDigest}\n\n## ${roles.length} 个角色分析结果（已压缩）\n${JSON.stringify(rolePayload)}\n\n说明：ok=false 的角色可忽略其 result，综合其余角色给出结论。必须覆盖输入中全部股票代码。`;
+    const synthUser = `${synthInputDigest}\n\n## ${roles.length} 个角色分析结果（已压缩）\n${JSON.stringify(rolePayload)}\n\n说明：ok=false 的角色可忽略其 result，综合其余角色给出结论。必须覆盖输入中全部股票代码。指标/战法分析必须使用摘要中的权威快照，不得因「没有完整输入」而留空。`;
     const synthMessages: { role: string; content: string }[] = [];
     if (synthSystem) synthMessages.push({ role: 'system', content: synthSystem });
     synthMessages.push({ role: 'user', content: synthUser });
@@ -959,16 +966,27 @@ export class AiModeService {
   }
 
   /**
-   * 汇总步输入摘要：默认只保留含股票代码的行 + 显式代码清单，避免把完整输入重复发给汇总（省 token）
+   * 汇总步输入摘要：保留含股票代码的行 + 权威快照块，避免把完整输入重复发给汇总（省 token）
+   * 为什么保留快照块：指标/战法快照行不含股票代码，仅按代码行过滤会让汇总步拿不到数值，
+   * 只能把 indicatorAnalysis/strategyAnalysis 输出为 null；保留块头 + 块内行即可让汇总步有据可依。
    * agentConfig.keepInputInSynth = true 时保留完整输入（调试用）
    */
   private buildSynthInputDigest(input: string, agentConfig: AgentConfig): string {
     if (agentConfig.keepInputInSynth) return input;
+    const lines = input.split('\n');
+    const kept: string[] = [];
+    let keepBlock = false;
+    for (const line of lines) {
+      // 块头行切换保留状态；块内后续行按同一状态处理
+      if (/^\s*【[^】]+】/.test(line)) keepBlock = SYNTH_DIGEST_KEEP_HEADERS.test(line.trim());
+      if (keepBlock || /\b\d{6}\b/.test(line)) kept.push(line);
+    }
+    let digest = kept.join('\n').trim();
+    // 兜底：完全没命中时退回截断原文（保持旧行为）
+    if (!digest) digest = input.slice(0, 1000);
+    if (digest.length > SYNTH_DIGEST_MAX_CHARS) digest = digest.slice(0, SYNTH_DIGEST_MAX_CHARS);
     const codes = Array.from(new Set(input.match(/\b\d{6}\b/g) || []));
-    const stockLines = input.split('\n').filter((l) => /\b\d{6}\b/.test(l));
-    let digest = stockLines.join('\n').trim();
-    if (!digest || digest.length > 1500) digest = input.slice(0, 1000);
-    return `【输入摘要（仅含股票相关行）】\n${digest}\n【必须覆盖的股票代码】${codes.length ? codes.join('、') : '见角色分析结果'}`;
+    return `【输入摘要（股票相关行 + 权威快照块）】\n${digest}\n【必须覆盖的股票代码】${codes.length ? codes.join('、') : '见角色分析结果'}`;
   }
 
   /** 简单并发限制器：按顺序返回结果，最多 limit 个任务同时在跑 */
@@ -1333,7 +1351,9 @@ export class AiModeService {
 
   /**
    * 聚合技能详情到模式列表（私有）
-   * 绑定关系读中间表 ai_mode_skills（按 sort 顺序），同时回填 skillIds 逗号串保持 API 兼容
+   * 绑定关系读中间表 ai_mode_skills（按 sort 顺序）。
+   * skillIds 与 skills 必须同源：都由「技能表中仍存在且未软删」的技能反推，
+   * 否则列表（按 skills 渲染）与编辑弹窗（按 skillIds 回显）会出现前后不一致。
    */
   private async attachSkills(modes: any[]) {
     if (!modes.length) return modes;
@@ -1353,21 +1373,24 @@ export class AiModeService {
     const ids = new Set<number>();
     bindings.forEach((b) => ids.add(b.skillId));
     const skills = ids.size
-      ? await db.select().from(aiSkills).where(inArray(aiSkills.id, Array.from(ids)))
+      ? await db
+          .select()
+          .from(aiSkills)
+          .where(and(inArray(aiSkills.id, Array.from(ids)), isNull(aiSkills.deletedAt)))
       : [];
     const skillMap = new Map(skills.map((s) => [s.id, s]));
 
     return modes.map((m) => {
-      const modeSkillIds = modeSkillIdMap.get(m.id) || [];
+      const modeSkills = (modeSkillIdMap.get(m.id) || [])
+        .filter((skillId) => skillMap.has(skillId))
+        .map((skillId) => {
+          const skill = skillMap.get(skillId)!;
+          return { id: skillId, skillName: skill.skillName, skillKey: skill.skillKey };
+        });
       return {
         ...m,
-        skillIds: modeSkillIds.length ? modeSkillIds.join(',') : null,
-        skills: modeSkillIds
-          .filter((skillId) => skillMap.has(skillId))
-          .map((skillId) => {
-            const skill = skillMap.get(skillId)!;
-            return { id: skillId, skillName: skill.skillName, skillKey: skill.skillKey };
-          }),
+        skillIds: modeSkills.length ? modeSkills.map((s) => s.id).join(',') : null,
+        skills: modeSkills,
       };
     });
   }
@@ -1385,9 +1408,10 @@ export class AiModeService {
     return `## 汇总输出约束（必须遵守）
 1. 只输出一个完整合法 JSON 对象（不要 markdown 代码围栏）。
 2. 顶层字段仅限：summary、stocks、overallAnalysis、suggestions。
-3. stocks[] 每项仅含：code、name、assessment、advice、suggest、reason、dangerLevel、price、changePct、dataDate；禁止 roleViews、skillQueries、sectorAnalysis、trendAnalysis、mainForceAnalysis 等长字段。
-4. assessment/advice/reason 各不超过 80 字；overallAnalysis 不超过 200 字；suggestions 最多 5 条、每条不超过 40 字。
-5. 必须覆盖输入持仓的全部股票代码；price/changePct/dataDate 使用用户输入中的权威值，禁止编造。`;
+3. stocks[] 每项可含：code、name、assessment、advice、suggest、reason、dangerLevel、price、changePct、dataDate、indicatorAnalysis、strategyAnalysis；禁止输出 roleViews、skillQueries、sectorAnalysis、trendAnalysis、mainForceAnalysis 等长字段（roleViews 由系统回填）。
+4. indicatorAnalysis 固定 6 项（trend|support|reversal|volatility|volume|divergence），strategyAnalysis 按输入中的战法维度输出；每项仅 { dimension, analysis }，analysis ≤50 字，必须基于【输入摘要】里的【权威技术指标快照】【战法维度权威快照】判断；维度项必须齐全，只有摘要中确实没有该维度数值时才允许 analysis=null；禁止编造数值。
+5. assessment/advice/reason 各不超过 80 字；overallAnalysis 不超过 200 字；suggestions 最多 5 条、每条不超过 40 字。
+6. 必须覆盖输入持仓的全部股票代码；price/changePct/dataDate 使用用户输入中的权威值，禁止编造。`;
   }
 
   /**

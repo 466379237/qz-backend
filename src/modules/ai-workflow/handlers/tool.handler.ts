@@ -19,6 +19,13 @@ import { aiWorkflowStepRuns } from '../../../db/schema.js';
 import { generateUuid } from '../../../utils/uuid.js';
 import { logger } from '../../../utils/logger.js';
 import { validateToolParams } from '../toolSchema.js';
+import { dataSourceService } from '../../../services/dataSource.service.js';
+import { quoteSinaAdapter } from '../../data-fetch/adapters/quoteSina.adapter.js';
+import { quoteEastmoneyAdapter } from '../../data-fetch/adapters/quoteEastmoney.adapter.js';
+import { klineTencentIfzqAdapter, klineTencentProxyAdapter } from '../../data-fetch/adapters/klineTencent.adapter.js';
+import { klineSinaAdapter } from '../../data-fetch/adapters/klineSina.adapter.js';
+import { sectorMxAdapter } from '../../data-fetch/adapters/sectorMx.adapter.js';
+import { sectorEastmoneyAdapter, sectorEastmoneyDelayAdapter } from '../../data-fetch/adapters/sectorEastmoney.adapter.js';
 
 /**
  * 只读工具执行入口（拆解 T07/T08/T09）
@@ -179,6 +186,113 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     const limit = Math.min(250, Math.max(1, Number(params.limit ?? 60)));
     const result = await stockKlineService.getDailyKline(code, limit);
     return { stockCode: code, rows: result.rows, sourceName: result.sourceName };
+  },
+
+  /**
+   * 单源行情获取（工作流专用）
+   *
+   * 与 quote.get 的关键差异：源失败/停用一律返回 {ok:false}，不抛错，
+   * 否则 branch(ok == false) 那条降级边永远走不到。
+   * 源级超时/重试从 data_sources 读取，节点不覆盖。
+   */
+  'data.quote.fetch': async (params) => {
+    const sourceKey = String(params.source ?? '').trim();
+    const codes = (Array.isArray(params.codes) ? params.codes : [])
+      .map((code: unknown) => String(code ?? '').trim())
+      .filter((code: string) => /^\d{6}$/.test(code));
+    if (!codes.length) {
+      throw new ToolCallError(1001, 'INVALID_PARAMS', 'codes 至少需要一个 6 位证券代码');
+    }
+    if (codes.length > 50) {
+      throw new ToolCallError(1001, 'INVALID_PARAMS', 'codes 最多 50 个');
+    }
+    const usable = await dataSourceService.assertUsable(sourceKey);
+    if (!usable.ok) return { ok: false, source: sourceKey, error: usable.reason };
+    const opts = { timeoutMs: usable.row?.timeoutMs, retry: usable.row?.retryCount };
+
+    if (sourceKey === 'sina-hq') {
+      if (codes.length === 1) {
+        const res = await quoteSinaAdapter.fetchOne(codes[0], opts);
+        return res.ok
+          ? { ok: true, source: sourceKey, quotes: [res.data], prices: { [res.data!.code]: res.data!.price } }
+          : { ok: false, source: sourceKey, error: res.error };
+      }
+      const res = await quoteSinaAdapter.fetchSnapshots(codes, opts);
+      if (!res.ok) return { ok: false, source: sourceKey, error: res.error };
+      const prices = Object.fromEntries(Object.entries(res.data ?? {}).map(([code, snap]) => [code, snap.price]));
+      return { ok: true, source: sourceKey, prices, quotes: [] };
+    }
+
+    if (sourceKey === 'eastmoney-push2') {
+      // 东财无批量接口：逐只请求，任一失败按整体失败处理，交给工作流降级
+      const quotes = [];
+      for (const code of codes) {
+        const res = await quoteEastmoneyAdapter.fetchOne(code, opts);
+        if (!res.ok || !res.data) return { ok: false, source: sourceKey, error: res.error };
+        quotes.push(res.data);
+      }
+      const prices = Object.fromEntries(quotes.map((q) => [q.code, q.price]));
+      return { ok: true, source: sourceKey, quotes, prices };
+    }
+
+    return { ok: false, source: sourceKey, error: 'SOURCE_UNSUPPORTED' };
+  },
+
+  /** 单源日K获取（工作流专用；失败返回 ok:false 交给 branch 降级） */
+  'data.kline.fetch': async (params) => {
+    const code = String(params.code ?? '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      throw new ToolCallError(1001, 'INVALID_PARAMS', 'code 必须是 6 位证券代码');
+    }
+    const limit = Math.min(500, Math.max(1, Number(params.limit ?? 120) || 120));
+    const sourceKey = String(params.source ?? '').trim();
+    const usable = await dataSourceService.assertUsable(sourceKey);
+    if (!usable.ok) return { ok: false, source: sourceKey, error: usable.reason };
+    const opts = { timeoutMs: usable.row?.timeoutMs, retry: usable.row?.retryCount };
+
+    const adapters: Record<string, { fetchRows: (c: string, l: number, a: 'qfq' | 'none', o: any) => Promise<any> }> = {
+      'tencent-ifzq': klineTencentIfzqAdapter,
+      'tencent-qq-proxy': klineTencentProxyAdapter,
+      'sina-kline': klineSinaAdapter,
+    };
+    const adapter = adapters[sourceKey];
+    if (!adapter) return { ok: false, source: sourceKey, error: 'SOURCE_UNSUPPORTED' };
+
+    const res = await adapter.fetchRows(code, limit, 'qfq', opts);
+    return res.ok
+      ? { ok: true, source: sourceKey, rows: res.data ?? [] }
+      : { ok: false, source: sourceKey, error: res.error };
+  },
+
+  /** 单源板块数据获取（工作流专用；妙想返回收盘序列，东财返回 OHLC 日K） */
+  'data.sector.fetch': async (params) => {
+    const sourceKey = String(params.source ?? '').trim();
+    const boardCode = String(params.boardCode ?? '').trim().toUpperCase();
+    const boardName = String(params.boardName ?? '').trim();
+    const usable = await dataSourceService.assertUsable(sourceKey);
+    if (!usable.ok) return { ok: false, source: sourceKey, error: usable.reason };
+    const opts = { timeoutMs: usable.row?.timeoutMs, retry: usable.row?.retryCount };
+
+    if (sourceKey === 'mx-data') {
+      // 妙想按板块名匹配；缺名称时返回 ok:false（不抛错），交给工作流继续降级
+      if (!boardName) return { ok: false, source: sourceKey, error: 'INVALID_PARAMS: boardName required' };
+      const res = await sectorMxAdapter.fetchCloses({ name: boardName, boardCode: boardCode || null }, opts);
+      return res.ok
+        ? { ok: true, source: sourceKey, closes: res.data }
+        : { ok: false, source: sourceKey, error: res.error };
+    }
+
+    if (sourceKey === 'eastmoney-push2' || sourceKey === 'eastmoney-push2delay') {
+      // 东财按板块代码取 OHLC；缺代码时返回 ok:false，交给工作流继续降级
+      if (!/^BK\d+$/.test(boardCode)) return { ok: false, source: sourceKey, error: 'INVALID_PARAMS: boardCode required' };
+      const adapter = sourceKey === 'eastmoney-push2' ? sectorEastmoneyAdapter : sectorEastmoneyDelayAdapter;
+      const res = await adapter.fetchBars(boardCode, opts);
+      return res.ok
+        ? { ok: true, source: sourceKey, bars: res.data ?? [] }
+        : { ok: false, source: sourceKey, error: res.error };
+    }
+
+    return { ok: false, source: sourceKey, error: 'SOURCE_UNSUPPORTED' };
   },
 
   /**

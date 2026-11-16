@@ -64,12 +64,6 @@ import {
 
 /** sys_configs 的兜底默认值（与 165 迁移 seed 一致） */
 const ENGINE_DEFAULTS: EngineConfig = {
-  enabled: false,
-  rolloutUserIds: '',
-  stockEvalV1Enabled: false,
-  investmentEventEnabled: false,
-  scheduledAiWatchEnabled: false,
-  weeklyReviewEnabled: false,
   nodeTimeoutMs: 60000,
   nodeMaxRetry: 1,
   maxSteps: 20,
@@ -82,15 +76,6 @@ const ENGINE_DEFAULTS: EngineConfig = {
 /** 大字段落 trace 前截断，避免超大对象撑爆 MEDIUMTEXT */
 const TRACE_JSON_LIMIT = 20000;
 const TRACE_SUMMARY_LIMIT = 500;
-
-function parseBool(raw: string | undefined, fallback: boolean): boolean {
-  const text = String(raw ?? '').trim().toLowerCase();
-  if (!text) return fallback;
-  if (text === 'true' || text === '1') return true;
-  if (text === 'false' || text === '0') return false;
-  logger.warn(`[ai-workflow] 配置布尔值非法，按默认值 ${fallback} 处理: ${raw}`);
-  return fallback;
-}
 
 function parsePositiveInt(raw: string | undefined, fallback: number, label: string): number {
   const text = String(raw ?? '').trim();
@@ -142,12 +127,6 @@ export async function loadEngineConfig(): Promise<EngineConfig> {
   }
 
   return {
-    enabled: parseBool(map.get('ai_workflow_enabled'), ENGINE_DEFAULTS.enabled),
-    rolloutUserIds: String(map.get('ai_workflow_rollout_user_ids') ?? '').trim(),
-    stockEvalV1Enabled: parseBool(map.get('ai_workflow_stock_eval_v1_enabled'), ENGINE_DEFAULTS.stockEvalV1Enabled),
-    investmentEventEnabled: parseBool(map.get('ai_workflow_investment_event_enabled'), ENGINE_DEFAULTS.investmentEventEnabled),
-    scheduledAiWatchEnabled: parseBool(map.get('ai_workflow_scheduled_ai_watch_enabled'), ENGINE_DEFAULTS.scheduledAiWatchEnabled),
-    weeklyReviewEnabled: parseBool(map.get('ai_workflow_weekly_review_enabled'), ENGINE_DEFAULTS.weeklyReviewEnabled),
     nodeTimeoutMs: parsePositiveInt(map.get('ai_workflow_node_timeout_ms'), ENGINE_DEFAULTS.nodeTimeoutMs, 'node_timeout_ms'),
     nodeMaxRetry: parsePositiveInt(map.get('ai_workflow_node_max_retry'), ENGINE_DEFAULTS.nodeMaxRetry, 'node_max_retry'),
     maxSteps: parsePositiveInt(map.get('ai_workflow_max_steps'), ENGINE_DEFAULTS.maxSteps, 'max_steps') || ENGINE_DEFAULTS.maxSteps,
@@ -346,6 +325,7 @@ async function executeBatchNode(params: BatchNodeParams): Promise<NodeExecutionR
           shadowMode: params.shadowMode,
           writeGuarded: params.writeGuarded,
           writeBlockReasons: params.writeBlockReasons,
+          attemptCounter: { next: 1 },
         });
       } catch (error) {
         const workflowError = normalizeError(error);
@@ -743,6 +723,8 @@ const NON_DEGRADABLE_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.BATCH_SOURCE_INVALID.errorCode,
   ENGINE_ERRORS.BATCH_MAX_ITEMS_EXCEEDED.errorCode,
   ENGINE_ERRORS.BATCH_ITEM_FAILED.errorCode,
+  // 契约校验是硬闸门：不允许被 onError=skip/continue/fallback 吞掉
+  ENGINE_ERRORS.OUTPUT_CONTRACT_INVALID.errorCode,
   // C-F：人工确认结论与提示词配置错误不允许被 onError 降级吞掉
   ENGINE_ERRORS.APPROVAL_REJECTED.errorCode,
   ENGINE_ERRORS.APPROVAL_TIMEOUT.errorCode,
@@ -772,6 +754,47 @@ const QUOTA_BLOCKED_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.QUOTA_PREFLIGHT_EXCEEDED.errorCode,
   ENGINE_ERRORS.QUOTA_DAILY_EXCEEDED.errorCode,
 ]);
+
+/**
+ * 允许触发节点失败回退的错误码。
+ * 一期只开放输出契约校验：其它错误要么重试无意义，要么需要先确认回退段是否安全。
+ */
+const REWINDABLE_ERROR_CODES = new Set<string>([
+  ENGINE_ERRORS.OUTPUT_CONTRACT_INVALID.errorCode,
+]);
+
+/** 从 root 出发沿 edges 收集全部下游节点（含 root 自身） */
+function collectDownstreamKeys(definition: WorkflowDefinition, root: string): Set<string> {
+  const nextOf = new Map<string, string[]>();
+  for (const edge of definition.edges) {
+    nextOf.set(edge.from, [...(nextOf.get(edge.from) ?? []), edge.to]);
+  }
+  const seen = new Set<string>([root]);
+  const queue = [root];
+  while (queue.length) {
+    const current = queue.shift() as string;
+    for (const next of nextOf.get(current) ?? []) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  return seen;
+}
+
+/** 命中回退条件时返回目标 nodeKey，否则返回 null */
+function resolveRewindTarget(
+  node: WorkflowNodeDef,
+  error: WorkflowError,
+  used: Map<string, number>,
+): string | null {
+  const target = String(node.rewindTo ?? '').trim();
+  if (!target) return null;
+  if (!REWINDABLE_ERROR_CODES.has(error.errorCode)) return null;
+  const maxAttempts = Math.min(3, Math.max(1, Math.floor(Number(node.maxRewindAttempts ?? 1)) || 1));
+  if ((used.get(node.nodeKey) ?? 0) >= maxAttempts) return null;
+  return target;
+}
 
 /**
  * 主循环：顺序执行 + 超时重试 + 生效配额 + 节点级 onError + 变量快照 + 影子守卫 + resume
@@ -852,6 +875,17 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
   const partialNotes: string[] = [];
   const visited = new Set<string>();
   let stepCursor = priorSteps;
+  /**
+   * 失败回退所需状态：
+   * - prevOutputAtNode：节点首次执行前的上游输出快照，回退时恢复 prevOutput；
+   * - rewindUsed：每个失败节点已用的回退次数；
+   * - attemptCounters：每个节点的 trace attempt 计数器，回退后继续递增，避免 attemptNo 重复；
+   * - rewindFeedback：当前回退轮次的纠偏信息，原失败节点成功后清除。
+   */
+  const prevOutputAtNode = new Map<string, any>();
+  const rewindUsed = new Map<string, number>();
+  const attemptCounters = new Map<string, { next: number }>();
+  let rewindFeedback: NodeContext['rewindFeedback'] = null;
 
   try {
     await aiWorkflowRunService.markRunning(runId, currentNodeKey);
@@ -897,6 +931,10 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
         throw WorkflowError.from(ENGINE_ERRORS.INVALID_DEFINITION, `边指向不存在的节点: ${cursor}`);
       }
       currentNodeKey = node.nodeKey;
+      // 回退快照必须在 resume 短路之前记录：resume 的节点被回退时同样需要恢复上游输出
+      if (!prevOutputAtNode.has(node.nodeKey)) {
+        prevOutputAtNode.set(node.nodeKey, prevOutput);
+      }
 
       // resume：已 SUCCESS 的节点直接从 output_json 恢复，不重跑、不新增 trace
       if (isResume && Object.prototype.hasOwnProperty.call(resumeOutputs, node.nodeKey)) {
@@ -1078,6 +1116,8 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
             },
           });
         } else {
+          const attemptCounter = attemptCounters.get(node.nodeKey) ?? { next: 1 };
+          attemptCounters.set(node.nodeKey, attemptCounter);
           result = await executeNodeWithRetry(node, {
             runId,
             workflowId,
@@ -1098,10 +1138,43 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
             shadowMode,
             writeGuarded,
             writeBlockReasons,
+            attemptCounter,
+            rewindFeedback,
           });
         }
       } catch (error) {
         const workflowError = normalizeError(error);
+
+        // 失败回退优先于不可降级/onError 判定：先按节点配置回到上游节点重跑
+        const rewindTarget = resolveRewindTarget(node, workflowError, rewindUsed);
+        if (rewindTarget) {
+          const used = (rewindUsed.get(node.nodeKey) ?? 0) + 1;
+          rewindUsed.set(node.nodeKey, used);
+          rewindFeedback = {
+            sourceNodeKey: node.nodeKey,
+            errorCode: workflowError.errorCode,
+            message: workflowError.message,
+            attempt: used,
+            rewindTo: rewindTarget,
+          };
+          // 清掉回退段内节点的旧输出/已访问标记/快照，等价于「从 target 重新开始」
+          const segment = collectDownstreamKeys(definition, rewindTarget);
+          const restoredPrev = prevOutputAtNode.get(rewindTarget);
+          for (const key of segment) {
+            delete resumeOutputs[key];
+            visited.delete(key);
+            prevOutputAtNode.delete(key);
+          }
+          prevOutput = restoredPrev;
+          cursor = rewindTarget;
+          currentNodeKey = rewindTarget;
+          logger.warn(
+            `[ai-workflow] run ${runNo} 失败回退: ${node.nodeKey} -> ${rewindTarget}`
+            + `（第 ${used} 次，${workflowError.errorCode}）: ${workflowError.message}`,
+          );
+          continue;
+        }
+
         // 取消 / 配额 / 契约错误：无论节点 onError 怎么配都必须终止
         if (NON_DEGRADABLE_ERROR_CODES.has(workflowError.errorCode)) {
           throw Object.assign(workflowError, { failedNodeKey: node.nodeKey });
@@ -1124,6 +1197,10 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
 
       visited.add(node.nodeKey);
       applyMetrics(counters, result.metrics);
+      // 原失败节点再次执行并成功：本轮纠偏结束，后续节点不再重复追加纠偏提示
+      if (rewindFeedback && node.nodeKey === rewindFeedback.sourceNodeKey) {
+        rewindFeedback = null;
+      }
 
       /**
        * 跨层等待：子工作流挂起在人工确认。
@@ -1322,6 +1399,10 @@ interface NodeAttemptParams {
   /** M2 写守卫（影子 或 写开关关闭） */
   writeGuarded?: boolean;
   writeBlockReasons?: string[];
+  /** 跨尝试/跨回退共用的 attempt 计数器，保证 trace attemptNo 不重复 */
+  attemptCounter: { next: number };
+  /** 当前回退轮次的纠偏信息（仅 llm handler 消费） */
+  rewindFeedback?: NodeContext['rewindFeedback'];
 }
 
 /**
@@ -1383,6 +1464,9 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
   let lastError: WorkflowError | null = null;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    // attemptNo 跨重试与跨回退持续递增，保证 trace 不出现重复 (node, attempt)
+    const attemptNo = params.attemptCounter.next;
+    params.attemptCounter.next += 1;
     // LLM 配额在调用前拦截：超限即终止，不产生真实费用（仍落一条 FAILED trace，保证节点 trace 完整）
     if (node.nodeType === 'llm') {
       if (params.counters.llmAttempts >= params.config.maxLlmCalls) {
@@ -1398,13 +1482,13 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           handlerKey: node.handlerKey ?? null,
           seq: params.stepSeq,
           status: 'FAILED',
-          attemptNo: attempt,
+          attemptNo: attemptNo,
           iterationNo: params.iterationNo ?? null,
           iterationKey: params.iterationKey ?? null,
           parentStepId: params.parentStepId ?? null,
           inputSummary: truncate(`${node.nodeType}:${node.nodeKey} 命中 LLM 调用上限`, TRACE_SUMMARY_LIMIT),
           outputSummary: truncate(`[${lastError.code}] ${lastError.errorCode}`, TRACE_SUMMARY_LIMIT),
-          inputJson: safeJson({ nodeKey: node.nodeKey, attemptNo: attempt, quota: params.config.maxLlmCalls }),
+          inputJson: safeJson({ nodeKey: node.nodeKey, attemptNo: attemptNo, quota: params.config.maxLlmCalls }),
           outputJson: null,
           errorMessage: truncate(`[${lastError.code}] ${lastError.errorCode}: ${lastError.message}`, 2000),
           errorCodeName: lastError.errorCode,
@@ -1452,7 +1536,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
       input: params.input,
       prevOutput: params.prevOutput,
       outputs: params.outputs,
-      attemptNo: attempt,
+      attemptNo: attemptNo,
       signal: attemptController.signal,
       outgoingEdges: params.outgoingEdges,
       vars: params.vars,
@@ -1460,15 +1544,17 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
       shadowMode: params.shadowMode,
       writeGuarded: params.writeGuarded,
       writeBlockReasons: params.writeBlockReasons,
+      rewindFeedback: params.rewindFeedback ?? null,
     };
     const inputTrace = {
       nodeKey: node.nodeKey,
       nodeType: node.nodeType,
       handlerKey: node.handlerKey ?? null,
-      attemptNo: attempt,
+      attemptNo: attemptNo,
       input: params.input,
       prevOutput: params.prevOutput,
       config: node.config ?? null,
+      rewind: params.rewindFeedback ?? undefined,
     };
 
     try {
@@ -1495,7 +1581,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
           handlerKey: node.handlerKey ?? null,
           seq: params.stepSeq,
           status: 'FAILED',
-          attemptNo: attempt,
+          attemptNo: attemptNo,
           iterationNo: params.iterationNo ?? null,
           iterationKey: params.iterationKey ?? null,
           parentStepId: params.parentStepId ?? null,
@@ -1523,7 +1609,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         handlerKey: node.handlerKey ?? null,
         seq: params.stepSeq,
         status: 'SUCCESS',
-        attemptNo: attempt,
+        attemptNo: attemptNo,
         iterationNo: params.iterationNo ?? null,
         iterationKey: params.iterationKey ?? null,
         parentStepId: params.parentStepId ?? null,
@@ -1551,7 +1637,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
         handlerKey: node.handlerKey ?? null,
         seq: params.stepSeq,
         status: 'FAILED',
-        attemptNo: attempt,
+        attemptNo: attemptNo,
         iterationNo: params.iterationNo ?? null,
         iterationKey: params.iterationKey ?? null,
         parentStepId: params.parentStepId ?? null,

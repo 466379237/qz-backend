@@ -72,7 +72,13 @@ async function main() {
   const gate = await initToolHandlerRegistry();
   check(gate.ok, `启动自检通过（登记 ${gate.total} 条，异常 ${gate.offending.length} 条）`, gate.offending);
   const status = getToolRegistryStatus();
-  check(status.handlerKeys.length === 13, `本地 handler 注册 13 条（实际 ${status.handlerKeys.length}）`, status.handlerKeys);
+  // 工具数量随迁移增长，断言改为「包含关系 + 与库一致」，避免每次新增工具就误报
+  const requiredDataTools = ['data.quote.fetch', 'data.kline.fetch', 'data.sector.fetch'];
+  check(
+    status.handlerKeys.length >= 13 && requiredDataTools.every((key) => status.handlerKeys.includes(key)),
+    `本地 handler 注册 ${status.handlerKeys.length} 条（含 3 个 data.*）`,
+    status.handlerKeys,
+  );
 
   const token = jwt.sign(
     { userId: 1, username: 'smoke', role: 'SUPER_ADMIN' },
@@ -86,10 +92,16 @@ async function main() {
   const listRes = await app.request('/api/v1/ai/tools?page=1&pageSize=50', { headers: authHeaders });
   const listJson: any = await listRes.json();
   check(listRes.status === 200 && listJson.code === 0, 'GET /api/v1/ai/tools 返回 200 + code=0', listJson);
-  check(listJson?.data?.total === 13, `共 13 条工具（total=${listJson?.data?.total}）`);
-  check(Array.isArray(listJson?.data?.list) && listJson.data.list.length === 13, `列表返回 13 条（实际 ${listJson?.data?.list?.length}）`);
+  // 期望值以库为准（迁移会持续登记新工具），避免硬编码数量造成假失败
+  const dbTools = await getDb()
+    .select({ toolKey: aiTools.toolKey, aiEnabled: aiTools.aiEnabled })
+    .from(aiTools);
+  const expectedTotal = dbTools.length;
+  const expectedEnabled = dbTools.filter((item) => Boolean(Number(item.aiEnabled))).length;
+  check(listJson?.data?.total === expectedTotal, `工具总数与库一致（total=${listJson?.data?.total}, db=${expectedTotal}）`);
+  check(Array.isArray(listJson?.data?.list) && listJson.data.list.length === expectedTotal, `列表返回 ${expectedTotal} 条（实际 ${listJson?.data?.list?.length}）`);
   const enabledCount = (listJson?.data?.list ?? []).filter((item: any) => item.aiEnabled === true).length;
-  check(enabledCount === 8, `开放 8 条（实际 ${enabledCount}）`);
+  check(enabledCount === expectedEnabled, `开放数与库一致（${enabledCount}/${expectedEnabled}）`);
   const firstItemKeys = Object.keys(listJson?.data?.list?.[0] ?? {});
   check(!firstItemKeys.includes('inputSchema') && !firstItemKeys.includes('capabilityBrief'), '列表为瘦投影，不含 inputSchema/capabilityBrief', firstItemKeys);
   const listRouteHits = findRouteFields(listJson);

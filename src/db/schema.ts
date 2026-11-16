@@ -2664,3 +2664,39 @@ export const preTradeReviewMeta = mysqlTable('pre_trade_review_meta', {
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
 });
 
+/**
+ * 行情数据源注册表 data_sources
+ *
+ * 唯一事实源：数据源管理页负责「增 / 删 / 启停 / 超时 / 重试」，
+ * 工作流只负责「先调哪个源、失败后调哪个源」的顺序。
+ * source_key 必须与服务端 adapters 的 sourceKey 一致，不能凭空发明新协议。
+ */
+export const dataSources = mysqlTable('data_sources', {
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 与 adapters/sourceKey 一致，如 sina-hq */
+  sourceKey: varchar('source_key', { length: 64 }).notNull(),
+  /** 中文展示名 */
+  sourceName: varchar('source_name', { length: 64 }).notNull(),
+  /** QUOTE / KLINE / SECTOR */
+  category: mysqlEnum('category', ['QUOTE', 'KLINE', 'SECTOR']).notNull(),
+  /** L1 权威 / L2 实时 / L3 延迟 / L4 合成 */
+  level: varchar('level', { length: 4 }).default('L2').notNull(),
+  /** 展示用主机（不参与实际请求，防 SSRF） */
+  host: varchar('host', { length: 128 }),
+  /** 单源超时（毫秒） */
+  timeoutMs: int('timeout_ms').default(8000).notNull(),
+  /** 单源重试次数（0=不重试） */
+  retryCount: int('retry_count').default(0).notNull(),
+  /** 启停：停用后工作流节点返回 SOURCE_DISABLED，自动降级 */
+  enabled: boolean('enabled').default(true).notNull(),
+  description: varchar('description', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  ukDataSourceUuid: unique('uk_data_source_uuid').on(table.uuid),
+  ukDataSourceKey: unique('uk_data_source_key').on(table.sourceKey),
+  idxDataSourceCategory: index('idx_data_source_category').on(table.category, table.enabled, table.deletedAt),
+}));
+

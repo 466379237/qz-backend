@@ -2,7 +2,7 @@
   "workflowKey": "stock_eval_v1",
   "schemaVersion": 2,
   "seedDefinitionSha256": "73784d4ac81e286acb64bf24e4ce3a28aa7977e419bdb8eda5e17bb334754f12",
-  "normalizedDefinitionHash": "c6217d581509316f695e7632f331e81de757cf85ad797d0c2c6073d156318942",
+  "normalizedDefinitionHash": "e75c62f0b6426bcc0b2c16a3db80ab10a8f4f58457dfb6dcca5e358678569986",
   "nodeCount": 7,
   "edgeCount": 6,
   "nodes": [

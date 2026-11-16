@@ -32,8 +32,22 @@ export function roundPriceByType(
   return n.toFixed(priceDigitsOf(code));
 }
 
-/** 类型中文名（AI 复盘 prompt 标注用） */
-export const SECURITY_TYPE_LABEL: Record<'STOCK' | 'ETF' | 'CB', string> = {
+/**
+ * 按智能体名称推断其适配的证券类型。
+ * 名称不含类型关键字（如「多角色持仓分析」）返回 null，表示不做类型限制。
+ */
+export function inferAiModeSecurityType(
+  modeName: string | null | undefined,
+): 'STOCK' | 'ETF' | 'CB' | null {
+  const name = String(modeName ?? '');
+  if (!name) return null;
+  if (name.includes('可转债')) return 'CB';
+  if (/ETF/i.test(name)) return 'ETF';
+  if (name.includes('股票')) return 'STOCK';
+  return null;
+}
+
+/** 类型中文名（AI 复盘 prompt 标注用） */export const SECURITY_TYPE_LABEL: Record<'STOCK' | 'ETF' | 'CB', string> = {
   STOCK: '股票',
   ETF: 'ETF',
   CB: '可转债',

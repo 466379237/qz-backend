@@ -15,6 +15,7 @@ import {
 } from '../../../../services/sysConfig.service.js';
 import {
   classifySecurityType,
+  inferAiModeSecurityType,
   SECURITY_TYPE_LABEL,
   SECURITY_TYPE_FOCUS,
 } from '../../../../utils/securityType.js';
@@ -25,19 +26,10 @@ import { stockMarginService } from '../../../data-fetch/providers/stockMargin.pr
 import { marketBreadthService } from '../../../data-fetch/providers/marketBreadth.provider.js';
 import { hotspotSnapshotService } from '../../../data-fetch/providers/hotspotSnapshot.provider.js';
 import { stockSectorService } from '../../../data-fetch/providers/stockSector.provider.js';
-import {
-  calcStockIndicators,
-  calcRsi,
-  calcAtr,
-  calcSupertrend,
-  calcVolumeStats,
-  calcFibonacciLevels,
-  calcSmcSnapshot,
-} from '../../../../utils/techIndicators.js';
+import { buildTechIndicatorSnapshot, FUNCTIONAL_DIMENSION_HINT } from '../techIndicatorSnapshot.provider.js';
 import { stockPoolService } from '../../../../services/stockPool.service.js';
 import {
   stockEvalService,
-  UnknownSecurityError,
   WATCHLIST_PURCHASE_SUGGEST_VALUES,
   CHANNEL_HOLDING_SUGGEST_VALUES,
   type WatchlistPurchaseSuggest,
@@ -47,23 +39,18 @@ import { isLikelyGarbledName } from '../../../data-fetch/providers/stockPrice.pr
 import { channelService } from '../../../../services/channel.service.js';
 import { investmentEventService } from '../../../../services/investmentEvent.service.js';
 import { memosService } from '../../../../services/memos.service.js';
-import { appendMemoContext, buildMemoContextBlock } from '../../../ai-workflow/reviewMemoContext.js';
+import { buildMemoContextBlock } from '../../../ai-workflow/reviewMemoContext.js';
 import { watchlistService } from '../../../../services/watchlist.service.js';
 import { stopLossWatchService } from '../../../../services/stopLossWatch.service.js';
 import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from '../strategyIndicator.provider.js';
 import { boardMa38ScoreService } from './boardMa38Score.provider.js';
 import { runWorkflow } from '../../../ai-workflow/engine.js';
 import {
-  resolveWatchlistPurchaseRollout,
   WATCHLIST_PURCHASE_WORKFLOW_KEY,
-  resolveChannelHoldingRollout,
   CHANNEL_HOLDING_WORKFLOW_KEY,
-  resolveReviewOverviewRollout,
   REVIEW_OVERVIEW_WORKFLOW_KEY,
-  resolveReviewStockRollout,
   REVIEW_STOCK_WORKFLOW_KEY,
 } from '../../../ai-workflow/rollout.service.js';
-import { aiWorkflowRunService } from '../../../../services/aiWorkflowRun.service.js';
 import type { WorkflowRunOutcome } from '../../../ai-workflow/types.js';
 import { resolveModeLlmCallFactor } from '../../../ai-workflow/llmCallFactor.js';
 import {
@@ -125,6 +112,13 @@ function formatVolumeText(volumeShares: number | null | undefined): string {
 const LEGACY_AI_REVIEW_MODE_NAME = '持仓智能分析（妙想金融）';
 /** 复盘/测评共用多 Agent 模式名 */
 const SHARED_STOCK_AI_MODE_NAME = '股票AI测评（多角色）';
+
+/** 各证券类型的标准多角色智能体名称（类型不匹配时回退目标） */
+const TYPE_CANONICAL_MODE_NAME: Record<'STOCK' | 'ETF' | 'CB', string> = {
+  STOCK: SHARED_STOCK_AI_MODE_NAME,
+  ETF: 'ETF AI测评（多角色）',
+  CB: '可转债AI测评（多角色）',
+};
 
 /** AI 复盘实际使用的模式摘要（列表展示 / 历史快照） */
 type UsedAiModeSummary = { id: number; modeName: string };
@@ -323,18 +317,18 @@ export class ReviewService {
     // 类型专属配置（ETF/可转债），未配置时回退股票链
     if (type === 'ETF') {
       const etfMode = await tryConfigKey(ETF_AI_MODE_CONFIG_KEY, 'ETF复盘智能体');
-      if (etfMode) return etfMode;
+      if (etfMode) return await this.alignModeSecurityType(etfMode, 'ETF');
     }
     if (type === 'CB') {
       const cbMode = await tryConfigKey(CB_AI_MODE_CONFIG_KEY, '可转债复盘智能体');
-      if (cbMode) return cbMode;
+      if (cbMode) return await this.alignModeSecurityType(cbMode, 'CB');
     }
 
     // 股票链：stock_ai_mode_id → review_ai_mode_id → 名称回退
     const shared = await tryConfigKey(STOCK_AI_MODE_CONFIG_KEY, '复盘智能体');
-    if (shared) return shared;
+    if (shared) return await this.alignModeSecurityType(shared, 'STOCK');
     const reviewCfg = await tryConfigKey(REVIEW_AI_MODE_CONFIG_KEY, '复盘智能体');
-    if (reviewCfg) return reviewCfg;
+    if (reviewCfg) return await this.alignModeSecurityType(reviewCfg, 'STOCK');
 
     for (const modeName of [SHARED_STOCK_AI_MODE_NAME, LEGACY_AI_REVIEW_MODE_NAME]) {
       const [legacy] = await db
@@ -346,9 +340,37 @@ export class ReviewService {
       if (requireEnabled && !legacy.enabled) {
         throw new Error(`复盘智能体「${legacy.modeName}」已停用，请在常用设置中切换为启用中的智能体`);
       }
-      return legacy;
+      return await this.alignModeSecurityType(legacy, 'STOCK');
     }
     return null;
+  }
+
+  /**
+   * 智能体类型校验：能识别出类型且与标的类型不一致时告警，并回退到该类型的标准智能体。
+   * 为什么回退而不报错：历史配置可能误选（如股票复盘选了可转债智能体），直接失败会阻断复盘；
+   * 找不到可用的同类型智能体时保留原配置继续，只记 warn，避免配置问题升级为业务不可用。
+   */
+  private async alignModeSecurityType<T extends { id: number; modeName: string; enabled?: boolean }>(
+    mode: T | null,
+    type: 'STOCK' | 'ETF' | 'CB',
+  ): Promise<T | null> {
+    if (!mode) return null;
+    const actual = inferAiModeSecurityType(mode.modeName);
+    if (!actual || actual === type) return mode;
+    logger.warn(
+      `[复盘] 智能体类型不匹配：标的类型=${type}，配置智能体=「${mode.modeName}」（${actual}），尝试回退`,
+    );
+    const [fallback] = await getDb()
+      .select({ id: aiModes.id, modeName: aiModes.modeName, enabled: aiModes.enabled })
+      .from(aiModes)
+      .where(and(eq(aiModes.modeName, TYPE_CANONICAL_MODE_NAME[type]), isNull(aiModes.deletedAt)))
+      .limit(1);
+    if (fallback && fallback.enabled !== false) {
+      logger.warn(`[复盘] 已回退为「${fallback.modeName}」`);
+      return fallback as unknown as T;
+    }
+    logger.warn(`[复盘] 未找到启用中的同类型智能体，继续使用「${mode.modeName}」，请在常用设置中修正`);
+    return mode;
   }
 
   /**
@@ -1514,15 +1536,6 @@ export class ReviewService {
     return `${h.stockCode} | ${h.stockName} | ${h.quantity} | ${h.costPrice} | ${h.latestPrice}`;
   }
 
-  /** 取序列最后一个有效值（从后向前找首个非 null 数值），无则返回 null */
-  private lastValid(series: Array<number | null>): { value: number; index: number } | null {
-    for (let i = series.length - 1; i >= 0; i--) {
-      const v = series[i];
-      if (v != null && Number.isFinite(v)) return { value: v, index: i };
-    }
-    return null;
-  }
-
   /**
    * 查询某股票 MA3/MA8 相差值历史（升序，供前端曲线图展示）
    */
@@ -1570,116 +1583,9 @@ export class ReviewService {
     strategyMetas: EnabledStrategyMeta[] = [],
   ): Promise<{ text: string; signals: StrategySignals | null }> {
     try {
-      const res = await dataFetch.kline.getDaily({ code: stockCode, limit: 120 });
-      const klines = res.success ? res.data : [];
-      if (!Array.isArray(klines) || klines.length < 20) return { text: '', signals: null };
-      const { boll, macd, kdj, skdj } = calcStockIndicators(klines);
-      const rsi = calcRsi(klines);
-      const atr = calcAtr(klines);
-      const supertrend = calcSupertrend(klines);
-      const volumeStats = calcVolumeStats(klines);
-      const fib = calcFibonacciLevels(klines);
-      const smc = calcSmcSnapshot(klines);
-      const lines: string[] = ['【权威技术指标快照｜必须基于以下数值判断，禁止编造】'];
-
-      // BOLL(20,2)：上/中/下轨 + 收盘价所在区间
-      const upper = this.lastValid(boll.upper);
-      const mid = this.lastValid(boll.mid);
-      const lower = this.lastValid(boll.lower);
-      if (upper && mid && lower) {
-        const close = Number(klines[mid.index]?.close);
-        let zone = '中间';
-        if (Number.isFinite(close)) {
-          if (close >= upper.value) zone = '突破上轨';
-          else if (close >= mid.value) zone = '上轨与中轨之间';
-          else if (close >= lower.value) zone = '下轨与中轨之间';
-          else zone = '跌破下轨';
-        }
-        lines.push(
-          `BOLL(20,2): 上轨=${upper.value.toFixed(2)} 中轨=${mid.value.toFixed(2)} 下轨=${lower.value.toFixed(2)}，收盘价 ${Number.isFinite(close) ? close.toFixed(2) : '?'} 位于${zone}`,
-        );
-      }
-
-      // MACD(12,26,9)：DIF/DEA/柱 + 金叉/死叉状态
-      const dif = this.lastValid(macd.dif);
-      const dea = this.lastValid(macd.dea);
-      const macdBar = this.lastValid(macd.macd);
-      if (dif && dea) {
-        const cross = dif.value >= dea.value ? 'DIF>DEA，金叉状态' : 'DIF<DEA，死叉状态';
-        lines.push(
-          `MACD(12,26,9): DIF=${dif.value.toFixed(3)} DEA=${dea.value.toFixed(3)} MACD柱=${macdBar ? macdBar.value.toFixed(3) : '?'}（${cross}）`,
-        );
-      }
-
-      // KDJ(9,3,3)：K/D/J + 超买超卖提示
-      const k = this.lastValid(kdj.k);
-      const d = this.lastValid(kdj.d);
-      const j = this.lastValid(kdj.j);
-      if (k && d) {
-        const extra = j ? (j.value >= 100 ? '，J值超买' : j.value <= 0 ? '，J值超卖' : '') : '';
-        const cross = k.value >= d.value ? 'K>D，多头' : 'K<D，空头';
-        lines.push(
-          `KDJ(9,3,3): K=${k.value.toFixed(1)} D=${d.value.toFixed(1)} J=${j ? j.value.toFixed(1) : '?'}（${cross}${extra}）`,
-        );
-      }
-
-      // SKDJ(9,3)：K/D + 趋势方向（保留作参考）
-      const sk = this.lastValid(skdj.k);
-      const sd = this.lastValid(skdj.d);
-      if (sk && sd) {
-        const cross = sk.value >= sd.value ? 'K>D，趋势向上' : 'K<D，趋势向下';
-        lines.push(`SKDJ(9,3): K=${sk.value.toFixed(1)} D=${sd.value.toFixed(1)}（${cross}）`);
-      }
-
-      // RSI(14)：最新值 + 超买/超卖状态（>70 超买、<30 超卖）
-      const rsiV = this.lastValid(rsi);
-      if (rsiV) {
-        const state = rsiV.value >= 70 ? '超买' : rsiV.value <= 30 ? '超卖' : '中性';
-        lines.push(`RSI(14): ${rsiV.value.toFixed(1)}（${state}）`);
-      }
-
-      // ATR(14)：最新值 + 相对价格波动参考
-      const atrV = this.lastValid(atr);
-      if (atrV) {
-        const close = Number(klines[atrV.index]?.close);
-        const pct = Number.isFinite(close) && close > 0 ? (atrV.value / close) * 100 : null;
-        lines.push(`ATR(14): ${atrV.value.toFixed(3)}${pct != null ? `（约 ${pct.toFixed(1)}% 波幅）` : ''}`);
-      }
-
-      // Supertrend(10,3)：最新方向 + 参考线（向上为支撑 / 向下为压力）
-      const stIdx = supertrend.trend.map((v, i) => (v != null ? i : -1)).filter((i) => i >= 0);
-      if (stIdx.length) {
-        const i = stIdx[stIdx.length - 1];
-        const t = supertrend.trend[i];
-        const line = supertrend.line[i];
-        const dir = t === 'up' ? '向上（趋势偏多）' : '向下（趋势偏空）';
-        const lineDesc = t === 'up' ? '支撑位' : '压力位';
-        lines.push(`Supertrend(10,3): ${dir}，${lineDesc}=${line != null ? line.toFixed(2) : '?'}`);
-      }
-
-      // Volume：最新量 + 5/10 日均量 + 量比（>1.5 放量、<0.7 缩量）
-      if (volumeStats) {
-        const ratio = volumeStats.ratio5;
-        const state = ratio != null ? (ratio >= 1.5 ? '放量' : ratio <= 0.7 ? '缩量' : '平量') : '';
-        lines.push(
-          `Volume: 最新量=${volumeStats.volume}${volumeStats.avg5 != null ? `，5日均量=${Math.round(volumeStats.avg5)}` : ''}${ratio != null ? `，量比(较5日)=${ratio.toFixed(2)}（${state}）` : ''}`,
-        );
-      }
-
-      // Fibonacci：摆动高/低 + 关键回撤位 + 收盘所在区间
-      if (fib) {
-        const levelStr = fib.levels.map((l) => `${(l.ratio * 100).toFixed(1)}%:${l.price.toFixed(2)}`).join(' ');
-        lines.push(`Fibonacci: 波段高=${fib.swingHigh.toFixed(2)} 低=${fib.swingLow.toFixed(2)}，回撤位 ${levelStr}，收盘价${fib.zone ? `位于${fib.zone}` : ''}`);
-      }
-
-      // SMC：市场结构 + 结构突破方向 + 近端供需区
-      if (smc && (smc.structure || smc.breakSide || smc.zone)) {
-        const parts: string[] = [];
-        if (smc.structure) parts.push(smc.structure === 'bullish' ? '市场结构偏多' : smc.structure === 'bearish' ? '市场结构偏空' : '市场结构震荡');
-        if (smc.breakSide) parts.push(smc.breakSide === 'up' ? '突破近期高点' : '跌破近期低点');
-        if (smc.zone) parts.push(`近端供需区 ${smc.zone.low.toFixed(2)}~${smc.zone.high.toFixed(2)}`);
-        if (parts.length) lines.push(`SMC: ${parts.join('，')}`);
-      }
+      // 功能维度快照：与股票测评共用 techIndicatorSnapshot.provider，保证两条链路数值与口径一致
+      const baseText = await buildTechIndicatorSnapshot(stockCode);
+      if (!baseText) return { text: '', signals: null };
 
       // ===== 战法维度权威快照（动态：仅输出启用且有内置计算实现的战法） =====
       // 由共享服务统一计算战法信号（回跌线/38战法/MACD/MACD快速），与股票测评口径一致、一处修改处处同步
@@ -1689,9 +1595,11 @@ export class ReviewService {
         { warningPrice: h?.warningPrice, withdrawalPrice: h?.withdrawalPrice },
         strategyMetas,
       );
-      if (strategyBlock.text) lines.push(strategyBlock.text);
 
-      return { text: lines.length > 1 ? lines.join('\n') : '', signals: strategyBlock.signals };
+      return {
+        text: strategyBlock.text ? `${baseText}\n${strategyBlock.text}` : baseText,
+        signals: strategyBlock.signals,
+      };
     } catch (error: any) {
       logger.warn(`构建 ${stockCode} 技术指标快照失败: ${error?.message || error}`);
       return { text: '', signals: null };
@@ -1966,9 +1874,7 @@ export class ReviewService {
   /**
    * 复盘总览单步执行（M3 第 1 条）
    *
-   * 灰度命中：走 review_overview_v1（rule 校验 → llm → rule 归一化）；
-   * 未命中或非配额失败：回落原 aiModeService.run，行为与迁移前一致。
-   * 配额类失败（含预检不足）不回落，否则 legacy 会再花一整轮。
+   * 全量走 review_overview_v1（rule 校验 → llm → rule 归一化），失败直接抛错（fail_fast）。
    *
    * 失败类别（结构化）：QUOTA_BLOCKED / INVALID_DEFINITION / LLM_CALL，
    * 挂在抛出错误的 category 上，避免前端依赖文案；总览不是 1+N，没有 items 数组。
@@ -1982,14 +1888,6 @@ export class ReviewService {
     memos: any[] = [],
     reviewDate = '',
   ) {
-    // 备忘录块由 legacy 与工作流节点共用同一格式化函数，保证两条路径送进模型的文本一致
-    const memoBlock = buildMemoContextBlock(memos);
-    const promptWithMemos = appendMemoContext(prompt, memoBlock);
-    const rollout = await resolveReviewOverviewRollout(userId);
-    if (!rollout.useWorkflow) {
-      return aiModeService.run(mode.id, { modelId: model.id, input: promptWithMemos });
-    }
-
     let outcome: WorkflowRunOutcome | null = null;
     let thrown: any = null;
     try {
@@ -2017,25 +1915,14 @@ export class ReviewService {
     const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '复盘总览工作流执行失败');
     const blocked = Boolean(outcome?.fallbackBlocked)
       || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
-    if (rollout.fallbackPolicy === 'fail_fast' || blocked) {
-      const error: any = thrown || new Error(`[${outcome?.fallbackBlocked || 'workflow'}] ${errorMessage}`);
-      const rawCode = String((thrown as any)?.errorCode || '');
-      error.category = blocked
-        ? 'QUOTA_BLOCKED'
-        : (rawCode.includes('INVALID_DEFINITION') || rawCode.includes('HANDLER_NOT_REGISTERED')
-          ? 'INVALID_DEFINITION'
-          : 'LLM_CALL');
-      throw error;
-    }
-
-    // legacy_on_error：标记 fallback_used 后走原路径（与其余链路同口径）
-    if (outcome) {
-      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
-        logger.warn(`[ai-workflow] 复盘总览标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`);
-      });
-    }
-    logger.warn(`[ai-workflow] 复盘总览工作流失败，回落 legacy: reviewId=${reviewId}, error=${errorMessage}`);
-    return aiModeService.run(mode.id, { modelId: model.id, input: promptWithMemos });
+    const error: any = thrown || new Error(`[${outcome?.fallbackBlocked || 'workflow'}] ${errorMessage}`);
+    const rawCode = String((thrown as any)?.errorCode || '');
+    error.category = blocked
+      ? 'QUOTA_BLOCKED'
+      : (rawCode.includes('INVALID_DEFINITION') || rawCode.includes('HANDLER_NOT_REGISTERED')
+        ? 'INVALID_DEFINITION'
+        : 'LLM_CALL');
+    throw error;
   }
 
   /**
@@ -2335,10 +2222,10 @@ export class ReviewService {
         pending.push({ index: i, h, type, typeMode });
       }
 
-      // 单项失败记录（结构化 aiOutcome）；无失败时不写入结果，保持关/开态结构键一致
+      // 单项失败记录（结构化 aiOutcome）；无失败时不写入结果，保持结构键一致
       const stockFailures: any[] = [];
 
-      // M3 第 2 条：灰度命中走 batch 工作流；返回 null 表示未命中/已回落，沿用下方串行路径
+      // M3 第 2 条：逐股复盘全量走 batch 工作流（review_stock_v1），失败直接报错
       const wfResults = pending.length
         ? await this.runStockReviewViaWorkflow({
           userId,
@@ -2349,9 +2236,9 @@ export class ReviewService {
           summaryHint,
           tradeDateHint,
         })
-        : null;
+        : [];
 
-      if (wfResults) {
+      {
         const pendingByIndex = new Map(pending.map((p) => [p.index, p]));
         for (const r of wfResults) {
           const p = pendingByIndex.get(r.index);
@@ -2396,58 +2283,6 @@ export class ReviewService {
               attempt: 0,
               maxAttempts: AI_STEP_MAX_ATTEMPTS,
               message: `跳过 ${code}（${failure.category}：${failure.message}）`,
-            }),
-          );
-        }
-      } else {
-        for (const p of pending) {
-          const { index: i, h, type, typeMode } = p;
-          const code = String(h.stockCode || '');
-          // 单股分析统一走 analyzeSingleHoldingCore（与手动单股同一实现，避免双份 prompt/回写逻辑漂移）
-          const { matched } = await this.analyzeSingleHoldingCore(
-            userId,
-            reviewId,
-            h,
-            typeMode,
-            model,
-            enabledStrategyMetas,
-            summaryHint,
-            tradeDateHint,
-            {
-              onAttempt: async (attempt) => {
-                await this.persistAiReviewResult(
-                  userId,
-                  reviewId,
-                  buildResult({
-                    phase: 'stock',
-                    currentCode: code,
-                    currentIndex: i + 1,
-                    total: holdings.length,
-                    attempt,
-                    maxAttempts: AI_STEP_MAX_ATTEMPTS,
-                    message: `正在复盘 ${code}（${SECURITY_TYPE_LABEL[type]}，第 ${attempt}/${AI_STEP_MAX_ATTEMPTS} 次）`,
-                  }),
-                );
-              },
-            },
-          );
-
-          // 更新内存 stocks 列表（同 code 覆盖；core 已写回 review_holdings 并同步 h.aiAnalysis/aiSuggestion）
-          const idx = stocks.findIndex((s) => String(s?.code) === code);
-          if (idx >= 0) stocks[idx] = matched;
-          else stocks.push(matched);
-
-          await this.persistAiReviewResult(
-            userId,
-            reviewId,
-            buildResult({
-              phase: 'stock',
-              currentCode: code,
-              currentIndex: i + 1,
-              total: holdings.length,
-              attempt: 0,
-              maxAttempts: AI_STEP_MAX_ATTEMPTS,
-              message: `已完成 ${code}（${i + 1}/${holdings.length}）`,
             }),
           );
         }
@@ -2546,9 +2381,9 @@ export class ReviewService {
   /**
    * 复盘逐股 batch 扇出（review_stock_v1）
    *
-   * 返回 null 表示未命中灰度或已按 legacy_on_error 回落，调用方继续走原串行路径。
-   * 返回结果数组时：每项按输入下标给出成功（matched）或结构化失败（aiOutcome），
+   * 全量走工作流；每项按输入下标给出成功（matched）或结构化失败（aiOutcome），
    * 业务回写（review_holdings / ma_diff / strategy_directions）已在本方法内完成。
+   * 工作流整体失败直接抛错（fail_fast），不再回落串行 legacy 路径。
    *
    * 变量契约：
    *   - run 入参：items（逐项提示词等）+ summary + reviewDate；
@@ -2563,10 +2398,8 @@ export class ReviewService {
     enabledStrategyMetas: EnabledStrategyMeta[];
     summaryHint: string;
     tradeDateHint: string;
-  }): Promise<Array<{ index: number; ok: boolean; matched?: any; failure?: AiOutcome }> | null> {
+  }): Promise<Array<{ index: number; ok: boolean; matched?: any; failure?: AiOutcome }>> {
     const { userId, reviewId, pending, model, enabledStrategyMetas, summaryHint, tradeDateHint } = params;
-    const rollout = await resolveReviewStockRollout(userId);
-    if (!rollout.useWorkflow) return null;
 
     const results: Array<{ index: number; ok: boolean; matched?: any; failure?: AiOutcome }> = [];
     const prepared: Array<{
@@ -2712,111 +2545,25 @@ export class ReviewService {
       return results;
     }
 
-    // 失败：配额类不回落（回落等于双倍付费），其余按策略回落 legacy
+    // 失败：fail_fast 直接抛错，不再回落 legacy 串行路径
     const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '复盘逐股工作流执行失败');
     const blocked = Boolean(outcome?.fallbackBlocked)
       || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
-    if (rollout.fallbackPolicy === 'fail_fast' || blocked) {
-      const error: any = thrown || new Error(`[${outcome?.fallbackBlocked || 'workflow'}] ${errorMessage}`);
-      const rawCode = String((thrown as any)?.errorCode || '');
-      error.category = blocked
-        ? 'QUOTA_BLOCKED'
-        : (rawCode.includes('INVALID_DEFINITION') || rawCode.includes('HANDLER_NOT_REGISTERED')
-          ? 'INVALID_DEFINITION'
-          : 'LLM_CALL');
-      throw error;
-    }
-
-    if (outcome) {
-      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
-        logger.warn(`[ai-workflow] 复盘逐股标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`);
-      });
-    }
-    logger.warn(`[ai-workflow] 复盘逐股工作流失败，回落 legacy: reviewId=${reviewId}, error=${errorMessage}`);
-    return null;
+    const error: any = thrown || new Error(`[${outcome?.fallbackBlocked || 'workflow'}] ${errorMessage}`);
+    const rawCode = String((thrown as any)?.errorCode || '');
+    error.category = blocked
+      ? 'QUOTA_BLOCKED'
+      : (rawCode.includes('INVALID_DEFINITION') || rawCode.includes('HANDLER_NOT_REGISTERED')
+        ? 'INVALID_DEFINITION'
+        : 'LLM_CALL');
+    throw error;
   }
 
   /**
-   * 单股 AI 分析核心（runAiAnalysis 逐股循环与 runSingleHoldingAi 手动单股共用，唯一实现）
-   * 仅负责：生成单股的 AiStockAssessment 结构（含权威指标/行情/指标/两融兜底与战法权威回写），
-   * 并写回 review_holdings 的 aiAnalysis/aiSuggestion。
-   * @param reviewId 复盘记录 ID（构建上次复盘对照上下文用）
-   * @param typeMode 已按证券类型解析的 智能体
-   * @param model 默认 AI 模型
-   * @param enabledStrategyMetas 启用战法清单（战法维度唯一事实来源）
-   * @param opts.onAttempt 每次 AI 尝试前回调（批量逐股跑时上报进度；手动单股不传）
-   * @returns 该股 code 与最终 matched（含 holder/margin 等回写字段）
-   */
-  private async analyzeSingleHoldingCore(
-    userId: number,
-    reviewId: number,
-    h: AiHoldingRow,
-    typeMode: any,
-    model: any,
-    enabledStrategyMetas: EnabledStrategyMeta[],
-    summaryHint: string,
-    tradeDateHint: string,
-    opts?: {
-      /** 每次 AI 尝试（含首次与重试）前回调，用于批量逐股跑时落库 progress */
-      onAttempt?: (attempt: number) => Promise<void>;
-    },
-  ): Promise<{ code: string; type: string; matched: any }> {
-    const code = String(h.stockCode || '');
-    const type = classifySecurityType(code);
-
-    // 筹码概览趋势（仅 A 股；AI 调用前拉取，注入提示词并复用到跑完后的权威回写，避免重复请求）
-    const holderTrend = type === 'STOCK'
-      ? await stockHolderService.getHolderTrend(code).catch(() => null)
-      : null;
-
-    const stockParsed = await this.runAiStepWithRetry(`个股 ${code}`, async (attempt) => {
-      // 批量逐股跑时上报进度（手动单股不传，行为不变）
-      await opts?.onAttempt?.(attempt);
-      // 提示词拼装抽取为唯一实现：工作流 prepare 阶段复用同一函数，保证关/开态送进模型的文本逐字符一致
-      const { prompt: input, indicator } = await this.buildHoldingReviewPrompt({
-        userId,
-        reviewId,
-        h,
-        type,
-        enabledStrategyMetas,
-        summaryHint,
-        tradeDateHint,
-        holderTrend,
-      });
-
-      const result = await aiModeService.run(typeMode.id, { modelId: model.id, input });
-      if (result.parseStatus !== 'success' || !result.parseResult) {
-        throw new Error(result.errorMessage || '个股解析失败');
-      }
-      const matched = await this.applyHoldingReviewOutcome({
-        userId,
-        h,
-        type,
-        tradeDateHint,
-        enabledStrategyMetas,
-        indicator,
-        parseResult: result.parseResult,
-      });
-      return { ...result.parseResult, stocks: [matched] };
-    });
-
-    const matched = await this.finalizeHoldingReviewOutcome({
-      h,
-      type,
-      tradeDateHint,
-      parseResult: stockParsed,
-      holderTrend,
-    });
-
-    return { code, type, matched };
-  }
-
-  /**
-   * 拼装单只标的复盘提示词（legacy 串行路径与 review_stock_v1 工作流 prepare 阶段共用）
+   * 拼装单只标的复盘提示词（review_stock_v1 工作流 prepare 阶段使用）
    *
    * 多来源数据全部在这里汇总：总览摘要、持仓行、权威技术指标、事件、上次复盘、
-   * 大盘环境、板块涨幅榜、个股板块归属、筹码概览。工作流只透传本函数产物，
-   * 保证关态/开态送进模型的输入逐字符一致（关态一致性比对的前提）。
+   * 大盘环境、板块涨幅榜、个股板块归属、筹码概览。工作流只透传本函数产物。
    */
   private async buildHoldingReviewPrompt(params: {
     userId: number;
@@ -2869,7 +2616,7 @@ export class ReviewService {
       hotspotSnapshotService.buildTodaySectorRankCompact() ?? '',
       // 个股板块归属（仅 A 股；ETF/可转债无板块概念，跳过）
       type === 'STOCK' ? await this.buildStockSectorContext(code) : '',
-      '【指标维度说明】dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)；support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)；reversal=超买/超卖反转(RSI/KDJ/BOLL)；volatility=波动率/止损(ATR/BOLL/Supertrend)；volume=资金/量能验证(Volume量比)；divergence=背离判断(RSI/MACD/Volume/KDJ)。',
+      FUNCTIONAL_DIMENSION_HINT,
       strategyIndicatorService.buildStrategyDimHint(enabledStrategyMetas),
       indicatorBlock || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 各维度 analysis 请输出 null。',
     ].filter(Boolean).join('\n');
@@ -3052,16 +2799,23 @@ export class ReviewService {
     const type = classifySecurityType(String(h.stockCode || ''));
     const typeMode = modesByType[type] || modesByType.STOCK || mode;
 
-    const { code, matched } = await this.analyzeSingleHoldingCore(
+    // 单股 AI 分析同样走 review_stock_v1（单元素扇出），不再直连大模型
+    const results = await this.runStockReviewViaWorkflow({
       userId,
       reviewId,
-      h,
-      typeMode,
+      pending: [{ index: 0, h, type, typeMode }],
       model,
       enabledStrategyMetas,
       summaryHint,
       tradeDateHint,
-    );
+    });
+    const hit = results[0];
+    if (!hit || !hit.ok || !hit.matched) {
+      const failure = hit?.failure && hit.failure.status === 'FAILED' ? hit.failure : null;
+      throw new Error(failure?.message || '单股 AI 分析失败');
+    }
+    const code = String(h.stockCode);
+    const matched = hit.matched;
 
     // upsert aiReviewResult.stocks（同 code 覆盖，供前端 buildCurrentAiAssessment 匹配展示）
     const stocks = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
@@ -3104,8 +2858,16 @@ export class ReviewService {
     // 按 code upsert 到 stocks（同 code 覆盖，供前端 buildCurrentAiAssessment 匹配展示）
     const stocks = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
     const idx = stocks.findIndex((s) => String(s?.code) === code);
-    if (idx >= 0) stocks[idx] = stock;
-    else stocks.push(stock);
+    if (idx >= 0) {
+      // 单股测评结果可能不含功能维度（indicatorAnalysis），整体覆盖会让已有表格消失；
+      // 新结果缺失时保留历史值，避免重跑一次 AI 分析造成数据回退
+      const prev = stocks[idx];
+      stocks[idx] = !Array.isArray(stock.indicatorAnalysis) && Array.isArray(prev?.indicatorAnalysis)
+        ? { ...stock, indicatorAnalysis: prev.indicatorAnalysis }
+        : stock;
+    } else {
+      stocks.push(stock);
+    }
     await this.persistAiReviewResult(userId, reviewId, { ...existing, stocks });
 
     return this.getReviewById(userId, reviewId);
@@ -3589,7 +3351,7 @@ export class ReviewService {
     return { ...check, todayClearedReminders };
   }
 
-  /** 后台执行：命中灰度走工作流批量扇出，否则走原串行循环（边跑边写库，供前端轮询进度） */
+  /** 后台执行：全量走工作流批量扇出（边跑边写库，供前端轮询进度） */
   private async executeWatchlistPurchaseAiTask(
     reviewId: number,
     taskKey: string,
@@ -3597,40 +3359,13 @@ export class ReviewService {
     userId: number,
   ) {
     try {
-      const usedWorkflow = await this.runWatchlistPurchaseViaWorkflow(reviewId, items, userId);
-      if (usedWorkflow) {
-        // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
-        await this.saveWatchlistPurchaseCheck(reviewId, {
-          status: 'AI_RUNNING',
-          updatedAt: this.nowIso(),
-          items: [...items],
-        });
-      } else {
-        // 原串行路径（灰度关闭 / 普通失败回落）
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          try {
-            const evalResult = await stockEvalService.queryWatchlistPurchase(item.stockCode, userId);
-            this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
-          } catch (err: any) {
-            logger.warn(
-              `关注股购入检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
-            );
-            // legacy 串行路径：未知代码属于参数错误，其余按 AI 调用失败归类
-            this.markWatchlistPurchaseItemFailed(items, i, {
-              category: err instanceof UnknownSecurityError ? 'INVALID_DEFINITION' : 'LLM_CALL',
-              errorCode: err?.errorCode ?? null,
-              message: err?.message || 'AI 分析失败',
-            });
-          }
-          // 边跑边写，便于前端轮询进度
-          await this.saveWatchlistPurchaseCheck(reviewId, {
-            status: 'AI_RUNNING',
-            updatedAt: this.nowIso(),
-            items: [...items],
-          });
-        }
-      }
+      await this.runWatchlistPurchaseViaWorkflow(reviewId, items, userId);
+      // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
+      await this.saveWatchlistPurchaseCheck(reviewId, {
+        status: 'AI_RUNNING',
+        updatedAt: this.nowIso(),
+        items: [...items],
+      });
 
       // AI 全部完成：自动确认（CONFIRMED）并按 AI 建议计分，放行后续环节
       await this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, items, userId);
@@ -3692,19 +3427,14 @@ export class ReviewService {
   }
 
   /**
-   * 工作流路径执行关注股购入检查
-   *
-   * @returns true=已处理（成功/部分成功/配额硬失败，含 0 消耗预检拦截）；
-   *          false=未命中灰度或普通失败需回落 legacy 串行路径
+   * 工作流路径执行关注股购入检查（全量走 watchlist_purchase_v1，无灰度开关）
+   * 失败按结构化失败项落库并返回，不再回落串行 legacy 路径。
    */
   private async runWatchlistPurchaseViaWorkflow(
     reviewId: number,
     items: WatchlistPurchaseCheckItem[],
     userId: number,
-  ): Promise<boolean> {
-    const rollout = await resolveWatchlistPurchaseRollout(userId);
-    if (!rollout.useWorkflow) return false;
-
+  ): Promise<void> {
     const mode = await stockEvalService.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
     const model = await stockEvalService.resolveWatchlistPurchaseAiModel();
 
@@ -3730,8 +3460,8 @@ export class ReviewService {
         });
       }
     }
-    // 全部取数失败：无可扇出项，已按失败项落库，直接返回已处理（不回落，避免重复取数）
-    if (runnableIndexes.length === 0) return true;
+    // 全部取数失败：无可扇出项，已按失败项落库，直接返回（不回落，避免重复取数）
+    if (runnableIndexes.length === 0) return;
 
     let outcome: WorkflowRunOutcome | null = null;
     let thrown: any = null;
@@ -3804,39 +3534,26 @@ export class ReviewService {
           });
         }
       }
-      return true;
+      return;
     }
 
     const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
     const quotaBlocked = Boolean(outcome?.fallbackBlocked)
       || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
 
-    // 配额类（含开跑前预检不足）：0 消耗直接失败，绝不回落 legacy，否则会再花一整轮
-    if (rollout.fallbackPolicy === 'fail_fast' || quotaBlocked) {
-      const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
-      // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
-      for (const i of runnableIndexes) {
-        this.markWatchlistPurchaseItemFailed(items, i, {
-          category: quotaBlocked ? 'QUOTA_BLOCKED' : 'LLM_CALL',
-          errorCode: outcome?.fallbackBlocked ?? (quotaBlocked ? 'QUOTA_PREFLIGHT_EXCEEDED' : null),
-          message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
-        });
-      }
-      logger.warn(
-        `[ai-workflow] 关注股购入检查不回落(${reason}): reviewId=${reviewId}, error=${errorMessage}`,
-      );
-      return true;
-    }
-
-    // 普通失败（模型不可达/节点超时/handler 抛错）：标记 fallback_used 后回落串行路径
-    if (outcome) {
-      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
-        logger.warn(
-          `[ai-workflow] 标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`,
-        );
+    // fail_fast：整体失败按结构化失败项落库，不再回落串行路径
+    const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
+    // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
+    for (const i of runnableIndexes) {
+      this.markWatchlistPurchaseItemFailed(items, i, {
+        category: quotaBlocked ? 'QUOTA_BLOCKED' : 'LLM_CALL',
+        errorCode: outcome?.fallbackBlocked ?? (quotaBlocked ? 'QUOTA_PREFLIGHT_EXCEEDED' : null),
+        message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
       });
     }
-    return false;
+    logger.warn(
+      `[ai-workflow] 关注股购入检查失败(fail_fast): reviewId=${reviewId}, error=${errorMessage}`,
+    );
   }
 
   /**
@@ -4351,7 +4068,7 @@ export class ReviewService {
     };
   }
 
-  /** 后台执行：命中灰度走工作流批量扇出，否则走原串行循环（边跑边写库，供前端轮询进度） */
+  /** 后台执行：全量走工作流批量扇出（边跑边写库，供前端轮询进度） */
   private async executeChannelHoldingAiTask(
     reviewId: number,
     taskKey: string,
@@ -4384,32 +4101,9 @@ export class ReviewService {
       });
     };
     try {
-      const usedWorkflow = await this.runChannelHoldingViaWorkflow(reviewId, items, userId, resultsByStockId);
-      if (usedWorkflow) {
-        // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
-        await persistProgress('AI_RUNNING');
-      } else {
-        // 原串行路径（灰度关闭 / 普通失败回落）
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          try {
-            const evalResult = await stockEvalService.queryChannelHolding(item.stockCode, item.channelName, userId);
-            this.applyChannelHoldingEval(items, i, evalResult.parsed);
-          } catch (err: any) {
-            logger.warn(
-              `渠道商持仓检查 AI 失败: reviewId=${reviewId}, code=${item.stockCode}, error=${err?.message || err}`,
-            );
-            this.markChannelHoldingItemFailed(items, i, {
-              category: 'LLM_CALL',
-              errorCode: err?.errorCode != null ? String(err.errorCode) : 'AI_CALL_FAILED',
-              message: err?.message || 'AI 分析失败',
-            });
-          }
-          resultsByStockId.set(Number(item.stockId), items[i]);
-          // 边跑边写，便于前端轮询进度（以 DB 为成员基准合并，防止复活已移除股票）
-          await persistProgress('AI_RUNNING');
-        }
-      }
+      await this.runChannelHoldingViaWorkflow(reviewId, items, userId, resultsByStockId);
+      // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
+      await persistProgress('AI_RUNNING');
 
       await persistProgress('AI_DONE');
     } catch (err: any) {
@@ -4421,20 +4115,15 @@ export class ReviewService {
   }
 
   /**
-   * 工作流路径执行渠道商持仓检查
-   *
-   * @returns true=已处理（成功/部分成功/配额硬失败，含 0 消耗预检拦截）；
-   *          false=未命中灰度或普通失败需回落 legacy 串行路径
+   * 工作流路径执行渠道商持仓检查（全量走 channel_holding_v1，无灰度开关）
+   * 失败按结构化失败项落库并返回，不再回落串行 legacy 路径。
    */
   private async runChannelHoldingViaWorkflow(
     reviewId: number,
     items: ChannelHoldingCheckItem[],
     userId: number,
     resultsByStockId: Map<number, ChannelHoldingCheckItem>,
-  ): Promise<boolean> {
-    const rollout = await resolveChannelHoldingRollout(userId);
-    if (!rollout.useWorkflow) return false;
-
+  ): Promise<void> {
     const mode = await stockEvalService.resolveChannelHoldingAiMode({ requireEnabled: true });
     const model = await stockEvalService.resolveChannelHoldingAiModel();
 
@@ -4466,8 +4155,8 @@ export class ReviewService {
         resultsByStockId.set(Number(items[i].stockId), items[i]);
       }
     }
-    // 全部取数失败：无可扇出项，已按失败项落库，直接返回已处理（不回落，避免重复取数）
-    if (runnableIndexes.length === 0) return true;
+    // 全部取数失败：无可扇出项，已按失败项落库，直接返回（不回落，避免重复取数）
+    if (runnableIndexes.length === 0) return;
 
     let outcome: WorkflowRunOutcome | null = null;
     let thrown: any = null;
@@ -4546,42 +4235,29 @@ export class ReviewService {
         }
         resultsByStockId.set(Number(items[i].stockId), items[i]);
       }
-      return true;
+      return;
     }
 
     const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
     const quotaBlocked = Boolean(outcome?.fallbackBlocked)
       || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
 
-    // 配额类（含开跑前预检不足）：0 消耗直接失败，绝不回落 legacy，否则会再花一整轮
-    if (rollout.fallbackPolicy === 'fail_fast' || quotaBlocked) {
-      const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
-      // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
-      for (const i of runnableIndexes) {
-        this.markChannelHoldingItemFailed(items, i, {
-          category: 'QUOTA_BLOCKED',
-          errorCode: quotaBlocked
-            ? 'QUOTA_PREFLIGHT_EXCEEDED'
-            : (outcome?.errorCode != null ? String(outcome.errorCode) : null),
-          message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
-        });
-        resultsByStockId.set(Number(items[i].stockId), items[i]);
-      }
-      logger.warn(
-        `[ai-workflow] 渠道商持仓检查不回落(${reason}): reviewId=${reviewId}, error=${errorMessage}`,
-      );
-      return true;
-    }
-
-    // 普通失败（模型不可达/节点超时/handler 抛错）：标记 fallback_used 后回落串行路径
-    if (outcome) {
-      await aiWorkflowRunService.markFallbackUsed(outcome.runId).catch((error: any) => {
-        logger.warn(
-          `[ai-workflow] 标记 fallback_used 失败: runId=${outcome!.runId}, error=${error?.message || error}`,
-        );
+    // fail_fast：整体失败按结构化失败项落库，不再回落串行路径
+    const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
+    // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
+    for (const i of runnableIndexes) {
+      this.markChannelHoldingItemFailed(items, i, {
+        category: 'QUOTA_BLOCKED',
+        errorCode: quotaBlocked
+          ? 'QUOTA_PREFLIGHT_EXCEEDED'
+          : (outcome?.errorCode != null ? String(outcome.errorCode) : null),
+        message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
       });
+      resultsByStockId.set(Number(items[i].stockId), items[i]);
     }
-    return false;
+    logger.warn(
+      `[ai-workflow] 渠道商持仓检查失败(fail_fast): reviewId=${reviewId}, error=${errorMessage}`,
+    );
   }
 
   /**

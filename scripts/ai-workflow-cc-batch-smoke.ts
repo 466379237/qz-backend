@@ -36,7 +36,7 @@ import type { WorkflowDefinition } from '../src/modules/ai-workflow/types.js';
  *   6) stock_eval_v1 定义 hash 不变
  */
 
-const STOCK_EVAL_EXPECTED_HASH = '1312069318b8978b070ee9e6e62648952b1a5e2853dd13aaf9163b9b123907f5';
+const STOCK_EVAL_EXPECTED_HASH = '244a37ac987af1396971ac84a14c9c89492efa73c16814b7012647038b19ee68';
 
 let passed = 0;
 let failed = 0;

@@ -15,6 +15,9 @@ CREATE TABLE IF NOT EXISTS ai_mode_skills (
 );
 
 -- 回填：逗号分隔 skill_ids 拆行，原顺序写入 sort（JSON_TABLE 需 MySQL 8.0+）
+-- 注意：migrate.ts 每次启动都会重跑本文件，因此回填必须幂等：
+--   1) JOIN ai_skills 只回填技能表中真实存在的 ID，避免把历史悬空 ID 反复写回；
+--   2) ON DUPLICATE KEY 命中 (mode_id, skill_id) 唯一键时只更新 sort，不再报错。
 INSERT INTO ai_mode_skills (mode_id, skill_id, sort)
 SELECT m.id, CAST(jt.skill_id AS UNSIGNED), jt.idx - 1
 FROM ai_modes m
@@ -22,6 +25,8 @@ JOIN JSON_TABLE(
   CONCAT('["', REPLACE(m.skill_ids, ',', '","'), '"]'),
   '$[*]' COLUMNS (idx FOR ORDINALITY, skill_id VARCHAR(10) PATH '$')
 ) jt
+JOIN ai_skills s ON s.id = CAST(jt.skill_id AS UNSIGNED)
 WHERE m.deleted_at IS NULL
   AND m.skill_ids IS NOT NULL
-  AND m.skill_ids <> '';
+  AND m.skill_ids <> ''
+ON DUPLICATE KEY UPDATE sort = VALUES(sort);

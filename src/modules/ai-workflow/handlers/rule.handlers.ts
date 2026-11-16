@@ -1,5 +1,6 @@
 import type { NodeHandler } from '../types.js';
 import { placeholderSanitizeHandler, stockEvalAuthorityBackfillHandler, stockEvalBuildContextHandler } from './stockEval.handlers.js';
+import { stockEvalDataGuardHandler } from './stockEvalDataGuard.handler.js';
 import { outputContractValidateHandler } from './outputContract.handler.js';
 import {
   investmentEventBuildContextHandler,
@@ -81,6 +82,9 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** 上下文构建：透传 query() 预先拼好的提示词给 llm 节点（不取数、不写库） */
   stockEvalBuildContext: stockEvalBuildContextHandler,
+
+  /** 数据齐全守卫：检查权威快照并有限次重取，补齐结果写 output.dataAuthority（不写库） */
+  stockEvalDataGuard: stockEvalDataGuardHandler,
 
   /** 防占位：检出 → 触发重做；重做用尽仍占位 → 净化置空但不放行 */
   placeholderSanitize: placeholderSanitizeHandler,
@@ -188,6 +192,7 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   reviewMemoContext: [],
   approvalPayload: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
+  stockEvalDataGuard: ['required', 'maxAttempts', 'onIncomplete'],
   outputContractValidate: [
     'requiredKeys',
     'enums',
@@ -205,6 +210,7 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   digest: '文本摘要：把上游输出压成一个短字符串，避免大对象在 trace 里反复放大',
   stockEvalAuthorityBackfill: '权威回写：行情 / 股东 / 融资 / 战法 signal+values 以服务端数据覆盖模型输出',
   stockEvalBuildContext: '上下文构建：透传 query() 预先拼好的提示词给 llm 节点（不取数、不写库）',
+  stockEvalDataGuard: '数据齐全守卫：检查行情/股东/融资（可选战法）是否取全，缺哪项补哪项（最多 2 轮，不写库）；配置 required=quote,holder,margin / maxAttempts=2 / onIncomplete=continue|fail',
   placeholderSanitize: '防占位：检出 → 触发重做；重做用尽仍占位 → 净化置空但不放行',
   outputContractValidate: '业务输出契约校验：必填/类型/枚举/数组长度/战法维度/持仓口径，失败精确到字段路径',
   investmentEventBuildContext: '投资事件解读：透传 runAiEval 预先拼好的提示词（不取数、不写库）',

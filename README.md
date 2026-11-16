@@ -121,6 +121,7 @@ npm run dev
 | **qz-planner** | `.cursor/skills/qz-planner/` | 制定开发计划、启动本地环境；**必读**同目录 `domain-context.md` |
 | **qz-reference-backend** | `.cursor/skills/qz-reference-backend/` | 查询 API / 表结构 / 服务层（手册部分过时，**表数以 schema.ts 为准**） |
 | **qz-dev-workflow** | `.cursor/skills/qz-dev-workflow/` | 四角色协作开发新功能 |
+| **qz-workflow-governance** | `.cursor/skills/qz-workflow-governance/` | AI 业务工作流创建/发布/灰度/优化；开发协作流程分流 |
 | 对齐计划 | `.trae/documents/股票轮与上传复盘对齐开发计划.md` | 唯一轮对齐与 `trades` 遗留收敛 |
 
 Cursor / Trae 中触发示例：「制定开发计划」「启动本地环境」「后端有哪些表 / 接口」。

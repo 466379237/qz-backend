@@ -115,6 +115,8 @@ import { registerDoTRoutes } from './doT.routes.js';
 import { registerPreTradeReviewRoutes } from './preTradeReview.routes.js';
 // 导入 RAG 个人知识库路由注册函数
 import { registerRagRoutes } from './rag.routes.js';
+// 导入行情数据源管理路由注册函数（/api/v1/data-sources）
+import { registerDataSourceRoutes } from './dataSource.routes.js';
 
 /**
  * 路由汇总注册
@@ -250,4 +252,7 @@ export function registerRoutes(app: Hono) {
 
   // RAG 个人知识库（配置 / 文档 / 分块 / 检索测试）
   registerRagRoutes(app);
+
+  // 行情数据源管理（页面负责增删启停；工作流只负责顺序）
+  registerDataSourceRoutes(app);
 }

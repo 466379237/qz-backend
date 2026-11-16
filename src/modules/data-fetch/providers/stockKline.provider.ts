@@ -1,28 +1,20 @@
 import { logger } from '../../../utils/logger.js';
-// 市场前缀转换收敛至 data-fetch 模块（唯一事实来源）
-import { getMarketPrefix } from '../utils.js';
+import { klineTencentIfzqAdapter, klineTencentProxyAdapter } from '../adapters/klineTencent.adapter.js';
+import { klineSinaAdapter } from '../adapters/klineSina.adapter.js';
 
 /**
  * 股票历史K线服务
- * 数据源：腾讯行情日K接口，免费公开接口，无需 API Key
- * 多源轮换兜底（2026-09-07 修复：主源 web.ifzq.gtimg.cn 被腾讯 WAF 拦截返回 HTML，
- * 导致 K线图/筹码峰/AI复盘收盘价全链路空态）：
+ *
+ * 单源请求/解析已迁到 adapters/（腾讯 ifzq / 腾讯 proxy / 新浪），
+ * 本文件只保留「多源轮换顺序」这一层，公开签名与返回不变：
  *   1. 腾讯主源 web.ifzq.gtimg.cn（前复权 qfqday，volume 单位「手」）
- *   2. 腾讯备用 proxy.finance.qq.com（同结构同单位，实测可用）
+ *   2. 腾讯备用 proxy.finance.qq.com（同结构同单位）
  *   3. 新浪兜底 quotes.sina.cn（不复权，volume 单位「股」→ ÷100 归一为「手」）
- * 三个源任一成功即返回；全部失败保持原行为（getDailyKline 抛异常 / getClosePrice 返回 null）
+ * 三个源任一成功即返回；全部失败保持原行为（getDailyKline 抛异常 / getClosePrice 返回 null）。
  */
 
 /** K线单根结构（volume 统一为「手」口径，与腾讯源一致，下游 formatVolumeText/×100 换算零改动） */
-export interface KlineRow {
-  date: string;
-  open: number;
-  close: number;
-  high: number;
-  low: number;
-  volume: number;
-  amount: number;
-}
+export type KlineRow = import('../adapters/types.js').KlineRowData;
 
 /** 日K拉取结果：rows + 实际命中源名（供门面把真实来源标注到 FetchResult.source） */
 export interface KlineDailyResult {
@@ -37,98 +29,47 @@ export const SOURCE_ID_BY_NAME = {
   '新浪兜底': 'sina-kline',
 } as const;
 
-/** 腾讯 K 线接口返回结构（qfqday/day 均可），每根 [日期,开盘,收盘,最高,最低,成交量(手)] */
-type TencentKlineJson = {
-  data?: Record<string, { qfqday?: string[][]; day?: string[][] }>;
+/** source_key → 中文源名（保持既有 sourceName 口径不变） */
+const SOURCE_LABEL_BY_KEY: Record<string, string> = {
+  'tencent-ifzq': '腾讯主源',
+  'tencent-qq-proxy': '腾讯备用',
+  'sina-kline': '新浪兜底',
 };
-
-/** 新浪 K 线接口返回结构（单根 {day, open, high, low, close, volume}，volume 单位为股） */
-type SinaKlineItem = { day?: string; open?: unknown; high?: unknown; low?: unknown; close?: unknown; volume?: unknown };
 
 export class StockKlineService {
   /**
    * 多源轮换拉取单只股票日K历史（任一源成功即返回）
    * @param stockCode 股票代码（如 600000 / 000063 / 512630 / 159995 / 920002）
    * @param limit 拉取根数（上限 500，调用方已归一）
-   * @param qfq 腾讯接口复权参数（qfq 前复权 / 空=不复权）
+   * @param adjust 复权（qfq 前复权 / none 不复权）
    * @returns { rows, sourceName } 按日期升序 + 实际命中源名；全部源失败时抛出异常
    */
-  private async fetchKlineRows(stockCode: string, limit: number, qfq: string): Promise<KlineDailyResult> {
-    const prefix = getMarketPrefix(stockCode);
-    const sources: Array<{ name: string; url: string; kind: 'tencent' | 'sina' }> = [
-      {
-        name: '腾讯主源',
-        url: `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${prefix}${stockCode},day,,,${limit},${qfq}`,
-        kind: 'tencent',
-      },
-      {
-        name: '腾讯备用',
-        url: `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${prefix}${stockCode},day,,,${limit},${qfq}`,
-        kind: 'tencent',
-      },
-      {
-        name: '新浪兜底',
-        url: `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${prefix}${stockCode}&scale=240&ma=no&datalen=${limit}`,
-        kind: 'sina',
-      },
+  private async fetchKlineRows(
+    stockCode: string,
+    limit: number,
+    adjust: 'qfq' | 'none',
+  ): Promise<KlineDailyResult> {
+    const sources = [
+      { key: 'tencent-ifzq', adapter: klineTencentIfzqAdapter },
+      { key: 'tencent-qq-proxy', adapter: klineTencentProxyAdapter },
+      { key: 'sina-kline', adapter: klineSinaAdapter },
     ];
 
     let lastError: unknown = null;
     for (const source of sources) {
-      try {
-        const rows = await this.fetchFromSource(source.url, source.kind, prefix, stockCode);
-        if (rows.length) {
-          return { rows, sourceName: source.name };
-        }
-        logger.warn(`获取 ${stockCode} K线数据为空（${source.name}）`);
-      } catch (e: any) {
-        lastError = e;
+      const res = await source.adapter.fetchRows(stockCode, limit, adjust);
+      if (res.ok && Array.isArray(res.data) && res.data.length) {
+        return { rows: res.data, sourceName: SOURCE_LABEL_BY_KEY[source.key] ?? source.key };
+      }
+      if (res.ok) {
+        logger.warn(`获取 ${stockCode} K线数据为空（${res.source}）`);
+      } else {
+        lastError = new Error(res.error || 'K线获取失败');
         // WAF 拦截时返回 HTML，json 解析抛 "Unexpected token '<'"；逐个源降级
-        logger.warn(`获取 ${stockCode} K线失败（${source.name}）: ${e?.message || e}`);
+        logger.warn(`获取 ${stockCode} K线失败（${res.source}）: ${res.error}`);
       }
     }
     throw lastError ?? new Error('K线数据源全部不可用');
-  }
-
-  /**
-   * 请求单个数据源并解析为 KlineRow[]（volume 统一归一为「手」）
-   */
-  private async fetchFromSource(url: string, kind: 'tencent' | 'sina', prefix: string, stockCode: string): Promise<KlineRow[]> {
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': kind === 'sina' ? 'https://finance.sina.com.cn/' : 'https://gu.qq.com/',
-      },
-    });
-    // 非 JSON 响应（如 WAF 拦截 HTML）在此抛错，由 fetchKlineRows 降级切源
-    const json = await response.json();
-
-    if (kind === 'sina') {
-      // 新浪返回 [{day, open, high, low, close, volume}]，volume 单位为股 → ÷100 归一为手
-      const arr = Array.isArray(json) ? (json as SinaKlineItem[]) : [];
-      return arr.map((it) => ({
-        date: String(it?.day ?? ''),
-        open: Number(it?.open),
-        close: Number(it?.close),
-        high: Number(it?.high),
-        low: Number(it?.low),
-        volume: (Number(it?.volume) || 0) / 100,
-        amount: 0,
-      }));
-    }
-
-    // 腾讯返回 data.{prefix}{code}.{qfqday|day}，每根 [日期,开盘,收盘,最高,最低,成交量(手)]
-    const node = (json as TencentKlineJson)?.data?.[`${prefix}${stockCode}`];
-    const rows: string[][] = node?.qfqday || node?.day || [];
-    return rows.map(([date, open, close, high, low, volume]) => ({
-      date,
-      open: Number(open),
-      close: Number(close),
-      high: Number(high),
-      low: Number(low),
-      volume: Number(volume),
-      amount: 0,
-    }));
   }
 
   /**
