@@ -1,156 +1,150 @@
 {
-  "fetchedAt": "2026-11-16 14:36:34",
+  "fetchedAt": "2026-11-19 13:06:49",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "银行",
-      "sectorCode": "BK1283",
+      "sectorName": "稀土",
+      "sectorCode": "BK1626",
       "stocks": [
         {
-          "code": "002966",
-          "name": "苏州银行",
-          "changePct": 4.26,
+          "code": "600392",
+          "name": "盛和资源",
+          "changePct": 2.52,
           "analysis": null
         },
         {
-          "code": "600000",
-          "name": "浦发银行",
-          "changePct": 3.08,
+          "code": "600259",
+          "name": "中稀有色",
+          "changePct": 2.35,
           "analysis": null
         },
         {
-          "code": "002142",
-          "name": "宁波银行",
-          "changePct": 2.96,
+          "code": "600111",
+          "name": "北方稀土",
+          "changePct": 2.32,
           "analysis": null
         },
         {
-          "code": "601187",
-          "name": "厦门银行",
-          "changePct": 2.85,
+          "code": "603663",
+          "name": "三祥新材",
+          "changePct": 1.94,
           "analysis": null
         },
         {
-          "code": "601528",
-          "name": "瑞丰银行",
-          "changePct": 2.74,
-          "analysis": null
-        }
-      ],
-      "etfs": [
-        {
-          "code": "512800",
-          "name": "华宝中证银行交易型开放式指数证券投资基金",
-          "changePct": 1.78
-        }
-      ]
-    },
-    {
-      "sectorName": "保险",
-      "sectorCode": "BK0474",
-      "stocks": [
-        {
-          "code": "601601",
-          "name": "中国太保",
-          "changePct": 3.3,
-          "analysis": null
-        },
-        {
-          "code": "601319",
-          "name": "中国人保",
-          "changePct": 2.1,
-          "analysis": null
-        },
-        {
-          "code": "601318",
-          "name": "中国平安",
-          "changePct": 1.47,
-          "analysis": null
-        },
-        {
-          "code": "601628",
-          "name": "中国人寿",
-          "changePct": 0.34,
-          "analysis": null
-        },
-        {
-          "code": "601336",
-          "name": "新华保险",
-          "changePct": 0.06,
+          "code": "300224",
+          "name": "正海磁材",
+          "changePct": 1.64,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "煤炭",
-      "sectorCode": "BK0437",
+      "sectorName": "半导体",
+      "sectorCode": "BK1036",
       "stocks": [
         {
-          "code": "600985",
-          "name": "淮北矿业",
-          "changePct": 4.26,
+          "code": "301348",
+          "name": "蓝箭电子",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "600188",
-          "name": "兖矿能源",
-          "changePct": 3.84,
+          "code": "688691",
+          "name": "灿芯股份",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "600408",
-          "name": "安泰集团",
-          "changePct": 3.66,
+          "code": "688172",
+          "name": "燕东微",
+          "changePct": 16.78,
           "analysis": null
         },
         {
-          "code": "601918",
-          "name": "新集能源",
-          "changePct": 2.8,
+          "code": "688419",
+          "name": "耐科装备",
+          "changePct": 11.6,
           "analysis": null
         },
         {
-          "code": "601898",
-          "name": "中煤能源",
-          "changePct": 2.76,
+          "code": "688249",
+          "name": "晶合集成",
+          "changePct": 11.11,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "白酒",
-      "sectorCode": "BK1277",
+      "sectorName": "证券",
+      "sectorCode": "BK0473",
       "stocks": [
         {
-          "code": "000860",
-          "name": "顺鑫农业",
-          "changePct": 5.85,
+          "code": "002736",
+          "name": "国信证券",
+          "changePct": 2.66,
           "analysis": null
         },
         {
-          "code": "603919",
-          "name": "金徽酒",
-          "changePct": 4.32,
+          "code": "600918",
+          "name": "中泰证券",
+          "changePct": 1.17,
           "analysis": null
         },
         {
-          "code": "000995",
-          "name": "皇台酒业",
-          "changePct": 2.83,
+          "code": "601555",
+          "name": "东吴证券",
+          "changePct": 1.1,
           "analysis": null
         },
         {
-          "code": "600559",
-          "name": "老白干酒",
-          "changePct": 1.3,
+          "code": "000728",
+          "name": "国元证券",
+          "changePct": 1.05,
           "analysis": null
         },
         {
-          "code": "603589",
-          "name": "口子窖",
-          "changePct": 1.02,
+          "code": "600958",
+          "name": "东方证券",
+          "changePct": 0.99,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "非银金融",
+      "sectorCode": "BK1203",
+      "stocks": [
+        {
+          "code": "002736",
+          "name": "国信证券",
+          "changePct": 2.66,
+          "analysis": null
+        },
+        {
+          "code": "000415",
+          "name": "渤海租赁",
+          "changePct": 1.69,
+          "analysis": null
+        },
+        {
+          "code": "601555",
+          "name": "东吴证券",
+          "changePct": 1.24,
+          "analysis": null
+        },
+        {
+          "code": "600958",
+          "name": "东方证券",
+          "changePct": 0.99,
+          "analysis": null
+        },
+        {
+          "code": "600918",
+          "name": "中泰证券",
+          "changePct": 0.97,
           "analysis": null
         }
       ],
@@ -159,74 +153,111 @@
   ],
   "week": [
     {
-      "sectorName": "通信",
-      "sectorCode": "BK1215",
+      "sectorName": "银行",
+      "sectorCode": "BK1283",
       "stocks": [
         {
-          "code": "002148",
-          "name": "北纬科技",
-          "changePct": 10.06,
+          "code": "002966",
+          "name": "苏州银行",
+          "changePct": 1.39,
           "analysis": null
         },
         {
-          "code": "603118",
-          "name": "共进股份",
-          "changePct": 5.31,
+          "code": "002142",
+          "name": "宁波银行",
+          "changePct": 1.14,
           "analysis": null
         },
         {
-          "code": "600776",
-          "name": "东方通信",
-          "changePct": 4.2,
+          "code": "601187",
+          "name": "厦门银行",
+          "changePct": 0.75,
           "analysis": null
         },
         {
-          "code": "600941",
-          "name": "中国移动",
-          "changePct": 2.63,
+          "code": "601998",
+          "name": "中信银行",
+          "changePct": 0.73,
           "analysis": null
         },
         {
-          "code": "601728",
-          "name": "中国电信",
-          "changePct": 2.55,
+          "code": "601939",
+          "name": "建设银行",
+          "changePct": 0.65,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "电子",
-      "sectorCode": "BK1201",
+      "sectorName": "石油石化",
+      "sectorCode": "BK0464",
       "stocks": [
         {
-          "code": "300706",
-          "name": "阿石创",
-          "changePct": 5.95,
+          "code": "000819",
+          "name": "岳阳兴长",
+          "changePct": 8.61,
           "analysis": null
         },
         {
-          "code": "688775",
-          "name": "影石创新",
-          "changePct": 4.84,
+          "code": "000698",
+          "name": "ST沈化",
+          "changePct": 1.4,
           "analysis": null
         },
         {
-          "code": "301583",
-          "name": "托伦斯",
-          "changePct": 4.26,
+          "code": "601233",
+          "name": "桐昆股份",
+          "changePct": 0.28,
           "analysis": null
         },
         {
-          "code": "002045",
-          "name": "国光电器",
-          "changePct": 4.11,
+          "code": "603223",
+          "name": "恒通股份",
+          "changePct": 0.13,
           "analysis": null
         },
         {
-          "code": "688036",
-          "name": "传音控股",
-          "changePct": 3.64,
+          "code": "920088",
+          "name": "科力股份",
+          "changePct": 0.09,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "食品饮料",
+      "sectorCode": "BK0438",
+      "stocks": [
+        {
+          "code": "001219",
+          "name": "青岛食品",
+          "changePct": 9.98,
+          "analysis": null
+        },
+        {
+          "code": "600530",
+          "name": "ST交昂",
+          "changePct": 6.6,
+          "analysis": null
+        },
+        {
+          "code": "600238",
+          "name": "ST椰岛",
+          "changePct": 4.64,
+          "analysis": null
+        },
+        {
+          "code": "002582",
+          "name": "好想你",
+          "changePct": 3.62,
+          "analysis": null
+        },
+        {
+          "code": "603536",
+          "name": "惠发食品",
+          "changePct": 3.13,
           "analysis": null
         }
       ],
@@ -237,70 +268,33 @@
       "sectorCode": "BK0456",
       "stocks": [
         {
-          "code": "300824",
-          "name": "北鼎股份",
-          "changePct": 11.72,
-          "analysis": null
-        },
-        {
-          "code": "002035",
-          "name": "华帝股份",
-          "changePct": 10.12,
+          "code": "002418",
+          "name": "康盛股份",
+          "changePct": 10.14,
           "analysis": null
         },
         {
           "code": "002242",
           "name": "九阳股份",
-          "changePct": 10.02,
+          "changePct": 6.52,
           "analysis": null
         },
         {
-          "code": "000521",
-          "name": "长虹美菱",
-          "changePct": 9.95,
+          "code": "603515",
+          "name": "欧普照明",
+          "changePct": 5.94,
           "analysis": null
         },
         {
-          "code": "002959",
-          "name": "小熊电器",
-          "changePct": 7.58,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "传媒",
-      "sectorCode": "BK0486",
-      "stocks": [
-        {
-          "code": "002425",
-          "name": "凯撒文化",
-          "changePct": 10.1,
+          "code": "000921",
+          "name": "海信家电",
+          "changePct": 3.39,
           "analysis": null
         },
         {
-          "code": "002905",
-          "name": "金逸影视",
-          "changePct": 10,
-          "analysis": null
-        },
-        {
-          "code": "600892",
-          "name": "大晟文化",
-          "changePct": 6.75,
-          "analysis": null
-        },
-        {
-          "code": "601929",
-          "name": "吉视传媒",
-          "changePct": 6.69,
-          "analysis": null
-        },
-        {
-          "code": "301052",
-          "name": "果麦文化",
-          "changePct": 5.88,
+          "code": "002668",
+          "name": "TCL智家",
+          "changePct": 3.05,
           "analysis": null
         }
       ],

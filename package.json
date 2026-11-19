@@ -28,6 +28,7 @@
     "test:ai:approval": "tsx scripts/ai-workflow-approval-smoke.ts",
     "test:ai:prompt": "tsx scripts/ai-prompt-asset-smoke.ts",
     "test:ai:marketdata": "tsx scripts/market-data-workflow-smoke.ts",
+    "test:market-session": "tsx scripts/market-session-check.ts",
     "compare:stock-eval": "tsx scripts/compare-stock-eval.ts",
     "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
     "restore:review-data": "node scripts/restore-review-data.mjs",

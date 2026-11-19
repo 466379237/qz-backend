@@ -160,7 +160,8 @@ export const scheduledPlanController = {
 
       const body = await c.req.json().catch(() => ({}));
       const force = body?.force === true;
-      const result = await scheduledPlanExecutor.execute(userId, existing, 'TASK', undefined, { force });
+      // 手动触发：允许收盘后/数据过时时仍按用户显式意图执行（定时路径仍受门禁约束）
+      const result = await scheduledPlanExecutor.execute(userId, existing, 'TASK', undefined, { force, manual: true });
       await scheduledPlanExecutor.markLastRunDate(id);
       return c.json(success({ ruleId: id, ...result }, '执行完成'));
     } catch (error: any) {

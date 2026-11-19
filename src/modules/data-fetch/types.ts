@@ -19,6 +19,26 @@ export interface SecurityRef {
 /** 数据源等级：L1 权威（收盘/复盘落库）→ L4 合成兜底 */
 export type DataSourceLevel = 'L1' | 'L2' | 'L3' | 'L4';
 
+/** A 股盘中阶段（按北京时间判定） */
+export type MarketPhase = 'PRE_OPEN' | 'MORNING' | 'LUNCH' | 'AFTERNOON' | 'CLOSED' | 'NON_TRADING_DAY';
+
+/**
+ * 取数层市场判断（只回传判断，不阻断取数）
+ *
+ * 为什么放在统一信封里：收盘后与数据过时是「是否还值得评估股市」的公共判断，
+ * 放在 dataFetchOrchestrator 一处产出，避免各业务各写一份时段/新鲜度判定。
+ */
+export interface MarketFreshness {
+  /** 当前所处阶段 */
+  phase: MarketPhase;
+  /** 当前是否允许盘中评估（交易日 09:30–15:00） */
+  evaluationAllowed: boolean;
+  /** 行情数据是否新鲜（仅实时行情判定；K 线/板块等为 null） */
+  fresh: boolean | null;
+  /** 不新鲜原因（fresh=false 时） */
+  staleReason?: string;
+}
+
 /** 统一返参信封 */
 export interface FetchResult<T> {
   success: boolean;
@@ -31,6 +51,8 @@ export interface FetchResult<T> {
   fetchedAt: string;
   /** 失败原因（success=false 时） */
   message?: string;
+  /** 取数时的市场阶段与新鲜度判断 */
+  market?: MarketFreshness;
 }
 
 // ---------------- 实时行情 ----------------

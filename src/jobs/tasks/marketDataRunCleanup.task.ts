@@ -20,7 +20,12 @@ const RUN_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const BATCH_SIZE = 500;
 const MAX_BATCHES = 20;
 
-const MARKET_DATA_WORKFLOW_KEYS = ['market_quote_v1', 'market_kline_v1', 'market_sector_v1'];
+const MARKET_DATA_WORKFLOW_KEYS = [
+  'market_quote_v1',
+  'market_kline_v1',
+  'market_sector_v1',
+  'market_overseas_index_v1',
+];
 
 async function readRetentionDays(): Promise<number> {
   try {

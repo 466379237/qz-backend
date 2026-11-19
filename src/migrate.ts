@@ -2359,6 +2359,23 @@ async function runMigrations() {
       throw error;
     }
 
+    // 219：外盘指数获取工具 + 工作流（data.overseasIndex.fetch / market_overseas_index_v1）
+    try {
+      const overseasMarketStatements = parseSqlFile(join(__dirname, '..', 'migrations', '219SeedOverseasMarketWorkflow.sql'));
+      for (const stmt of overseasMarketStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('219SeedOverseasMarketWorkflow.sql 迁移完成（外盘指数工具 + 工作流，已发布）');
+    } catch (error: any) {
+      logger.error('219SeedOverseasMarketWorkflow 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

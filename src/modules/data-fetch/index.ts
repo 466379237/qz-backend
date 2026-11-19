@@ -80,6 +80,8 @@ export type {
   SecurityRef,
   DataSourceLevel,
   FetchResult,
+  MarketPhase,
+  MarketFreshness,
   QuoteQuery,
   QuoteData,
   KlineQuery,

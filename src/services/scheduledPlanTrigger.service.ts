@@ -243,6 +243,12 @@ export class ScheduledPlanTriggerService {
         }
 
         const out = await scheduledPlanExecutor.execute(rule.userId, rule, role);
+        // 收盘/未开盘等时段门禁跳过：保持 PENDING，不标记今日已执行；
+        // 次日 ensureTodayStatus 跨日重置后按正常时刻执行（避免夜间补跑出「14:35」的假分析）。
+        if (out.windowSkip) {
+          summary.skipped += 1;
+          continue;
+        }
         await this.markRunStatus(rule.id, 'DONE', todayStr);
         await scheduledPlanExecutor.markLastRunDate(rule.id, todayStr);
 

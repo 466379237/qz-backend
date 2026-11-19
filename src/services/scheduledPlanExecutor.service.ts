@@ -8,6 +8,8 @@ import { hotspotService, WeeklyReviewReplayError } from './hotspot.service.js';
 import { hotspotSnapshotService } from '../modules/data-fetch/providers/hotspotSnapshot.provider.js';
 import { hotspotFetchService } from '../modules/data-fetch/providers/hotspotFetch.provider.js';
 import { marketBreadthService } from '../modules/data-fetch/providers/marketBreadth.provider.js';
+import { assessAiWatchDataFreshness, isEvaluationWindow } from '../modules/data-fetch/marketSession.js';
+import { getBeijingParts } from '../utils/beijingTime.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { SCHEDULED_AI_WATCH_WORKFLOW_KEY } from '../modules/ai-workflow/rollout.service.js';
 import { isTradingDay } from '../utils/tradingDays.js';
@@ -16,6 +18,15 @@ import type { HotspotPeriod } from './hotspot.service.js';
 
 /** 定时计划行（执行层入参） */
 export type ScheduledPlanRow = typeof scheduledPlans.$inferSelect;
+
+/** 评估类任务收盘跳过的日志去重（key = ruleId#日期#原因，避免每 60s 刷屏） */
+const evaluationSkipLogged = new Set<string>();
+
+/** 执行选项：force=手动强制重跑；manual=手动触发（可绕过收盘/数据过时门禁） */
+export interface ScheduledExecuteOptions {
+  force?: boolean;
+  manual?: boolean;
+}
 
 /**
  * 判断是否 MySQL 唯一键冲突（1062）
@@ -105,6 +116,8 @@ export function resolveGenerateMonths(
 export interface ScheduledPlanExecuteResult {
   taskType: ScheduledTaskType;
   skipped?: boolean;
+  /** 因「非盘中时段」主动跳过：调用方不应标记今日已执行（保持 PENDING，次日再跑） */
+  windowSkip?: boolean;
   reason?: string;
   planId?: number;
   result?: unknown;
@@ -118,15 +131,27 @@ export class ScheduledPlanExecutorService {
    * 执行单条规则（热点刷新 / 写周计划）
    * @param role TASK=到期任务；REMIND=到期日前一个工作日提醒（仅 MONTHLY 启用提前提醒时）
    * @param dateStr 指定生成日期 YYYY-MM-DD（预生成用）；缺省为今天
+   * @param opts force=手动强制重跑；manual=手动触发（绕过收盘/数据过时门禁）
    */
   async execute(
     userId: number,
     rule: ScheduledPlanRow,
     role: 'TASK' | 'REMIND' = 'TASK',
     dateStr?: string,
-    opts?: { force?: boolean },
+    opts?: ScheduledExecuteOptions,
   ): Promise<ScheduledPlanExecuteResult> {
     const taskType = ((rule as { taskType?: string }).taskType || 'PLAN') as ScheduledTaskType;
+    // 股市评估类任务（热点刷新/盯盘/周分析）只在交易日 09:30–15:00 自动执行；
+    // 收盘后/未开盘/非交易日不再补跑（手动触发由 manual 放行）
+    if (taskType !== 'PLAN' && !opts?.manual && !isEvaluationWindow()) {
+      const reason = '非盘中时段（未开盘/已收盘），不评估股市';
+      const logKey = `${rule.id}#${getBeijingParts().dateKey}#${reason}`;
+      if (!evaluationSkipLogged.has(logKey)) {
+        evaluationSkipLogged.add(logKey);
+        logger.info(`[scheduledPlanExecutor] 定时任务跳过：${rule.name}（${reason}）`);
+      }
+      return { taskType, skipped: true, windowSkip: true, reason };
+    }
     if (taskType === 'HOTSPOT_REFRESH') {
       const result = await this.executeHotspotRefresh(userId, rule.recurValue || 'today');
       return { taskType, result };
@@ -325,10 +350,12 @@ export class ScheduledPlanExecutorService {
    * 数据流：大盘广度(marketBreadthService 新鲜多源链) + 板块热度(refreshForAiQuery) 注入 →
    *        LLM 按 aiTemplate 生成四方向分析 → 落库 scheduled_ai_runs → 前端「今日盯盘」卡片结构化展示。
    * - 交易日门禁：非交易日（周末+法定节假日）直接 skipped，不落库
+   * - 时段门禁：收盘后/未开盘由 execute() 统一拦截（手动触发 manual 放行）
+   * - 数据门禁：大盘广度/热点快照非当日或非实时时跳过，不用过期数据评估股市
    * - 判重：同一规则同一天仅执行一次（定时自动执行默认 SKIP，避免重复消耗 LLM）
    * - force：手动强制重跑时传入，先软删当日该规则旧记录再写入新版本（覆盖「今日已分析」）
    */
-  private async executeAiAnalysis(userId: number, rule: ScheduledPlanRow, opts?: { force?: boolean }) {
+  private async executeAiAnalysis(userId: number, rule: ScheduledPlanRow, opts?: ScheduledExecuteOptions) {
     const db = getDb();
     const todayStr = formatDate(new Date());
     const aiTemplate = ((rule as { aiTemplate?: string | null }).aiTemplate || '').trim();
@@ -408,10 +435,25 @@ export class ScheduledPlanExecutorService {
 
     // ② 今日板块/推荐快照刷新：每次定时任务均重拉板块涨跌并重新打分
     // （同日分值 upsert 覆盖为最新涨跌幅，保证热度与午后行情同步；失败降级旧快照不阻断分析）
+    let hotspotRefresh: Awaited<ReturnType<typeof hotspotFetchService.refreshForAiQuery>> | null = null;
     try {
-      await hotspotFetchService.refreshForAiQuery('today');
+      hotspotRefresh = await hotspotFetchService.refreshForAiQuery('today');
     } catch (e: any) {
       logger.warn(`[scheduledPlanExecutor] 今日热点刷新失败，降级旧快照: ${e?.message || e}`);
+    }
+
+    // ③ 数据新鲜度门禁：大盘广度/热点快照非当日或非实时（stale_snapshot）时不评估，
+    // 避免用过期数据给出误导性盯盘结论；手动触发（manual）按用户显式意图放行。
+    if (!opts?.manual) {
+      const freshness = assessAiWatchDataFreshness({
+        now: new Date(),
+        breadth: marketBreadthService.read(),
+        hotspot: hotspotRefresh,
+      });
+      if (!freshness.fresh) {
+        logger.warn(`[scheduledPlanExecutor] AI 盯盘跳过：数据过时（${freshness.reason}）ruleId=${rule.id}`);
+        return { status: 'SKIP', reason: `数据过时：${freshness.reason}` };
+      }
     }
 
     const userInput = hotspotSnapshotService.enrichUserInput(question, 'today');

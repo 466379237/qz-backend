@@ -4,12 +4,14 @@ import { resolveMarketDataRollout, type MarketDataType } from '../modules/ai-wor
 import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import { resolveSource } from '../modules/data-fetch/sources.js';
 import { classifySecurity } from '../modules/data-fetch/utils.js';
+import { assessQuoteFreshness, buildMarketFreshness } from '../modules/data-fetch/marketSession.js';
 import type {
   CloseQuote,
   DataSourceLevel,
   FetchResult,
   KlineBar,
   KlineQuery,
+  MarketFreshness,
   QuoteData,
   QuoteQuery,
 } from '../modules/data-fetch/types.js';
@@ -88,13 +90,28 @@ async function withSingleFlight<T>(key: string, fn: () => Promise<T>): Promise<T
   return task;
 }
 
-function ok<T>(data: T, source: string | null): FetchResult<T> {
+function ok<T>(data: T, source: string | null, market?: Partial<MarketFreshness>): FetchResult<T> {
   const level = (source ? resolveSource(source)?.level : null) as DataSourceLevel | null;
-  return { success: true, data, source, sourceLevel: level ?? 'L2', fetchedAt: new Date().toISOString() };
+  return {
+    success: true,
+    data,
+    source,
+    sourceLevel: level ?? 'L2',
+    fetchedAt: new Date().toISOString(),
+    market: { ...buildMarketFreshness(), ...market },
+  };
 }
 
 function fail<T = never>(message: string): FetchResult<T> {
-  return { success: false, data: null, source: null, sourceLevel: null, fetchedAt: new Date().toISOString(), message };
+  return {
+    success: false,
+    data: null,
+    source: null,
+    sourceLevel: null,
+    fetchedAt: new Date().toISOString(),
+    message,
+    market: buildMarketFreshness(),
+  };
 }
 
 /** 组装 tool 节点参数（每个源一份，节点用 paramsFrom 直接引用） */
@@ -192,7 +209,12 @@ export const dataFetchOrchestrator = {
           dataDate: quote.dataDate ?? '',
           dataTime: quote.dataTime ?? '',
         };
-        return ok(data, hit.sourceKey);
+        // 统一取数层回传「是否盘中 / 行情是否新鲜」，供评估类链路判断是否需要继续分析
+        const freshness = assessQuoteFreshness({ dataDate: data.dataDate, dataTime: data.dataTime });
+        return ok(data, hit.sourceKey, {
+          fresh: freshness.fresh,
+          ...(freshness.reason ? { staleReason: freshness.reason } : {}),
+        });
       },
     );
   },

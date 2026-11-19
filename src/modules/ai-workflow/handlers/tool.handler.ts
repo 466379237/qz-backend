@@ -26,6 +26,10 @@ import { klineTencentIfzqAdapter, klineTencentProxyAdapter } from '../../data-fe
 import { klineSinaAdapter } from '../../data-fetch/adapters/klineSina.adapter.js';
 import { sectorMxAdapter } from '../../data-fetch/adapters/sectorMx.adapter.js';
 import { sectorEastmoneyAdapter, sectorEastmoneyDelayAdapter } from '../../data-fetch/adapters/sectorEastmoney.adapter.js';
+import {
+  overseasIndexEastmoneyAdapter,
+  overseasIndexEastmoneyDelayAdapter,
+} from '../../data-fetch/adapters/overseasIndexEastmoney.adapter.js';
 
 /**
  * 只读工具执行入口（拆解 T07/T08/T09）
@@ -293,6 +297,47 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     }
 
     return { ok: false, source: sourceKey, error: 'SOURCE_UNSUPPORTED' };
+  },
+
+  /**
+   * 单源外盘指数获取（工作流专用）
+   *
+   * 与 data.quote.fetch 同口径：源不可用/请求失败一律返回 {ok:false}，不抛错，
+   * 否则工作流 branch 的降级边永远走不到（push2 → push2delay）。
+   */
+  'data.overseasIndex.fetch': async (params) => {
+    const sourceKey = String(params.source ?? '').trim();
+    const secids = (Array.isArray(params.secids) ? params.secids : [])
+      .map((secid: unknown) => String(secid ?? '').trim())
+      .filter((secid: string) => /^[0-9]+\.[A-Za-z0-9]+$/.test(secid));
+    if (!secids.length) {
+      throw new ToolCallError(1001, 'INVALID_PARAMS', 'secids 至少需要一个外盘指数代码（如 100.KS11）');
+    }
+    if (secids.length > 10) {
+      throw new ToolCallError(1001, 'INVALID_PARAMS', 'secids 最多 10 个');
+    }
+
+    const usable = await dataSourceService.assertUsable(sourceKey);
+    if (!usable.ok) return { ok: false, source: sourceKey, error: usable.reason };
+    const opts = { timeoutMs: usable.row?.timeoutMs, retry: usable.row?.retryCount };
+
+    const adapters: Record<string, { fetchQuotes: (list: string[], o: any) => Promise<any> }> = {
+      'eastmoney-push2': overseasIndexEastmoneyAdapter,
+      'eastmoney-push2delay': overseasIndexEastmoneyDelayAdapter,
+    };
+    const adapter = adapters[sourceKey];
+    if (!adapter) return { ok: false, source: sourceKey, error: 'SOURCE_UNSUPPORTED' };
+
+    const res = await adapter.fetchQuotes(secids, opts);
+    if (!res.ok) return { ok: false, source: sourceKey, error: res.error };
+
+    // 本地时区时间戳：与项目其它快照展示口径一致，避免前端再转时区
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const fetchedAt =
+      `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ` +
+      `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    return { ok: true, source: sourceKey, quotes: res.data ?? [], fetchedAt };
   },
 
   /**
