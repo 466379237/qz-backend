@@ -10,6 +10,7 @@ import { klineTencentIfzqAdapter, klineTencentProxyAdapter } from '../modules/da
 import { klineSinaAdapter } from '../modules/data-fetch/adapters/klineSina.adapter.js';
 import { sectorMxAdapter } from '../modules/data-fetch/adapters/sectorMx.adapter.js';
 import { sectorEastmoneyDelayAdapter } from '../modules/data-fetch/adapters/sectorEastmoney.adapter.js';
+import { overseasIndexSinaAdapter } from '../modules/data-fetch/adapters/overseasIndexSina.adapter.js';
 
 /**
  * 数据源管理服务
@@ -269,6 +270,9 @@ export const dataSourceService = {
           break;
         case 'mx-data':
           result = await sectorMxAdapter.fetchCloses({ name: '银行', boardCode: 'BK0475' }, opts);
+          break;
+        case 'sina-global':
+          result = await overseasIndexSinaAdapter.fetchQuotes(['100.KS11'], opts);
           break;
         default:
           throw new DataSourceError(`该源暂不支持连通性测试: ${sourceKey}`);

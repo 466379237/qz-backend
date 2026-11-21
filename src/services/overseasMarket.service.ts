@@ -13,15 +13,16 @@ import {
  *
  * 数据链路：接口 → 本服务 → 工作流 market_overseas_index_v1（tool 节点按源降级取数）
  *   - 前端每 60s 轮询，本服务做 60s 内存缓存 + 单飞，保证每分钟最多跑一次工作流；
- *   - 工作流只做「主源 → 延迟镜像 → 失败」编排，不调用 LLM（maxLlmCalls=0）；
+ *   - 工作流只做「新浪 → 东财 → 东财延迟镜像 → 失败」编排，不调用 LLM（maxLlmCalls=0）；
  *   - 取数失败不返回旧快照（不拿过期数据冒充当前），由前端保留上一次已展示结果。
  */
 
 /** 缓存有效期：与前轮轮询间隔一致 */
 const CACHE_TTL_MS = 60_000;
 
-/** 工作流变量优先序：主源 → 延迟镜像 */
+/** 工作流变量优先序：新浪首选 → 东财主源 → 东财延迟镜像 */
 const VAR_ORDER: Array<{ varName: string; source: string }> = [
+  { varName: 'overseasIndexSina', source: 'sina-global' },
   { varName: 'overseasIndexMain', source: 'eastmoney-push2' },
   { varName: 'overseasIndexDelay', source: 'eastmoney-push2delay' },
 ];
@@ -107,6 +108,7 @@ class OverseasMarketService {
     const secids = OVERSEAS_INDICES.map((item) => item.secid);
     const input = {
       paramsBySource: {
+        'sina-global': { source: 'sina-global', secids },
         'eastmoney-push2': { source: 'eastmoney-push2', secids },
         'eastmoney-push2delay': { source: 'eastmoney-push2delay', secids },
       },

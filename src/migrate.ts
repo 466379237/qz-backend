@@ -2376,6 +2376,23 @@ async function runMigrations() {
       throw error;
     }
 
+    // 220：外盘首选源改为新浪全球指数（sina-global）+ 源级重试 + 工作流 v2（新浪 → 东财 → 镜像）
+    try {
+      const overseasSinaStatements = parseSqlFile(join(__dirname, '..', 'migrations', '220SeedOverseasMarketSinaSource.sql'));
+      for (const stmt of overseasSinaStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('220SeedOverseasMarketSinaSource.sql 迁移完成（新浪全球指数源 + 工作流 v2）');
+    } catch (error: any) {
+      logger.error('220SeedOverseasMarketSinaSource 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

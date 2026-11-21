@@ -30,6 +30,7 @@ import {
   overseasIndexEastmoneyAdapter,
   overseasIndexEastmoneyDelayAdapter,
 } from '../../data-fetch/adapters/overseasIndexEastmoney.adapter.js';
+import { overseasIndexSinaAdapter } from '../../data-fetch/adapters/overseasIndexSina.adapter.js';
 
 /**
  * 只读工具执行入口（拆解 T07/T08/T09）
@@ -303,7 +304,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
    * 单源外盘指数获取（工作流专用）
    *
    * 与 data.quote.fetch 同口径：源不可用/请求失败一律返回 {ok:false}，不抛错，
-   * 否则工作流 branch 的降级边永远走不到（push2 → push2delay）。
+   * 否则工作流 branch 的降级边永远走不到（新浪 → 东财 → 东财延迟镜像）。
    */
   'data.overseasIndex.fetch': async (params) => {
     const sourceKey = String(params.source ?? '').trim();
@@ -322,6 +323,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     const opts = { timeoutMs: usable.row?.timeoutMs, retry: usable.row?.retryCount };
 
     const adapters: Record<string, { fetchQuotes: (list: string[], o: any) => Promise<any> }> = {
+      'sina-global': overseasIndexSinaAdapter,
       'eastmoney-push2': overseasIndexEastmoneyAdapter,
       'eastmoney-push2delay': overseasIndexEastmoneyDelayAdapter,
     };

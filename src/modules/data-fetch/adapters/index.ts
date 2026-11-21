@@ -15,12 +15,14 @@ import { klineTencentIfzqAdapter, klineTencentProxyAdapter } from './klineTencen
 import { klineSinaAdapter } from './klineSina.adapter.js';
 import { sectorMxAdapter } from './sectorMx.adapter.js';
 import { sectorEastmoneyAdapter, sectorEastmoneyDelayAdapter } from './sectorEastmoney.adapter.js';
+import { overseasIndexSinaAdapter } from './overseasIndexSina.adapter.js';
 import type { MarketDataCategory } from './types.js';
 
 export * from './types.js';
 export { quoteSinaAdapter, quoteEastmoneyAdapter };
 export { klineTencentIfzqAdapter, klineTencentProxyAdapter, klineSinaAdapter };
 export { sectorMxAdapter, sectorEastmoneyAdapter, sectorEastmoneyDelayAdapter };
+export { overseasIndexSinaAdapter };
 
 /** 可注册源目录（新增源下拉用；与迁移 215 的种子一一对应） */
 export interface SourceCatalogItem {
@@ -40,6 +42,14 @@ export const SOURCE_CATALOG: SourceCatalogItem[] = [
     level: 'L2',
     host: 'hq.sinajs.cn',
     description: '新浪实时行情（GBK 解码），行情首选源',
+  },
+  {
+    sourceKey: 'sina-global',
+    sourceName: '新浪全球指数',
+    category: 'QUOTE',
+    level: 'L2',
+    host: 'hq.sinajs.cn',
+    description: '新浪全球指数（韩/日/美/港），外盘指数首选源',
   },
   {
     sourceKey: 'eastmoney-push2',
@@ -94,6 +104,7 @@ export const SOURCE_CATALOG: SourceCatalogItem[] = [
 /** source_key → adapter（tool 节点按 key 反查） */
 export const SOURCE_ADAPTERS = {
   'sina-hq': quoteSinaAdapter,
+  'sina-global': overseasIndexSinaAdapter,
   'eastmoney-push2': quoteEastmoneyAdapter,
   'tencent-ifzq': klineTencentIfzqAdapter,
   'tencent-qq-proxy': klineTencentProxyAdapter,
