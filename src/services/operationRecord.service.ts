@@ -3,7 +3,7 @@
  * 券商成交明细 Excel 导入存档 + 按日查询（Excel 导入不写股池）
  * 新建复盘「操作记录导入」可按成交日汇总后走完整 uploadSnapshot（更新股池/开关轮）
  */
-import { eq, and, desc, count, isNull, gte, lte, like, inArray, asc, gt } from 'drizzle-orm';
+import { eq, and, desc, count, isNull, gte, lte, like, inArray, asc, gt, lt } from 'drizzle-orm';
 import * as XLSX from 'xlsx';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
@@ -52,7 +52,7 @@ export interface OpsMergePreviewResult {
 }
 
 /** 基准持仓（上一复盘日快照还原的券商成本） */
-interface BaselineHolding {
+export interface BaselineHolding {
   stockCode: string;
   stockName: string;
   qty: number;
@@ -502,6 +502,52 @@ export class OperationRecordService {
   }
 
   /**
+   * 查询 tradeDate 之前最近一次复盘日期（YYYY-MM-DD）
+   *
+   * 为什么需要：买入计划检测可能在「当前复盘已创建」之后重跑，
+   * getLatestReviewDate() 会返回当天、导致连续性校验自我比较失败；
+   * 这里只取严格早于成交日的复盘，保证重复检测可执行。
+   */
+  async getLatestReviewDateBefore(userId: number, tradeDate: string): Promise<string | null> {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) {
+      throw new Error('成交日期格式无效，应为 YYYY-MM-DD');
+    }
+    const db = getDb();
+    const rows = await db
+      .select({ reviewTime: reviewRecords.reviewTime })
+      .from(reviewRecords)
+      .where(and(
+        eq(reviewRecords.userId, userId),
+        isNull(reviewRecords.deletedAt),
+        lt(reviewRecords.reviewTime, new Date(`${tradeDate}T00:00:00`)),
+      ))
+      .orderBy(desc(reviewRecords.reviewTime), desc(reviewRecords.id))
+      .limit(1);
+    if (rows.length === 0) return null;
+    const rt = rows[0].reviewTime;
+    if (rt instanceof Date) {
+      const y = rt.getFullYear();
+      const m = String(rt.getMonth() + 1).padStart(2, '0');
+      const d = String(rt.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+    return String(rt).slice(0, 10);
+  }
+
+  /**
+   * 对外暴露「某日基准持仓」读取（只读）
+   * 用途：买入计划检测需要判断「该标的是上一复盘已持有还是新增」，
+   * 复用既有快照还原口径，避免在检测服务里另写一套成本/数量推算。
+   */
+  async loadBaselineHoldingsForDate(
+    userId: number,
+    prevReviewDate: string | null,
+  ): Promise<Map<string, BaselineHolding>> {
+    if (!prevReviewDate) return new Map();
+    return this.loadBaselineHoldings(userId, prevReviewDate);
+  }
+
+  /**
    * 加载上一复盘日的基准持仓（还原券商成本，剔除资金持有成本摊入）
    */
   private async loadBaselineHoldings(
@@ -749,16 +795,23 @@ export class OperationRecordService {
 
   /**
    * 执行连续性校验 + 成本混合（预检与上传共用）
+   *
+   * @param options.prevReviewDate 显式指定「上一复盘日」；缺省读最近一次复盘。
+   *   买入计划检测在「本次复盘已创建」后重跑时，必须传入早于成交日的复盘日，
+   *   否则会拿当天与自己比较，连续性校验必然失败。
    */
   async buildOpsMergePreview(
     userId: number,
     tradeDate: string,
+    options?: { prevReviewDate?: string | null },
   ): Promise<OpsMergePreviewResult> {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) {
       throw new Error('成交日期格式无效，应为 YYYY-MM-DD');
     }
 
-    const prevReviewDate = await this.getLatestReviewDate(userId);
+    const prevReviewDate = options?.prevReviewDate !== undefined
+      ? options.prevReviewDate
+      : await this.getLatestReviewDate(userId);
     let expectedTradeDate: string | null = null;
     let continuityOk = true;
     let message = '';

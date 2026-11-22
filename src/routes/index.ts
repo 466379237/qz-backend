@@ -117,6 +117,12 @@ import { registerPreTradeReviewRoutes } from './preTradeReview.routes.js';
 import { registerRagRoutes } from './rag.routes.js';
 // 导入行情数据源管理路由注册函数（/api/v1/data-sources）
 import { registerDataSourceRoutes } from './dataSource.routes.js';
+// 股票股感训练路由注册函数（/api/v1/training）
+import { registerTrainingRoutes } from './training.routes.js';
+// 导入买入计划 / 基数路由注册函数（/api/v1/buy-plans）
+import { registerBuyPlanRoutes } from './buyPlan.routes.js';
+// 导入违纪记录路由注册函数（/api/v1/discipline）
+import { registerDisciplineRoutes } from './discipline.routes.js';
 
 /**
  * 路由汇总注册
@@ -255,4 +261,13 @@ export function registerRoutes(app: Hono) {
 
   // 行情数据源管理（页面负责增删启停；工作流只负责顺序）
   registerDataSourceRoutes(app);
+
+  // 买入计划 / 基数（个人复盘：检测 + 登记 + 提醒）
+  registerBuyPlanRoutes(app);
+
+  // 违纪记录（P0：只提醒，不阻断复盘）
+  registerDisciplineRoutes(app);
+
+  // 股票股感训练（服务端撮合 + 五表落库，只下发已揭晓行情）
+  registerTrainingRoutes(app);
 }

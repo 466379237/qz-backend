@@ -2393,6 +2393,105 @@ async function runMigrations() {
       throw error;
     }
 
+    // 221：个人复盘买入计划 / 条件单主表（P0 只记录与成交匹配，不判行情触发）
+    try {
+      const buyPlansStatements = parseSqlFile(join(__dirname, '..', 'migrations', '221CreateBuyPlans.sql'));
+      for (const stmt of buyPlansStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('221CreateBuyPlans.sql 迁移完成（买入计划/条件单）');
+    } catch (error: any) {
+      logger.error('221CreateBuyPlans 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 222：股票基数表（首次成交即基数，做T按未完成数量动态折算）
+    try {
+      const stockBaselinesStatements = parseSqlFile(join(__dirname, '..', 'migrations', '222CreateStockBaselines.sql'));
+      for (const stmt of stockBaselinesStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('222CreateStockBaselines.sql 迁移完成（股票基数）');
+    } catch (error: any) {
+      logger.error('222CreateStockBaselines 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 223：违纪记录表（只提醒，不阻断复盘）
+    try {
+      const disciplineStatements = parseSqlFile(join(__dirname, '..', 'migrations', '223CreateDisciplineViolations.sql'));
+      for (const stmt of disciplineStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('223CreateDisciplineViolations.sql 迁移完成（违纪记录）');
+    } catch (error: any) {
+      logger.error('223CreateDisciplineViolations 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 224：买入计划/违纪检测配置（group=review）
+    try {
+      const buyPlanConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '224SeedBuyPlanConfigs.sql'));
+      for (const stmt of buyPlanConfigStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('224SeedBuyPlanConfigs.sql 迁移完成（4 项 review 配置）');
+    } catch (error: any) {
+      logger.error('224SeedBuyPlanConfigs 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 225：股票股感训练（会话 / 条件单 / 成交明细 / 成交 / 每日快照）
+    try {
+      const trainingStatements = parseSqlFile(join(__dirname, '..', 'migrations', '225CreateStockSenseTraining.sql'));
+      for (const stmt of trainingStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时表/索引已存在（1050/1060/1061），视为已落地跳过
+          if (error?.errno === 1050 || error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('225CreateStockSenseTraining.sql 迁移完成（股感训练五表）');
+    } catch (error: any) {
+      logger.error('225CreateStockSenseTraining 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 226：股票日K本地缓存 + 行情工作流 DB 优先（market_kline_v1 v2）
+    try {
+      const klineCacheStatements = parseSqlFile(join(__dirname, '..', 'migrations', '226AddKlineDbCache.sql'));
+      for (const stmt of klineCacheStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时表/索引/唯一键已存在（1050/1060/1061/1091），视为已落地跳过
+          if (error?.errno === 1050 || error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('226AddKlineDbCache.sql 迁移完成（日K缓存表 + 工作流 v2 + 开关）');
+    } catch (error: any) {
+      logger.error('226AddKlineDbCache 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

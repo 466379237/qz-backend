@@ -1,0 +1,24 @@
+import { Hono } from 'hono';
+import { trainingController } from '../controllers/training.controller.js';
+
+/**
+ * 股感训练路由
+ * 全部接口按用户隔离，鉴权由 routes/index.ts 的全局 authMiddleware 负责
+ */
+export function registerTrainingRoutes(app: Hono) {
+  const router = new Hono();
+
+  // 训练开始前的行情准备（只返回交易日列表与最新收盘价）
+  router.get('/market', (c) => trainingController.getMarket(c));
+
+  router.post('/sessions', (c) => trainingController.createSession(c));
+  router.get('/sessions', (c) => trainingController.listSessions(c));
+  router.get('/sessions/:uuid', (c) => trainingController.getSession(c));
+  router.post('/sessions/:uuid/advance', (c) => trainingController.advance(c));
+  router.post('/sessions/:uuid/trades', (c) => trainingController.manualTrade(c));
+  router.post('/sessions/:uuid/orders', (c) => trainingController.createOrder(c));
+  router.delete('/sessions/:uuid/orders/:orderId', (c) => trainingController.cancelOrder(c));
+  router.delete('/sessions/:uuid', (c) => trainingController.abandonSession(c));
+
+  app.route('/api/v1/training', router);
+}

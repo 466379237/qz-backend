@@ -20,6 +20,7 @@ import { generateUuid } from '../../../utils/uuid.js';
 import { logger } from '../../../utils/logger.js';
 import { validateToolParams } from '../toolSchema.js';
 import { dataSourceService } from '../../../services/dataSource.service.js';
+import { stockDailyBarService } from '../../../services/stockDailyBar.service.js';
 import { quoteSinaAdapter } from '../../data-fetch/adapters/quoteSina.adapter.js';
 import { quoteEastmoneyAdapter } from '../../data-fetch/adapters/quoteEastmoney.adapter.js';
 import { klineTencentIfzqAdapter, klineTencentProxyAdapter } from '../../data-fetch/adapters/klineTencent.adapter.js';
@@ -243,6 +244,25 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     return { ok: false, source: sourceKey, error: 'SOURCE_UNSUPPORTED' };
   },
 
+  /**
+   * 本地日K缓存读取（工作流首节点；未命中返回 ok:false 交给外部源）
+   *
+   * 命中口径统一收在 stockDailyBarService.readCache：
+   * 开关 → 盘后/非交易日 → 条数足够 → 最新交易日不落后。
+   */
+  'data.kline.cache': async (params) => {
+    const code = String(params.code ?? '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      throw new ToolCallError(1001, 'INVALID_PARAMS', 'code 必须是 6 位证券代码');
+    }
+    const limit = Math.min(500, Math.max(1, Number(params.limit ?? 120) || 120));
+    const result = await stockDailyBarService.readCache({ code, limit });
+    if (result.hit) {
+      return { ok: true, source: 'db-cache', code, complete: true, rows: result.rows || [] };
+    }
+    return { ok: false, source: 'db-cache', code, reason: result.reason };
+  },
+
   /** 单源日K获取（工作流专用；失败返回 ok:false 交给 branch 降级） */
   'data.kline.fetch': async (params) => {
     const code = String(params.code ?? '').trim();
@@ -264,9 +284,16 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!adapter) return { ok: false, source: sourceKey, error: 'SOURCE_UNSUPPORTED' };
 
     const res = await adapter.fetchRows(code, limit, 'qfq', opts);
-    return res.ok
-      ? { ok: true, source: sourceKey, rows: res.data ?? [] }
-      : { ok: false, source: sourceKey, error: res.error };
+    if (!res.ok) return { ok: false, source: sourceKey, error: res.error };
+
+    const rows = res.data ?? [];
+    // 取数即缓存：best-effort 回写，失败只告警，绝不影响本次取数结果
+    if (rows.length) {
+      void stockDailyBarService.upsertBars(code, rows, sourceKey).catch((e: any) => {
+        logger.warn(`日K缓存回写失败 ${code}@${sourceKey}: ${e?.message || e}`);
+      });
+    }
+    return { ok: true, source: sourceKey, rows };
   },
 
   /** 单源板块数据获取（工作流专用；妙想返回收盘序列，东财返回 OHLC 日K） */

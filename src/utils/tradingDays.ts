@@ -123,6 +123,26 @@ export function prevTradingDay(dateStr: string): string {
 }
 
 /**
+ * 返回 dateStr 之后第 n 个交易日（n=1 等价于 nextTradingDay）
+ * 用途：买入计划 valid_until = addTradingDays(valid_from, days - 1)。
+ * @param dateStr YYYY-MM-DD
+ * @param n 交易日个数，必须为正整数
+ */
+export function addTradingDays(dateStr: string, n: number): string {
+  if (!DATE_RE.test(dateStr)) {
+    throw new Error(`日期格式无效: ${dateStr}`);
+  }
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`交易日个数必须为正整数: ${n}`);
+  }
+  let cursor = dateStr;
+  for (let i = 0; i < n; i++) {
+    cursor = nextTradingDay(cursor);
+  }
+  return cursor;
+}
+
+/**
  * 最近交易日：dateStr 当天为交易日则返回自身，否则返回上一个交易日
  * @param dateStr 基准日 YYYY-MM-DD，缺省为服务器本地今天
  */

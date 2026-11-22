@@ -41,7 +41,9 @@ const QUOTE_VARS: Array<{ varName: string; sourceKey: string }> = [
   { varName: 'quoteSina', sourceKey: 'sina-hq' },
   { varName: 'quoteEast', sourceKey: 'eastmoney-push2' },
 ];
+// 日K优先序：本地缓存 → 腾讯主源 → 腾讯备用 → 新浪兜底
 const KLINE_VARS: Array<{ varName: string; sourceKey: string }> = [
+  { varName: 'klineCache', sourceKey: 'db-cache' },
   { varName: 'klineIfzq', sourceKey: 'tencent-ifzq' },
   { varName: 'klineProxy', sourceKey: 'tencent-qq-proxy' },
   { varName: 'klineSina', sourceKey: 'sina-kline' },
@@ -261,6 +263,8 @@ export const dataFetchOrchestrator = {
       async (workflowKey) => {
         const input = {
           paramsBySource: buildParamsBySource({
+            // 本地缓存首节点（盘后/非交易日才可能命中，判定在 data.kline.cache 内）
+            'db-cache': { code, limit },
             'tencent-ifzq': { code, limit },
             'tencent-qq-proxy': { code, limit },
             'sina-kline': { code, limit },
@@ -298,6 +302,7 @@ export const dataFetchOrchestrator = {
         const limit = 320;
         const input = {
           paramsBySource: buildParamsBySource({
+            'db-cache': { code: c, limit },
             'tencent-ifzq': { code: c, limit },
             'tencent-qq-proxy': { code: c, limit },
             'sina-kline': { code: c, limit },

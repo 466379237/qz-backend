@@ -1,4 +1,4 @@
-import { mysqlTable, bigint, varchar, text, mediumtext, datetime, decimal, int, boolean, mysqlEnum, date, json, index, unique, customType } from 'drizzle-orm/mysql-core';
+import { mysqlTable, bigint, varchar, text, mediumtext, longtext, datetime, decimal, int, boolean, mysqlEnum, date, json, index, unique, customType } from 'drizzle-orm/mysql-core';
 
 /**
  * 本地时区 DATETIME 列（仅用于由代码写入 Date 的执行时间字段）
@@ -2699,4 +2699,333 @@ export const dataSources = mysqlTable('data_sources', {
   ukDataSourceKey: unique('uk_data_source_key').on(table.sourceKey),
   idxDataSourceCategory: index('idx_data_source_category').on(table.category, table.enabled, table.deletedAt),
 }));
+
+/**
+ * 个人复盘买入计划 / 条件单 buy_plans
+ *
+ * 为什么独立于 weekly_plans：weekly_plans 是周计划/复盘计划载体（action 固定 WATCH），
+ * 语义与生命周期都对不上「次日买入条件单」；混用会让计划完成度统计与条件单状态互相污染。
+ *
+ * P0 边界：只做记录 + 成交匹配，不做行情触发判定（quoteScheduler 无当日最高/最低价，
+ * 也无行情时间戳）；因此 trigger_type 只保留 PRICE_BELOW / PRICE_ABOVE。
+ */
+export const buyPlans = mysqlTable('buy_plans', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  /** 所属用户ID（所有查询按此隔离） */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** STOCK / ETF / CB，决定 tick 与费用 */
+  securityType: varchar('security_type', { length: 16 }).default('STOCK').notNull(),
+  /** 创建该计划的复盘 review_records.id */
+  reviewId: bigint('review_id', { mode: 'number' }),
+  /** 计划创建日（复盘日 T） */
+  planDate: date('plan_date', { mode: 'string' }).notNull(),
+  /** 生效起始交易日（默认 nextTradingDay(plan_date)） */
+  validFrom: date('valid_from', { mode: 'string' }).notNull(),
+  /** 生效截止交易日（含） */
+  validUntil: date('valid_until', { mode: 'string' }).notNull(),
+  /** PRICE_BELOW=低于触发 / PRICE_ABOVE=高于触发 */
+  triggerType: varchar('trigger_type', { length: 16 }).default('PRICE_BELOW').notNull(),
+  triggerPrice: decimal('trigger_price', { precision: 10, scale: 3 }).notNull(),
+  planQty: int('plan_qty').notNull(),
+  planAmount: decimal('plan_amount', { precision: 14, scale: 2 }),
+  /** PENDING / PARTIAL_FILLED / FILLED / CANCELLED */
+  conditionStatus: varchar('condition_status', { length: 16 }).default('PENDING').notNull(),
+  executedQty: int('executed_qty').default(0).notNull(),
+  /** NO_FILL / PARTIAL / FULL / EXCEEDED / UNMATCHED */
+  executionStatus: varchar('execution_status', { length: 16 }).default('NO_FILL').notNull(),
+  note: varchar('note', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+  deletedBy: bigint('deleted_by', { mode: 'number' }),
+}, (table) => ({
+  ukBpUuid: unique('uk_bp_uuid').on(table.uuid),
+  idxBpUserStock: index('idx_bp_user_stock').on(table.userId, table.stockCode, table.planDate),
+  idxBpUserStatus: index('idx_bp_user_status').on(table.userId, table.conditionStatus, table.validFrom),
+}));
+
+/**
+ * 股票基数表 stock_baselines
+ *
+ * 为什么独立成表：基数是「用户 × 标的」的持续状态，不是某张买入计划的属性；
+ * 允许「把某笔做T手动转为基数」，换计划不应丢基线。
+ *
+ * 基数只在三处变更：首次成交 / 计划首次成交 / 手动转基数。
+ * 正T、倒T 不直接改基数，检测时按未完成做T的 (open_qty - close_qty) 动态折算，
+ * 避免每次成交都改基数导致审计丢失与并发漂移。
+ */
+export const stockBaselines = mysqlTable('stock_baselines', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  securityType: varchar('security_type', { length: 16 }).default('STOCK').notNull(),
+  /** 基数数量（首次成交数量或手动设定） */
+  baselineQty: int('baseline_qty').notNull(),
+  /** 基数余额（增量判定的基线） */
+  baselineShareBalance: int('baseline_share_balance').notNull(),
+  baselineTradeDate: date('baseline_trade_date', { mode: 'string' }).notNull(),
+  /** FIRST_TRADE / CARRY / PLAN_FILL / MANUAL / T_RECORD */
+  baselineSource: varchar('baseline_source', { length: 16 }).default('FIRST_TRADE').notNull(),
+  /** SET=有效 / BROKEN=基数不再适用 */
+  status: varchar('status', { length: 16 }).default('SET').notNull(),
+  planId: bigint('plan_id', { mode: 'number' }),
+  note: varchar('note', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukSbUuid: unique('uk_sb_uuid').on(table.uuid),
+  ukSbUserStock: unique('uk_sb_user_stock').on(table.userId, table.stockCode),
+}));
+
+/**
+ * 违纪记录表 discipline_violations
+ *
+ * 口径：违纪只提醒，不阻断复盘、不阻断快照上传。
+ * severity=INFO（提示，如新增股票未建计划）/ WARN（违纪，存量净增仓无法被做T解释）。
+ * 幂等：uk_dv_biz(user_id, trade_date, stock_code, violation_type)，
+ * 重复检测只刷新 delta/操作内容，不回退用户已处理的状态。
+ */
+export const disciplineViolations = mysqlTable('discipline_violations', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 违纪发生日（成交日） */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  detectedAt: datetime('detected_at').notNull(),
+  reviewId: bigint('review_id', { mode: 'number' }),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** UNRECORDED_BUY=新增股票无计划 / UNRECORDED_T=存量净增仓未登记 */
+  violationType: varchar('violation_type', { length: 24 }).notNull(),
+  /** INFO=提示 / WARN=违纪 */
+  severity: varchar('severity', { length: 8 }).default('INFO').notNull(),
+  operationType: varchar('operation_type', { length: 16 }).default('BUY').notNull(),
+  operationTime: varchar('operation_time', { length: 8 }),
+  operationDetail: varchar('operation_detail', { length: 255 }).notNull(),
+  deltaQty: int('delta_qty'),
+  deltaAmount: decimal('delta_amount', { precision: 14, scale: 2 }),
+  baselineId: bigint('baseline_id', { mode: 'number' }),
+  importBatchId: varchar('import_batch_id', { length: 20 }).default('').notNull(),
+  operationRecordIds: json('operation_record_ids'),
+  occurrenceNo: int('occurrence_no').default(1).notNull(),
+  /** PENDING / ACKNOWLEDGED / DISMISSED / WAIVED */
+  status: varchar('status', { length: 16 }).default('PENDING').notNull(),
+  /** P1 预留：ADD_POSITION / T_RECORD / OTHER */
+  classification: varchar('classification', { length: 16 }),
+  resolvedTRecordId: bigint('resolved_t_record_id', { mode: 'number' }),
+  note: varchar('note', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  ukDvUuid: unique('uk_dv_uuid').on(table.uuid),
+  ukDvBiz: unique('uk_dv_biz').on(table.userId, table.tradeDate, table.stockCode, table.violationType),
+  idxDvUserDate: index('idx_dv_user_date').on(table.userId, table.tradeDate, table.status),
+  idxDvStatus: index('idx_dv_status').on(table.userId, table.status, table.detectedAt),
+}));
+
+/**
+ * 股感训练会话 training_session
+ *
+ * 为什么整段日K快照进 bars_json：训练要求「未来行情不提前下发 + 历史可回放」。
+ * 外部行情源会修正复权因子/补数据，若每次推进都重新拉，同一会话的既往结果会变。
+ * 建会话时一次性快照（≤500 根，含起始日前 8 根算 MA8），之后只读本地，回放确定性。
+ * bars_json 只在会话详情接口内部使用，列表接口不返回。
+ */
+export const trainingSession = mysqlTable('training_session', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull(),
+  /** 区间第一个交易日 */
+  startDate: date('start_date', { mode: 'string' }).notNull(),
+  /** 区间最后一个交易日（含） */
+  endDate: date('end_date', { mode: 'string' }).notNull(),
+  /** 当前已揭晓到的交易日；接口只返回 ≤ cursorDate 的K线 */
+  cursorDate: date('cursor_date', { mode: 'string' }).notNull(),
+  initialCash: decimal('initial_cash', { precision: 14, scale: 2 }).notNull(),
+  /** 最大亏损阈值（%） */
+  lossLimit: decimal('loss_limit', { precision: 5, scale: 2 }).default('30.00').notNull(),
+  cash: decimal('cash', { precision: 14, scale: 2 }).notNull(),
+  position: int('position').default(0).notNull(),
+  availablePosition: int('available_position').default(0).notNull(),
+  /** 被卖出类条件单预留的股数 */
+  reservedPosition: int('reserved_position').default(0).notNull(),
+  /** 加权平均成本（含买入费用） */
+  avgCost: decimal('avg_cost', { precision: 12, scale: 3 }).default('0.000').notNull(),
+  peakEquity: decimal('peak_equity', { precision: 14, scale: 2 }).notNull(),
+  maxDrawdown: decimal('max_drawdown', { precision: 6, scale: 2 }).default('0.00').notNull(),
+  realizedPnl: decimal('realized_pnl', { precision: 14, scale: 2 }).default('0.00').notNull(),
+  /** RUNNING / ENDED */
+  status: varchar('status', { length: 16 }).default('RUNNING').notNull(),
+  endReason: varchar('end_reason', { length: 128 }),
+  barsJson: longtext('bars_json').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukTsUuid: unique('uk_ts_uuid').on(table.uuid),
+  idxTsUserStatus: index('idx_ts_user_status').on(table.userId, table.status, table.createdAt),
+}));
+
+/**
+ * 股感训练条件单 training_order
+ *
+ * 为什么不用单一 trigger_price：六种模式（网格/止盈止损/下跌买入/上涨卖出/时间/日涨跌幅）
+ * 的参数差异太大，网格要存边界与格距、时间单要存日期、日涨跌幅要每天按昨收重算。
+ * 统一存 trigger_params/action_params，模式专属字段再冗余成列便于排查。
+ * 创建当天不检测，从下一交易日起按 created_seq 逐笔检测。
+ */
+export const trainingOrder = mysqlTable('training_order', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  sessionId: bigint('session_id', { mode: 'number' }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** grid / tp_sl / dip_buy / rise_sell / time / daily_change */
+  mode: varchar('mode', { length: 16 }).notNull(),
+  /** buy / sell / both */
+  side: varchar('side', { length: 8 }).default('buy').notNull(),
+  /** fixed / all */
+  qtyMode: varchar('qty_mode', { length: 8 }).default('fixed').notNull(),
+  qty: int('qty').default(0).notNull(),
+  triggerParams: json('trigger_params'),
+  actionParams: json('action_params'),
+  fillPriceRule: varchar('fill_price_rule', { length: 64 }),
+  /** once / repeat */
+  repeatPolicy: varchar('repeat_policy', { length: 8 }).default('once').notNull(),
+  maxFills: int('max_fills').default(1).notNull(),
+  dailyFillLimit: int('daily_fill_limit').default(1).notNull(),
+  /** skip / buy_first / sell_first（日线无法判断同日高低点先后） */
+  sameBarPolicy: varchar('same_bar_policy', { length: 16 }).default('skip').notNull(),
+  reservedQty: int('reserved_qty').default(0).notNull(),
+  /** 有效期（交易日），0 = 训练结束前有效 */
+  validDays: int('valid_days').default(0).notNull(),
+  remainingDays: int('remaining_days').default(0).notNull(),
+  /** pending/working/filled/completed/expired/rejected/cancelled/terminated */
+  status: varchar('status', { length: 16 }).default('pending').notNull(),
+  statusReason: varchar('status_reason', { length: 255 }),
+  fills: int('fills').default(0).notNull(),
+  lastFillDate: date('last_fill_date', { mode: 'string' }),
+  /** 重复单成交后需价格反向越过触发线才重新武装，避免连续无脑成交 */
+  armed: boolean('armed').default(true).notNull(),
+  anchorPrice: decimal('anchor_price', { precision: 12, scale: 3 }),
+  tpPrice: decimal('tp_price', { precision: 12, scale: 3 }),
+  slPrice: decimal('sl_price', { precision: 12, scale: 3 }),
+  targetPrice: decimal('target_price', { precision: 12, scale: 3 }),
+  createdDate: date('created_date', { mode: 'string' }).notNull(),
+  createdSeq: int('created_seq').default(0).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukToUuid: unique('uk_to_uuid').on(table.uuid),
+  idxToSessionStatus: index('idx_to_session_status').on(table.sessionId, table.status),
+}));
+
+/**
+ * 股感训练条件单成交明细 training_fill
+ *
+ * 为什么每笔成交单独一条：网格单会分多格成交，订单上的 fills 只有次数，
+ * 复盘要看「第几格、什么价、触发原因」，故按 leg_no 落明细。
+ */
+export const trainingFill = mysqlTable('training_fill', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  sessionId: bigint('session_id', { mode: 'number' }).notNull(),
+  orderId: bigint('order_id', { mode: 'number' }).notNull(),
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  legNo: int('leg_no').default(1).notNull(),
+  side: varchar('side', { length: 8 }).notNull(),
+  price: decimal('price', { precision: 12, scale: 3 }).notNull(),
+  qty: int('qty').notNull(),
+  fee: decimal('fee', { precision: 12, scale: 2 }).default('0.00').notNull(),
+  statusReason: varchar('status_reason', { length: 255 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukTfUuid: unique('uk_tf_uuid').on(table.uuid),
+  idxTfSessionDate: index('idx_tf_session_date').on(table.sessionId, table.tradeDate),
+}));
+
+/**
+ * 股感训练成交记录 training_trade
+ *
+ * 唯一成交事实源：手动单与条件单都写这里，胜率/已实现盈亏/成交笔数只认本表。
+ */
+export const trainingTrade = mysqlTable('training_trade', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  sessionId: bigint('session_id', { mode: 'number' }).notNull(),
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  side: varchar('side', { length: 8 }).notNull(),
+  price: decimal('price', { precision: 12, scale: 3 }).notNull(),
+  qty: int('qty').notNull(),
+  fee: decimal('fee', { precision: 12, scale: 2 }).default('0.00').notNull(),
+  /** 卖出按加权平均成本结转 */
+  realizedPnl: decimal('realized_pnl', { precision: 14, scale: 2 }).default('0.00').notNull(),
+  source: varchar('source', { length: 32 }).notNull(),
+  orderId: bigint('order_id', { mode: 'number' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukTtUuid: unique('uk_tt_uuid').on(table.uuid),
+  idxTtSessionDate: index('idx_tt_session_date').on(table.sessionId, table.tradeDate),
+}));
+
+/**
+ * 股感训练每日账户快照 training_snapshot
+ *
+ * 为什么按日一行：最大回撤必须按「每日收盘总资产」相对历史峰值计算，
+ * 只存最终值无法回放出回撤曲线，也无法做复盘对照。
+ */
+export const trainingSnapshot = mysqlTable('training_snapshot', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  sessionId: bigint('session_id', { mode: 'number' }).notNull(),
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  cash: decimal('cash', { precision: 14, scale: 2 }).notNull(),
+  position: int('position').default(0).notNull(),
+  availablePosition: int('available_position').default(0).notNull(),
+  reservedPosition: int('reserved_position').default(0).notNull(),
+  marketValue: decimal('market_value', { precision: 14, scale: 2 }).default('0.00').notNull(),
+  equity: decimal('equity', { precision: 14, scale: 2 }).notNull(),
+  drawdown: decimal('drawdown', { precision: 6, scale: 2 }).default('0.00').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukTsnapUuid: unique('uk_tsnap_uuid').on(table.uuid),
+  ukTsnapSessionDate: unique('uk_tsnap_session_date').on(table.sessionId, table.tradeDate),
+}));
+
+/**
+ * 股票日K本地缓存 stock_daily_bars
+ *
+ * 为什么落库：行情工作流原本每次请求都打外部源（腾讯/新浪），只有进程内 60s 缓存，
+ * 重启即失效、多实例不共享、历史也无法离线复现。这里按 (code, adjust, trade_date)
+ * 幂等存最近一次取到的日K，工作流首节点先查本表，未命中或数据不够新才走外部源。
+ * 只缓存最近一次请求窗口（≤500 根），更久历史不在本轮范围。
+ */
+export const stockDailyBars = mysqlTable('stock_daily_bars', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 复权口径（当前仅 qfq） */
+  adjustType: varchar('adjust_type', { length: 8 }).default('qfq').notNull(),
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  open: decimal('open', { precision: 12, scale: 3 }).notNull(),
+  high: decimal('high', { precision: 12, scale: 3 }).notNull(),
+  low: decimal('low', { precision: 12, scale: 3 }).notNull(),
+  close: decimal('close', { precision: 12, scale: 3 }).notNull(),
+  /** 成交量（手，与腾讯源口径一致） */
+  volume: bigint('volume', { mode: 'number' }).default(0).notNull(),
+  amount: decimal('amount', { precision: 20, scale: 2 }),
+  /** 最近一次写入的 data_sources.source_key */
+  source: varchar('source', { length: 32 }).default('').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukSdbCodeAdjustDate: unique('uk_sdb_code_adjust_date').on(table.stockCode, table.adjustType, table.tradeDate),
+  idxSdbDate: index('idx_sdb_date').on(table.tradeDate),
+}));
+
 
