@@ -763,6 +763,16 @@ const REWINDABLE_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.OUTPUT_CONTRACT_INVALID.errorCode,
 ]);
 
+/**
+ * 图内是否会真实消耗 LLM：llm 节点，或可能调起子工作流的 workflow 节点。
+ * 行情数据工作流（market_*）只有 tool/branch/rule/end，不应受 LLM 日级配额约束。
+ */
+function definitionConsumesLlm(definition: WorkflowDefinition): boolean {
+  return definition.nodes.some(
+    (node) => node.nodeType === 'llm' || node.nodeType === 'workflow',
+  );
+}
+
 /** 从 root 出发沿 edges 收集全部下游节点（含 root 自身） */
 function collectDownstreamKeys(definition: WorkflowDefinition, root: string): Set<string> {
   const nextOf = new Map<string, string[]>();
@@ -896,12 +906,21 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     if (!isResume) {
       // 日级闸门先判（自然日累计，默认不配置＝不限，关闭时零查询）：
       // 触顶直接 0 消耗失败，并归入配额类错误 → fallbackBlocked=true，调用方不得回落 legacy。
-      const daily = await preflightDailyQuota({ expectedLlmCalls: params.expectedLlmCalls ?? null });
-      if (daily.exceeded) {
-        throw WorkflowError.from(
-          ENGINE_ERRORS.QUOTA_DAILY_EXCEEDED,
-          `日级配额触顶（${daily.reason}）：${daily.detail}；已拒绝启动，本次 LLM 调用 0 次`,
-        );
+      //
+      // 但行情数据获取类工作流（market_*) 全部是 tool/branch，maxLlmCalls=0，
+      // 根本不会消耗 LLM；若对它们也套用「LLM 日级预算」，当天 AI 调用打满后
+      // 所有行情取数都会被连带拒绝（QUOTA_DAILY_EXCEEDED），属于错误耦合。
+      // 因此只有图内真正含 llm 节点（或可能调起子工作流的 workflow 节点）时才执行日级预检。
+      const dailyQuotaApplicable =
+        definitionConsumesLlm(definition) || (params.expectedLlmCalls ?? 0) > 0;
+      if (dailyQuotaApplicable) {
+        const daily = await preflightDailyQuota({ expectedLlmCalls: params.expectedLlmCalls ?? null });
+        if (daily.exceeded) {
+          throw WorkflowError.from(
+            ENGINE_ERRORS.QUOTA_DAILY_EXCEEDED,
+            `日级配额触顶（${daily.reason}）：${daily.detail}；已拒绝启动，本次 LLM 调用 0 次`,
+          );
+        }
       }
       // B0-1 口径统一：maxLlmCalls 与运行时闸门都按「节点尝试次数」计，
       // 预检不再乘多角色调用系数 K（否则 channel_holding_v1 / investment_event_v1 被必然误拦）。

@@ -11,6 +11,7 @@ import { dataFetch } from '../../../data-fetch/index.js';
 import type { CloseQuote } from '../../../data-fetch/types.js';
 import { watchlistService } from '../../../../services/watchlist.service.js';
 import { classifySecurityType, roundPriceByType } from '../../../../utils/securityType.js';
+import { MissingQuoteError, type MissingQuoteItem } from '../../../../utils/missingQuoteError.js';
 // 连涨/连跌/横盘趋势判定纯内核（第四批：已抽入 data-analysis）
 import { detectPriceTrend } from '../priceTrend.provider.js';
 
@@ -61,9 +62,10 @@ export class SnapshotService {
    * 6. 写入/更新 stock_pool 表（复用计算指标）
    * @param content data.md 文本内容
    * @param overwrite 三态：true=先清理同日旧批次再上传；false=同日已存在时抛业务错误（前端预检后的兜底）；undefined（不传）=不校验直接上传（保持历史行为）
+   * @param newListingCodes 用户已确认为「新股/新债」的证券代码：跳过 K 线取价，按上传文本价计入
    * @returns 上传结果
    */
-  async uploadSnapshot(userId: number, content: string, snapshotDateStr?: string, title?: string, overwrite?: boolean): Promise<UploadSnapshotResult> {
+  async uploadSnapshot(userId: number, content: string, snapshotDateStr?: string, title?: string, overwrite?: boolean, newListingCodes?: string[]): Promise<UploadSnapshotResult> {
     const db = getDb();
     const rows = parseMdTable(content);
 
@@ -81,18 +83,33 @@ export class SnapshotService {
     // 快照业务日（YYYY-MM-DD），用于取官方收盘价
     const tradeDateStr = formatLocalDate(snapshotDate);
 
-    // ★ 0. 预取全部官方收盘价（门面 dataFetch.kline.getClose，失败/无行情解包为 null），
-    //      任一只缺失即整体中止，避免半写状态
+    // 用户已确认的新股/新债代码集合（这些代码没有 K 线，跳过取价）
+    const confirmedNewListing = new Set((newListingCodes || []).map(c => String(c).trim()).filter(Boolean));
+
+    // ★ 0. 预取全部官方收盘价（门面 dataFetch.kline.getClose，失败/无行情解包为 null）
+    //      已确认的新股/新债跳过取价；其余任一只缺失则收集后统一抛 4093，由前端确认后重试。
+    //      本段仍早于任何写库/同日清理，保证失败时无半写状态。
     const closeQuoteMap = new Map<string, CloseQuote>();
+    const missingQuotes: MissingQuoteItem[] = [];
     for (const row of rows) {
+      if (confirmedNewListing.has(row.stockCode)) continue;
       const res = await dataFetch.kline.getClose(row.stockCode, tradeDateStr);
       const closeQuote = res.success ? res.data : null;
       if (!closeQuote) {
-        throw new Error(
-          `无法获取 ${row.stockCode}（${row.stockName}）在 ${tradeDateStr} 的官方收盘价，已中止上传。请稍后重试，勿使用文本现价凑数。`
-        );
+        missingQuotes.push({
+          stockCode: row.stockCode,
+          stockName: row.stockName,
+          securityType: classifySecurityType(row.stockCode, row.stockName),
+          quantity: row.quantity,
+          latestPrice: row.latestPrice,
+          costPrice: row.costPrice,
+        });
+        continue;
       }
       closeQuoteMap.set(row.stockCode, closeQuote);
+    }
+    if (missingQuotes.length) {
+      throw new MissingQuoteError(tradeDateStr, missingQuotes);
     }
 
     // ★ 0.5 同日唯一快照校验：一个日期只能有一个快照
@@ -182,15 +199,29 @@ export class SnapshotService {
     let channelMatchedCount = 0;
 
     for (const row of rows) {
-      // ★ 现价权威源：腾讯日K收盘价（预取缓存）；禁止采信上传文本中的现价列
-      const closeQuote = closeQuoteMap.get(row.stockCode)!;
-      if (Number(row.latestPrice) > 0 && Math.abs(Number(row.latestPrice) - closeQuote.close) > 0.001) {
+      // ★ 现价权威源：腾讯日K收盘价（预取缓存）；禁止采信上传文本中的现价列。
+      //   例外：用户已确认的新股/新债（无 K 线）按上传文本价计入。
+      const closeQuote = closeQuoteMap.get(row.stockCode);
+      let latestPrice: number;
+      if (closeQuote) {
+        if (Number(row.latestPrice) > 0 && Math.abs(Number(row.latestPrice) - closeQuote.close) > 0.001) {
+          logger.info(
+            `忽略上传文本现价: ${row.stockCode} 文本=${row.latestPrice}, 接口收盘=${closeQuote.close}(${closeQuote.tradeDate})`
+          );
+        }
+        // 权威收盘价按证券类型舍入（股票 2 位 / ETF·转债 3 位）
+        latestPrice = Number(roundPriceByType(closeQuote.close, row.stockCode));
+      } else {
+        // 无行情且用户已确认新股/新债：文本价优先；新债缺省面值 100；其余回退成本价
+        const securityType = classifySecurityType(row.stockCode, row.stockName);
+        const fallbackPrice = Number(row.latestPrice) > 0
+          ? Number(row.latestPrice)
+          : (securityType === 'CB' ? 100 : Number(row.costPrice) || 0);
+        latestPrice = Number(roundPriceByType(fallbackPrice, row.stockCode));
         logger.info(
-          `忽略上传文本现价: ${row.stockCode} 文本=${row.latestPrice}, 接口收盘=${closeQuote.close}(${closeQuote.tradeDate})`
+          `按新股/新债确认价计入: ${row.stockCode}（${row.stockName}）类型=${securityType}, 价格=${latestPrice}, 快照日=${tradeDateStr}`
         );
       }
-      // 权威收盘价按证券类型舍入（股票 2 位 / ETF·转债 3 位）
-      const latestPrice = Number(roundPriceByType(closeQuote.close, row.stockCode));
 
       // 2. 计算衍生指标（券商成本仅用上传文件成本价，防利滚利；市值/盈亏按接口收盘价）
       const marketValue = Math.round(row.quantity * latestPrice * 100) / 100;
@@ -289,7 +320,11 @@ export class SnapshotService {
         profitMetrics,
         trendResult,
         roundHoldingCost,
-        channelStockMap
+        channelStockMap,
+        // 已确认的新债申购代码（如 713016 百龙发债）无法靠代码前缀识别类型，这里写入正确证券类型
+        confirmedNewListing.has(row.stockCode)
+          ? classifySecurityType(row.stockCode, row.stockName)
+          : undefined,
       );
       if (matched) channelMatchedCount++;
 
@@ -1294,13 +1329,14 @@ export class SnapshotService {
    * @param stockCode 证券代码（用于识别类型）
    * @param costPrice 成本价
    * @param latestPrice 最新价
+   * @param stockName 证券名称（可选；新债申购代码需靠名称识别为 CB）
    * @returns 推荐档位值（如 "3.2/3"），无法计算时返回 null
    */
-  private async calculateGridTier(stockCode: string, costPrice: number, latestPrice: number): Promise<string | null> {
+  private async calculateGridTier(stockCode: string, costPrice: number, latestPrice: number, stockName?: string | null): Promise<string | null> {
     if (!stockCode || !costPrice || costPrice <= 0 || !latestPrice || latestPrice <= 0) return null
 
     // 1. 识别证券类型，选择对应字典
-    const securityType = classifySecurityType(stockCode)
+    const securityType = classifySecurityType(stockCode, stockName)
     const dictKeyMap: Record<string, string> = {
       'ETF': 'grid_trading_etf',
       'CB': 'grid_trading_cb',
@@ -1941,6 +1977,8 @@ export class SnapshotService {
     trend: { trendType: string; trendDays: number },
     roundHoldingCost: number = 0,
     channelStockMap?: Map<string, { channelName: string; buyRange: string | null; stopLossRange: string | null; position: string | null }>,
+    /** 已确认的证券类型（仅新股/新债传入）：写入 stock_pool.securityType，保证转债/ETF 分页正确 */
+    securityTypeOverride?: 'STOCK' | 'ETF' | 'CB',
   ): Promise<boolean> {
     const db = getDb();
     // 从数据字典读取回跌线默认值（metrics 中缺失时兜底，虽然上游已修复但保留双重保险）
@@ -1983,12 +2021,17 @@ export class SnapshotService {
       // 本轮累计资金持有成本
       roundHoldingCost: roundHoldingCost.toString(),
       // 网格交易推荐档位（自动计算，按证券类型分流）
-      gridTier: await this.calculateGridTier(stockCode, costPrice, latestPrice),
+      gridTier: await this.calculateGridTier(stockCode, costPrice, latestPrice, stockName),
       // 股价趋势（每次上传时同步更新）
       trendType: trend.trendType,
       trendDays: trend.trendDays,
       updatedAt: new Date(),
     };
+
+    // 已确认的新股/新债：写入正确证券类型（新债申购代码无法靠前缀识别）
+    if (securityTypeOverride) {
+      poolData.securityType = securityTypeOverride;
+    }
 
     // ★ 渠道商回填：仅当 stockSource 为空时兜底；已有值则保留（用户手动设置优先级最高）
     let actuallyMatched = false;

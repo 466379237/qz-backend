@@ -1,6 +1,7 @@
 import { Context } from 'hono';
 import { getCurrentUserId } from '../utils/auth.js';
 import { stockPoolService } from '../services/stockPool.service.js';
+import { activeEtfService } from '../modules/data-analysis/providers/business/activeEtf.provider.js';
 import { tradingRoundService } from '../services/tradingRound.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
@@ -28,6 +29,18 @@ export const stockPoolController = {
     } catch (error: any) {
       logger.error('查询股池失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** 股池 ETF 类型映射（主动/被动，只读；供 ETF 页展示标记，10 分钟缓存） */
+  async getEtfTypes(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const result = await activeEtfService.classifyPoolEtfs(userId);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('查询 ETF 类型失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },
 

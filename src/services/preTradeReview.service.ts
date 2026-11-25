@@ -318,7 +318,7 @@ class PreTradeReviewService {
       throw new PreTradeReviewError(2001, '今天不是交易日，无需复习');
     }
     if (!session) {
-      throw new PreTradeReviewError(2001, '当前不在复习时段（上午 00:00-11:29，下午 13:00-14:59）');
+      throw new PreTradeReviewError(2001, '当前不在复习时段（上午 09:00-11:29，下午 13:00-14:59）');
     }
     if (payload.session !== session) {
       throw new PreTradeReviewError(2001, '复习时段已变化，请刷新后重试');

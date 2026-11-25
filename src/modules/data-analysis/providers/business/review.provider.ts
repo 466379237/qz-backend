@@ -19,6 +19,7 @@ import {
   SECURITY_TYPE_LABEL,
   SECURITY_TYPE_FOCUS,
 } from '../../../../utils/securityType.js';
+import { MissingQuoteError, type MissingQuoteItem } from '../../../../utils/missingQuoteError.js';
 import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../../../../types/index.js';
 import { dataFetch } from '../../../data-fetch/index.js';
 import { stockHolderService } from '../../../data-fetch/providers/stockHolder.provider.js';
@@ -28,6 +29,7 @@ import { hotspotSnapshotService } from '../../../data-fetch/providers/hotspotSna
 import { stockSectorService } from '../../../data-fetch/providers/stockSector.provider.js';
 import { buildTechIndicatorSnapshot, FUNCTIONAL_DIMENSION_HINT } from '../techIndicatorSnapshot.provider.js';
 import { stockPoolService } from '../../../../services/stockPool.service.js';
+import { activeEtfService } from './activeEtf.provider.js';
 import {
   stockEvalService,
   WATCHLIST_PURCHASE_SUGGEST_VALUES,
@@ -697,6 +699,51 @@ export class ReviewService {
       throw new Error(`快照批次 ${data.batchId} 不存在，请重新上传`);
     }
 
+    // 从 holding_snapshots 读取数据写入 review_holdings（只取 quantity > 0 的真实持仓）
+    // 现价再次以腾讯日K收盘价为准（防止旧快照仍是文本价），并重算市值/盈亏
+    const validSnapshots = snapshots.filter(s => Number(s.quantity) > 0);
+    const tradeDateHint = toDateStr(reviewTime)
+      || toDateStr(validSnapshots[0]?.snapshotDate as any);
+
+    // ★ 取价前置：必须在插入复盘主表之前完成，缺失时抛 4093 由前端确认，
+    //   避免留下「有复盘记录但没有持股明细」的空复盘。
+    const confirmedNewListing = new Set(
+      (data.newListingCodes || []).map(c => String(c).trim()).filter(Boolean),
+    );
+    const quoteMap = new Map<string, number>();
+    const missingQuotes: MissingQuoteItem[] = [];
+    for (const snap of validSnapshots) {
+      const code = String(snap.stockCode || '').trim();
+      if (!code) continue;
+      if (confirmedNewListing.has(code)) {
+        // 已确认新股/新债：不请求 K 线，按快照价（上传时已按确认价落库）计入
+        const snapPrice = Number(snap.latestPrice) || 0;
+        const securityType = classifySecurityType(code, snap.stockName);
+        const fallbackPrice = snapPrice > 0
+          ? snapPrice
+          : (securityType === 'CB' ? 100 : Number(snap.costPrice) || 0);
+        quoteMap.set(code, fallbackPrice);
+        continue;
+      }
+      const closeRes = await dataFetch.kline.getClose(code, tradeDateHint);
+      const closeQuote = closeRes.success ? closeRes.data : null;
+      if (!closeQuote) {
+        missingQuotes.push({
+          stockCode: code,
+          stockName: String(snap.stockName || ''),
+          securityType: classifySecurityType(code, snap.stockName),
+          quantity: Number(snap.quantity) || 0,
+          latestPrice: Number(snap.latestPrice) || 0,
+          costPrice: Number(snap.costPrice) || 0,
+        });
+        continue;
+      }
+      quoteMap.set(code, closeQuote.close);
+    }
+    if (missingQuotes.length) {
+      throw new MissingQuoteError(tradeDateHint || '复盘日', missingQuotes);
+    }
+
     const insertData: Record<string, any> = {
       uuid: generateUuid(),
       userId,
@@ -717,12 +764,6 @@ export class ReviewService {
 
     const reviewId = result[0]?.id;
     logger.info(`复盘记录已创建: id=${reviewId}, title=${data.title}, batchId=${data.batchId}`);
-
-    // 从 holding_snapshots 读取数据写入 review_holdings（只取 quantity > 0 的真实持仓）
-    // 现价再次以腾讯日K收盘价为准（防止旧快照仍是文本价），并重算市值/盈亏
-    const validSnapshots = snapshots.filter(s => Number(s.quantity) > 0);
-    const tradeDateHint = toDateStr(reviewTime)
-      || toDateStr(validSnapshots[0]?.snapshotDate as any);
 
     // 一次性预取 stock_pool 中本批股票的 股票来源 + 渠道商 3 字段
     // 创建复盘时以"快照固化"方式写入 review_holdings，避免后续完全依赖前端兜底
@@ -761,14 +802,7 @@ export class ReviewService {
     for (const snap of validSnapshots) {
       const qty = Number(snap.quantity) || 0;
       const costPrice = Number(snap.costPrice) || 0;
-      const closeRes = await dataFetch.kline.getClose(snap.stockCode, tradeDateHint);
-      const closeQuote = closeRes.success ? closeRes.data : null;
-      if (!closeQuote) {
-        throw new Error(
-          `无法获取 ${snap.stockCode} 在 ${tradeDateHint || '复盘日'} 的官方收盘价，已中止创建复盘`
-        );
-      }
-      const latestPrice = closeQuote.close;
+      const latestPrice = quoteMap.get(String(snap.stockCode || '').trim()) ?? 0;
       // 跌破止损价检测：现价低于股池止损价时，记录待转入关注并打标（best-effort，不阻断复盘创建）
       const poolRow = stockSourceMap.get(snap.stockCode);
       const stopLossPrice = Number(poolRow?.stopLossPrice) || 0;
@@ -2197,7 +2231,7 @@ export class ReviewService {
         if (!code || !h.id) continue;
 
         // 按证券类型选择 智能体（未配置类型模式时回退股票模式），并记录实际使用模式快照
-        const type = classifySecurityType(code);
+        const type = classifySecurityType(code, h.stockName);
         const typeMode = modesByType[type] || modesByType.STOCK || mode;
         const usedIdx = usedAiModes.findIndex((u) => u.type === type);
         if (usedIdx >= 0) {
@@ -2796,7 +2830,7 @@ export class ReviewService {
 
     // 启用战法清单（AI 战法维度唯一事实来源：strategies 表）
     const enabledStrategyMetas = await strategyIndicatorService.getEnabledStrategyMetas(userId);
-    const type = classifySecurityType(String(h.stockCode || ''));
+    const type = classifySecurityType(String(h.stockCode || ''), h.stockName);
     const typeMode = modesByType[type] || modesByType.STOCK || mode;
 
     // 单股 AI 分析同样走 review_stock_v1（单元素扇出），不再直连大模型
@@ -3026,6 +3060,14 @@ export class ReviewService {
       .where(and(eq(reviewRecords.id, reviewId), isNull(reviewRecords.deletedAt)));
 
     logger.info(`持股复盘批量完成: reviewId=${reviewId}, 共 ${holdingIds.length} 只`);
+
+    // 个人复盘第5环节：完成后触发主动ETF采集（先落 RUNNING 再后台跑，避免前端立刻读取时重复触发）
+    try {
+      await activeEtfService.startReview(userId, reviewId);
+    } catch (error: any) {
+      logger.warn(`主动ETF采集触发失败(后台): reviewId=${reviewId}, error=${error?.message || error}`);
+    }
+
     return this.getReviewById(userId, reviewId);
   }
 

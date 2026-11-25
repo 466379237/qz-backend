@@ -9,13 +9,24 @@ import type {
   ManualTradeDto,
 } from '../types/training.js';
 
-/** 业务异常按 4001 返回，其余按 5000 */
+const QUOTA_HINT = '行情数据服务今日调用额度已用尽，请稍后重试';
+
+/** 把行情链路的技术错误收敛成人话；非行情错误保持原业务文案 */
+function sanitizeTrainingMessage(message: string): string {
+  const text = String(message || '');
+  if (/QUOTA_DAILY_EXCEEDED/i.test(text)) return QUOTA_HINT;
+  if (/工作流\s+\S+\s+执行失败|数据获取失败/.test(text)) return '行情数据暂时不可用，请稍后重试';
+  return text;
+}
+
+/** 业务异常按 4001 返回；行情取数不可用单独用 4002，其余按 5000 */
 function handleError(c: Context, error: any, scene: string) {
   if (error instanceof TrainingBizError) {
-    return c.json(fail(4001, error.message));
+    const friendly = sanitizeTrainingMessage(error.message);
+    return c.json(fail(friendly !== error.message ? 4002 : 4001, friendly));
   }
   logger.error(`${scene}失败:`, error?.message || error);
-  return c.json(fail(5000, error?.message || `${scene}失败`));
+  return c.json(fail(5000, `${scene}失败，请稍后重试`));
 }
 
 /**
@@ -117,6 +128,25 @@ export const trainingController = {
       return c.json(success(data, '已撤单'));
     } catch (error: any) {
       return handleError(c, error, '撤销条件单');
+    }
+  },
+
+  /** POST /api/v1/training/sessions/:uuid/orders/:orderId/extend { days } */
+  async extendOrder(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const orderId = Number(c.req.param('orderId'));
+      if (!Number.isFinite(orderId)) return c.json(fail(4001, '条件单 ID 非法'));
+      const body = await c.req.json<{ days?: number }>().catch(() => ({ days: 0 }));
+      const data = await trainingService.extendOrder(
+        userId,
+        c.req.param('uuid'),
+        orderId,
+        Number(body?.days),
+      );
+      return c.json(success(data, '已延期'));
+    } catch (error: any) {
+      return handleError(c, error, '延期条件单');
     }
   },
 

@@ -898,6 +898,7 @@ export class OperationRecordService {
     tradeDate: string,
     title?: string,
     overwrite?: boolean,
+    newListingCodes?: string[],
   ): Promise<UploadSnapshotResult> {
     const preview = await this.buildOpsMergePreview(userId, tradeDate);
 
@@ -932,7 +933,7 @@ export class OperationRecordService {
         ` overwrite=${String(overwrite)}`
     );
 
-    return snapshotService.uploadSnapshot(userId, content, tradeDate, title, overwrite);
+    return snapshotService.uploadSnapshot(userId, content, tradeDate, title, overwrite, newListingCodes);
   }
 }
 

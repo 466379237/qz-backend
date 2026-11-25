@@ -36,6 +36,8 @@ export function registerDoTRoutes(app: Hono) {
   // 聊天登记（P1：解析 + 预览；落库复用 POST /records；静态路径无 :id 冲突）
   router.post('/chat/parse', (c) => doTController.chatParse(c));
   router.post('/chat/preview', (c) => doTController.chatPreview(c));
+  // 卖出做T提示（复盘页聊天式引导；静态路径，先于 /records/:id 注册）
+  router.get('/sell-hint', (c) => doTController.getSellHint(c));
   // 静态子路径必须先注册，避免被 /records/:id 吞掉
   router.patch('/records/condition-order', (c) => doTController.markConditionOrder(c));
 

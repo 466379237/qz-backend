@@ -43,6 +43,8 @@ export const DATA_SOURCES: DataSourceMeta[] = [
   { id: 'local-db', level: 'L2', host: 'local', priority: 1, timeoutMs: 0, retry: 0, remark: '本地库查询（代码/名称精确匹配）' },
   { id: 'eastmoney-datacenter', level: 'L2', host: 'datacenter-web.eastmoney.com', priority: 12, timeoutMs: 8000, retry: 0, remark: '东财 datacenter（股东户数/融资融券）' },
   { id: 'eastmoney-f10', level: 'L2', host: 'emweb.securities.eastmoney.com', priority: 16, timeoutMs: 8000, retry: 0, remark: '东财 F10 股东研究（holder 兜底）' },
+  { id: 'eastmoney-fundmobapi', level: 'L2', host: 'fundmobapi.eastmoney.com', priority: 17, timeoutMs: 8000, retry: 0, remark: '东财基金基本信息/前十大持仓（主动ETF判定与兜底）' },
+  { id: 'eastmoney-fundf10', level: 'L2', host: 'fundf10.eastmoney.com', priority: 18, timeoutMs: 8000, retry: 0, remark: '东财基金 F10 股票投资明细（全部披露持仓）' },
 ];
 
 /** 按 id 取数据源元信息，未注册返回 undefined */

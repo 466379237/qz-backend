@@ -23,6 +23,9 @@ export function registerReviewRoutes(app: Hono) {
   review.get('/:id/channel-holding-check', (c) => reviewController.getChannelHoldingCheck(c));
   review.post('/:id/channel-holding-check/run-ai', (c) => reviewController.runChannelHoldingCheckAi(c));
   review.put('/:id/channel-holding-check', (c) => reviewController.saveChannelHoldingCheck(c));
+  // 主动ETF（个人复盘第5环节）：读取结果 / 手动重新采集
+  review.get('/:id/active-etf-check', (c) => reviewController.getActiveEtfCheck(c));
+  review.post('/:id/active-etf-check/run', (c) => reviewController.runActiveEtfCheck(c));
   review.get('/:id', (c) => reviewController.getReviewDetail(c));
   review.put('/:id', (c) => reviewController.updateReview(c));
   review.delete('/:id', (c) => reviewController.deleteReview(c));

@@ -96,4 +96,34 @@ export const buyPlanController = {
       return c.json(fail(1001, error.message || '设置失败'));
     }
   },
+
+  /** GET /api/v1/buy-plans/share-quantity?stockCode= */
+  async getShareQuantity(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const stockCode = String(c.req.query('stockCode') ?? '').trim();
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, '股票代码需为 6 位数字'));
+      const data = await buyPlanBaselineService.listStockShareQuantity(userId, stockCode);
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('查询持股数量口径失败:', error.message);
+      return c.json(fail(error?.code === 1001 ? 1001 : 5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /** POST /api/v1/buy-plans/baseline/convert */
+  async convertDoTToBaseline(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json();
+      const data = await buyPlanBaselineService.convertDoTToBaseline(userId, body ?? {});
+      return c.json(success(data, '已转为基数'));
+    } catch (error: any) {
+      const code = error?.code === 1001 || error?.code === 1005 || error?.code === 2001
+        ? error.code
+        : 2001;
+      logger.error('做T转基数失败:', error.message);
+      return c.json(fail(code, error.message || '转换失败'));
+    }
+  },
 };

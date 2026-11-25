@@ -155,6 +155,11 @@ export class StockDailyBarService {
     return { hit: true, rows };
   }
 
+  /** 供取数兜底/运维判断：缓存总开关是否开启 */
+  async isCacheEnabled(): Promise<boolean> {
+    return isCacheEnabled();
+  }
+
   /** 供测试/运维在改完配置后立即生效（清掉 60s memo） */
   resetConfigMemo(): void {
     configMemo = null;

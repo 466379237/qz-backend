@@ -18,6 +18,7 @@ import { lookupProvider } from './providers/lookup.provider.js';
 import { selfSelectProvider } from './providers/selfSelect.provider.js';
 import { sectorProvider } from './providers/sector.provider.js';
 import { boardKlineProvider } from './providers/boardKline.provider.js';
+import { etfFundProvider } from './providers/etfFund.provider.js';
 import { DATA_SOURCES, resolveSource } from './sources.js';
 
 /**
@@ -68,6 +69,8 @@ export const dataFetch = {
     getEastmoneyBoardKline: async (boardCode: string) =>
       (await loadOrchestrator()).dataFetchOrchestrator.getBoardKline(boardCode),
   },
+  /** 基金（ETF）基本信息 / 全部披露持仓 / 前十大兜底 */
+  etfFund: etfFundProvider,
   /** 数据源等级注册表（只读元信息） */
   sources: {
     list: () => DATA_SOURCES,
@@ -104,5 +107,6 @@ export type {
   StockRecentNewsItem,
 } from './providers/news.provider.js';
 export type { BoardKlineBar, MxBoardClose } from './providers/boardKline.provider.js';
+export type { EtfFundBasicInfo, EtfHoldingItem, EtfHoldingsResult } from './providers/etfFund.provider.js';
 
 export { classifySecurity, getMarketPrefix, isLikelyGarbledName } from './utils.js';

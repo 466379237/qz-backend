@@ -37,6 +37,8 @@ export function registerStockPoolRoutes(app: Hono) {
   sp.post('/', (c) => stockPoolController.create(c));
   // POST /api/stockPool/backfill-sectors - 批量补齐板块（静态路径，需在 /:stockCode 之前）
   sp.post('/backfill-sectors', (c) => stockPoolController.backfillSectors(c));
+  // GET /api/stockPool/etf-types - 股池 ETF 主动/被动分类（只读，静态路径需在 /:stockCode 之前）
+  sp.get('/etf-types', (c) => stockPoolController.getEtfTypes(c));
 
   // GET /api/stockPool/:stockCode - 按股票代码查询（放后面避免吞掉 roundRecords）
   sp.get('/:stockCode', (c) => stockPoolController.getByStockCode(c));

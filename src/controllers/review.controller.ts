@@ -2,6 +2,7 @@ import { Context } from 'hono';
 import { eq, and, isNull } from 'drizzle-orm';
 import { getCurrentUserId } from '../utils/auth.js';
 import { reviewService } from '../modules/data-analysis/providers/business/review.provider.js';
+import { activeEtfService } from '../modules/data-analysis/providers/business/activeEtf.provider.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getDb } from '../config/database.js';
@@ -66,6 +67,10 @@ export const reviewController = {
       const userId = getCurrentUserId(c);
       const body = await c.req.json();
       const { title, reviewTime, content, note, batchId, overallFeeling, positionPercent } = body;
+      // 已确认的新股/新债代码（无 K 线时用快照价计入），非法值过滤掉
+      const newListingCodes = Array.isArray(body.newListingCodes)
+        ? body.newListingCodes.map((c: any) => String(c).trim()).filter((c: string) => /^\d{6}$/.test(c))
+        : undefined;
 
       if (!title) return c.json(fail(1001, '标题不能为空'));
 
@@ -77,9 +82,14 @@ export const reviewController = {
         batchId,
         overallFeeling,
         positionPercent,
+        newListingCodes,
       });
       return c.json(success(result, '创建成功'));
     } catch (error: any) {
+      // 无行情证券（新股/新债）→ 4093 + 缺失清单，前端确认后带 newListingCodes 重试
+      if (error?.code === 4093) {
+        return c.json(fail(4093, error.message || '存在无行情证券，请确认是否新股/新债', error.data));
+      }
       logger.error('创建复盘失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
     }
@@ -462,6 +472,44 @@ export const reviewController = {
       return c.json(success(result, '已保存'));
     } catch (error: any) {
       logger.error('保存渠道商持仓检查失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /**
+   * 主动ETF检查结果（个人复盘第5环节）
+   * 支持 ?uuid= 与数字 id；结果不存在时返回 null，由前端决定是否触发采集。
+   */
+  async getActiveEtfCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const result = await activeEtfService.getCheck(userId, id);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('获取主动ETF检查结果失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /** 触发主动ETF采集（异步执行，立即返回 RUNNING；进行中重复触发返回 1009） */
+  async runActiveEtfCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const uuidParam = c.req.query('uuid');
+      const id = uuidParam
+        ? await getReviewIdByUuid(userId, uuidParam)
+        : parseInt(c.req.param('id'));
+      const result = await activeEtfService.startReview(userId, id);
+      if (result.alreadyRunning) {
+        return c.json(fail(1009, '主动ETF采集进行中，请稍后刷新'));
+      }
+      return c.json(success(result, '主动ETF采集已启动'));
+    } catch (error: any) {
+      logger.error('触发主动ETF采集失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },

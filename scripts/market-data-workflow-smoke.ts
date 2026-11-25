@@ -104,10 +104,12 @@ async function main() {
     );
   }
 
-  section('4. 系统级开关（默认关闭，不接白名单）');
+  section('4. 系统级路由（全量走工作流，无灰度开关）');
   for (const type of ['QUOTE', 'KLINE', 'SECTOR'] as MarketDataType[]) {
     const decision = await resolveMarketDataRollout(type);
-    check(decision.useWorkflow === false, `${type} 默认走 legacy`, decision);
+    // 现状：行情数据恒走工作流（legacy 回落已移除），失败策略固定 fail_fast
+    check(decision.reason === 'enabled', `${type} 恒走工作流`, decision);
+    check(decision.fallbackPolicy === 'fail_fast', `${type} 失败不回落 legacy`, decision);
     check(decision.workflowKey === `market_${type.toLowerCase()}_v1`, `${type} workflowKey 映射正确`, decision.workflowKey);
   }
 

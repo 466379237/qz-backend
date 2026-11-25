@@ -223,6 +223,31 @@ async function main(): Promise<void> {
     assert.equal(afterCancel.session.reservedPosition, 0);
     check('撤单释放预留持仓');
 
+    // 6.5) 创建回落卖出（一次性卖出应预留 100 股，targetPrice 复用为监控价）
+    const closePrice = Number(day2.bars[day2.bars.length - 1].close);
+    const pullback = expectOk(
+      await api(token, 'POST', `/api/v1/training/sessions/${sessionUuid}/orders`, {
+        mode: 'pullback_sell',
+        qty: 100,
+        validDays: 5,
+        params: { monitorPrice: closePrice * 1.05, pullbackPct: 3, priceMode: 'trigger' },
+      }),
+      '创建回落卖出',
+    );
+    const pullbackOrder = pullback.orders.find((item: any) => item.mode === 'pullback_sell');
+    assert.ok(pullbackOrder, '应返回回落卖出条件单');
+    assert.equal(pullbackOrder.side, 'sell');
+    assert.equal(pullbackOrder.reservedQty, 100);
+    assert.ok(pullbackOrder.targetPrice > 0);
+    assert.ok(pullbackOrder.validFrom && pullbackOrder.validTo, '应返回有效期限起止日期');
+    check('回落卖出创建成功并预留持仓');
+
+    // 撤掉回落卖出，避免影响后续放弃训练断言
+    expectOk(
+      await api(token, 'DELETE', `/api/v1/training/sessions/${sessionUuid}/orders/${pullbackOrder.id}`),
+      '撤销回落卖出',
+    );
+
     // 7) 越权访问他人会话
     expectFail(
       await api(otherToken, 'GET', `/api/v1/training/sessions/${sessionUuid}`),

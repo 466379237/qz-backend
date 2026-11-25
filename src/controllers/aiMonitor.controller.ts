@@ -94,4 +94,18 @@ export const aiMonitorController = {
       return c.json(fail(5000, '服务器内部错误'));
     }
   },
+
+  /** GET /api/v1/ai-monitor/alerts —— 系统告警列表（最近 N 条，按时间倒序） */
+  async listAlerts(c: Context) {
+    try {
+      const list = await aiMonitorService.listAlerts({
+        limit: parseOptionalNumber(c, 'limit'),
+        alertType: c.req.query('alertType') || undefined,
+      });
+      return c.json(success(list));
+    } catch (error: any) {
+      logger.error('查询系统告警列表失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
 };

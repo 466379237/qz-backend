@@ -951,6 +951,8 @@ export const reviewRecords = mysqlTable('review_records', {
   watchlistPurchaseCheck: json('watchlist_purchase_check'),
   /** 渠道商持仓检查结果（AI建议 + 人工确认，JSON） */
   channelHoldingCheck: json('channel_holding_check'),
+  /** 主动ETF分析结果（个人复盘第5环节，JSON：状态 + 汇总 + 逐ETF持仓/新增删除 + 行业分布） */
+  activeEtfCheck: json('active_etf_check'),
   /** 复盘状态：PENDING-待个人复盘, PERSONAL_REVIEWED-个人复盘完成待AI, COMPLETED-AI复盘完成, FAILED-失败 */
   status: mysqlEnum('status', ['PENDING', 'PERSONAL_REVIEWED', 'COMPLETED', 'FAILED']).default('PENDING').notNull(),
   /** 备注 */
@@ -1035,6 +1037,39 @@ export const reviewHoldings = mysqlTable('review_holdings', {
   // 详情按 review_id 关联查询；历史复盘按 stock_code 检索
   idxReviewId: index('idx_review_holdings_review').on(table.reviewId),
   idxStockCode: index('idx_review_holdings_stock').on(table.stockCode),
+}));
+
+/**
+ * 主动ETF持仓快照表 etf_fund_snapshots
+ * 按「用户 + ETF + 披露期」保存每期披露持仓，供本次与上一期对比新增/删除；
+ * 同一披露期重复采集走 upsert 只更新不新增（唯一键 uk_etf_snapshot_user_code_date）。
+ */
+export const etfFundSnapshots = mysqlTable('etf_fund_snapshots', {
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  /** 所属用户ID */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** ETF 代码 */
+  etfCode: varchar('etf_code', { length: 10 }).notNull(),
+  /** ETF 名称 */
+  etfName: varchar('etf_name', { length: 64 }).notNull(),
+  /** 东财基金类型 FTYPE */
+  fundType: varchar('fund_type', { length: 32 }),
+  /** 跟踪指数代码；空=主动ETF */
+  indexCode: varchar('index_code', { length: 16 }),
+  /** 持仓披露截止日 YYYY-MM-DD */
+  reportDate: varchar('report_date', { length: 10 }).notNull(),
+  /** 数据源：f10=全部披露 / mobile-top10=前十大 */
+  source: varchar('source', { length: 16 }).default('f10').notNull(),
+  /** 持仓数量 */
+  holdingCount: int('holding_count').default(0).notNull(),
+  /** 持仓明细（JSON 数组） */
+  holdings: json('holdings'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  // 逐期对比按 user_id + etf_code + report_date 定位
+  ukUserEtfReport: unique('uk_etf_snapshot_user_code_date').on(table.userId, table.etfCode, table.reportDate),
+  idxUserEtf: index('idx_etf_snapshot_user_code').on(table.userId, table.etfCode, table.reportDate),
 }));
 
 /**
@@ -1981,6 +2016,14 @@ export const intradayTRecords = mysqlTable('intraday_t_records', {
   conditionOrderNote: varchar('condition_order_note', { length: 128 }),
   conditionOrderUpdatedAt: datetime('condition_order_updated_at'),
   conditionOrderUpdatedBy: bigint('condition_order_updated_by', { mode: 'number' }),
+  /**
+   * 转为基数的时刻（非空 = 已转）。
+   * 为什么独立于 status：ABANDONED 已被「结束做T」占用，新增状态会波及前端状态枚举；
+   * 独立列既保留审计，又能让做T数统计与做T折算精确排除已转记录。
+   */
+  baselineConvertedAt: datetime('baseline_converted_at'),
+  /** 执行转基数的用户ID */
+  baselineConvertedBy: bigint('baseline_converted_by', { mode: 'number' }),
   note: varchar('note', { length: 255 }),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
@@ -2876,8 +2919,8 @@ export const trainingSession = mysqlTable('training_session', {
 /**
  * 股感训练条件单 training_order
  *
- * 为什么不用单一 trigger_price：六种模式（网格/止盈止损/下跌买入/上涨卖出/时间/日涨跌幅）
- * 的参数差异太大，网格要存边界与格距、时间单要存日期、日涨跌幅要每天按昨收重算。
+ * 为什么不用单一 trigger_price：四种模式（网格/止盈止损/下跌买入/上涨卖出）
+ * 的参数差异太大，网格要存边界与格距，其他模式要存各自的目标价/涨跌幅口径。
  * 统一存 trigger_params/action_params，模式专属字段再冗余成列便于排查。
  * 创建当天不检测，从下一交易日起按 created_seq 逐笔检测。
  */
@@ -2886,7 +2929,7 @@ export const trainingOrder = mysqlTable('training_order', {
   uuid: varchar('uuid', { length: 36 }).notNull(),
   sessionId: bigint('session_id', { mode: 'number' }).notNull(),
   userId: bigint('user_id', { mode: 'number' }).notNull(),
-  /** grid / tp_sl / dip_buy / rise_sell / time / daily_change */
+  /** grid / tp_sl / pullback_sell / dip_buy / rise_sell */
   mode: varchar('mode', { length: 16 }).notNull(),
   /** buy / sell / both */
   side: varchar('side', { length: 8 }).default('buy').notNull(),
@@ -3028,4 +3071,36 @@ export const stockDailyBars = mysqlTable('stock_daily_bars', {
   idxSdbDate: index('idx_sdb_date').on(table.tradeDate),
 }));
 
+/**
+ * 系统告警记录 sys_alert_logs
+ *
+ * 为什么落库：行情工作流触发配额上限时，仅有一条 logger.warn 容易被淹没；
+ * 这里按「告警类型 + 工作流 + 错误码 + 10 分钟时间桶」去重落一行，
+ * 供执行监控页展示与运维排查，避免行情高频轮询把告警表刷爆。
+ */
+export const sysAlertLogs = mysqlTable('sys_alert_logs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  /** 告警类型，如 WORKFLOW_QUOTA_EXCEEDED */
+  alertType: varchar('alert_type', { length: 48 }).notNull(),
+  /** INFO / WARNING / CRITICAL */
+  level: varchar('level', { length: 16 }).default('WARNING').notNull(),
+  /** 来源模块 */
+  source: varchar('source', { length: 64 }).default('').notNull(),
+  /** 关联工作流 key */
+  workflowKey: varchar('workflow_key', { length: 64 }),
+  /** 关联执行记录 id */
+  runId: bigint('run_id', { mode: 'number' }),
+  /** 细分错误码 */
+  errorCode: varchar('error_code', { length: 64 }),
+  message: varchar('message', { length: 500 }).notNull(),
+  /** 去重键（类型 + 工作流 + 错误码 + 时间桶） */
+  dedupeKey: varchar('dedupe_key', { length: 128 }).notNull(),
+  occurredAt: datetime('occurred_at').notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukSalDedupe: unique('uk_sal_dedupe').on(table.dedupeKey),
+  idxSalOccurred: index('idx_sal_occurred').on(table.occurredAt),
+  idxSalType: index('idx_sal_type').on(table.alertType),
+}));
 

@@ -111,6 +111,10 @@ export const operationRecordController = {
       const tradeDate = typeof body?.tradeDate === 'string' ? body.tradeDate.trim() : '';
       const title = typeof body?.title === 'string' ? body.title.trim() : undefined;
       const overwrite = typeof body?.overwrite === 'boolean' ? body.overwrite : undefined;
+      // 已确认的新股/新债代码（无 K 线时按文本价计入），非法值过滤掉
+      const newListingCodes = Array.isArray(body?.newListingCodes)
+        ? body.newListingCodes.map((c: any) => String(c).trim()).filter((c: string) => /^\d{6}$/.test(c))
+        : undefined;
 
       if (!tradeDate) {
         return c.json(fail(1001, '成交日期 tradeDate 不能为空'));
@@ -124,11 +128,16 @@ export const operationRecordController = {
         tradeDate,
         title || undefined,
         overwrite,
+        newListingCodes,
       );
       return c.json(success(result, '操作记录已混合成本并上传快照'));
     } catch (error: any) {
       logger.error('操作记录上传快照失败: ' + (error.message || '') + (error.stack ? '\n' + error.stack : ''));
       const msg = error.message || '服务器内部错误';
+      // 无行情证券（新股/新债）→ 返回 4093 + 缺失清单，前端确认后重试
+      if (typeof error?.code === 'number' && error.code === 4093) {
+        return c.json(fail(4093, msg, error.data));
+      }
       // 同日已有快照（code 4092）→ 返回业务错误码，前端据此提示是否覆盖
       if (typeof error?.code === 'number' && error.code === 4092) {
         return c.json(fail(4092, msg));

@@ -39,6 +39,11 @@ import {
   reviewStockPromptHandler,
 } from './reviewStock.handlers.js';
 import { reviewMemoContextHandler } from './reviewMemo.handlers.js';
+import {
+  reviewActiveEtfAggregateHandler,
+  reviewActiveEtfBuildContextHandler,
+  reviewActiveEtfFetchHoldingsHandler,
+} from './reviewActiveEtf.handlers.js';
 import { approvalPayloadHandler } from './approvalPayload.handler.js';
 
 /**
@@ -155,6 +160,15 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
   /** M4 复盘备忘：把本次相关备忘录拼入复盘提示词（不取数、不写库） */
   reviewMemoContext: reviewMemoContextHandler,
 
+  /** 个人复盘第5环节：识别股池主动ETF（读股池 + 东财基金类型，不写库） */
+  reviewActiveEtfBuildContext: reviewActiveEtfBuildContextHandler,
+
+  /** 个人复盘第5环节：逐只 ETF 拉取全部披露持仓并与上一期快照对比（不写库） */
+  reviewActiveEtfFetchHoldings: reviewActiveEtfFetchHoldingsHandler,
+
+  /** 个人复盘第5环节：持仓占比/行业分布/关联标的去重汇总（不写库） */
+  reviewActiveEtfAggregate: reviewActiveEtfAggregateHandler,
+
   /** 确认回填：把 approval 的最终载荷转成 { params } 变量，供写节点 inputs 映射 */
   approvalPayload: approvalPayloadHandler,
 };
@@ -190,6 +204,9 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   reviewStockPrompt: [],
   reviewStockAggregate: [],
   reviewMemoContext: [],
+  reviewActiveEtfBuildContext: [],
+  reviewActiveEtfFetchHoldings: [],
+  reviewActiveEtfAggregate: [],
   approvalPayload: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   stockEvalDataGuard: ['required', 'maxAttempts', 'onIncomplete'],
@@ -234,6 +251,9 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   reviewStockPrompt: '复盘逐股：逐项提示词透传（batch 容器内，不取数）',
   reviewStockAggregate: '复盘逐股：按下标对齐逐项结果 + 结构化失败标识（不写库）',
   reviewMemoContext: '复盘备忘上下文：把本次相关备忘录拼入复盘提示词（不取数、不写库）',
+  reviewActiveEtfBuildContext: '主动ETF：读股池 ETF 并用东财基金类型识别主动ETF（不写库）',
+  reviewActiveEtfFetchHoldings: '主动ETF：逐只拉取全部披露持仓（F10→前十大兜底）并与上一期快照对比（不写库）',
+  reviewActiveEtfAggregate: '主动ETF：持仓占比/行业分布/关联标的去重汇总（不写库）',
   approvalPayload: '确认回填：读取 approval 的最终载荷并转成 { params }（不取数、不写库）',
 };
 

@@ -25,9 +25,17 @@ export const snapshotController = {
       if (!body.content || !body.content.trim()) {
         return c.json(fail(4001, '快照内容不能为空'));
       }
-      const result = await snapshotService.uploadSnapshot(userId, body.content, body.snapshotDate, body.title, body.overwrite);
+      // 只接受 6 位证券代码，避免把非法值带进取价分支
+      const newListingCodes = Array.isArray(body.newListingCodes)
+        ? body.newListingCodes.map(c => String(c).trim()).filter(c => /^\d{6}$/.test(c))
+        : undefined;
+      const result = await snapshotService.uploadSnapshot(userId, body.content, body.snapshotDate, body.title, body.overwrite, newListingCodes);
       return c.json(success(result));
     } catch (error: any) {
+      // 无行情证券（新股/新债）→ 返回 4093 + 缺失清单，前端弹框确认后带 newListingCodes 重试
+      if (error?.code === 4093) {
+        return c.json(fail(4093, error.message || '存在无行情证券，请确认是否新股/新债', error.data));
+      }
       // 同日已有快照（code 4092）→ 返回业务错误码，前端据此提示是否覆盖
       const code = typeof error?.code === 'number' ? error.code : 5000;
       logger.error('上传快照失败:', error.message);

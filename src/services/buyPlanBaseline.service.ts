@@ -6,10 +6,11 @@
  *   2) 正T、倒T 不直接改基数，检测时按「未完成做T的 (open_qty - close_qty)」动态折算；
  *   3) 用户可手动把某笔成交或某笔做T记录转为基数（MANUAL / T_RECORD）。
  */
-import { and, eq, inArray, isNull, lte } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lte } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { stockBaselines, intradayTRecords, stockPool } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
+import { DoTError } from '../utils/doTCommon.js';
 import {
   BASELINE_SOURCE,
   BASELINE_STATUS,
@@ -43,6 +44,44 @@ export interface ResetBaselineInput {
   /** 指定做T记录：数量取首腿 openQty，余额取当前 stock_pool.quantity */
   tRecordId?: number;
   note?: string;
+}
+
+/** 做T数转基数入参（单条/批量共用） */
+export interface ConvertDoTToBaselineInput {
+  stockCode: string;
+  /** 做T记录ID列表（1~100 条，任一非法整批回滚） */
+  recordIds: number[];
+  note?: string;
+}
+
+/** 做T持股条目（持仓详情页做T专属模块列表） */
+export interface DoTHoldingItem {
+  id: number;
+  tradeDate: string;
+  direction: string;
+  openPrice: string;
+  openQty: number;
+  closeQty: number;
+  remainingQty: number;
+  status: string;
+  note: string | null;
+  openTime: Date;
+}
+
+/** 单只股票持股数量三类口径 */
+export interface StockShareQuantityView {
+  stockCode: string;
+  stockName: string;
+  baseline: StockBaselineRow | null;
+  /** 实际持仓（stock_pool.quantity，快照口径，仅展示） */
+  holdingQty: number;
+  /** 正T剩余合计 */
+  dotBuyQty: number;
+  /** 反T待回买合计 */
+  dotSellQty: number;
+  /** 做T数净额（正T − 反T） */
+  dotQty: number;
+  items: DoTHoldingItem[];
 }
 
 function assertQty(value: unknown, label: string): number {
@@ -146,6 +185,8 @@ export const buyPlanBaselineService = {
         inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
         lte(intradayTRecords.tradeDate, new Date(`${tradeDate}T00:00:00`)),
         isNull(intradayTRecords.deletedAt),
+        // 已转基数的记录不再参与折算，避免基数与做T数重复计算
+        isNull(intradayTRecords.baselineConvertedAt),
       ));
 
     return rows.reduce((sum, row) => {
@@ -233,6 +274,230 @@ export const buyPlanBaselineService = {
       planId,
       note: input.note ?? null,
     });
+  },
+
+  /**
+   * 单只股票持股数量三类口径（基数 / 做T数 / 实际持仓）
+   *
+   * 做T数来源：未完成（OPEN/PARTIAL）且未转基数的做T剩余数量，
+   * 与 computeOpenTAdjust 同一口径（正T +，反T −）；三类口径分别统计、互不干扰。
+   */
+  async listStockShareQuantity(userId: number, stockCode: string): Promise<StockShareQuantityView> {
+    const code = String(stockCode ?? '').trim();
+    if (!/^\d{6}$/.test(code)) throw new DoTError(1001, '股票代码需为 6 位数字');
+
+    const db = getDb();
+    const [baseline, poolRows] = await Promise.all([
+      this.getBaseline(userId, code),
+      db
+        .select({ quantity: stockPool.quantity, stockName: stockPool.stockName })
+        .from(stockPool)
+        .where(and(
+          eq(stockPool.userId, userId),
+          eq(stockPool.stockCode, code),
+          isNull(stockPool.deletedAt),
+        ))
+        .limit(1),
+    ]);
+
+    const rows = await db
+      .select({
+        id: intradayTRecords.id,
+        tradeDate: intradayTRecords.tradeDate,
+        direction: intradayTRecords.direction,
+        openPrice: intradayTRecords.openPrice,
+        openQty: intradayTRecords.openQty,
+        closeQty: intradayTRecords.closeQty,
+        status: intradayTRecords.status,
+        note: intradayTRecords.note,
+        openTime: intradayTRecords.openTime,
+      })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        eq(intradayTRecords.stockCode, code),
+        inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
+        isNull(intradayTRecords.deletedAt),
+        isNull(intradayTRecords.baselineConvertedAt),
+      ))
+      .orderBy(desc(intradayTRecords.tradeDate), desc(intradayTRecords.openTime));
+
+    const items: DoTHoldingItem[] = [];
+    let dotBuyQty = 0;
+    let dotSellQty = 0;
+    for (const row of rows) {
+      const remainingQty = (Number(row.openQty) || 0) - (Number(row.closeQty) || 0);
+      if (remainingQty <= 0) continue;
+      if (row.direction === DOT_DIRECTION.BUY_FIRST) dotBuyQty += remainingQty;
+      else dotSellQty += remainingQty;
+      items.push({
+        id: Number(row.id),
+        tradeDate: String(row.tradeDate),
+        direction: row.direction,
+        openPrice: String(row.openPrice),
+        openQty: Number(row.openQty) || 0,
+        closeQty: Number(row.closeQty) || 0,
+        remainingQty,
+        status: row.status,
+        note: row.note,
+        openTime: row.openTime,
+      });
+    }
+
+    return {
+      stockCode: code,
+      stockName: poolRows[0]?.stockName || baseline?.stockName || code,
+      baseline,
+      holdingQty: Number(poolRows[0]?.quantity) || 0,
+      dotBuyQty,
+      dotSellQty,
+      dotQty: dotBuyQty - dotSellQty,
+      items,
+    };
+  },
+
+  /**
+   * 做T数转基数（单条 / 批量，单事务整批回滚）
+   *
+   * 口径（已与用户确认）：正T剩余增加基数，反T待回买减少基数；
+   * 转换后记录置 ABANDONED 并写 baseline_converted_at，从做T数与做T模块列表移除，
+   * 主表与分笔明细保留审计。
+   */
+  async convertDoTToBaseline(
+    userId: number,
+    input: ConvertDoTToBaselineInput,
+  ): Promise<{
+    baseline: StockBaselineRow;
+    delta: number;
+    convertedIds: number[];
+    dotQtyAfter: number;
+  }> {
+    const code = String(input.stockCode ?? '').trim();
+    if (!/^\d{6}$/.test(code)) throw new DoTError(1001, '股票代码需为 6 位数字');
+
+    const ids = [...new Set(
+      (input.recordIds ?? [])
+        .map((value) => Number(value))
+        .filter((value) => Number.isInteger(value) && value > 0),
+    )];
+    if (ids.length === 0) throw new DoTError(1001, '请选择要转为基数的做T记录');
+    if (ids.length > 100) throw new DoTError(1001, '单次最多转换 100 条做T记录');
+
+    const db = getDb();
+    const converted = await db.transaction(async (tx) => {
+      // 事务内锁定目标记录，避免并发转换同一做T记录
+      const rows = await tx
+        .select({
+          id: intradayTRecords.id,
+          direction: intradayTRecords.direction,
+          openQty: intradayTRecords.openQty,
+          closeQty: intradayTRecords.closeQty,
+          status: intradayTRecords.status,
+          note: intradayTRecords.note,
+          baselineConvertedAt: intradayTRecords.baselineConvertedAt,
+        })
+        .from(intradayTRecords)
+        .where(and(
+          eq(intradayTRecords.userId, userId),
+          eq(intradayTRecords.stockCode, code),
+          inArray(intradayTRecords.id, ids),
+          isNull(intradayTRecords.deletedAt),
+        ))
+        .for('update');
+
+      // 越权/不存在统一 1005，不暴露记录存在性
+      if (rows.length !== ids.length) {
+        throw new DoTError(1005, '部分做T记录不存在或不属于当前用户');
+      }
+
+      let delta = 0;
+      const remainMap = new Map<number, number>();
+      for (const row of rows) {
+        if (row.status !== DOT_STATUS.OPEN && row.status !== DOT_STATUS.PARTIAL) {
+          throw new DoTError(2001, '仅未完成的做T记录可转为基数');
+        }
+        if (row.baselineConvertedAt) {
+          throw new DoTError(2001, '该做T记录已转为基数，请刷新后重试');
+        }
+        const remainingQty = (Number(row.openQty) || 0) - (Number(row.closeQty) || 0);
+        if (remainingQty <= 0) {
+          throw new DoTError(2001, '做T剩余数量为 0，无法转为基数');
+        }
+        remainMap.set(Number(row.id), remainingQty);
+        delta += row.direction === DOT_DIRECTION.BUY_FIRST ? remainingQty : -remainingQty;
+      }
+
+      const [baselineRow] = await tx
+        .select()
+        .from(stockBaselines)
+        .where(and(
+          eq(stockBaselines.userId, userId),
+          eq(stockBaselines.stockCode, code),
+        ))
+        .limit(1)
+        .for('update');
+
+      if (!baselineRow) {
+        throw new DoTError(2001, '该股票尚未建立基数，请先在个人复盘页设为基数');
+      }
+
+      const newQty = (Number(baselineRow.baselineQty) || 0) + delta;
+      const newBalance = (Number(baselineRow.baselineShareBalance) || 0) + delta;
+      if (newQty <= 0 || newBalance <= 0) {
+        throw new DoTError(2001, '转换后基数需大于 0，请检查反T待回买数量');
+      }
+
+      const convertAt = new Date();
+      const { baselineTradeDate } = this.todayKey();
+      const convertNote = `做T转基数 ${delta >= 0 ? '+' : ''}${delta} 股`;
+      const mergedNote = [baselineRow.note, convertNote]
+        .filter(Boolean)
+        .join('；')
+        .slice(0, 255);
+
+      await tx
+        .update(stockBaselines)
+        .set({
+          baselineQty: newQty,
+          baselineShareBalance: newBalance,
+          baselineTradeDate,
+          baselineSource: BASELINE_SOURCE.T_RECORD,
+          status: BASELINE_STATUS.SET,
+          note: mergedNote,
+          updatedAt: convertAt,
+        })
+        .where(eq(stockBaselines.id, baselineRow.id));
+
+      for (const row of rows) {
+        const remainingQty = remainMap.get(Number(row.id)) ?? 0;
+        const rowNote = [row.note, `已转基数 ${remainingQty} 股`]
+          .filter(Boolean)
+          .join('；')
+          .slice(0, 255);
+        await tx
+          .update(intradayTRecords)
+          .set({
+            status: DOT_STATUS.ABANDONED,
+            baselineConvertedAt: convertAt,
+            baselineConvertedBy: userId,
+            note: rowNote,
+            updatedAt: convertAt,
+          })
+          .where(eq(intradayTRecords.id, row.id));
+      }
+
+      const [fresh] = await tx
+        .select()
+        .from(stockBaselines)
+        .where(eq(stockBaselines.id, baselineRow.id))
+        .limit(1);
+
+      return { baseline: fresh as StockBaselineRow, delta, convertedIds: ids };
+    });
+
+    const { baselineTradeDate } = this.todayKey();
+    const dotQtyAfter = await this.computeOpenTAdjust(userId, code, baselineTradeDate);
+    return { ...converted, dotQtyAfter };
   },
 
   /** 服务器本地日期键（手动转基数按「今天起生效」记账） */

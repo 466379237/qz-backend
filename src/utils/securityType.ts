@@ -2,8 +2,19 @@
  * 证券类型识别（股票/ETF/可转债）
  * 基于证券代码前缀规则，口径与前端 utils/securityType.js、股池 security_type 数据字典（STOCK/ETF/CB）一致。
  * 为什么用代码规则而非查表：复盘持股（review_holdings）无类型字段，代码规则确定性高且零依赖。
+ *
+ * @param name 证券名称（可选）。新债申购/配售代码（如 713016 百龙发债）不在 1[12] 前缀规则内，
+ *             只能靠名称里的「发债 / 配债 / 转债」识别为可转债，避免被误判为股票。
  */
-export function classifySecurityType(code: string | number): 'STOCK' | 'ETF' | 'CB' {
+export function classifySecurityType(
+  code: string | number,
+  name?: string | null,
+): 'STOCK' | 'ETF' | 'CB' {
+  const n = String(name ?? '');
+  // ETF 优先：如「可转债ETF」应判为 ETF 而非 CB
+  if (/ETF/i.test(n)) return 'ETF';
+  // 新债申购/配售简称通常含「发债 / 配债 / 转债」，如 713016 百龙发债
+  if (/转债|发债|配债/.test(n)) return 'CB';
   const c = String(code ?? '').trim();
   // ETF：沪市 51/56/58 开头（如 510300/560010/588000）、深市 159 开头（如 159915）
   if (/^(5[168]\d{4}|159\d{3})$/.test(c)) return 'ETF';

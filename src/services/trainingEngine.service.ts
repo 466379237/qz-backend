@@ -1,11 +1,12 @@
 import {
   TRAINING_COMMISSION_RATE,
   TRAINING_FLAT_TOLERANCE,
+  TRAINING_GRID_MAX_CROSS,
   TRAINING_LOT_SIZE,
   TRAINING_MIN_COMMISSION,
   TRAINING_STAMP_TAX_RATE,
 } from '../constants/trainingParams.js';
-import { roundPriceByType } from '../utils/securityType.js';
+import { priceDigitsOf, roundPriceByType } from '../utils/securityType.js';
 import type {
   EngineOrder,
   EngineRecorder,
@@ -128,8 +129,8 @@ export class TrainingEngine {
   runOrder(order: EngineOrder, ctx: EngineRunContext): void {
     if (order.status !== 'pending' && order.status !== 'working') return;
 
-    // 有效期检查（时间条件单不设有效期）
-    if (order.mode !== 'time' && order.validDays > 0 && order.remainingDays <= 0) {
+    // 有效期检查
+    if (order.validDays > 0 && order.remainingDays <= 0) {
       this.finish(order, ctx.account, 'expired', '有效期结束未触发');
       return;
     }
@@ -141,17 +142,14 @@ export class TrainingEngine {
       case 'tp_sl':
         this.runTpSl(order, ctx);
         break;
+      case 'pullback_sell':
+        this.runPullbackSell(order, ctx);
+        break;
       case 'dip_buy':
         this.runDipBuy(order, ctx);
         break;
       case 'rise_sell':
         this.runRiseSell(order, ctx);
-        break;
-      case 'time':
-        this.runTime(order, ctx);
-        break;
-      case 'daily_change':
-        this.runDailyChange(order, ctx);
         break;
       default:
         break;
@@ -159,7 +157,6 @@ export class TrainingEngine {
 
     // 有效期递减（触发后已转非活跃状态则不递减）
     if (
-      order.mode !== 'time' &&
       order.validDays > 0 &&
       (order.status === 'pending' || order.status === 'working')
     ) {
@@ -170,44 +167,94 @@ export class TrainingEngine {
     }
   }
 
-  /** 01 网格：跌一格买、涨一格卖，成交后锚点移动 */
+  /**
+   * 01 网格：以基准价为锚点，跌一格买、涨一格卖
+   * 与参考产品一致的关键口径：
+   * 1. 触发后锚点移动为「网格触发价」（格子价格），不是成交价；
+   * 2. 按日涨跌幅时，每天开盘前锚点重置为上一交易日收盘价；
+   * 3. 触发价超出价格区间时对应方向休眠，不触发；
+   * 4. 倍数委托开启时，价格一次跨越 n 格按 n 倍委托量成交；
+   * 5. 日线无法分辨同日先后，固定先买后卖。
+   */
   private runGrid(order: EngineOrder, ctx: EngineRunContext): void {
-    if (order.fills >= order.maxFills) {
-      this.finish(order, ctx.account, 'completed', '达到最大成交格数');
+    const bar = ctx.bar;
+    const p = order.params || {};
+    const stepType = p.stepType === 'price' ? 'price' : p.stepType === 'dayPct' ? 'dayPct' : 'pct';
+    // 兼容旧订单：历史参数只有 stepValue；新订单拆成股价每涨/每跌
+    const legacyStep = Number(p.stepValue ?? p.stepPct);
+    const riseStepValue = Number(p.riseStepValue ?? legacyStep);
+    const fallStepValue = Number(p.fallStepValue ?? legacyStep);
+    const lower = Number(p.lower);
+    const upper = Number(p.upper);
+    const multipleOrder = p.multipleOrder === true;
+    // 买卖分离数量：旧订单只有 order.qty
+    const buyQty = Number(p.buyQty) || order.qty;
+    const sellQty = Number(p.sellQty) || order.qty;
+    const buyPriceType = p.buyPriceType === 'close' ? 'close' : 'trigger';
+    const sellPriceType = p.sellPriceType === 'close' ? 'close' : 'trigger';
+
+    if (!(riseStepValue > 0) || !(fallStepValue > 0) || !(lower > 0) || !(upper > 0)) {
+      order.statusReason = '网格参数缺失或非法，订单无法执行';
       return;
     }
-    const bar = ctx.bar;
-    const stepPct = Number(order.params.stepPct);
-    const lower = Number(order.params.lower);
-    const upper = Number(order.params.upper);
 
-    const buyLine = round2(order.anchorPrice * (1 - stepPct / 100));
-    const sellLine = round2(order.anchorPrice * (1 + stepPct / 100));
-    const inRange = (v: number) => v >= lower - 1e-9 && v <= upper + 1e-9;
-
-    let buyHit = inRange(buyLine) && bar.low <= buyLine;
-    let sellHit = inRange(sellLine) && bar.high >= sellLine;
-
-    // 日线拿不到分时，同日双触发按策略处理
-    if (buyHit && sellHit) {
-      if (order.sameBarPolicy === 'skip') {
-        order.statusReason = '同日买卖线同时触及，按保守策略跳过';
-        return;
-      }
-      if (order.sameBarPolicy === 'buy_first') sellHit = false;
-      else buyHit = false;
+    // 按日涨跌幅：基准价每天自动取上一交易日收盘价
+    if (stepType === 'dayPct') order.anchorPrice = roundPrice(bar.prevClose, ctx.code);
+    const anchor = order.anchorPrice;
+    if (!(anchor > 0)) {
+      order.statusReason = '基准价无效，订单无法执行';
+      return;
     }
 
+    /** 相对锚点的第 n 格价格：n>0 上方卖出用每涨步长、n<0 下方买入用每跌步长 */
+    const lineOf = (n: number): number => {
+      const step = n >= 0 ? riseStepValue : fallStepValue;
+      const raw = stepType === 'price'
+        ? anchor + n * step
+        : n >= 0
+          ? anchor * Math.pow(1 + step / 100, n)
+          : anchor * Math.pow(1 - step / 100, -n);
+      return roundPrice(raw, ctx.code);
+    };
+
+    /** 从锚点向指定方向数，价格实际跨过的网格数（未跨越返回 0） */
+    const crossedCount = (target: number, direction: 1 | -1): number => {
+      let count = 0;
+      for (let n = 1; n <= TRAINING_GRID_MAX_CROSS; n += 1) {
+        const line = lineOf(n * direction);
+        const reached = direction === -1 ? target <= line + 1e-9 : target >= line - 1e-9;
+        if (!reached) break;
+        count = n;
+      }
+      return count;
+    };
+
+    const nextBuy = lineOf(-1);
+    const nextSell = lineOf(1);
+    // 触发价不超出价格区间：越界侧休眠
+    const buyAsleep = nextBuy < lower - 1e-9;
+    const sellAsleep = nextSell > upper + 1e-9;
+    if (buyAsleep && sellAsleep) {
+      order.statusReason = `双向休眠：触发价已超出价格区间 ¥${lower}–¥${upper}`;
+      return;
+    }
+
+    const buyHit = !buyAsleep && bar.low <= nextBuy + 1e-9;
+    // 日线拿不到分时，同日双触及固定先买后卖
+    const sellHit = !buyHit && !sellAsleep && bar.high >= nextSell - 1e-9;
+
     if (buyHit) {
-      const price = round2(Math.min(bar.open, buyLine));
-      if (this.tryBuy(ctx, price, order.qty, '网格买入', order.id)) {
+      const crossed = multipleOrder ? Math.max(1, crossedCount(bar.low, -1)) : 1;
+      const price = buyPriceType === 'close'
+        ? bar.close
+        : roundPrice(Math.min(bar.open, nextBuy), ctx.code);
+      if (this.tryBuy(ctx, price, buyQty * crossed, '网格买入', order.id)) {
         order.fills += 1;
-        order.anchorPrice = price;
+        // 锚点 = 本次网格触发价；倍数委托时移动到最后一格
+        order.anchorPrice = multipleOrder ? lineOf(-crossed) : nextBuy;
         order.lastFillDate = bar.date;
         this.markWorking(order);
-        if (order.fills >= order.maxFills) {
-          this.finish(order, ctx.account, 'completed', '达到最大成交格数');
-        }
+        if (crossed > 1) order.statusReason = `本日跨越 ${crossed} 格买入`;
         return;
       }
       // 资金不足只跳过本格，不整体作废
@@ -216,71 +263,140 @@ export class TrainingEngine {
     }
 
     if (sellHit) {
-      const price = round2(Math.max(bar.open, sellLine));
-      if (this.trySell(ctx, price, order.qty, '网格卖出', order.id)) {
+      const crossed = multipleOrder ? Math.max(1, crossedCount(bar.high, 1)) : 1;
+      const price = sellPriceType === 'close'
+        ? bar.close
+        : roundPrice(Math.max(bar.open, nextSell), ctx.code);
+      if (this.trySell(ctx, price, sellQty * crossed, '网格卖出', order.id)) {
         order.fills += 1;
-        order.anchorPrice = price;
+        order.anchorPrice = multipleOrder ? lineOf(crossed) : nextSell;
         order.lastFillDate = bar.date;
         this.markWorking(order);
-        if (order.fills >= order.maxFills) {
-          this.finish(order, ctx.account, 'completed', '达到最大成交格数');
-        }
+        if (crossed > 1) order.statusReason = `本日跨越 ${crossed} 格卖出`;
         return;
       }
       order.statusReason = '本格可卖不足，已跳过，订单继续有效';
+      return;
     }
+
+    // 未触发时保留休眠原因，供前端订单列表提示
+    if (buyAsleep) order.statusReason = `买入休眠：下一买价 ¥${nextBuy} 低于下边界 ¥${lower}`;
+    else if (sellAsleep) order.statusReason = `卖出休眠：下一卖价 ¥${nextSell} 高于上边界 ¥${upper}`;
+    else order.statusReason = '';
   }
 
-  /** 02 止盈止损：绑定成本的两条线，同日双触发先止损 */
+  /** 02 止盈止损：基准价换算的两条线，同日双触发先止损；可选止盈回落卖出与自定义委托价 */
   private runTpSl(order: EngineOrder, ctx: EngineRunContext): void {
     const bar = ctx.bar;
-    const tpHit = order.tpPrice > 0 && bar.high >= order.tpPrice;
+    const p = order.params || {};
+    const tpTrailing = p.tpTrailing === true;
+    const tpPct = Number(p.tpPct) || 0;
+    // 回落幅度独立于止盈涨幅；旧单没有该字段时回退用止盈涨幅
+    const tpTrailingPct = Number(p.tpTrailingPct) || 0;
+    const trailingPct = tpTrailingPct > 0 ? tpTrailingPct : tpPct;
+    const orderPriceType = p.orderPriceType === 'custom' ? 'custom' : 'trigger';
+    const tpOrderPrice = Number(p.tpOrderPrice) || 0;
+    const slOrderPrice = Number(p.slOrderPrice) || 0;
+
+    // 止损优先：同日双触发固定先止损
     const slHit = order.slPrice > 0 && bar.low <= order.slPrice;
+    let tpHit = false;
+    let tpFillPrice = 0;
+
+    if (tpTrailing && trailingPct > 0) {
+      if (order.anchorPrice > 0) {
+        // 已启动回落卖出：跟踪最高价，从最高点回落 trailingPct% 时卖出
+        order.anchorPrice = Math.max(order.anchorPrice, bar.high);
+        const trailingLine = roundPrice(order.anchorPrice * (1 - trailingPct / 100), ctx.code);
+        if (bar.low <= trailingLine + 1e-9) {
+          tpHit = true;
+          tpFillPrice = round2(Math.min(bar.open, trailingLine));
+        }
+      } else if (order.tpPrice > 0 && bar.high >= order.tpPrice) {
+        // 当日只启动跟踪，不卖出（日线无法判断盘中先后）
+        order.anchorPrice = bar.high;
+        order.statusReason = `止盈跟踪中：最高 ¥${round2(bar.high)}，回落 ${trailingPct}% 触发卖出`;
+      }
+    } else {
+      tpHit = order.tpPrice > 0 && bar.high >= order.tpPrice;
+      tpFillPrice = orderPriceType === 'custom' && tpOrderPrice > 0
+        ? round2(Math.max(bar.open, tpOrderPrice))
+        : round2(Math.max(bar.open, order.tpPrice));
+    }
+
     if (!tpHit && !slHit) return;
 
     const useSl = slHit;
     const price = useSl
-      ? round2(Math.min(bar.open, order.slPrice))
-      : round2(Math.max(bar.open, order.tpPrice));
-    const source = useSl ? '止盈止损-止损' : '止盈止损-止盈';
+      ? round2(Math.min(bar.open, orderPriceType === 'custom' && slOrderPrice > 0 ? slOrderPrice : order.slPrice))
+      : tpFillPrice;
+    const source = useSl ? '止盈止损-止损' : (tpTrailing ? '止盈止损-回落卖出' : '止盈止损-止盈');
 
     this.release(ctx.account, order);
     if (this.trySell(ctx, price, order.qty, source, order.id)) {
-      this.finish(order, ctx.account, 'filled', useSl ? '止损触发' : '止盈触发');
+      this.finish(order, ctx.account, 'filled', useSl ? '止损触发' : (tpTrailing ? '回落卖出触发' : '止盈触发'));
     } else {
       this.finish(order, ctx.account, 'rejected', '触发但可卖持仓不足');
     }
   }
 
-  /** 03 下跌买入：目标价或回撤口径，重复模式需重新武装 */
+  /**
+   * 04 反弹买入（dip_buy）
+   * 与「回落卖出」镜像：股价跌到监控价后开始监控并记录最低价，
+   * 从最低点累计反弹达设定幅度时买入；重复单成交后重置监控，等下次跌回监控价。
+   */
   private runDipBuy(order: EngineOrder, ctx: EngineRunContext): void {
     if (order.fills >= order.maxFills) {
       this.finish(order, ctx.account, 'completed', '达到最大成交次数');
       return;
     }
-    const bar = ctx.bar;
-    const basis = String(order.params.basis || 'low');
+    const p = order.params || {};
+    const monitorPrice = Number(order.targetPrice);
+    const bouncePct = Number(p.bouncePct);
+    const priceMode = p.priceMode === 'close' ? 'close' : 'trigger';
 
-    if (!order.armed) {
-      if (bar.close > order.targetPrice) order.armed = true;
-      else return;
+    // 旧版「目标价/回撤」参数没有 monitorPrice/bouncePct，全量替换后直接失效
+    if (!(monitorPrice > 0) || !(bouncePct > 0)) {
+      this.finish(order, ctx.account, 'rejected', '旧版下跌买入参数已停用，请撤销后重建');
+      return;
     }
 
-    const hit = basis === 'close' ? bar.close <= order.targetPrice : bar.low <= order.targetPrice;
-    if (!hit) return;
+    const bar = ctx.bar;
+    if (!(order.anchorPrice > 0)) {
+      // 尚未进入监控：跌破监控价才开始，当日即可记录最低价
+      if (bar.low > monitorPrice + 1e-9) {
+        order.statusReason = `等待跌到监控价 ¥${monitorPrice}`;
+        return;
+      }
+      order.anchorPrice = roundPrice(bar.low, ctx.code);
+    } else if (bar.low < order.anchorPrice) {
+      order.anchorPrice = roundPrice(bar.low, ctx.code);
+    }
 
-    const price = basis === 'close' ? bar.close : round2(Math.min(bar.open, order.targetPrice));
-    if (this.tryBuy(ctx, price, order.qty, '下跌买入', order.id)) {
+    // 日线无法分辨盘中先后：先按当日最低价更新跟踪低点，再判断反弹
+    const line = roundPrice(order.anchorPrice * (1 + bouncePct / 100), ctx.code);
+    const hit = priceMode === 'close' ? bar.close >= line : bar.high >= line;
+    if (!hit) {
+      order.statusReason = `监控中：最低 ¥${order.anchorPrice}，反弹触发价 ¥${line}`;
+      return;
+    }
+
+    // 触发价委托：跳空高开时按更优开盘价；收盘价成交按当日收盘价
+    const price = priceMode === 'close'
+      ? bar.close
+      : roundPrice(Math.max(bar.open, line), ctx.code);
+    if (this.tryBuy(ctx, price, order.qty, '反弹买入', order.id)) {
       order.fills += 1;
       order.lastFillDate = bar.date;
       if (order.repeatPolicy === 'repeat') {
-        order.armed = false;
+        // 重置监控，等下次跌回监控价再开启新一轮跟踪
+        order.anchorPrice = 0;
         this.markWorking(order);
         if (order.fills >= order.maxFills) {
           this.finish(order, ctx.account, 'completed', '达到最大成交次数');
         }
       } else {
-        this.finish(order, ctx.account, 'filled', '触发买入');
+        this.finish(order, ctx.account, 'filled', '反弹触发买入');
       }
       return;
     }
@@ -288,7 +404,72 @@ export class TrainingEngine {
     else order.statusReason = '资金不足，跳过本日，订单继续有效';
   }
 
-  /** 04 上涨卖出：只有单边目标，不设止损 */
+  /**
+   * 03 回落卖出（与反弹买入镜像）
+   * 涨到监控价后跟踪最高价，从最高点累计回落达设定幅度时卖出；
+   * 重复单成交后重置监控，等下次涨回监控价再开启新一轮跟踪。
+   */
+  private runPullbackSell(order: EngineOrder, ctx: EngineRunContext): void {
+    if (order.fills >= order.maxFills) {
+      this.finish(order, ctx.account, 'completed', '达到最大成交次数');
+      return;
+    }
+    const p = order.params || {};
+    const monitorPrice = Number(order.targetPrice);
+    const pullbackPct = Number(p.pullbackPct);
+    const priceMode = p.priceMode === 'close' ? 'close' : 'trigger';
+
+    if (!(monitorPrice > 0) || !(pullbackPct > 0)) {
+      this.finish(order, ctx.account, 'rejected', '回落卖出参数缺失或非法');
+      return;
+    }
+
+    const bar = ctx.bar;
+    if (!(order.anchorPrice > 0)) {
+      // 尚未进入监控：涨到监控价才开始，当日即可记录最高价
+      if (bar.high < monitorPrice - 1e-9) {
+        order.statusReason = `等待涨到监控价 ¥${monitorPrice}`;
+        return;
+      }
+      order.anchorPrice = roundPrice(bar.high, ctx.code);
+    } else if (bar.high > order.anchorPrice) {
+      order.anchorPrice = roundPrice(bar.high, ctx.code);
+    }
+
+    // 日线无法分辨盘中先后：先按当日最高价更新跟踪高点，再判断回落
+    const line = roundPrice(order.anchorPrice * (1 - pullbackPct / 100), ctx.code);
+    const hit = priceMode === 'close' ? bar.close <= line : bar.low <= line;
+    if (!hit) {
+      order.statusReason = `监控中：最高 ¥${order.anchorPrice}，回落触发价 ¥${line}`;
+      return;
+    }
+
+    // 触发价委托：跳空低开时按更优开盘价；收盘价成交按当日收盘价
+    const price = priceMode === 'close'
+      ? bar.close
+      : roundPrice(Math.min(bar.open, line), ctx.code);
+    const qty = Math.min(order.qty, this.maxSellable(ctx.account) + order.reservedQty);
+    this.release(ctx.account, order);
+    if (qty > 0 && this.trySell(ctx, price, qty, '回落卖出', order.id)) {
+      order.fills += 1;
+      order.lastFillDate = bar.date;
+      if (order.repeatPolicy === 'repeat') {
+        // 重置监控，等下次涨回监控价再开启新一轮跟踪
+        order.anchorPrice = 0;
+        this.markWorking(order);
+        if (order.fills >= order.maxFills) {
+          this.finish(order, ctx.account, 'completed', '达到最大成交次数');
+        }
+      } else {
+        this.finish(order, ctx.account, 'filled', '回落触发卖出');
+      }
+      return;
+    }
+    if (order.repeatPolicy === 'once') this.finish(order, ctx.account, 'rejected', '触发但可卖持仓不足');
+    else order.statusReason = '可卖不足，跳过本日，订单继续有效';
+  }
+
+  /** 05 上涨卖出：只有单边目标，不设止损 */
   private runRiseSell(order: EngineOrder, ctx: EngineRunContext): void {
     if (order.fills >= order.maxFills) {
       this.finish(order, ctx.account, 'completed', '达到最大成交次数');
@@ -310,123 +491,6 @@ export class TrainingEngine {
     this.release(ctx.account, order);
 
     if (qty > 0 && this.trySell(ctx, price, qty, '上涨卖出', order.id)) {
-      order.fills += 1;
-      order.lastFillDate = bar.date;
-      if (order.repeatPolicy === 'repeat') {
-        order.armed = false;
-        this.markWorking(order);
-        if (order.fills >= order.maxFills) {
-          this.finish(order, ctx.account, 'completed', '达到最大成交次数');
-        }
-      } else {
-        this.finish(order, ctx.account, 'filled', '触发卖出');
-      }
-      return;
-    }
-    if (order.repeatPolicy === 'once') this.finish(order, ctx.account, 'rejected', '触发但可卖持仓不足');
-    else order.statusReason = '可卖不足，跳过本日，订单继续有效';
-  }
-
-  /** 05 时间条件单：只看交易日，不看价格 */
-  private runTime(order: EngineOrder, ctx: EngineRunContext): void {
-    const p = order.params;
-    let hit: boolean;
-    if (p.timeMode === 'after') {
-      hit = ctx.index - order.createdIndex >= Number(p.afterDays);
-    } else {
-      // 非交易日自然顺延：只在交易日的检测中比较日期
-      hit = ctx.bar.date >= String(p.date);
-    }
-    if (!hit) return;
-
-    const price = p.pricePoint === 'open' ? ctx.bar.open : ctx.bar.close;
-
-    if (order.side === 'sell') {
-      const qty =
-        order.qtyMode === 'all'
-          ? Math.floor(Math.max(0, this.maxSellable(ctx.account)) / TRAINING_LOT_SIZE) * TRAINING_LOT_SIZE
-          : order.qty;
-      if (qty <= 0) {
-        this.finish(order, ctx.account, 'rejected', '到点无可卖持仓');
-        return;
-      }
-      if (this.trySell(ctx, price, qty, '时间条件单-卖出', order.id)) {
-        this.finish(order, ctx.account, 'filled', '时间到点执行');
-      } else {
-        this.finish(order, ctx.account, 'rejected', '到点可卖持仓不足');
-      }
-      return;
-    }
-
-    if (this.tryBuy(ctx, price, order.qty, '时间条件单-买入', order.id)) {
-      this.finish(order, ctx.account, 'filled', '时间到点执行');
-    } else {
-      this.finish(order, ctx.account, 'rejected', '到点资金不足');
-    }
-  }
-
-  /** 06 日涨跌幅：触发线每天按昨收重算，不能用静态价格 */
-  private runDailyChange(order: EngineOrder, ctx: EngineRunContext): void {
-    if (order.fills >= order.maxFills) {
-      this.finish(order, ctx.account, 'completed', '达到最大成交次数');
-      return;
-    }
-    const bar = ctx.bar;
-    const p = order.params;
-    const threshold = Number(p.threshold);
-    const type = p.type === 'fall' ? 'fall' : 'rise';
-    const basis = String(p.basis || 'high');
-
-    const line =
-      type === 'rise'
-        ? round2(bar.prevClose * (1 + threshold / 100))
-        : round2(bar.prevClose * (1 - threshold / 100));
-
-    let hit: boolean;
-    if (type === 'rise') {
-      hit = basis === 'high' ? bar.high >= line : basis === 'low' ? bar.low >= line : bar.close >= line;
-    } else {
-      hit = basis === 'high' ? bar.high <= line : basis === 'low' ? bar.low <= line : bar.close <= line;
-    }
-    if (!hit) return;
-
-    // 重复武装：价格反向越过触发线（收盘确认）后才允许再次触发
-    if (!order.armed) {
-      const rearm = type === 'rise' ? bar.close < line : bar.close > line;
-      if (rearm) order.armed = true;
-      return;
-    }
-
-    const price =
-      basis === 'close'
-        ? bar.close
-        : type === 'rise'
-          ? round2(Math.max(bar.open, line))
-          : round2(Math.min(bar.open, line));
-
-    if (order.side === 'buy') {
-      if (this.tryBuy(ctx, price, order.qty, type === 'rise' ? '日涨幅买入' : '日跌幅买入', order.id)) {
-        order.fills += 1;
-        order.lastFillDate = bar.date;
-        if (order.repeatPolicy === 'repeat') {
-          order.armed = false;
-          this.markWorking(order);
-          if (order.fills >= order.maxFills) {
-            this.finish(order, ctx.account, 'completed', '达到最大成交次数');
-          }
-        } else {
-          this.finish(order, ctx.account, 'filled', '触发买入');
-        }
-        return;
-      }
-      if (order.repeatPolicy === 'once') this.finish(order, ctx.account, 'rejected', '触发但资金不足');
-      else order.statusReason = '资金不足，跳过本日，订单继续有效';
-      return;
-    }
-
-    const qty = Math.min(order.qty, this.maxSellable(ctx.account) + order.reservedQty);
-    this.release(ctx.account, order);
-    if (qty > 0 && this.trySell(ctx, price, qty, type === 'rise' ? '日涨幅卖出' : '日跌幅卖出', order.id)) {
       order.fills += 1;
       order.lastFillDate = bar.date;
       if (order.repeatPolicy === 'repeat') {

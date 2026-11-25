@@ -5,8 +5,8 @@
  * training 的 service/controller/engine 之间流转，放大文件会污染公共类型桶。
  */
 
-/** 六种条件单模式 */
-export type TrainingMode = 'grid' | 'tp_sl' | 'dip_buy' | 'rise_sell' | 'time' | 'daily_change';
+/** 条件单模式（pullback_sell 为新增的回落卖出，与 dip_buy 镜像） */
+export type TrainingMode = 'grid' | 'tp_sl' | 'pullback_sell' | 'dip_buy' | 'rise_sell';
 
 /** 买卖方向（grid 为 both） */
 export type TrainingSide = 'buy' | 'sell' | 'both';
@@ -30,6 +30,57 @@ export type TrainingSameBarPolicy = 'skip' | 'buy_first' | 'sell_first';
 
 /** 成交价口径 */
 export type TrainingPricePoint = 'open' | 'close';
+
+/** 网格涨跌类型：按价格差 / 按百分比 / 按日涨跌幅 */
+export type TrainingGridStepType = 'price' | 'pct' | 'dayPct';
+
+/** 网格条件单参数（存 trigger_params_json） */
+export interface TrainingGridParams {
+  stepType: TrainingGridStepType;
+  /** price 模式为“元”，pct/dayPct 模式为“%”；旧订单兜底用 */
+  stepValue: number;
+  basePrice: number;
+  lower: number;
+  upper: number;
+  /** 价格一次性跨越 n 格时，是否按 n 倍增加委托量 */
+  multipleOrder: boolean;
+  /** 股价每涨：上涨一格幅度，触发卖出（新增，缺省回退 stepValue） */
+  riseStepValue?: number;
+  /** 股价每跌：下跌一格幅度，触发买入（新增，缺省回退 stepValue） */
+  fallStepValue?: number;
+  /** 买入/卖出数量（新增，缺省回退 qty） */
+  buyQty?: number;
+  sellQty?: number;
+  /** 买入/卖出委托价方式：触发价 / 收盘价（新增，缺省 trigger） */
+  buyPriceType?: 'trigger' | 'close';
+  sellPriceType?: 'trigger' | 'close';
+}
+
+/** 止盈止损参数（新增基准价与价格口径，旧单仅 tpPct/slPct） */
+export interface TrainingTpSlParams {
+  basePrice?: number;
+  tpMode?: 'pct' | 'price';
+  tpPct?: number;
+  tpPrice?: number;
+  slMode?: 'pct' | 'price';
+  slPct?: number;
+  slPrice?: number;
+  /** 止盈回落卖出：达到止盈线后转为跟踪最高价回落卖出 */
+  tpTrailing?: boolean;
+  /** 回落幅度（%）：达到止盈线后从最高价回落到该幅度卖出 */
+  tpTrailingPct?: number;
+  /** 委托价方式：触发线 / 自定义 */
+  orderPriceType?: 'trigger' | 'custom';
+  tpOrderPrice?: number;
+  slOrderPrice?: number;
+}
+
+/** 回落卖出参数（监控最高价回落，与 dip_buy 镜像） */
+export interface TrainingPullbackSellParams {
+  monitorPrice: number;
+  pullbackPct: number;
+  priceMode?: 'trigger' | 'close';
+}
 
 /**
  * 训练用日K
@@ -110,7 +161,7 @@ export interface EngineOrder {
   tpPrice: number;
   slPrice: number;
   targetPrice: number;
-  /** 创建时的游标索引（时间条件单 after 口径用） */
+  /** 创建时的游标索引 */
   createdIndex: number;
   createdDate: string;
   createdSeq: number;

@@ -7,6 +7,7 @@ import {
   aiSkills,
   aiWorkflowRuns,
   aiWorkflows,
+  sysAlertLogs,
 } from '../db/schema.js';
 
 /**
@@ -111,6 +112,13 @@ export interface ModeRunQuery extends TimeRangeParams {
 export interface SkillUsageQuery extends TimeRangeParams {
   /** 模糊匹配技能 key / 名称 */
   keyword?: string;
+}
+
+export interface AlertQuery {
+  /** 返回条数，默认 20，上限 100 */
+  limit?: number;
+  /** 告警类型精确匹配（如 WORKFLOW_QUOTA_EXCEEDED） */
+  alertType?: string;
 }
 
 class AiMonitorService {
@@ -387,6 +395,40 @@ class AiMonitorService {
         avgDurationMs: runCount > 0 ? Math.round(Number(row.totalDurationMs ?? 0) / runCount) : null,
       };
     });
+  }
+
+  /**
+   * 系统告警列表（瘦投影，按发生时间倒序）
+   * 供执行监控页的「系统告警」卡片展示；告警写入由 systemAlert.service 负责。
+   */
+  async listAlerts(params: AlertQuery = {}) {
+    const limit = Math.min(Math.max(Number(params.limit) || 20, 1), 100);
+    const conds: any[] = [];
+    if (params.alertType) conds.push(eq(sysAlertLogs.alertType, params.alertType));
+
+    const rows = await getDb()
+      .select({
+        id: sysAlertLogs.id,
+        alertType: sysAlertLogs.alertType,
+        level: sysAlertLogs.level,
+        source: sysAlertLogs.source,
+        workflowKey: sysAlertLogs.workflowKey,
+        runId: sysAlertLogs.runId,
+        errorCode: sysAlertLogs.errorCode,
+        message: sysAlertLogs.message,
+        occurredAt: sysAlertLogs.occurredAt,
+      })
+      .from(sysAlertLogs)
+      .where(conds.length ? and(...conds) : undefined)
+      .orderBy(desc(sysAlertLogs.occurredAt), desc(sysAlertLogs.id))
+      .limit(limit);
+
+    return rows.map((row: any) => ({
+      ...row,
+      id: Number(row.id),
+      runId: row.runId == null ? null : Number(row.runId),
+      occurredAt: row.occurredAt instanceof Date ? row.occurredAt.toISOString() : String(row.occurredAt ?? ''),
+    }));
   }
 }
 

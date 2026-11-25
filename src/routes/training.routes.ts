@@ -17,6 +17,7 @@ export function registerTrainingRoutes(app: Hono) {
   router.post('/sessions/:uuid/advance', (c) => trainingController.advance(c));
   router.post('/sessions/:uuid/trades', (c) => trainingController.manualTrade(c));
   router.post('/sessions/:uuid/orders', (c) => trainingController.createOrder(c));
+  router.post('/sessions/:uuid/orders/:orderId/extend', (c) => trainingController.extendOrder(c));
   router.delete('/sessions/:uuid/orders/:orderId', (c) => trainingController.cancelOrder(c));
   router.delete('/sessions/:uuid', (c) => trainingController.abandonSession(c));
 

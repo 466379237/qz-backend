@@ -15,6 +15,7 @@ export function registerAiMonitorRoutes(app: Hono) {
   router.get('/workflow-runs', (c) => aiMonitorController.listWorkflowRuns(c));
   router.get('/mode-runs', (c) => aiMonitorController.listModeRuns(c));
   router.get('/skill-usage', (c) => aiMonitorController.getSkillUsage(c));
+  router.get('/alerts', (c) => aiMonitorController.listAlerts(c));
 
   app.route('/api/v1/ai-monitor', router);
 }

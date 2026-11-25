@@ -31,6 +31,18 @@ type MigrationTarget =
   | { kind: 'column'; table: string; name: string }
   | { kind: 'index'; table: string; name: string };
 
+/**
+ * MODIFY COLUMN 的类型断言。
+ * 为什么单独建一类：只判断列是否存在，会把「扩枚举 / 改类型」类迁移误判为已生效
+ * （典型事故：watchlist.source 的 ENUM 扩展从未执行，快照转关注写入持续失败）。
+ */
+interface ColumnTypeCheck {
+  table: string;
+  column: string;
+  /** 期望类型，例如 enum('SIGNAL','MANUAL','REVIEW','SNAPSHOT') 或 varchar(64) */
+  expectedType: string;
+}
+
 interface MigrationGuardOptions {
   /** 任一目标已存在即视为该文件已生效（用于与后续迁移重叠、或已被后续迁移覆盖的历史文件） */
   skipWhenAnyExists?: MigrationTarget[];
@@ -47,23 +59,31 @@ interface MigrationGuardOptions {
 function collectStatementTargets(statement: string): {
   required: MigrationTarget[];
   forbidden: MigrationTarget[];
+  typeChecks: ColumnTypeCheck[];
 } {
   const required: MigrationTarget[] = [];
   const forbidden: MigrationTarget[] = [];
+  const typeChecks: ColumnTypeCheck[] = [];
   const createTable = /^\s*CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+`?([A-Za-z0-9_]+)`?/i.exec(statement);
   if (createTable) {
     required.push({ kind: 'table', name: createTable[1] });
-    return { required, forbidden };
+    return { required, forbidden, typeChecks };
   }
   const alterTable = /^\s*ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+([\s\S]*)$/i.exec(statement);
-  if (!alterTable) return { required, forbidden };
+  if (!alterTable) return { required, forbidden, typeChecks };
   const table = alterTable[1];
   const body = alterTable[2];
   // ADD/MODIFY 后面紧跟这些关键字时是索引/约束，不是列
   const NON_COLUMN_KEYWORDS = new Set(['INDEX', 'KEY', 'UNIQUE', 'PRIMARY', 'CONSTRAINT', 'FOREIGN', 'FULLTEXT', 'SPATIAL', 'CHECK']);
-  for (const match of body.matchAll(/(?:ADD|MODIFY)\s+(?:COLUMN\s+)?`?([A-Za-z0-9_]+)`?/gi)) {
+  // ADD：列存在即视为已生效
+  for (const match of body.matchAll(/ADD\s+(?:COLUMN\s+)?`?([A-Za-z0-9_]+)`?/gi)) {
     if (NON_COLUMN_KEYWORDS.has(match[1].toUpperCase())) continue;
     required.push({ kind: 'column', table, name: match[1] });
+  }
+  // MODIFY：必须比对列类型，否则「扩枚举 / 改类型」会被列存在性误判为已生效
+  for (const match of body.matchAll(/(?:^|,)\s*MODIFY\s+(?:COLUMN\s+)?`?([A-Za-z0-9_]+)`?\s+([A-Za-z]+(?:\s*\([^)]*\))?)/gi)) {
+    if (NON_COLUMN_KEYWORDS.has(match[1].toUpperCase())) continue;
+    typeChecks.push({ table, column: match[1], expectedType: match[2] });
   }
   for (const match of body.matchAll(/(ADD|DROP)\s+(?:UNIQUE\s+|PRIMARY\s+|FULLTEXT\s+|SPATIAL\s+)?(?:INDEX|KEY)\s+`?([A-Za-z0-9_]+)`?/gi)) {
     const target: MigrationTarget = { kind: 'index', table, name: match[2] };
@@ -73,7 +93,7 @@ function collectStatementTargets(statement: string): {
   for (const match of body.matchAll(/DROP\s+COLUMN\s+`?([A-Za-z0-9_]+)`?/gi)) {
     forbidden.push({ kind: 'column', table, name: match[1] });
   }
-  return { required, forbidden };
+  return { required, forbidden, typeChecks };
 }
 
 /** 查询 information_schema，判断表/列/索引是否存在 */
@@ -89,11 +109,47 @@ async function migrationTargetExists(connection: Connection, target: MigrationTa
   return (rows as unknown[]).length > 0;
 }
 
+/** 规范化类型串（去多余空白、统一小写） */
+function normalizeColumnType(type: string): string {
+  return type.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/** 解析 ENUM/SET 的取值集合；非枚举类型返回 null */
+function parseEnumValues(type: string): string[] | null {
+  const match = /^(enum|set)\s*\(([\s\S]*)\)$/i.exec(type.trim());
+  if (!match) return null;
+  return match[2]
+    .split(',')
+    .map(v => v.trim().replace(/^'(.*)'$/, '$1').replace(/''/g, "'").toLowerCase());
+}
+
+/**
+ * 判断列的当前类型是否已满足迁移期望。
+ * 枚举类型按「值集合包含」判断：后续迁移可能继续追加值，已包含即视为满足。
+ */
+async function columnTypeMatches(connection: Connection, check: ColumnTypeCheck): Promise<boolean> {
+  const [rows] = await connection.query(
+    'SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1',
+    [check.table, check.column],
+  );
+  const current = (rows as Array<{ COLUMN_TYPE?: string }>)[0]?.COLUMN_TYPE;
+  if (!current) return false;
+
+  const expectedEnum = parseEnumValues(check.expectedType);
+  if (expectedEnum) {
+    const currentEnum = parseEnumValues(current);
+    if (!currentEnum) return false;
+    return expectedEnum.every(v => currentEnum.includes(v));
+  }
+  return normalizeColumnType(current) === normalizeColumnType(check.expectedType);
+}
+
 /**
  * 幂等执行迁移文件。
- * 判定：文件内所有 ADD/CREATE 目标都已存在、且待 DROP 对象均不存在 → 视为已在库生效，整体跳过；
- * 否则照旧执行，失败只告警（保留历史行为，不阻断启动）。
- * 目的：重复执行时不出现 Duplicate column / Duplicate key / Table already exists 报错。
+ * 判定：文件内所有 ADD/CREATE 目标都已存在、MODIFY COLUMN 的类型也匹配、且待 DROP 对象均不存在
+ * → 视为已在库生效，整体跳过；否则照旧执行，失败只告警（保留历史行为，不阻断启动）。
+ * 目的：重复执行时不出现 Duplicate column / Duplicate key / Table already exists 报错，
+ * 同时避免「扩枚举 / 改类型」类迁移因列已存在而被误跳过。
  */
 async function applyMigration(
   connection: Connection,
@@ -111,21 +167,35 @@ async function applyMigration(
 
   const required: MigrationTarget[] = [];
   const forbidden: MigrationTarget[] = [];
+  const typeChecks: ColumnTypeCheck[] = [];
   for (const statement of statements) {
     const targets = collectStatementTargets(statement);
     required.push(...targets.required);
     forbidden.push(...targets.forbidden);
+    typeChecks.push(...targets.typeChecks);
   }
 
   // 逐语句模式：同一文件里既有已存在对象、又有缺失对象时使用（以现库为准，不重建已存在对象）
   if (options.perStatement) {
     for (const statement of statements) {
-      const { required: stmtRequired, forbidden: stmtForbidden } = collectStatementTargets(statement);
-      let satisfied = stmtRequired.length > 0;
+      const {
+        required: stmtRequired,
+        forbidden: stmtForbidden,
+        typeChecks: stmtTypeChecks,
+      } = collectStatementTargets(statement);
+      let satisfied = stmtRequired.length + stmtTypeChecks.length > 0;
       for (const target of stmtRequired) {
         if (!(await migrationTargetExists(connection, target))) {
           satisfied = false;
           break;
+        }
+      }
+      if (satisfied) {
+        for (const check of stmtTypeChecks) {
+          if (!(await columnTypeMatches(connection, check))) {
+            satisfied = false;
+            break;
+          }
         }
       }
       if (satisfied) {
@@ -161,12 +231,21 @@ async function applyMigration(
     const [rows] = await connection.query(options.skipWhenSql);
     applied = (rows as unknown[]).length > 0;
   }
-  if (!applied && required.length > 0) {
+  if (!applied && (required.length > 0 || typeChecks.length > 0)) {
     applied = true;
     for (const target of required) {
       if (!(await migrationTargetExists(connection, target))) {
         applied = false;
         break;
+      }
+    }
+    // 列存在还不够：MODIFY COLUMN 必须类型也匹配，否则「扩枚举」永远不生效
+    if (applied) {
+      for (const check of typeChecks) {
+        if (!(await columnTypeMatches(connection, check))) {
+          applied = false;
+          break;
+        }
       }
     }
     if (applied) {
@@ -2489,6 +2568,71 @@ async function runMigrations() {
       logger.info('226AddKlineDbCache.sql 迁移完成（日K缓存表 + 工作流 v2 + 开关）');
     } catch (error: any) {
       logger.error('226AddKlineDbCache 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 227：做T记录「已转基数」审计列（做T数转基数后从统计中排除）
+    try {
+      const baselineConvertedStatements = parseSqlFile(join(__dirname, '..', 'migrations', '227AddBaselineConvertedToIntradayT.sql'));
+      for (const stmt of baselineConvertedStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 列已存在（1060）视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061 || error?.errno === 1091) continue;
+          throw error;
+        }
+      }
+      logger.info('227AddBaselineConvertedToIntradayT.sql 迁移完成（做T已转基数列）');
+    } catch (error: any) {
+      logger.error('227AddBaselineConvertedToIntradayT 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 228：系统告警记录表（行情工作流配额超限等关键异常落库）
+    try {
+      const alertLogStatements = parseSqlFile(join(__dirname, '..', 'migrations', '228AddSysAlertLogs.sql'));
+      for (const stmt of alertLogStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 表/索引已存在（1050/1060/1061）视为已落地跳过
+          if (error?.errno === 1050 || error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('228AddSysAlertLogs.sql 迁移完成（系统告警记录表）');
+    } catch (error: any) {
+      logger.error('228AddSysAlertLogs 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 229：关闭日级 LLM 预算（置 0 = 不限）+ DeepSeek 模型超时兜底
+    try {
+      const llmLimitStatements = parseSqlFile(join(__dirname, '..', 'migrations', '229TuneLlmLimits.sql'));
+      for (const stmt of llmLimitStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('229TuneLlmLimits.sql 迁移完成（日级预算关闭 + DeepSeek 超时兜底）');
+    } catch (error: any) {
+      logger.error('229TuneLlmLimits 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 230：主动ETF持仓快照表 + review_records.active_etf_check（个人复盘第5环节）
+    await applyMigration(connection, join(__dirname, '..', 'migrations', '230CreateEtfFundSnapshots.sql'), {
+      perStatement: true,
+    });
+
+    // 231：主动ETF持仓采集工作流（review_active_etf_v1）
+    try {
+      const reviewActiveEtfStatements = parseSqlFile(join(__dirname, '..', 'migrations', '231SeedReviewActiveEtfWorkflow.sql'));
+      for (const stmt of reviewActiveEtfStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('231SeedReviewActiveEtfWorkflow.sql 迁移完成（主动ETF采集工作流）');
+    } catch (error: any) {
+      logger.error('231SeedReviewActiveEtfWorkflow 迁移执行失败:', error.message);
       throw error;
     }
 

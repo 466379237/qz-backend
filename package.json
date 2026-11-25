@@ -16,6 +16,7 @@
     "test:kline:cache": "tsx scripts/kline-cache-smoke.ts",
     "test:dot:api": "tsx scripts/do-t-api-smoke.ts",
     "test:buy-plan": "tsx scripts/buy-plan-smoke.ts",
+    "test:share-qty": "tsx scripts/share-quantity-smoke.ts",
     "test:dot:watch": "tsx scripts/do-t-watch-smoke.ts",
     "test:dot:entries": "tsx scripts/do-t-entries-smoke.ts",
     "test:dot:chat": "tsx scripts/do-t-chat-smoke.ts",
@@ -35,6 +36,8 @@
     "test:market-session": "tsx scripts/market-session-check.ts",
     "compare:stock-eval": "tsx scripts/compare-stock-eval.ts",
     "backfill:holding-cost": "node scripts/backfill-holding-cost.mjs",
+    "backfill:watchlist": "node scripts/backfill-watchlist-from-pool.mjs",
+    "backfill:stock-baseline": "node scripts/backfill-stock-baselines.mjs",
     "restore:review-data": "node scripts/restore-review-data.mjs",
     "lint": "tsc --noEmit",
     "fix:encoding": "node scripts/fix-encoding.mjs"

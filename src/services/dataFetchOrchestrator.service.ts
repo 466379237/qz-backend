@@ -2,6 +2,8 @@ import { logger } from '../utils/logger.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { resolveMarketDataRollout, type MarketDataType } from '../modules/ai-workflow/rollout.service.js';
 import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
+import { stockDailyBarService } from './stockDailyBar.service.js';
+import { systemAlertService } from './systemAlert.service.js';
 import { resolveSource } from '../modules/data-fetch/sources.js';
 import { classifySecurity } from '../modules/data-fetch/utils.js';
 import { assessQuoteFreshness, buildMarketFreshness } from '../modules/data-fetch/marketSession.js';
@@ -104,7 +106,7 @@ function ok<T>(data: T, source: string | null, market?: Partial<MarketFreshness>
   };
 }
 
-function fail<T = never>(message: string): FetchResult<T> {
+function fail<T = never>(message: string, errorCodeName?: string | null): FetchResult<T> {
   return {
     success: false,
     data: null,
@@ -112,8 +114,30 @@ function fail<T = never>(message: string): FetchResult<T> {
     sourceLevel: null,
     fetchedAt: new Date().toISOString(),
     message,
+    errorCodeName: errorCodeName ?? null,
     market: buildMarketFreshness(),
   };
+}
+
+/** 工作流整体失败时抛出，携带细分错误码供上层兜底/告警使用 */
+class MarketWorkflowError extends Error {
+  constructor(
+    message: string,
+    readonly workflowKey: string,
+    readonly runId: number,
+    readonly errorCodeName: string | null,
+  ) {
+    super(message);
+    this.name = 'MarketWorkflowError';
+  }
+}
+
+/** 行情取数失败的人话文案：技术细节只进日志，不进用户提示 */
+function describeFetchFailure(errorCodeName: string | null): string {
+  if (errorCodeName === 'QUOTA_DAILY_EXCEEDED') {
+    return '行情数据服务今日调用额度已用尽，请稍后重试';
+  }
+  return '行情数据暂时不可用，请稍后重试';
 }
 
 /** 组装 tool 节点参数（每个源一份，节点用 paramsFrom 直接引用） */
@@ -144,7 +168,12 @@ async function runMarketWorkflow(
   });
 
   if (outcome.status !== 'SUCCESS') {
-    throw new Error(`工作流 ${workflowKey} 执行失败: ${outcome.errorCodeName ?? outcome.status}`);
+    throw new MarketWorkflowError(
+      `工作流 ${workflowKey} 执行失败: ${outcome.errorCodeName ?? outcome.status}`,
+      workflowKey,
+      outcome.runId,
+      outcome.errorCodeName ?? null,
+    );
   }
 
   const vars = await aiWorkflowRunService.getRunVars(outcome.runId);
@@ -153,19 +182,31 @@ async function runMarketWorkflow(
     const value = byName.get(item.varName);
     if (value && value.ok === true) return { sourceKey: item.sourceKey, output: value };
   }
+  // 工作流「成功」但所有源都失败：与工作流自身失败同口径走兜底/人话文案
   logger.warn(`[market-data] ${type} 工作流 ${workflowKey} 所有源均失败（runId=${outcome.runId}）`);
-  return null;
+  throw new MarketWorkflowError(
+    `工作流 ${workflowKey} 所有数据源均失败`,
+    workflowKey,
+    outcome.runId,
+    'ALL_SOURCES_FAILED',
+  );
 }
 
 /**
  * 工作流执行 + 缓存（无开关、无 legacy 回落）
  * 工作流自身失败直接返回失败；源全失败同样返回失败（run 内已 fail）。
+ *
+ * 失败时：
+ *   1) 配额类错误先落告警（不影响主流程）；
+ *   2) 有本地缓存兜底（仅 KLINE）则返回兜底数据，并在 market.staleReason 标注原因；
+ *   3) 否则返回人话文案，技术错误只写日志。
  */
 async function execute<T>(
   type: MarketDataType,
   cacheKey: string,
   ttlMs: number,
   run: (workflowKey: string) => Promise<FetchResult<T>>,
+  options?: { fallback?: () => Promise<FetchResult<T> | null> },
 ): Promise<FetchResult<T>> {
   const cached = readCache<FetchResult<T>>(cacheKey);
   if (cached) return cached;
@@ -177,8 +218,41 @@ async function execute<T>(
     return result;
   } catch (error: any) {
     logger.warn(`[market-data] ${type} 工作流失败（${workflowKey}）: ${error?.message || error}`);
-    return fail<T>(`${type} 数据获取失败: ${error?.message || error}`);
+    const errorCodeName = error instanceof MarketWorkflowError ? error.errorCodeName : null;
+    if (error instanceof MarketWorkflowError && errorCodeName === 'QUOTA_DAILY_EXCEEDED') {
+      // 告警失败不影响取数兜底，因此不 await、不向上抛
+      void systemAlertService.raiseQuotaExceeded({
+        workflowKey: error.workflowKey,
+        runId: error.runId,
+        detail: error.message,
+      });
+    }
+    const fallback = await options?.fallback?.().catch(() => null);
+    if (fallback) return fallback;
+    return fail<T>(describeFetchFailure(errorCodeName), errorCodeName);
   }
+}
+
+/** 读本地日K缓存原始行（仅在缓存开关开启时）；无数据返回 null */
+async function readCachedKlineRows(code: string, limit: number): Promise<Array<Record<string, any>> | null> {
+  if (!(await stockDailyBarService.isCacheEnabled())) return null;
+  const rows = await stockDailyBarService.getRecentBars(code, limit);
+  return rows.length ? (rows as unknown as Array<Record<string, any>>) : null;
+}
+
+/** 读本地日K缓存并映射为统一 KlineBar */
+async function readCachedKlineBars(code: string, limit: number): Promise<KlineBar[] | null> {
+  const rows = await readCachedKlineRows(code, limit);
+  if (!rows) return null;
+  return rows.map((r) => ({
+    date: String(r.date),
+    open: Number(r.open),
+    close: Number(r.close),
+    high: Number(r.high),
+    low: Number(r.low),
+    volume: Number(r.volume) || 0,
+    amount: Number(r.amount) || 0,
+  }));
 }
 
 export const dataFetchOrchestrator = {
@@ -272,7 +346,14 @@ export const dataFetchOrchestrator = {
         };
         const hit = await runMarketWorkflow('KLINE', workflowKey, input, KLINE_VARS);
         const rows: Array<Record<string, any>> = Array.isArray(hit?.output?.rows) ? hit!.output.rows : [];
-        if (!hit || !rows.length) return fail(`K线全部数据源失败: ${code}`);
+        if (!rows.length) {
+          // 源返回 ok 但内容为空：与全部失败同口径，先尝试本地缓存
+          const cachedBars = await readCachedKlineBars(code, limit);
+          if (cachedBars?.length) {
+            return ok(cachedBars, 'db-cache', { staleReason: '行情工作流不可用，已回退本地缓存' });
+          }
+          return fail<KlineBar[]>('行情数据暂时不可用，请稍后重试', 'ALL_SOURCES_FAILED');
+        }
         const bars: KlineBar[] = rows.map((r) => ({
           date: r.date,
           open: Number(r.open),
@@ -284,6 +365,16 @@ export const dataFetchOrchestrator = {
         }));
         return ok(bars, hit.sourceKey);
       },
+      {
+        // 行情工作流整体失败时回退本地日K缓存（如日级 LLM 配额误拦），并在信封里标注 staleReason
+        fallback: async () => {
+          const bars = await readCachedKlineBars(code, limit);
+          if (!bars?.length) return null;
+          return ok(bars, 'db-cache', {
+            staleReason: '行情工作流不可用，已回退本地缓存',
+          });
+        },
+      },
     );
   },
 
@@ -293,13 +384,14 @@ export const dataFetchOrchestrator = {
     const t = String(tradeDate ?? '').trim();
     if (!/^\d{6}$/.test(c) || !/^\d{4}-\d{2}-\d{2}$/.test(t)) return fail('无效代码或日期');
     const cacheKey = `CLOSE:${c}:${t}`;
+    // 与工作流节点同口径：拉 320 根覆盖 14 天容差窗口与涨跌幅计算
+    const limit = 320;
 
     return execute<CloseQuote>(
       'KLINE',
       cacheKey,
       TTL_KLINE_MS,
       async (workflowKey) => {
-        const limit = 320;
         const input = {
           paramsBySource: buildParamsBySource({
             'db-cache': { code: c, limit },
@@ -310,9 +402,28 @@ export const dataFetchOrchestrator = {
         };
         const hit = await runMarketWorkflow('KLINE', workflowKey, input, KLINE_VARS);
         const rows: Array<Record<string, any>> = Array.isArray(hit?.output?.rows) ? hit!.output.rows : [];
-        if (!hit || !rows.length) return fail(`目标日无有效行情: ${c} @ ${t}`);
+        if (!rows.length) {
+          const cachedRowsEmpty = await readCachedKlineRows(c, limit);
+          const pickedEmpty = cachedRowsEmpty ? pickCloseQuote(cachedRowsEmpty, t) : null;
+          if (pickedEmpty) {
+            return ok(pickedEmpty, 'db-cache', { staleReason: '行情工作流不可用，已回退本地缓存' });
+          }
+          return fail<CloseQuote>('行情数据暂时不可用，请稍后重试', 'ALL_SOURCES_FAILED');
+        }
         const picked = pickCloseQuote(rows, t);
         return picked ? ok(picked, hit.sourceKey) : fail(`目标日无有效行情: ${c} @ ${t}`);
+      },
+      {
+        // 与日K一致：工作流整体失败时回退本地缓存，保证复盘/快照类链路可用
+        fallback: async () => {
+          const cachedRows = await readCachedKlineRows(c, limit);
+          if (!cachedRows) return null;
+          const picked = pickCloseQuote(cachedRows, t);
+          if (!picked) return null;
+          return ok(picked, 'db-cache', {
+            staleReason: '行情工作流不可用，已回退本地缓存',
+          });
+        },
       },
     );
   },

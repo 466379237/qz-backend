@@ -12,15 +12,24 @@ import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { round2, round3, roundPrice, trainingEngine } from './trainingEngine.service.js';
 import {
+  TRAINING_BOUNCE_MAX_PCT,
+  TRAINING_BOUNCE_MIN_PCT,
   TRAINING_DEFAULT_CASH,
   TRAINING_DEFAULT_LOSS_LIMIT,
+  TRAINING_GRID_MAX_STEP_PCT,
+  TRAINING_GRID_MIN_STEP_PCT,
+  TRAINING_EXTEND_DAYS_OPTIONS,
   TRAINING_LEAD_BARS,
   TRAINING_LOT_SIZE,
   TRAINING_MAX_BARS,
   TRAINING_MAX_DAYS,
   TRAINING_MIN_CASH,
   TRAINING_MIN_DAYS,
+  TRAINING_PULLBACK_MAX_PCT,
+  TRAINING_PULLBACK_MIN_PCT,
+  TRAINING_TP_PCT_MAX,
 } from '../constants/trainingParams.js';
+import { priceDigitsOf } from '../utils/securityType.js';
 import type {
   CreateTrainingOrderDto,
   CreateTrainingSessionDto,
@@ -30,14 +39,15 @@ import type {
   ManualTradeDto,
   TrainingAccount,
   TrainingBar,
+  TrainingGridStepType,
   TrainingMode,
   TrainingOrderStatus,
   TrainingSessionSummary,
   TrainingSessionView,
 } from '../types/training.js';
 
-/** 六种合法模式 */
-const VALID_MODES: TrainingMode[] = ['grid', 'tp_sl', 'dip_buy', 'rise_sell', 'time', 'daily_change'];
+/** 合法模式 */
+const VALID_MODES: TrainingMode[] = ['grid', 'tp_sl', 'pullback_sell', 'dip_buy', 'rise_sell'];
 
 /** decimal 列返回字符串，统一转 number */
 function num(value: unknown, fallback = 0): number {
@@ -49,6 +59,11 @@ function num(value: unknown, fallback = 0): number {
 function toDateStr(value: unknown): string {
   if (value instanceof Date) return value.toISOString().slice(0, 10);
   return String(value ?? '').slice(0, 10);
+}
+
+/** 网格最小密度：股票 0.01 元，ETF/可转债 0.001 元（与价格小数位一致） */
+function minGridStepOf(code: string): number {
+  return 1 / 10 ** priceDigitsOf(code);
 }
 
 /** 业务校验错误（controller 按 4001 返回） */
@@ -73,11 +88,15 @@ export class TrainingService {
    * 行情准备
    * ============================================================ */
 
-  /** 拉真实日K并补齐 prevClose；返回 bars + 股票名称 */
+  /** 拉真实日K并补齐 prevClose；返回 bars + 股票名称 + 是否走了缓存兜底 */
   private async loadMarket(stockCode: string): Promise<{
     stockCode: string;
     stockName: string;
     bars: TrainingBar[];
+    dataSource: string | null;
+    stale: boolean;
+    dataNote: string | null;
+    lastBarDate: string;
   }> {
     const code = String(stockCode ?? '').trim();
     if (!/^\d{6}$/.test(code)) throw new TrainingBizError('证券代码需为 6 位数字');
@@ -112,11 +131,22 @@ export class TrainingService {
       logger.warn(`股感训练：解析 ${code} 名称失败，回落为代码：${error?.message}`);
     }
 
-    return { stockCode: code, stockName, bars };
+    const lastBarDate = bars[bars.length - 1]?.date ?? '';
+    // source=db-cache 或 market.staleReason 非空都视为兜底数据，前端据此展示缓存提示
+    const stale = res.source === 'db-cache' || Boolean(res.market?.staleReason);
+    return {
+      stockCode: code,
+      stockName,
+      bars,
+      dataSource: res.source ?? null,
+      stale,
+      dataNote: res.market?.staleReason ?? null,
+      lastBarDate,
+    };
   }
 
   /**
-   * 训练开始页用：可选起始日 = 第 8 根之后、且留够 20 个交易日的位置
+   * 训练开始页用：可选起始日 = 第 60 根之后、且留够 20 个交易日的位置
    * 只返回交易日列表，不下发任何价格，避免提前看到未来
    */
   async prepareMarket(stockCode: string): Promise<{
@@ -125,6 +155,11 @@ export class TrainingService {
     availableStartDates: string[];
     lastClose: number;
     totalBars: number;
+    leadBars: number;
+    dataSource: string | null;
+    stale: boolean;
+    dataNote: string | null;
+    lastBarDate: string;
   }> {
     const market = await this.loadMarket(stockCode);
     const bars = market.bars;
@@ -138,6 +173,11 @@ export class TrainingService {
       availableStartDates: startDates,
       lastClose: bars[bars.length - 1].close,
       totalBars: bars.length,
+      leadBars: TRAINING_LEAD_BARS,
+      dataSource: market.dataSource,
+      stale: market.stale,
+      dataNote: market.dataNote,
+      lastBarDate: market.lastBarDate,
     };
   }
 
@@ -164,7 +204,9 @@ export class TrainingService {
     const startDate = String(dto.startDate ?? '').slice(0, 10);
     const startIdx = bars.findIndex((bar) => bar.date === startDate);
     if (startIdx < TRAINING_LEAD_BARS) {
-      throw new TrainingBizError('起始交易日不在可选范围内（需至少保留前 8 个交易日计算均线）');
+      throw new TrainingBizError(
+        `起始交易日不在可选范围内（需至少保留前 ${TRAINING_LEAD_BARS} 个交易日用于训练前走势展示）`,
+      );
     }
     const endIdx = startIdx + days - 1;
     if (endIdx >= bars.length) {
@@ -415,7 +457,7 @@ export class TrainingService {
         reservedPosition: account.reservedPosition,
         avgCost: account.avgCost,
       },
-      // 只下发已揭晓区间；起始日前 8 根单独给 leadBars，供前端算 MA8
+      // 只下发已揭晓区间；起始日前 N 根单独给 leadBars，供前端展示训练前走势与算均线
       bars: bars.slice(Math.max(0, startIdx), Math.max(0, cursorIdx) + 1),
       leadBars: bars.slice(Math.max(0, startIdx - TRAINING_LEAD_BARS), Math.max(0, startIdx)),
       snapshots: snapshotRows.map((row) => ({
@@ -428,7 +470,7 @@ export class TrainingService {
         equity: num(row.equity),
         drawdown: num(row.drawdown),
       })),
-      orders: orderRows.map((row) => this.mapOrderRow(row)),
+      orders: orderRows.map((row) => this.mapOrderRow(row, bars, toDateStr(session.endDate))),
       trades: tradeRows.map((row) => ({
         id: Number(row.id),
         tradeDate: toDateStr(row.tradeDate),
@@ -893,6 +935,89 @@ export class TrainingService {
     return this.getSessionView(userId, uuid);
   }
 
+  /**
+   * 条件单延期：在原有效期上追加若干交易日
+   * 已过期单会重新激活（状态回到 pending），一次性卖出单需补回预留持仓
+   */
+  async extendOrder(userId: number, uuid: string, orderId: number, days: number): Promise<TrainingSessionView> {
+    const extendDays = Number(days);
+    if (!TRAINING_EXTEND_DAYS_OPTIONS.includes(extendDays)) {
+      throw new TrainingBizError(`延期天数仅支持 ${TRAINING_EXTEND_DAYS_OPTIONS.join('/')} 个交易日`);
+    }
+
+    const db = getDb();
+    await db.transaction(async (tx: any) => {
+      const session = await this.lockSession(tx, userId, uuid);
+      if (session.status !== 'RUNNING') throw new TrainingBizError('训练已结束');
+
+      const rows = await tx
+        .select()
+        .from(trainingOrder)
+        .where(and(eq(trainingOrder.id, orderId), eq(trainingOrder.sessionId, session.id)))
+        .limit(1);
+      if (!rows.length) throw new TrainingBizError('条件单不存在');
+      const order = rows[0];
+
+      const status = String(order.status);
+      if (status !== 'pending' && status !== 'working' && status !== 'expired') {
+        throw new TrainingBizError('该条件单已结束，无法延期');
+      }
+      const validDays = Number(order.validDays) || 0;
+      // validDays=0 表示训练结束前一直有效，本身不会到期，无需延期
+      if (validDays <= 0) throw new TrainingBizError('训练结束前有效的条件单无需延期');
+
+      const bars: TrainingBar[] = JSON.parse(session.barsJson);
+      const createdIndex = bars.findIndex((bar) => bar.date === toDateStr(order.createdDate));
+      const cursorIndex = bars.findIndex((bar) => bar.date === toDateStr(session.cursorDate));
+      const endIndex = bars.findIndex((bar) => bar.date === toDateStr(session.endDate));
+      if (createdIndex < 0 || cursorIndex < 0 || endIndex < 0) {
+        throw new TrainingBizError('训练数据异常，无法延期');
+      }
+      const reactivate = status === 'expired';
+      // 已过期单从当前交易日重新计算有效期，仍在生效的单直接在原到期日上顺延
+      const nextValidDays = reactivate
+        ? cursorIndex - createdIndex + extendDays
+        : validDays + extendDays;
+      if (createdIndex + nextValidDays > endIndex) {
+        throw new TrainingBizError('剩余训练交易日不足，无法延期');
+      }
+
+      const reservedQty = Number(order.reservedQty) || 0;
+      let addedReserved = 0;
+      // 一次性卖出单过期时引擎已释放预留，重新激活必须重新占用，否则会卖出未冻结的持仓
+      if (reactivate && order.side === 'sell' && order.repeatPolicy === 'once' && reservedQty <= 0) {
+        const qty = Number(order.qty) || 0;
+        const free = (Number(session.availablePosition) || 0) - (Number(session.reservedPosition) || 0);
+        if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
+        addedReserved = qty;
+      }
+
+      await tx
+        .update(trainingOrder)
+        .set({
+          validDays: nextValidDays,
+          remainingDays: reactivate ? extendDays : (Number(order.remainingDays) || 0) + extendDays,
+          status: reactivate ? 'pending' : order.status,
+          statusReason: reactivate ? null : order.statusReason,
+          reservedQty: reservedQty + addedReserved,
+          updatedAt: new Date(),
+        })
+        .where(eq(trainingOrder.id, order.id));
+
+      if (addedReserved > 0) {
+        await tx
+          .update(trainingSession)
+          .set({
+            reservedPosition: (Number(session.reservedPosition) || 0) + addedReserved,
+            updatedAt: new Date(),
+          })
+          .where(eq(trainingSession.id, session.id));
+      }
+    });
+
+    return this.getSessionView(userId, uuid);
+  }
+
   /** 放弃训练：置 ENDED + 撤销未完成单 + 释放预留 */
   async abandonSession(userId: number, uuid: string): Promise<{ ok: boolean }> {
     const db = getDb();
@@ -975,7 +1100,18 @@ export class TrainingService {
   }
 
   /** 条件单视图（前端直接渲染，不再回算） */
-  private mapOrderRow(row: any): Record<string, any> {
+  private mapOrderRow(
+    row: any,
+    bars: TrainingBar[] = [],
+    sessionEndDate = '',
+  ): Record<string, any> {
+    const createdDate = toDateStr(row.createdDate);
+    const validDays = Number(row.validDays) || 0;
+    // 有效期限：按交易日数折算为起止日期（0 = 训练结束前有效）
+    const createdIndex = bars.findIndex((bar) => bar.date === createdDate);
+    const validTo = validDays > 0 && createdIndex >= 0
+      ? (bars[Math.min(createdIndex + validDays, bars.length - 1)]?.date || sessionEndDate)
+      : sessionEndDate;
     return {
       id: Number(row.id),
       mode: row.mode,
@@ -988,8 +1124,10 @@ export class TrainingService {
       maxFills: Number(row.maxFills) || 1,
       sameBarPolicy: row.sameBarPolicy,
       reservedQty: Number(row.reservedQty) || 0,
-      validDays: Number(row.validDays) || 0,
+      validDays,
       remainingDays: Number(row.remainingDays) || 0,
+      validFrom: createdDate,
+      validTo,
       status: row.status,
       statusReason: row.statusReason,
       fills: Number(row.fills) || 0,
@@ -999,7 +1137,7 @@ export class TrainingService {
       tpPrice: num(row.tpPrice),
       slPrice: num(row.slPrice),
       targetPrice: num(row.targetPrice),
-      createdDate: toDateStr(row.createdDate),
+      createdDate,
       createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
     };
   }
@@ -1036,9 +1174,6 @@ export class TrainingService {
     const validDays = Number.isFinite(Number(dto.validDays)) ? Number(dto.validDays) : 5;
     const repeatRaw = dto.repeatPolicy === 'repeat' ? 'repeat' : 'once';
     const maxFills = Math.max(1, Number(dto.maxFills) || 1);
-    const sameBarPolicy = (['skip', 'buy_first', 'sell_first'].includes(String(dto.sameBarPolicy))
-      ? dto.sameBarPolicy
-      : 'skip') as 'skip' | 'buy_first' | 'sell_first';
 
     const assertQty = (value: number) => {
       if (!(value > 0)) throw new TrainingBizError('委托数量必须大于 0');
@@ -1046,26 +1181,81 @@ export class TrainingService {
     };
 
     if (mode === 'grid') {
-      const base = Number(params.basePrice);
-      const stepPct = Number(params.stepPct);
-      const lower = Number(params.lower);
-      const upper = Number(params.upper);
+      const stepType: TrainingGridStepType =
+        params.stepType === 'price' ? 'price' : params.stepType === 'dayPct' ? 'dayPct' : 'pct';
+      // 旧订单只有 stepValue，新订单拆成股价每涨/每跌两个步长
+      const legacyStep = Number(params.stepValue);
+      const riseStepValue = Number(params.riseStepValue ?? legacyStep);
+      const fallStepValue = Number(params.fallStepValue ?? legacyStep);
+      const lower = roundPrice(Number(params.lower), stockCode);
+      const upper = roundPrice(Number(params.upper), stockCode);
+      const multipleOrder = params.multipleOrder === true;
+      const minStep = minGridStepOf(stockCode);
+      // 股价每涨/每跌：价格模式校验最小密度，百分比模式校验 0.1–50
+      const validateStep = (value: number, label: string) => {
+        if (!(value > 0)) throw new TrainingBizError(`${label}幅度必须大于 0`);
+        if (stepType === 'price') {
+          if (!(value >= minStep)) throw new TrainingBizError(`${label}格距需 ≥ ${minStep} 元`);
+        } else if (value < TRAINING_GRID_MIN_STEP_PCT || value > TRAINING_GRID_MAX_STEP_PCT) {
+          throw new TrainingBizError(
+            `${label}幅度需在 ${TRAINING_GRID_MIN_STEP_PCT}–${TRAINING_GRID_MAX_STEP_PCT}% 之间`,
+          );
+        }
+      };
+      validateStep(riseStepValue, '股价每涨');
+      validateStep(fallStepValue, '股价每跌');
+      // 买卖分离数量：旧订单只有 qty，新订单 params.buyQty/sellQty 覆盖
+      const buyQty = Number(params.buyQty ?? qty);
+      const sellQty = Number(params.sellQty ?? qty);
+      const buyPriceType = params.buyPriceType === 'close' ? 'close' : 'trigger';
+      const sellPriceType = params.sellPriceType === 'close' ? 'close' : 'trigger';
+      // dayPct 的基准价由引擎每日取昨收，建单当天先用当前收盘价做区间校验
+      const base = stepType === 'dayPct'
+        ? roundPrice(bar.close, stockCode)
+        : roundPrice(Number(params.basePrice), stockCode);
+
       if (!(base > 0)) throw new TrainingBizError('基准价必须大于 0');
-      if (!(stepPct > 0) || stepPct > 100) throw new TrainingBizError('格距需大于 0 且不超过 100%');
       if (!(lower > 0) || !(upper > 0) || !(lower < base && base < upper)) {
         throw new TrainingBizError('需满足：下边界 < 基准价 < 上边界');
       }
-      assertQty(qty);
+      // 百分比网格舍入后相邻价差不能小于最小密度，否则永远不会触发
+      if (stepType !== 'price') {
+        for (const [value, label] of [[riseStepValue, '上涨'], [fallStepValue, '下跌']] as const) {
+          const nextLine = roundPrice(base * (1 + (value as number) / 100), stockCode);
+          if (Math.abs(nextLine - base) < minStep - 1e-9) {
+            throw new TrainingBizError(`当前${label}格距过小，相邻网格价差不足 ${minStep} 元`);
+          }
+        }
+      }
+      assertQty(buyQty);
+      assertQty(sellQty);
+      const priceLabel = (type: 'trigger' | 'close') => (type === 'close' ? '收盘价' : '触发价');
       return {
         side: 'both',
         qtyMode: 'fixed',
-        qty,
-        params: { stepPct, lower, upper },
-        actionParams: { qty },
-        fillPriceRule: 'min(open, 买线) / max(open, 卖线)',
+        // qty 继续作为基础数量（前端传买入数量），卖出数量由 params.sellQty 覆盖
+        qty: buyQty,
+        params: {
+          stepType,
+          stepValue: legacyStep || riseStepValue,
+          riseStepValue,
+          fallStepValue,
+          basePrice: base,
+          lower,
+          upper,
+          multipleOrder,
+          buyQty,
+          sellQty,
+          buyPriceType,
+          sellPriceType,
+        },
+        actionParams: { buyQty, sellQty },
+        fillPriceRule: `买入${priceLabel(buyPriceType)} / 卖出${priceLabel(sellPriceType)}`,
         repeatPolicy: 'repeat',
-        maxFills,
-        sameBarPolicy,
+        // 0 = 不按成交次数结束（参考产品无「最多成交格数」）
+        maxFills: 0,
+        // 日线无法分辨同日先后，引擎固定先买后卖；此字段仅保留落库兼容
+        sameBarPolicy: 'buy_first',
         validDays,
         shouldReserve: false,
         anchorPrice: base,
@@ -1073,11 +1263,45 @@ export class TrainingService {
     }
 
     if (mode === 'tp_sl') {
+      const tpMode = params.tpMode === 'price' ? 'price' : 'pct';
+      const slMode = params.slMode === 'price' ? 'price' : 'pct';
       const tpPct = Number(params.tpPct) || 0;
       const slPct = Number(params.slPct) || 0;
-      if (account.avgCost <= 0) throw new TrainingBizError('当前没有持仓成本，无法创建止盈止损');
+      const tpInputPrice = roundPrice(Number(params.tpPrice) || 0, stockCode);
+      const slInputPrice = roundPrice(Number(params.slPrice) || 0, stockCode);
+      const basePrice = Number(params.basePrice) > 0
+        ? roundPrice(Number(params.basePrice), stockCode)
+        : roundPrice(account.avgCost, stockCode);
+      const tpTrailing = params.tpTrailing === true;
+      const tpTrailingPct = Number(params.tpTrailingPct) || 0;
+      const orderPriceType = params.orderPriceType === 'custom' ? 'custom' : 'trigger';
+      const tpOrderPrice = roundPrice(Number(params.tpOrderPrice) || 0, stockCode);
+      const slOrderPrice = roundPrice(Number(params.slOrderPrice) || 0, stockCode);
+
+      if (!(basePrice > 0)) throw new TrainingBizError('基准价必须大于 0');
       if (tpPct < 0 || slPct < 0) throw new TrainingBizError('止盈与止损比例不能为负');
-      if (tpPct === 0 && slPct === 0) throw new TrainingBizError('止盈比例与止损比例不能同时为 0');
+      if (tpPct > TRAINING_TP_PCT_MAX || slPct > TRAINING_TP_PCT_MAX) {
+        throw new TrainingBizError(`止盈/止损比例不能超过 ${TRAINING_TP_PCT_MAX}%`);
+      }
+      // 价格式止盈止损：直接使用用户价格；比例式：按基准价换算
+      const tpPrice = tpMode === 'price'
+        ? tpInputPrice
+        : (tpPct > 0 ? roundPrice(basePrice * (1 + tpPct / 100), stockCode) : 0);
+      const slPrice = slMode === 'price'
+        ? slInputPrice
+        : (slPct > 0 ? roundPrice(basePrice * (1 - slPct / 100), stockCode) : 0);
+      if (!(tpPrice > 0) && !(slPrice > 0)) {
+        throw new TrainingBizError('止盈价与止损价需至少设置一个');
+      }
+      if (tpTrailing && !(tpPct > 0)) throw new TrainingBizError('开启回落卖出时止盈幅度必须大于 0');
+      if (tpTrailing && (!(tpTrailingPct >= TRAINING_PULLBACK_MIN_PCT) || tpTrailingPct > TRAINING_PULLBACK_MAX_PCT)) {
+        throw new TrainingBizError(
+          `回落幅度需在 ${TRAINING_PULLBACK_MIN_PCT}–${TRAINING_PULLBACK_MAX_PCT}% 之间`,
+        );
+      }
+      if (orderPriceType === 'custom' && (!(tpOrderPrice > 0) || !(slOrderPrice > 0))) {
+        throw new TrainingBizError('自定义委托价时止盈与止损委托价都必须大于 0');
+      }
       assertQty(qty);
       const free = account.availablePosition - account.reservedPosition;
       if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
@@ -1085,50 +1309,96 @@ export class TrainingService {
         side: 'sell',
         qtyMode: 'fixed',
         qty,
-        params: { tpPct, slPct },
+        params: {
+          basePrice,
+          tpMode,
+          tpPct,
+          tpPrice,
+          slMode,
+          slPct,
+          slPrice,
+          tpTrailing,
+          tpTrailingPct,
+          orderPriceType,
+          tpOrderPrice,
+          slOrderPrice,
+        },
         actionParams: { qty },
-        fillPriceRule: '止损 min(open, 止损价) / 止盈 max(open, 止盈价)',
+        fillPriceRule: orderPriceType === 'custom'
+          ? '自定义委托价；跳空按更优开盘价成交'
+          : '止损 min(open, 止损价) / 止盈 max(open, 止盈价)',
         repeatPolicy: 'once',
         maxFills: 1,
         sameBarPolicy: 'skip',
         validDays,
         shouldReserve: true,
-        tpPrice: tpPct > 0 ? roundPrice(account.avgCost * (1 + tpPct / 100), stockCode) : 0,
-        slPrice: slPct > 0 ? roundPrice(account.avgCost * (1 - slPct / 100), stockCode) : 0,
+        tpPrice,
+        slPrice,
       };
     }
 
     if (mode === 'dip_buy') {
-      const dipType = params.dipType === 'drawdown' ? 'drawdown' : 'price';
-      const basis = params.basis === 'close' ? 'close' : 'low';
-      let targetPrice: number;
-      let refPrice = 0;
-      let drawdownPct = 0;
-      if (dipType === 'price') {
-        targetPrice = roundPrice(Number(params.targetPrice), stockCode);
-        if (!(targetPrice > 0)) throw new TrainingBizError('目标价必须大于 0');
-        if (targetPrice >= bar.close) throw new TrainingBizError('下跌买入的目标价需低于当前收盘价');
-      } else {
-        refPrice = Number(params.refPrice);
-        drawdownPct = Number(params.drawdownPct);
-        if (!(refPrice > 0)) throw new TrainingBizError('参考价必须大于 0');
-        if (!(drawdownPct > 0) || drawdownPct >= 100) throw new TrainingBizError('回撤比例需在 0–100% 之间');
-        targetPrice = roundPrice(refPrice * (1 - drawdownPct / 100), stockCode);
+      // 反弹买入：跌到监控价后跟踪最低价，从最低点累计反弹达设定幅度买入
+      const monitorPrice = roundPrice(Number(params.monitorPrice), stockCode);
+      const bouncePct = Number(params.bouncePct);
+      const priceMode = params.priceMode === 'close' ? 'close' : 'trigger';
+
+      if (!(monitorPrice > 0)) throw new TrainingBizError('监控价必须大于 0');
+      if (!(bouncePct >= TRAINING_BOUNCE_MIN_PCT) || bouncePct > TRAINING_BOUNCE_MAX_PCT) {
+        throw new TrainingBizError(
+          `反弹幅度需在 ${TRAINING_BOUNCE_MIN_PCT}–${TRAINING_BOUNCE_MAX_PCT}% 之间`,
+        );
       }
       assertQty(qty);
       return {
         side: 'buy',
         qtyMode: 'fixed',
         qty,
-        params: { dipType, basis, refPrice, drawdownPct },
+        params: { monitorPrice, bouncePct, priceMode },
         actionParams: { qty },
-        fillPriceRule: basis === 'close' ? 'close' : 'min(open, 触发价)',
+        fillPriceRule: priceMode === 'close' ? '收盘价成交' : '触发价委托；跳空按更优开盘价成交',
         repeatPolicy: repeatRaw,
         maxFills: repeatRaw === 'repeat' ? maxFills : 1,
         sameBarPolicy: 'skip',
         validDays,
         shouldReserve: false,
-        targetPrice,
+        // target_price 复用为监控价；anchor_price 存监控期最低价（引擎每日回写）
+        targetPrice: monitorPrice,
+      };
+    }
+
+    if (mode === 'pullback_sell') {
+      // 回落卖出：涨到监控价后跟踪最高价，从最高点累计回落达设定幅度卖出（与反弹买入镜像）
+      const monitorPrice = roundPrice(Number(params.monitorPrice), stockCode);
+      const pullbackPct = Number(params.pullbackPct);
+      const priceMode = params.priceMode === 'close' ? 'close' : 'trigger';
+
+      if (!(monitorPrice > 0)) throw new TrainingBizError('监控价必须大于 0');
+      if (!(pullbackPct >= TRAINING_PULLBACK_MIN_PCT) || pullbackPct > TRAINING_PULLBACK_MAX_PCT) {
+        throw new TrainingBizError(
+          `回落幅度需在 ${TRAINING_PULLBACK_MIN_PCT}–${TRAINING_PULLBACK_MAX_PCT}% 之间`,
+        );
+      }
+      assertQty(qty);
+      const shouldReserve = repeatRaw === 'once';
+      if (shouldReserve) {
+        const free = account.availablePosition - account.reservedPosition;
+        if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
+      }
+      return {
+        side: 'sell',
+        qtyMode: 'fixed',
+        qty,
+        params: { monitorPrice, pullbackPct, priceMode },
+        actionParams: { qty },
+        fillPriceRule: priceMode === 'close' ? '收盘价成交' : '触发价委托；跳空按更优开盘价成交',
+        repeatPolicy: repeatRaw,
+        maxFills: repeatRaw === 'repeat' ? maxFills : 1,
+        sameBarPolicy: 'skip',
+        validDays,
+        shouldReserve,
+        // target_price 复用为监控价；anchor_price 存监控期最高价（引擎每日回写）
+        targetPrice: monitorPrice,
       };
     }
 
@@ -1169,85 +1439,7 @@ export class TrainingService {
       };
     }
 
-    if (mode === 'time') {
-      const timeMode = params.timeMode === 'date' ? 'date' : 'after';
-      const pricePoint = params.pricePoint === 'open' ? 'open' : 'close';
-      const side = dto.side === 'buy' ? 'buy' : 'sell';
-      const qtyMode = dto.qtyMode === 'all' ? 'all' : 'fixed';
-
-      if (timeMode === 'after') {
-        const afterDays = Number(params.afterDays);
-        if (!(afterDays >= 1)) throw new TrainingBizError('经过的交易日数需 ≥ 1');
-      } else {
-        const date = String(params.date ?? '').slice(0, 10);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new TrainingBizError('请选择执行交易日');
-        if (date <= bar.date) throw new TrainingBizError('执行交易日必须晚于当前交易日');
-      }
-
-      if (side === 'sell' && qtyMode === 'all') {
-        // all 模式不需要 qty，到点按可卖数量向下取整
-        return {
-          side,
-          qtyMode,
-          qty: 0,
-          params: { ...params, timeMode, pricePoint },
-          actionParams: { qtyMode },
-          fillPriceRule: pricePoint,
-          repeatPolicy: 'once',
-          maxFills: 1,
-          sameBarPolicy: 'skip',
-          validDays: 0,
-          shouldReserve: false,
-        };
-      }
-
-      assertQty(qty);
-      if (side === 'sell') {
-        const free = account.availablePosition - account.reservedPosition;
-        if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
-      }
-      return {
-        side,
-        qtyMode,
-        qty,
-        params: { ...params, timeMode, pricePoint },
-        actionParams: { qty },
-        fillPriceRule: pricePoint,
-        repeatPolicy: 'once',
-        maxFills: 1,
-        sameBarPolicy: 'skip',
-        validDays: 0,
-        shouldReserve: false,
-      };
-    }
-
-    // daily_change
-    const type = params.type === 'fall' ? 'fall' : 'rise';
-    const threshold = Number(params.threshold);
-    const basis = ['high', 'low', 'close'].includes(String(params.basis)) ? String(params.basis) : 'high';
-    const side = dto.side === 'sell' ? 'sell' : 'buy';
-    if (!(threshold > 0) || threshold > 30) throw new TrainingBizError('日涨跌幅阈值需在 0–30% 之间');
-    assertQty(qty);
-
-    const shouldReserve = side === 'sell' && repeatRaw === 'once';
-    if (shouldReserve) {
-      const free = account.availablePosition - account.reservedPosition;
-      if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
-    }
-
-    return {
-      side,
-      qtyMode: 'fixed',
-      qty,
-      params: { type, threshold, basis },
-      actionParams: { qty },
-      fillPriceRule: basis === 'close' ? 'close' : type === 'rise' ? 'max(open, 触发线)' : 'min(open, 触发线)',
-      repeatPolicy: repeatRaw,
-      maxFills: repeatRaw === 'repeat' ? maxFills : 1,
-      sameBarPolicy: 'skip',
-      validDays,
-      shouldReserve,
-    };
+    throw new TrainingBizError('不支持的条件单模式');
   }
 }
 

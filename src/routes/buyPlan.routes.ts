@@ -22,6 +22,12 @@ export function registerBuyPlanRoutes(app: Hono) {
   // POST /api/v1/buy-plans/baseline/reset - 手动转基数（须在 /:id 之前）
   op.post('/baseline/reset', (c) => buyPlanController.resetBaseline(c));
 
+  // GET /api/v1/buy-plans/share-quantity - 持股数量三类口径（须在 /:id 之前）
+  op.get('/share-quantity', (c) => buyPlanController.getShareQuantity(c));
+
+  // POST /api/v1/buy-plans/baseline/convert - 做T数转基数（单条/批量，须在 /:id 之前）
+  op.post('/baseline/convert', (c) => buyPlanController.convertDoTToBaseline(c));
+
   // PATCH /api/v1/buy-plans/:id - 撤销 / 改备注
   op.patch('/:id', (c) => buyPlanController.update(c));
 

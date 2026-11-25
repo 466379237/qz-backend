@@ -9,6 +9,7 @@ import { doTWatchService } from '../services/doTWatch.service.js';
 import { doTEntryService } from '../services/doTEntry.service.js';
 import { doTAlertService } from '../services/doTAlert.service.js';
 import { doTChatService } from '../services/doTChat.service.js';
+import { doTSellHintService } from '../services/doTSellHint.service.js';
 import { getDoTSettings } from '../services/doTConfig.service.js';
 import type { DoTListQuery } from '../services/doTQuery.service.js';
 
@@ -150,6 +151,19 @@ export const doTController = {
       return c.json(success(data));
     } catch (error) {
       return handleError(c, error, '预览做T 方案');
+    }
+  },
+
+  /** GET /api/v1/do-t/sell-hint —— 当日卖出未登记做T 的提示（只读，无卖出返回 null） */
+  async getSellHint(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const tradeDate = String(c.req.query('tradeDate') ?? '').trim();
+      const stockCode = String(c.req.query('stockCode') ?? '').trim();
+      const data = await doTSellHintService.getSellHint(userId, tradeDate, stockCode);
+      return c.json(success(data));
+    } catch (error) {
+      return handleError(c, error, '查询做T 卖出提示');
     }
   },
 

@@ -385,6 +385,8 @@ export interface UploadSnapshotDto {
   title?: string;
   /** 是否覆盖同日期已有快照（true=先清理同日旧批次再上传） */
   overwrite?: boolean;
+  /** 用户已确认为「新股/新债」的证券代码：跳过 K 线取价，按上传文本价计入 */
+  newListingCodes?: string[];
 }
 
 /** 上传快照响应 */
@@ -1311,6 +1313,8 @@ export interface CreateReviewDto {
   positionPercent?: number
   /** 关联的快照批次ID（取代 holdingData，数据从 holding_snapshots 读取） */
   batchId?: string
+  /** 用户已确认为「新股/新债」的证券代码：跳过 K 线取价，使用快照价 */
+  newListingCodes?: string[]
 }
 
 /** 更新复盘请求 */

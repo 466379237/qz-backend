@@ -6,6 +6,16 @@ import { aiModes, aiModeRuns, aiSkills, aiModeSkills } from '../../../db/schema.
 import { logger } from '../../../utils/logger.js';
 import { aiModelService } from './aiModel.provider.js';
 import { hotspotSnapshotService } from '../../data-fetch/providers/hotspotSnapshot.provider.js';
+import {
+  LLM_CALL_TIMEOUT_CAP_MS,
+  LLM_DEFAULT_MAX_OUTPUT_TOKENS,
+  LLM_DEFAULT_TIMEOUT_MS,
+  LLM_HTTP_MAX_RETRIES,
+  LLM_RETRY_BASE_DELAY_MS,
+  LLM_RETRY_MAX_DELAY_MS,
+  LLM_SYNTH_MAX_TOKENS_FALLBACK,
+} from '../../../constants/llmParams.js';
+import { clampMaxOutputTokens, resolveLlmModelCapability } from '../../../utils/llmModelCapability.js';
 import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../../../types/index.js';
 
 /** 多 Agent 角色配置 */
@@ -475,14 +485,14 @@ export class AiModeService {
   /**
    * 本次 LLM 调用超时（毫秒）
    * 优先级：调用级覆盖（dto.timeoutMs，仅工作流 llm 节点按节点 timeoutMs 注入）
-   *        > ai_models.timeout > 60s 兜底，统一封顶 120s。
-   * 为什么需要覆盖：全局 ai_models.timeout 对长提示词节点（如周度复盘）偏紧，
-   * 但直接拉大会影响所有单次调用；节点级覆盖把影响限制在声明了 timeoutMs 的节点上。
+   *        > ai_models.timeout > 60s 兜底，统一封顶 LLM_CALL_TIMEOUT_CAP_MS（180s）。
+   * 为什么放宽上限：DeepSeek 长提示词（复盘/批量）与思考型模型容易被 120s 掐断；
+   * 节点级覆盖仍只能收紧单次调用，不影响其他链路。
    */
   private resolveCallTimeout(model: any, overrideMs?: number): number {
     const override = Number(overrideMs);
-    if (Number.isFinite(override) && override > 0) return Math.min(Math.floor(override), 120000);
-    return Math.min(model.timeout || 60000, 120000);
+    if (Number.isFinite(override) && override > 0) return Math.min(Math.floor(override), LLM_CALL_TIMEOUT_CAP_MS);
+    return Math.min(model.timeout || LLM_DEFAULT_TIMEOUT_MS, LLM_CALL_TIMEOUT_CAP_MS);
   }
 
   /**
@@ -527,6 +537,10 @@ export class AiModeService {
       const parsed = this.extractJsonFromText(responseLog);
       parseResult = parsed.result;
       parseStatus = parsed.status;
+      // 截断导致的解析失败要给出可操作原因，避免统一落成「未返回有效 JSON」
+      if (parseStatus === 'failed' && llm.finishReason === 'length') {
+        errorMessage = '模型输出被截断（max_tokens 上限），请减少单次内容或提高输出上限';
+      }
     } catch (error: any) {
       if (llmOptions.signal?.aborted) {
         status = 'cancelled';
@@ -761,8 +775,15 @@ export class AiModeService {
     const synthMessages: { role: string; content: string }[] = [];
     if (synthSystem) synthMessages.push({ role: 'system', content: synthSystem });
     synthMessages.push({ role: 'user', content: synthUser });
-    // 汇总输出股票多时易触顶，输出上限按模式配置 ×2（未配置默认 16384）
-    const synthMaxTokens = llmOptions.maxTokens && llmOptions.maxTokens > 0 ? llmOptions.maxTokens * 2 : 16384;
+    // 汇总输出股票多时易触顶：基础值按模式配置 ×2（未配置默认 16384），
+    // 再按模型能力夹紧（deepseek-chat 单次输出上限 8192），避免发出必然 400 的请求
+    const synthBaseMaxTokens = llmOptions.maxTokens && llmOptions.maxTokens > 0
+      ? llmOptions.maxTokens * 2
+      : LLM_SYNTH_MAX_TOKENS_FALLBACK;
+    const synthMaxTokens = clampMaxOutputTokens(
+      synthBaseMaxTokens,
+      resolveLlmModelCapability(synthModel.model).maxOutputTokens,
+    );
     const synthTimeout = this.resolveCallTimeout(synthModel, dto.timeoutMs);
     requestSteps.push({
       role: 'synth',
@@ -784,7 +805,7 @@ export class AiModeService {
 
     const synthStarted = Date.now();
     try {
-      const { content, usage, parsed, callCount } = await this.callLlmForJson(synthModel, synthMessages, synthTimeout, {
+      const { content, usage, parsed, callCount, finishReason } = await this.callLlmForJson(synthModel, synthMessages, synthTimeout, {
         ...llmOptions,
         maxTokens: synthMaxTokens,
       });
@@ -808,7 +829,8 @@ export class AiModeService {
         : { agentTraces };
       if (parsed.status !== 'success') {
         status = 'error';
-        errorMessage = this.looksLikeTruncatedJson(responseLog)
+        // finish_reason=length 是权威截断信号，优先于文本启发式判断
+        errorMessage = finishReason === 'length' || this.looksLikeTruncatedJson(responseLog)
           ? '汇总输出疑似被截断（持仓过多或 max_tokens 不足），请重试或减少单次复盘股票数'
           : '汇总Agent未返回有效 JSON';
       }
@@ -1037,24 +1059,30 @@ export class AiModeService {
    * @param options.temperature 采样温度，默认 0.1
    * @param options.signal 取消信号（用户取消运行时中断请求）
    * @param options.jsonMode 默认开启 response_format=json_object；为 false 时不带该参数
-   * @returns content 原始文本；usage token 用量（接口未返回时为 undefined）
+   * @returns content 原始文本；usage token 用量（接口未返回时为 undefined）；
+   *          finishReason 结束原因（length=输出被截断，用于给出可操作报错）
    */
   private async callLlm(
     model: any,
     messages: { role: string; content: string }[],
     timeout: number,
     options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
-  ): Promise<{ content: string; usage?: LlmUsage }> {
-    const maxTokens = options?.maxTokens && options.maxTokens > 0 ? options.maxTokens : 6000;
+  ): Promise<{ content: string; usage?: LlmUsage; finishReason?: string }> {
+    // DeepSeek 能力适配：chat 模型输出上限 8192（超限直接 400），reasoner 不支持 json_object/temperature
+    const capability = resolveLlmModelCapability(model?.model);
+    const maxTokens = clampMaxOutputTokens(
+      options?.maxTokens && options.maxTokens > 0 ? options.maxTokens : LLM_DEFAULT_MAX_OUTPUT_TOKENS,
+      capability.maxOutputTokens,
+    );
     const temperature = options?.temperature !== undefined ? options.temperature : 0.1;
     const body: Record<string, any> = {
       model: model.model,
       messages,
-      temperature,
       max_tokens: maxTokens,
     };
+    if (capability.supportsTemperature) body.temperature = temperature;
     // 强制 JSON 输出，从源头降低解析失败率；提示词中已有「输出 JSON」约束，满足厂商校验
-    if (options?.jsonMode !== false) body.response_format = { type: 'json_object' };
+    if (options?.jsonMode !== false && capability.supportsJsonMode) body.response_format = { type: 'json_object' };
     const requestConfig = {
       headers: {
         Authorization: `Bearer ${model.apiKey}`,
@@ -1079,6 +1107,9 @@ export class AiModeService {
     }
     const content = response.data?.choices?.[0]?.message?.content || '';
     if (!content) throw new Error('响应格式异常：未返回有效内容');
+    const finishReason = response.data?.choices?.[0]?.finish_reason
+      ? String(response.data.choices[0].finish_reason)
+      : undefined;
     const rawUsage = response.data?.usage;
     const usage: LlmUsage | undefined = rawUsage
       ? {
@@ -1087,20 +1118,21 @@ export class AiModeService {
           totalTokens: rawUsage.total_tokens,
         }
       : undefined;
-    return { content, usage };
+    return { content, usage, finishReason };
   }
 
   /**
-   * 网络层重试：429 / 5xx 指数退避（最多 maxRetries 次），超时只补试 1 次
-   * 与 callLlmForJson 的内容重试互不干扰；用户取消（signal aborted）时不重试
+   * 网络层重试：429 / 5xx 指数退避（默认 LLM_HTTP_MAX_RETRIES 次），
+   * 连接重置/超时类错误只补试 1 次；退避带 0~30% 抖动，上限 LLM_RETRY_MAX_DELAY_MS。
+   * 与 callLlmForJson 的内容重试互不干扰；用户取消（signal aborted）时不重试。
    */
   private async callLlmWithRetry(
     model: any,
     messages: { role: string; content: string }[],
     timeout: number,
     options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
-    maxRetries = 2,
-  ): Promise<{ content: string; usage?: LlmUsage; attempts: number }> {
+    maxRetries = LLM_HTTP_MAX_RETRIES,
+  ): Promise<{ content: string; usage?: LlmUsage; finishReason?: string; attempts: number }> {
     for (let attempt = 0; ; attempt++) {
       try {
         const result = await this.callLlm(model, messages, timeout, options);
@@ -1108,11 +1140,21 @@ export class AiModeService {
       } catch (e: any) {
         if (options?.signal?.aborted) throw e;
         const status: number | undefined = e.response?.status;
-        const isTimeout = e.code === 'ECONNABORTED';
-        const retriable = status === 429 || (status !== undefined && status >= 500 && status < 600) || (isTimeout && attempt === 0);
+        const isTimeout = e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT';
+        const isConnReset = e.code === 'ECONNRESET' || e.code === 'ECONNREFUSED';
+        // 超时/连接类错误只补试 1 次（attempt === 0），避免长耗时调用被重复放大
+        const retriable = status === 429
+          || (status !== undefined && status >= 500 && status < 600)
+          || ((isTimeout || isConnReset) && attempt === 0);
         if (!retriable || attempt >= maxRetries) throw e;
         const retryAfter = Number(e.response?.headers?.['retry-after']);
-        const waitMs = Math.min(retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** attempt, 10000);
+        // Retry-After 优先且不抖动；其余按指数退避 + 0~30% 抖动，避免同刻重试风暴
+        const waitMs = retryAfter > 0
+          ? Math.min(retryAfter * 1000, LLM_RETRY_MAX_DELAY_MS)
+          : Math.min(
+            Math.round(LLM_RETRY_BASE_DELAY_MS * 2 ** attempt * (1 + Math.random() * 0.3)),
+            LLM_RETRY_MAX_DELAY_MS,
+          );
         logger.warn(
           `LLM 调用失败，${waitMs}ms 后重试(${attempt + 1}/${maxRetries}): model=${model.modelName}, status=${status || e.code}`,
         );
@@ -1557,18 +1599,30 @@ export class AiModeService {
 
   /**
    * 调用 LLM 并解析 JSON；若误输出工具调用则再强制重试一次
+   * finish_reason=length 时不再重试：截断是 max_tokens 上限问题，重试必然还是截断，只会多花一次钱。
    */
   private async callLlmForJson(
     model: any,
     messages: { role: string; content: string }[],
     timeout: number,
     options?: { maxTokens?: number; temperature?: number; signal?: AbortSignal; jsonMode?: boolean },
-  ): Promise<{ content: string; usage?: LlmUsage; parsed: { result: Record<string, any> | null; status: 'success' | 'failed' }; callCount: number }> {
+  ): Promise<{
+    content: string;
+    usage?: LlmUsage;
+    parsed: { result: Record<string, any> | null; status: 'success' | 'failed' };
+    callCount: number;
+    finishReason?: string;
+  }> {
     const first = await this.callLlmWithRetry(model, messages, timeout, options);
     let content = first.content;
     let parsed = this.extractJsonFromText(content);
     if (parsed.status === 'success' && parsed.result) {
-      return { content, usage: first.usage, parsed, callCount: first.attempts };
+      return { content, usage: first.usage, parsed, callCount: first.attempts, finishReason: first.finishReason };
+    }
+
+    // 输出被截断：直接返回失败，交给上层给出「max_tokens 不足」的可操作报错
+    if (first.finishReason === 'length') {
+      return { content, usage: first.usage, parsed, callCount: first.attempts, finishReason: first.finishReason };
     }
 
     if (this.looksLikeToolCall(content) || parsed.status === 'failed') {
@@ -1584,10 +1638,16 @@ export class AiModeService {
       const second = await this.callLlmWithRetry(model, retryMessages, timeout, options);
       content = second.content;
       parsed = this.extractJsonFromText(content);
-      return { content, usage: second.usage, parsed, callCount: first.attempts + second.attempts };
+      return {
+        content,
+        usage: second.usage,
+        parsed,
+        callCount: first.attempts + second.attempts,
+        finishReason: second.finishReason,
+      };
     }
 
-    return { content, usage: first.usage, parsed, callCount: first.attempts };
+    return { content, usage: first.usage, parsed, callCount: first.attempts, finishReason: first.finishReason };
   }
 
   /**

@@ -51,6 +51,8 @@ export interface FetchResult<T> {
   fetchedAt: string;
   /** 失败原因（success=false 时） */
   message?: string;
+  /** 工作流细分错误码（QUOTA_DAILY_EXCEEDED 等），失败时用于上层归类 */
+  errorCodeName?: string | null;
   /** 取数时的市场阶段与新鲜度判断 */
   market?: MarketFreshness;
 }
