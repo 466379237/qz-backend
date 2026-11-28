@@ -9,7 +9,7 @@ import { initToolHandlerRegistry } from './modules/ai-workflow/handlers/tool.han
 import { interruptStaleRuns } from './modules/ai-workflow/runRegistry.js';
 import { HOLIDAY_DATA_END_YEAR } from './utils/tradingDays.js';
 
-const PORT = parseInt(process.env.PORT || '3000', 10);
+const PORT = parseInt(process.env.PORT || '6080', 10);
 
 /**
  * 服务启动入口

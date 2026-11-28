@@ -51,7 +51,9 @@ export async function rateLimiter(c: Context, next: Next) {
     limit = 10;
   } else {
     // 其他接口：基于用户 ID（优先）或 IP
-    const userId = c.get('userId');
+    // 注意：authMiddleware 注入的键是 user:{id,username,role}，不是 userId
+    const user = c.get('user');
+    const userId = user?.id;
     const ip = c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || 'local';
     key = userId ? `user:${userId}` : `api:${ip}`;
     limit = 300;

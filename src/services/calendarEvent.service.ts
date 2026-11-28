@@ -2,7 +2,7 @@
  * 日历事件服务 — CRUD
  * 支持按月查询、创建、更新、删除
  */
-import { eq, and, gte, lte, desc, isNull } from 'drizzle-orm';
+import { eq, and, gte, lte, desc, isNull, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { calendarEvents } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -39,6 +39,15 @@ export class CalendarEventService {
    */
   async createCalendarEvent(userId: number, data: CreateCalendarEventDto) {
     const db = getDb();
+
+    // 去重护栏：同用户同日同标题（规范化）已存在则直接返回既有行，避免重复插入
+    const normTitle = (s: string) => String(s || '').toLowerCase().replace(/[\s\p{P}]+/gu, '');
+    const sameDay = await db
+      .select()
+      .from(calendarEvents)
+      .where(and(eq(calendarEvents.userId, userId), sql`${calendarEvents.date} = ${data.date}`, isNull(calendarEvents.deletedAt)));
+    const dup = sameDay.find((r) => normTitle(r.title) === normTitle(data.title));
+    if (dup) return { id: dup.id, ...data };
 
     const result = await db
       .insert(calendarEvents)

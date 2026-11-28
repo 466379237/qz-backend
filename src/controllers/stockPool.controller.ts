@@ -22,6 +22,8 @@ export const stockPoolController = {
         securityType: query.securityType,
         industry: query.industry,
         stockSource: query.stockSource,
+        stockType: query.stockType,
+        etfType: query.etfType,
         sortField: query.sortField,
         sortOrder: query.sortOrder,
       });

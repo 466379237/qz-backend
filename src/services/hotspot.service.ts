@@ -19,8 +19,11 @@ import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { resolveModeLlmCallFactor } from '../modules/ai-workflow/llmCallFactor.js';
 import {
   HOTSPOT_QUERY_WORKFLOW_KEY,
-  HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
+  PERIOD_REVIEW_WORKFLOW_KEY,
 } from '../modules/ai-workflow/rollout.service.js';
+import { computeWatchlistPeriodStats, buildWatchlistStatsBlock } from '../modules/data-analysis/providers/business/watchlistPeriodStats.provider.js';
+import { aggregateReviewEvents, buildForwardEventsBlock, type ReviewEventsResult } from '../modules/data-analysis/providers/business/reviewEvents.provider.js';
+import type { ReviewPeriod } from '../utils/tradingDays.js';
 import { HOTSPOT_POOL_NOTE, resolveHotspotTradeDate } from '../modules/ai-workflow/hotspotQueryText.js';
 import { logger } from '../utils/logger.js';
 import type { AiModeRunResult } from '../types/index.js';
@@ -46,8 +49,10 @@ export class WeeklyReviewReplayError extends Error {
  * 周分析固定输出 JSON 结构（前端按此模板渲染，字段缺失显示「暂无法确认」）
  * 说明：所有字段尽量给出值；无数据时字符串写 ""、数字数组写 []，禁止编造行情数字。
  */
-const WEEKLY_ANALYSIS_JSON_SCHEMA = `{
+const PERIOD_REVIEW_JSON_SCHEMA = `{
+  "period": "week|month",
   "reportDate": "2026-08-13",
+  "periodRange": { "start": "2026-08-10", "end": "2026-08-14" },
   "decisionSummary": {
     "direction": "看多|看空|震荡",
     "riskLevel": "高|中|低",
@@ -56,34 +61,26 @@ const WEEKLY_ANALYSIS_JSON_SCHEMA = `{
     "leadingSector": "领涨方向",
     "avoidSector": "回避方向"
   },
-  "fiveDimensions": {
-    "marketOverview": "市场概览（指数涨跌/成交额/涨跌比等，缺失写暂无法确认）",
-    "weeklyTech": "周线技术（周K/均线/MACD/KDJ/板块轮动）",
-    "policyNews": "政策与事件",
-    "capitalSentiment": "资金情绪（北向/主力/融资）"
+  "hotspotSectors": {
+    "overview": "全市场热点板块/题材梳理（指数涨跌/成交额/涨跌比/情绪阶段，缺失写暂无法确认）",
+    "topSectors": [ { "name": "板块名", "code": "板块代码", "changePct": "+5.2%", "theme": "题材", "logic": "驱动逻辑" } ],
+    "rotation": "板块轮动/题材切换"
   },
-  "bullBearDebate": {
-    "bullReasons": ["多头理由1", "多头理由2"],
-    "bearReasons": ["空头理由1", "空头理由2"],
-    "verdict": "研究主管判决（方向+核心区间）"
+  "watchlistStats": {
+    "summary": "自选池整体表现概述",
+    "stocks": [ { "code": "000063", "name": "中兴通讯", "periodReturn": "+5.2%", "volatility": "2.1%", "maxDrawdown": "3.4%", "vsMarket": "强于大盘", "comment": "点评" } ],
+    "comparison": "横向对比结论"
   },
-  "riskAssessment": {
-    "aggressive": "激进派观点",
-    "conservative": "保守派观点",
-    "neutral": "中性派观点",
-    "verdict": "风险主管裁决（综合风险等级+建议仓位）"
+  "forwardEvents": {
+    "trackingDirection": "后续核心跟踪方向",
+    "focusTargets": [ { "code": "000063", "name": "中兴通讯", "reason": "关注理由" } ]
   },
-  "stockAnalysis": [
-    { "code": "000063", "name": "中兴通讯", "tags": "龙头,长期", "priority": "高优",
-      "weeklyChange": "+5.2%", "trend": "技术面", "capital": "资金面",
-      "catalyst": "催化事件", "judgment": "多空判断", "suggestion": "操作建议" }
-  ],
   "stockScores": [
     { "code": "000063", "name": "中兴通讯",
       "trend": 7.0, "valuation": 6.5, "capital": 7.5, "catalyst": 6.0, "risk": 6.5,
       "total": 6.75, "rating": "积极关注" }
   ],
-  "nextWeekStrategy": {
+  "nextPeriodStrategy": {
     "positionRatio": "持仓比例",
     "attackDirection": "进攻方向",
     "defenseDirection": "防御方向",
@@ -248,80 +245,88 @@ export class HotspotService {
   }
 
   /** 构造周分析用户提问（附带周度权威快照，强制固定 JSON 输出，保证前端固定模板可渲染） */
-  buildWeeklyAnalysisUserInput(
-    dto: HotspotAiQueryDto,
+  buildPeriodReviewUserInput(
+    dto: { question?: string },
+    period: ReviewPeriod,
+    blocks: { statsBlock: string; eventsBlock: string },
     options?: { dataSource?: 'live' | 'stale_snapshot'; liveError?: string },
   ): string {
+    const periodLabel = period === 'week' ? '本周' : '本月';
+    const nextLabel = period === 'week' ? '下周' : '下月';
     const question = dto.question && String(dto.question).trim()
       ? `用户补充问题：${String(dto.question).trim()}`
       : '';
     const instruction = [
-      '请基于以上【权威行情数据】完成本周 A 股周度复盘与下周策略报告（交易团队模式），只输出一个合法 JSON 对象：',
-      '1. 决策摘要：下周方向（看多/看空/震荡）+ 风险等级（高/中/低）+ 建议仓位 + 核心区间 + 领涨/回避方向；',
-      '2. 五维数据速览：市场概览 / 周线技术 / 政策与事件 / 资金情绪（以权威块字段为准，缺失写「暂无法确认」）；',
-      '3. 市场多空辩论：多头理由列表 / 空头理由列表 / 研究主管判决；',
-      '4. 风险评估：激进派 / 保守派 / 中性派 + 风险主管裁决（综合风险等级+建议仓位）；',
-      '5. 个股深度分析：对权威块中的推荐股票逐只给出 技术面→资金面→催化事件→多空判断→操作建议，标注标签/优先级；',
-      '6. 个股综合评分：5 维得分（趋势25%/估值20%/资金20%/催化15%/风险20%）+ 加权总分（合格线 6.0）+ 评级；',
-      '7. 下周操作策略：持仓比例、进攻方向、防御方向、关键观察点列表。',
+      `请基于以上【权威行情数据】与下方【自选池统计】【未来事件】完成${periodLabel} A 股统一复盘与${nextLabel}策略报告，只输出一个合法 JSON 对象：`,
+      '1. 决策摘要：方向（看多/看空/震荡）+ 风险等级（高/中/低）+ 建议仓位 + 核心区间 + 领涨/回避方向；',
+      '2. 热点板块/题材（hotspotSectors）：全市场热点梳理 overview + topSectors（名称/代码/区间涨跌幅/题材/逻辑）+ 轮动 rotation，以权威块为准；',
+      '3. 自选池个股统计（watchlistStats）：基于【自选池统计】给出 summary + 逐股点评 stocks（收益/波动/回撤/相对大盘/comment）+ 横向对比 comparison，数字严格以统计块为准；',
+      '4. 未来事件与跟踪（forwardEvents）：基于【未来事件】给出 trackingDirection（核心跟踪方向）+ focusTargets（关注标的及理由）；events/suggestedEvents 由服务端注入，无需你填写；',
+      '5. 个股综合评分（stockScores）：5 维得分（趋势25%/估值20%/资金20%/催化15%/风险20%）+ 加权总分（合格线 6.0）+ 评级；',
+      '6. 操作策略（nextPeriodStrategy）：持仓比例、进攻方向、防御方向、关键观察点列表。',
       '输出要求：',
       '- 严格按以下 JSON 结构输出（含全部字段，缺失写空字符串或空数组）：',
-      WEEKLY_ANALYSIS_JSON_SCHEMA,
+      PERIOD_REVIEW_JSON_SCHEMA,
+      `- period 固定填 "${period}"；periodRange 填回顾窗口起止；`,
       '- 禁止输出 Markdown、禁止在 JSON 前后附加任何文字或代码块围栏，必须只输出一个合法 JSON 对象；',
-      '- 行情数字严格以权威块为准，禁止编造；条数一律以权威区块为准，不得凑数补齐虚构标的；',
-      '- 回复使用简体中文；行情须标注权威区块中的快照/拉取时间（写入 reportDate 或相应字段）；',
+      '- 行情/统计数字严格以权威块为准，禁止编造；条数一律以权威区块为准，不得凑数补齐虚构标的；',
+      '- 回复使用简体中文；行情须标注权威区块中的快照/拉取时间（写入 reportDate）；',
       '- 免责声明「仅供参考，不构成投资建议」不必写入 JSON，前端固定展示。',
     ].join('\n');
-    return hotspotSnapshotService.enrichUserInput(
-      [instruction, question].filter(Boolean).join('\n\n'),
-      'week',
-      options,
-    );
+    const composed = [instruction, blocks.statsBlock, blocks.eventsBlock, question].filter(Boolean).join('\n\n');
+    // enrichUserInput 前置注入对应周期的热点权威块（内容 A）
+    return hotspotSnapshotService.enrichUserInput(composed, period, options);
   }
 
   /**
-   * 执行周分析 AI 查询（刷新周度数据 → 注入权威块 → 调周分析模式）
+   * 执行统一周期复盘（周/月共用）：刷新周期数据 → 注入热点/自选池统计/未来事件三块 → 调统一工作流。
    *
-   * M1 第 3 条：LLM 调用可切到 hotspot_weekly_review_v1 工作流。
-   * 切换边界只包住「调 LLM」这一步：
-   *   - 数据刷新（会写 hotspots/*.json）、提示词组装的 enrich、结果落库仍在本 service；
-   *   - 工作流内只有 rule(纯计算) + llm，无写副作用，影子执行不会写业务表。
-   * @param options.idemKey 仅定时路径传：同日重复触发时命中引擎幂等直接跳过，避免二次计费
-   * @param options.triggerType 运行记录归属（定时/手动）
+   * 仅靠 period=week|month 切换时间窗口与统计维度，数据采集/分析/输出/存储完全共用。
+   * 切换边界只包住「调 LLM」这一步：数据刷新/统计/事件聚合/落库仍在本 service，
+   * 工作流内只有 rule(纯计算) + llm，无写副作用，影子执行不会写业务表。
+   * @param options.idemKey 仅定时路径传：同日重复触发命中引擎幂等直接跳过，避免二次计费
    */
-  async queryWeeklyAnalysis(
+  async queryPeriodReview(
     userId: number,
-    dto: HotspotAiQueryDto,
+    dto: { period?: ReviewPeriod; question?: string },
     options?: { idemKey?: string; triggerType?: 'MANUAL' | 'API' | 'SCHEDULED' },
   ) {
+    const period: ReviewPeriod = dto.period === 'month' ? 'month' : 'week';
     const mode = await this.resolveWeeklyAnalysisAiMode({ requireEnabled: true });
     const model = await this.resolveWeeklyAnalysisAiModel();
 
-    const refresh = await hotspotFetchService.refreshForAiQuery('week');
-    const input = this.buildWeeklyAnalysisUserInput(dto, {
-      dataSource: refresh.dataSource,
-      liveError: refresh.liveError,
-    });
+    const refresh = await hotspotFetchService.refreshForAiQuery(period);
+    // 内容 B：自选池区间统计（周/月同一算法）
+    const stats = await computeWatchlistPeriodStats(userId, period);
+    // 内容 C：事件多源聚合 + 去重 + 候选补齐（确定性结果，稍后覆盖进报告）
+    const eventsResult = await aggregateReviewEvents(userId, period);
+    const input = this.buildPeriodReviewUserInput(
+      dto,
+      period,
+      { statsBlock: buildWatchlistStatsBlock(stats), eventsBlock: buildForwardEventsBlock(eventsResult) },
+      { dataSource: refresh.dataSource, liveError: refresh.liveError },
+    );
 
-    // 全量走工作流（hotspot_weekly_review_v1），失败直接抛错（fail_fast）
-    const outcome = await this.runWeeklyAnalysisWorkflow(
+    // 全量走工作流（period_review_v1），失败直接抛错（fail_fast）
+    const outcome = await this.runPeriodReviewWorkflow(
       userId,
-      { modeId: mode.id, modelId: model.id, input },
+      { modeId: mode.id, modelId: model.id, input, period },
       options,
     );
     if (outcome.replay) {
-      // 同 (workflow, idemKey) 已有 run：本次不再调 LLM，调用方按 SKIP 处理
       throw new WeeklyReviewReplayError();
     }
     if (!outcome.ok || !outcome.data) {
-      const msg = outcome.errorMessage || '周度复盘工作流执行失败';
-      logger.warn(`[hotspot] 周度复盘工作流失败（fail_fast）: ${msg}`);
+      const msg = outcome.errorMessage || '统一周期复盘工作流执行失败';
+      logger.warn(`[hotspot] 周期复盘工作流失败（fail_fast, period=${period}）: ${msg}`);
       throw new Error(outcome.fallbackBlocked ? `[${outcome.fallbackBlocked}] ${msg}` : msg);
     }
     const result: AiModeRunResult = outcome.data;
+    // 去重事件与候选补齐以 service 确定性计算为准，不依赖 LLM 复述
+    this.mergeEventsIntoResult(result, eventsResult, period, { start: stats.start, end: stats.end });
 
     return {
-      period: 'week',
+      period,
       dataFetchedAt: refresh.dataFetchedAt,
       dataSource: refresh.dataSource,
       liveError: refresh.liveError || null,
@@ -331,10 +336,37 @@ export class HotspotService {
     };
   }
 
-  /** 调 hotspot_weekly_review_v1（rule → llm → rule），返回归一化后的 AiModeRunResult */
-  private async runWeeklyAnalysisWorkflow(
+  /** 兼容旧调用方：周分析 = 统一复盘 period=week */
+  async queryWeeklyAnalysis(
     userId: number,
-    input: { modeId: number; modelId: number; input: string },
+    dto: HotspotAiQueryDto,
+    options?: { idemKey?: string; triggerType?: 'MANUAL' | 'API' | 'SCHEDULED' },
+  ) {
+    return this.queryPeriodReview(userId, { period: 'week', question: dto.question }, options);
+  }
+
+  /** 把确定性事件聚合结果覆盖进报告 parseResult.forwardEvents（保留 LLM 的 trackingDirection/focusTargets） */
+  private mergeEventsIntoResult(
+    result: AiModeRunResult,
+    eventsResult: ReviewEventsResult,
+    period: ReviewPeriod,
+    range: { start: string; end: string },
+  ): void {
+    const parse = (result.parseResult ?? null) as Record<string, any> | null;
+    if (!parse || typeof parse !== 'object') return;
+    parse.period = period;
+    parse.periodRange = range;
+    const fe = parse.forwardEvents && typeof parse.forwardEvents === 'object' ? parse.forwardEvents : {};
+    fe.events = eventsResult.events;
+    fe.suggestedEvents = eventsResult.suggestedEvents;
+    parse.forwardEvents = fe;
+    result.parseResult = parse;
+  }
+
+  /** 调 period_review_v1（rule → llm → rule），返回归一化后的 AiModeRunResult；period 随入参注入 */
+  private async runPeriodReviewWorkflow(
+    userId: number,
+    input: { modeId: number; modelId: number; input: string; period: ReviewPeriod },
     options?: { idemKey?: string; triggerType?: 'MANUAL' | 'API' | 'SCHEDULED' },
   ): Promise<{
     ok: boolean;
@@ -348,7 +380,7 @@ export class HotspotService {
       // 1 个 llm 节点按模式真实调用次数（多角色 = 角色数+1）预检
       const modeFactor = await resolveModeLlmCallFactor(input.modeId);
       const outcome = await runWorkflow({
-        workflowKey: HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY,
+        workflowKey: PERIOD_REVIEW_WORKFLOW_KEY,
         userId,
         triggerType: options?.triggerType ?? 'API',
         input,
@@ -710,11 +742,12 @@ export class HotspotService {
    * 周分析结果落库（定时/手动共用）：每用户每天一份——当日已有记录则覆盖更新，保证 latest 语义简单
    * @param out queryWeeklyAnalysis 返回值；传 null 表示生成失败（仅 errorMessage 有效）
    */
-  async saveWeeklyAnalysisRun(
+  async savePeriodReviewRun(
     userId: number,
-    out: Awaited<ReturnType<HotspotService['queryWeeklyAnalysis']>> | null,
-    options: { source: 'SCHEDULE' | 'MANUAL'; ruleId?: number | null; runTime?: string | null; errorMessage?: string | null },
+    out: Awaited<ReturnType<HotspotService['queryPeriodReview']>> | null,
+    options: { source: 'SCHEDULE' | 'MANUAL'; period?: ReviewPeriod; ruleId?: number | null; runTime?: string | null; errorMessage?: string | null },
   ) {
+    const period: ReviewPeriod = options.period === 'month' ? 'month' : 'week';
     const db = getDb();
     const today = new Date();
     const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
@@ -729,6 +762,7 @@ export class HotspotService {
       planDate: todayStr as any,
       runTime: options.runTime || null,
       source: options.source,
+      period,
       ruleId: options.ruleId || null,
       dataFetchedAt: out?.dataFetchedAt || null,
       dataSource: out?.dataSource || null,
@@ -743,6 +777,7 @@ export class HotspotService {
       updatedAt: new Date(),
     };
 
+    // 判重口径：(user_id, plan_date, period)，同日周/月各一份互不覆盖
     const existing = await db
       .select({ id: weeklyAnalysisRuns.id })
       .from(weeklyAnalysisRuns)
@@ -750,6 +785,7 @@ export class HotspotService {
         and(
           eq(weeklyAnalysisRuns.userId, userId),
           eq(weeklyAnalysisRuns.planDate, todayStr as any),
+          eq(weeklyAnalysisRuns.period, period),
           isNull(weeklyAnalysisRuns.deletedAt),
         ),
       )
@@ -760,7 +796,7 @@ export class HotspotService {
         .update(weeklyAnalysisRuns)
         .set(values as any)
         .where(eq(weeklyAnalysisRuns.id, existing[0].id));
-      logger.info(`周分析结果已更新落库: userId=${userId}, date=${todayStr}, source=${options.source}, status=${status}`);
+      logger.info(`周期复盘结果已更新落库: userId=${userId}, date=${todayStr}, period=${period}, source=${options.source}, status=${status}`);
       return existing[0].id;
     }
 
@@ -768,12 +804,21 @@ export class HotspotService {
       .insert(weeklyAnalysisRuns)
       .values({ uuid: generateUuid(), userId, createdAt: new Date(), ...values } as any)
       .$returningId();
-    logger.info(`周分析结果已新增落库: userId=${userId}, date=${todayStr}, source=${options.source}, status=${status}`);
+    logger.info(`周期复盘结果已新增落库: userId=${userId}, date=${todayStr}, period=${period}, source=${options.source}, status=${status}`);
     return inserted[0]?.id || null;
   }
 
-  /** 读取最近一次周分析报告（定时/手动落库结果），无记录返回 null */
-  async getLatestWeeklyAnalysisRun(userId: number) {
+  /** 兼容旧调用方：周分析落库 = 统一复盘 period=week */
+  async saveWeeklyAnalysisRun(
+    userId: number,
+    out: Awaited<ReturnType<HotspotService['queryWeeklyAnalysis']>> | null,
+    options: { source: 'SCHEDULE' | 'MANUAL'; ruleId?: number | null; runTime?: string | null; errorMessage?: string | null },
+  ) {
+    return this.savePeriodReviewRun(userId, out, { ...options, period: 'week' });
+  }
+
+  /** 读取最近一次指定周期的复盘报告（周/月共用存储，按 period 过滤），无记录返回 null */
+  async getLatestPeriodReviewRun(userId: number, period: ReviewPeriod = 'week') {
     const db = getDb();
     const rows = await db
       .select()
@@ -781,6 +826,7 @@ export class HotspotService {
       .where(
         and(
           eq(weeklyAnalysisRuns.userId, userId),
+          eq(weeklyAnalysisRuns.period, period),
           isNull(weeklyAnalysisRuns.deletedAt),
         ),
       )
@@ -795,6 +841,7 @@ export class HotspotService {
         : String(row.planDate).slice(0, 10);
     return {
       planDate: planDateStr,
+      period: row.period || period,
       source: row.source,
       dataFetchedAt: row.dataFetchedAt,
       dataSource: row.dataSource,
@@ -806,6 +853,11 @@ export class HotspotService {
       errorMessage: row.errorMessage,
       generatedAt: row.createdAt,
     };
+  }
+
+  /** 兼容旧调用方：最近周分析 = period=week */
+  async getLatestWeeklyAnalysisRun(userId: number) {
+    return this.getLatestPeriodReviewRun(userId, 'week');
   }
 }
 

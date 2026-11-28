@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { authMiddleware } from '../middleware/auth.middleware.js';
 
 // 导入 v1.0 路由注册函数
 import { registerTradeRoutes } from './trade.routes.js';
@@ -130,8 +129,7 @@ import { registerDisciplineRoutes } from './discipline.routes.js';
  * 所有业务路由通过authMiddleware进行JWT校验
  */
 export function registerRoutes(app: Hono) {
-  // 应用 JWT 认证中间件（全局，白名单在中间件内处理）
-  app.use('/api/v1/*', authMiddleware);
+  // JWT 认证中间件已上移到 app.ts 全局注册（必须先于 rateLimiter），此处不再重复注册
 
   // v1.0 基础模块路由
   registerTradeRoutes(app);

@@ -65,23 +65,29 @@ export const hotspotController = {
     }
   },
 
-  /** POST /api/v1/investment/hotspots/weekly-analysis */
+  /** POST /api/v1/investment/hotspots/weekly-analysis —— 统一周期复盘（period=week|month） */
   async weeklyAnalysis(c: Context) {
     try {
       const userId = getCurrentUserId(c);
       const body = await c.req.json().catch(() => ({}));
-      const data = await hotspotService.queryWeeklyAnalysis(userId, {
+      const rawPeriod = body?.period;
+      if (rawPeriod != null && rawPeriod !== 'week' && rawPeriod !== 'month') {
+        return c.json(fail(1001, 'period 仅支持 week|month'));
+      }
+      const period = rawPeriod === 'month' ? 'month' : 'week';
+      const data = await hotspotService.queryPeriodReview(userId, {
+        period,
         question: body?.question,
       });
-      // 手动生成结果同步落库（source=MANUAL，当日覆盖），供首页卡片 latest 接口读取
+      // 手动生成结果同步落库（source=MANUAL，同日同周期覆盖），供首页卡片 latest 接口读取
       try {
-        await hotspotService.saveWeeklyAnalysisRun(userId, data, { source: 'MANUAL' });
+        await hotspotService.savePeriodReviewRun(userId, data, { source: 'MANUAL', period });
       } catch (e: any) {
-        logger.warn(`周分析手动结果落库失败: ${e?.message || e}`);
+        logger.warn(`周期复盘手动结果落库失败: ${e?.message || e}`);
       }
       return c.json(success(data));
     } catch (error: any) {
-      logger.error('周分析 AI 查询失败:', error.message);
+      logger.error('周期复盘 AI 查询失败:', error.message);
       const msg = error?.message || '服务器内部错误';
       // 业务配置类错误用 4001，便于前端展示
       const code = /未配置|已停用|不存在|请在常用|请先|MX_APIKEY|无可用快照|实时拉取/.test(msg)
@@ -91,14 +97,19 @@ export const hotspotController = {
     }
   },
 
-  /** GET /api/v1/investment/hotspots/weekly-analysis/latest —— 最近一次周分析报告（定时/手动） */
+  /** GET /api/v1/investment/hotspots/weekly-analysis/latest?period=week|month —— 最近一次复盘报告 */
   async weeklyAnalysisLatest(c: Context) {
     try {
       const userId = getCurrentUserId(c);
-      const run = await hotspotService.getLatestWeeklyAnalysisRun(userId);
+      const periodParam = c.req.query('period');
+      if (periodParam && periodParam !== 'week' && periodParam !== 'month') {
+        return c.json(fail(1001, 'period 仅支持 week|month'));
+      }
+      const period = periodParam === 'month' ? 'month' : 'week';
+      const run = await hotspotService.getLatestPeriodReviewRun(userId, period);
       return c.json(success({ run }));
     } catch (error: any) {
-      logger.error('读取周分析最近结果失败:', error.message);
+      logger.error('读取周期复盘最近结果失败:', error.message);
       return c.json(fail(5000, error?.message || '服务器内部错误'));
     }
   },

@@ -12,7 +12,7 @@ import { assessAiWatchDataFreshness, isEvaluationWindow } from '../modules/data-
 import { getBeijingParts } from '../utils/beijingTime.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { SCHEDULED_AI_WATCH_WORKFLOW_KEY } from '../modules/ai-workflow/rollout.service.js';
-import { isTradingDay } from '../utils/tradingDays.js';
+import { isTradingDay, nextTradingDay } from '../utils/tradingDays.js';
 import type { ScheduledRecurType, ScheduledTaskType } from '../types/index.js';
 import type { HotspotPeriod } from './hotspot.service.js';
 
@@ -161,7 +161,11 @@ export class ScheduledPlanExecutorService {
       return { taskType, result };
     }
     if (taskType === 'WEEKLY_ANALYSIS') {
-      const result = await this.executeWeeklyAnalysis(userId, rule);
+      const result = await this.executePeriodReview(userId, rule, 'week');
+      return { taskType, result };
+    }
+    if (taskType === 'MONTHLY_ANALYSIS') {
+      const result = await this.executePeriodReview(userId, rule, 'month');
       return { taskType, result };
     }
     return this.executePlan(userId, rule, role, dateStr);
@@ -560,16 +564,26 @@ export class ScheduledPlanExecutorService {
    * - 交易日门禁：非交易日（周末+法定节假日）直接 skipped，不落库
    * - 每用户每天一份：当日已有记录（定时/手动）则跳过
    */
-  private async executeWeeklyAnalysis(userId: number, rule: ScheduledPlanRow) {
+  private async executePeriodReview(userId: number, rule: ScheduledPlanRow, period: 'week' | 'month') {
     const db = getDb();
     const todayStr = formatDate(new Date());
+    const periodLabel = period === 'week' ? '周复盘' : '月复盘';
 
     // 交易日门禁（trigger 的 WORKDAY 只排周末，法定节假日由此兜底）
     if (!isTradingDay(todayStr)) {
       return { status: 'SKIP', reason: '非交易日' };
     }
 
-    // 判重：当日已有周分析记录（不区分 ruleId，每用户每天一份）
+    // 月度：仅每月首个交易日生成（即使规则按天触发也只产一份）
+    if (period === 'month') {
+      let firstTrading = `${todayStr.slice(0, 7)}-01`;
+      while (!isTradingDay(firstTrading)) firstTrading = nextTradingDay(firstTrading);
+      if (todayStr !== firstTrading) {
+        return { status: 'SKIP', reason: '非本月首个交易日' };
+      }
+    }
+
+    // 判重：当日同周期已有记录（每用户每天每周期一份）
     const existed = await db
       .select({ id: weeklyAnalysisRuns.id })
       .from(weeklyAnalysisRuns)
@@ -577,23 +591,25 @@ export class ScheduledPlanExecutorService {
         and(
           eq(weeklyAnalysisRuns.userId, userId),
           eq(weeklyAnalysisRuns.planDate, todayStr as any),
+          eq(weeklyAnalysisRuns.period, period),
           isNull(weeklyAnalysisRuns.deletedAt),
         ),
       )
       .limit(1);
     if (existed.length > 0) {
-      return { status: 'SKIP', reason: '今日已生成周分析' };
+      return { status: 'SKIP', reason: `今日已生成${periodLabel}` };
     }
 
     try {
       // idemKey 只在定时路径传：防止同一交易日多进程/多路扫描重复调 LLM（手动路径不受影响）
-      const out = await hotspotService.queryWeeklyAnalysis(
+      const out = await hotspotService.queryPeriodReview(
         userId,
-        {},
-        { idemKey: `weekly_review:${userId}:${todayStr}`, triggerType: 'SCHEDULED' },
+        { period },
+        { idemKey: `period_review:${userId}:${period}:${todayStr}`, triggerType: 'SCHEDULED' },
       );
-      await hotspotService.saveWeeklyAnalysisRun(userId, out, {
+      await hotspotService.savePeriodReviewRun(userId, out, {
         source: 'SCHEDULE',
+        period,
         ruleId: rule.id,
         runTime: rule.runTime || null,
       });
@@ -601,14 +617,14 @@ export class ScheduledPlanExecutorService {
     } catch (e: any) {
       // 工作流幂等命中：当日已由另一路生成，不落 ERROR 行
       if (e instanceof WeeklyReviewReplayError) {
-        logger.info(`[scheduledPlanExecutor] 周度复盘工作流幂等命中，跳过 ruleId=${rule.id}, date=${todayStr}`);
+        logger.info(`[scheduledPlanExecutor] 周期复盘工作流幂等命中，跳过 ruleId=${rule.id}, period=${period}, date=${todayStr}`);
         return { status: 'SKIP', reason: '工作流幂等命中' };
       }
       const msg = e?.message || String(e);
-      logger.error(`周分析定时生成失败 ruleId=${rule.id}: ${msg}`);
+      logger.error(`${periodLabel}定时生成失败 ruleId=${rule.id}: ${msg}`);
       await hotspotService
-        .saveWeeklyAnalysisRun(userId, null, { source: 'SCHEDULE', ruleId: rule.id, runTime: rule.runTime || null, errorMessage: msg })
-        .catch((e2: any) => logger.error(`周分析失败记录落库异常: ${e2?.message || e2}`));
+        .savePeriodReviewRun(userId, null, { source: 'SCHEDULE', period, ruleId: rule.id, runTime: rule.runTime || null, errorMessage: msg })
+        .catch((e2: any) => logger.error(`${periodLabel}失败记录落库异常: ${e2?.message || e2}`));
       return { status: 'ERROR', errorMessage: msg };
     }
   }

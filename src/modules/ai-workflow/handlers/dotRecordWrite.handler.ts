@@ -57,9 +57,21 @@ async function resolvePayload(ctx: NodeContext): Promise<{ draft: any; records: 
   const override = approval?.decisionPayloadJson ? parseJson(approval.decisionPayloadJson) : null;
   const preview = (ctx.vars?.dotPreview ?? ctx.prevOutput ?? ctx.input) as any;
 
+  const fallbackRecords = Array.isArray(preview?.records) ? preview.records : [];
+  // 确认卡只回填表单字段：技术字段（日期/目标口径/已成交标记）从上游草稿补回，
+  // 避免用户在卡片上没动这些字段时丢失（如持股变动提示的 alreadyExecuted）。
+  const mergeTechnicalFields = (row: any, index: number): any => {
+    const fallback = fallbackRecords[index] ?? fallbackRecords[0] ?? {};
+    return {
+      ...row,
+      openTime: row?.openTime ?? fallback?.openTime,
+      targetMode: row?.targetMode ?? fallback?.targetMode,
+      alreadyExecuted: row?.alreadyExecuted ?? fallback?.alreadyExecuted ?? false,
+    };
+  };
   const records = Array.isArray(override?.records)
-    ? override.records
-    : (Array.isArray(preview?.records) ? preview.records : []);
+    ? override.records.map(mergeTechnicalFields)
+    : fallbackRecords.map(mergeTechnicalFields);
   const draft = override?.draft ?? preview?.draft ?? (records.length === 1 ? records[0] : null);
   const text = String(ctx.input?.text ?? ctx.input?.question ?? '').slice(0, 60);
   return { draft, records, source: `聊天登记：${text}` };

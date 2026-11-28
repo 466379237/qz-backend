@@ -204,22 +204,27 @@ export class DoTRecordService {
       const cash = draft.availableCash as number;
       const totalCost = roundMoney(openLeg.openAmount + openLeg.fee.total);
       const reserve = roundMoney(cash * cfg.threshold.cashReserveRatio);
-      if (cash - totalCost < reserve) {
+      // 持股变动聊天提示登记的是「已经发生的买入」：当前持仓已包含这笔，
+      // 再叠加 openQty 会重复计入，因此不再做事前风控（现金预留 / 单股仓位上限），只留痕。
+      const skipRiskCheck = draft.alreadyExecuted === true;
+      if (!skipRiskCheck && cash - totalCost < reserve) {
         throw new DoTError(2001,
           `可用资金不足：买入需 ${totalCost.toFixed(2)} 元，且买入后需保留 ${reserve.toFixed(2)} 元现金`);
       }
       const totalMarketValue = await this.getTotalMarketValue(userId);
-      if (totalMarketValue <= 0) {
+      if (!skipRiskCheck && totalMarketValue <= 0) {
         throw new DoTError(2001, '缺少持仓市值数据，无法校验单股仓位上限');
       }
       const afterValue = roundMoney((holdingQty + openQty) * openPrice);
-      const limit = roundMoney(totalMarketValue * cfg.threshold.maxPositionRatio);
-      if (afterValue > limit) {
-        throw new DoTError(2001,
-          `超出单股仓位上限：买入后该股约 ${afterValue.toFixed(2)} 元，上限 ${limit.toFixed(2)} 元`);
+      if (totalMarketValue > 0) {
+        const limit = roundMoney(totalMarketValue * cfg.threshold.maxPositionRatio);
+        if (!skipRiskCheck && afterValue > limit) {
+          throw new DoTError(2001,
+            `超出单股仓位上限：买入后该股约 ${afterValue.toFixed(2)} 元，上限 ${limit.toFixed(2)} 元`);
+        }
+        positionRatio = roundTo(afterValue / totalMarketValue, 4);
       }
       availableCash = cash;
-      positionRatio = roundTo(afterValue / totalMarketValue, 4);
     }
 
     return {

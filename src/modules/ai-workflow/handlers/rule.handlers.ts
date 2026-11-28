@@ -15,6 +15,10 @@ import {
   weeklyReviewNormalizeHandler,
 } from './weeklyReview.handlers.js';
 import {
+  periodReviewBuildContextHandler,
+  periodReviewNormalizeHandler,
+} from './periodReview.handlers.js';
+import {
   hotspotMainInputHandler,
   hotspotPoolSummaryHandler,
   hotspotQueryAggregateHandler,
@@ -45,6 +49,7 @@ import {
   reviewActiveEtfFetchHoldingsHandler,
 } from './reviewActiveEtf.handlers.js';
 import { approvalPayloadHandler } from './approvalPayload.handler.js';
+import { holdingChangeDirectionHandler } from './holdingChange.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -115,6 +120,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
   /** M1 热点周度复盘：回读 ai_mode_runs 还原 AiModeRunResult（不写库） */
   weeklyReviewNormalize: weeklyReviewNormalizeHandler,
 
+  /** 统一周期复盘：校验 service 预先组装的提示词与 mode/model id + period（不取数、不写库） */
+  periodReviewBuildContext: periodReviewBuildContextHandler,
+
+  /** 统一周期复盘：回读 ai_mode_runs 还原 AiModeRunResult（不写库） */
+  periodReviewNormalize: periodReviewNormalizeHandler,
+
   /** M2 热点风向查询：逐股提示词透传（batch 容器内，不取数） */
   hotspotStockPrompt: hotspotStockPromptHandler,
 
@@ -171,6 +182,9 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** 确认回填：把 approval 的最终载荷转成 { params } 变量，供写节点 inputs 映射 */
   approvalPayload: approvalPayloadHandler,
+
+  /** 个人复盘持股变动：多=正T / 少=反T，组装做T 首腿草稿（不取数、不写库） */
+  holdingChangeDirection: holdingChangeDirectionHandler,
 };
 
 /**
@@ -189,6 +203,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   scheduledAiWatchNormalize: [],
   weeklyReviewBuildContext: [],
   weeklyReviewNormalize: [],
+  periodReviewBuildContext: [],
+  periodReviewNormalize: [],
   hotspotStockPrompt: [],
   hotspotQueryAggregate: [],
   hotspotPoolSummary: [],
@@ -208,6 +224,7 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   reviewActiveEtfFetchHoldings: [],
   reviewActiveEtfAggregate: [],
   approvalPayload: [],
+  holdingChangeDirection: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   stockEvalDataGuard: ['required', 'maxAttempts', 'onIncomplete'],
   outputContractValidate: [
@@ -236,6 +253,8 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   scheduledAiWatchNormalize: '定时 AI 盯盘：把 LLM 结果整理成 scheduled_ai_runs 落库字段（不写库）',
   weeklyReviewBuildContext: '热点周度复盘：校验 service 预先组装的提示词与 mode/model id（不取数、不写库）',
   weeklyReviewNormalize: '热点周度复盘：回读 ai_mode_runs 还原 AiModeRunResult（不写库）',
+  periodReviewBuildContext: '统一周期复盘：校验 service 预先组装的提示词与 mode/model id + period(week|month)（不取数、不写库）',
+  periodReviewNormalize: '统一周期复盘：回读 ai_mode_runs 还原 AiModeRunResult（不写库）',
   hotspotStockPrompt: '热点风向查询：逐股提示词透传（batch 容器内，不取数）',
   hotspotQueryAggregate: '热点风向查询：按输入下标聚合逐股点评与股池行（不写库）',
   hotspotPoolSummary: '热点风向查询：写节点结果 → legacy poolSync 计数（不写库）',
@@ -255,6 +274,7 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   reviewActiveEtfFetchHoldings: '主动ETF：逐只拉取全部披露持仓（F10→前十大兜底）并与上一期快照对比（不写库）',
   reviewActiveEtfAggregate: '主动ETF：持仓占比/行业分布/关联标的去重汇总（不写库）',
   approvalPayload: '确认回填：读取 approval 的最终载荷并转成 { params }（不取数、不写库）',
+  holdingChangeDirection: '持股变动：按净变动正负判断正T/反T，并组装做T 首腿草稿（不取数、不写库）',
 };
 
 export function getRuleHandler(handlerKey: string): NodeHandler | undefined {

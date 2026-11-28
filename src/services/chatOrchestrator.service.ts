@@ -15,6 +15,7 @@ import { aiWorkflowApprovalService } from './aiWorkflowApproval.service.js';
 import { resumeRunAndAncestors } from './aiWorkflowResumeChain.service.js';
 import { chatWriteActionService } from './chatWriteAction.service.js';
 import { doTChatService } from './doTChat.service.js';
+import { doTHoldingChangeHintService } from './doTHoldingChangeHint.service.js';
 import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
 import type { ChatAskResult, ChatStreamHandlers } from '../modules/data-analysis/providers/chat.provider.js';
 
@@ -1032,6 +1033,154 @@ class ChatOrchestratorService {
     const chunkSize = 24;
     for (let index = 0; index < text.length; index += chunkSize) {
       handlers.onDelta?.(text.slice(index, index + chunkSize));
+    }
+  }
+
+  /**
+   * 个人复盘：持股数量较上一交易日变动 → 聊天窗主动提问（正T / 反T）
+   *
+   * 为什么放在编排服务：
+   *   需要复用「跑工作流 → 取子流程 approval → 组装确认卡 → 落 assistant 消息」这一整条链路，
+   *   与用户主动发消息时的确认卡完全同源，确认后仍走 confirmWorkflowApproval 续跑落库。
+   *
+   * 口径：
+   *   - 多 → BUY_FIRST（正T，先买后卖）；少 → SELL_FIRST（反T，先卖后买）；
+   *   - 只读检测，不写库；用户确认后才由写节点 createRecord 落库；
+   *   - 同一会话同一「股票 + 复盘日」只推送一次（消息 orchestration.proactive 标记）。
+   */
+  async promptHoldingChange(params: {
+    userId: number;
+    conversationUuid: string;
+    tradeDate: string;
+    stockCode: string;
+    reviewUuid?: string;
+  }): Promise<{
+    triggered: boolean;
+    /** true = 已由聊天侧处理，前端不要再回退卖出弹窗 */
+    handled: boolean;
+    reason?: string;
+    conversationUuid?: string;
+    messageUuid?: string;
+    content?: string;
+    confirmation?: any;
+  }> {
+    const { userId, conversationUuid, tradeDate, stockCode } = params;
+    const promptEnabled = (await getConfigValue('chat_holding_change_prompt_enabled')).toLowerCase();
+    if (promptEnabled === 'false' || promptEnabled === '0') {
+      return { triggered: false, handled: false, reason: '持股变动聊天提示已关闭' };
+    }
+    const workflowKey = (await getConfigValue('chat_holding_change_workflow_key')) || 'chat_holding_change_v1';
+
+    const conv = await chatService.getConversationMeta(userId, conversationUuid);
+    if (!conv) throw new Error('会话不存在或已删除');
+
+    const hint = await doTHoldingChangeHintService.getHoldingChangeHint(userId, tradeDate, stockCode);
+    if (!hint) return { triggered: false, handled: false, reason: '当日持股数量无变化' };
+    if (!hint.eligible) return { triggered: false, handled: false, reason: hint.reason || '当前变动无法登记做T' };
+
+    // 当日去重：同一会话里已经推送过同股同日的持股变动消息，直接视为已处理
+    const recent = await chatService.getConversation(userId, conversationUuid, 20);
+    const existing = (recent.messages || []).find((item: any) => {
+      const proactive = item?.orchestration?.proactive;
+      return proactive?.kind === 'holdingChange'
+        && String(proactive?.stockCode ?? '') === String(stockCode)
+        && String(proactive?.tradeDate ?? '') === String(tradeDate);
+    });
+    if (existing) {
+      return { triggered: false, handled: true, reason: '今日已推送过该股票的持股变动提示' };
+    }
+
+    const isBuyFirst = hint.direction === 'BUY_FIRST';
+    const deltaAbs = Math.abs(hint.deltaQty);
+    const content = isBuyFirst
+      ? `检测到 ${hint.stockName}（${hint.stockCode}）今日持股 ${hint.currentQty} 股，较上一交易日（${hint.prevSnapshotDate}）${hint.prevQty} 股多了 ${deltaAbs} 股，按「正T（先买后卖）」首腿处理。请确认后登记；若这不是做T 买入（如送股/配股/加仓），点取消即可。`
+      : `检测到 ${hint.stockName}（${hint.stockCode}）今日持股 ${hint.currentQty} 股，较上一交易日（${hint.prevSnapshotDate}）${hint.prevQty} 股少了 ${deltaAbs} 股，按「反T（先卖后买）」首腿处理。请确认后登记；若这不是做T 卖出（如减仓），点取消即可。`;
+
+    const started = Date.now();
+    try {
+      const outcome = await runWorkflow({
+        workflowKey,
+        userId,
+        triggerType: 'API',
+        bizKey: conv.uuid,
+        input: {
+          stockCode: hint.stockCode,
+          stockName: hint.stockName,
+          securityType: hint.securityType,
+          tradeDate: hint.tradeDate,
+          deltaQty: hint.deltaQty,
+          suggestedQty: hint.suggestedQty,
+          avgPrice: hint.avgPrice,
+          text: content,
+        },
+      });
+      if (outcome.status !== 'WAITING_APPROVAL' && outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
+        logger.warn(`[chat-orchestrator] 持股变动提示工作流未成功: ${outcome.errorMessage || outcome.status}`);
+        return { triggered: false, handled: false, reason: outcome.errorMessage || '持股变动提示工作流执行失败' };
+      }
+
+      const agent = await chatService.resolveAgent();
+      const model = await chatService.resolveModel();
+      const assistant = await chatService.createAssistantMessage(userId, Number(conv.id), agent, model);
+
+      const confirmation = outcome.status === 'WAITING_APPROVAL'
+        ? await this.buildWorkflowConfirmation(workflowKey, Number(outcome.runId), assistant.uuid, {
+          userId,
+          question: content,
+        })
+        : null;
+
+      const route = {
+        type: 'action',
+        targetKey: confirmation?.toolKey ?? 'write.dot.createRecords',
+        targetName: confirmation?.formSchema?.title ?? '做T登记',
+        args: confirmation?.draft ?? {},
+      };
+      const executions = [{
+        targetKey: confirmation?.toolKey ?? workflowKey,
+        runId: Number(outcome.runId),
+        status: outcome.status,
+      }];
+      const orchestration: Record<string, any> = {
+        masterWorkflowKey: workflowKey,
+        usedWorkflow: true,
+        workflow: { workflowKey, runId: outcome.runId, status: outcome.status },
+        route,
+        executions,
+        pipeline: this.buildPipeline(route, executions),
+        confirmation: confirmation ?? undefined,
+        proactive: {
+          kind: 'holdingChange',
+          stockCode: hint.stockCode,
+          tradeDate: hint.tradeDate,
+          deltaQty: hint.deltaQty,
+          direction: hint.direction,
+          reviewUuid: params.reviewUuid ?? null,
+        },
+      };
+
+      await chatService.finalize(assistant.uuid, Number(conv.id), {
+        content,
+        status: outcome.status === 'WAITING_APPROVAL' ? 'waiting_approval' : 'success',
+        durationMs: Date.now() - started,
+        contextSummary: { route: 'workflow', targetKey: workflowKey },
+        model,
+        orchestrationJson: orchestration,
+        routeType: 'workflow',
+        routeKey: workflowKey,
+      });
+
+      return {
+        triggered: true,
+        handled: true,
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        content,
+        confirmation,
+      };
+    } catch (error: any) {
+      logger.warn(`[chat-orchestrator] 持股变动聊天提示失败: ${error?.message || error}`);
+      return { triggered: false, handled: false, reason: error?.message || '持股变动聊天提示失败' };
     }
   }
 

@@ -1,4 +1,4 @@
-import { eq, and, or, asc, desc, count, isNull, like, sql } from 'drizzle-orm';
+import { eq, and, or, asc, desc, count, isNull, like, inArray, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { stockPool, stockRoundRecords, holdingSnapshots } from '../db/schema.js';
@@ -7,6 +7,7 @@ import type { StockPoolItem, SaveStockPoolDto, StockRoundRecord, SaveStockRoundR
 import { dataDictService } from './dataDict.service.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
+import { activeEtfService } from '../modules/data-analysis/providers/business/activeEtf.provider.js';
 import { roundPriceByType } from '../utils/securityType.js';
 
 /**
@@ -56,6 +57,10 @@ export class StockPoolService {
     industry?: string;
     /** 股票来源（精确匹配） */
     stockSource?: string;
+    /** 股票类型（精确匹配，字典 stock_type：NORMAL/MAIN） */
+    stockType?: string;
+    /** ETF 主动/被动（ACTIVE/PASSIVE，仅 ETF 页传） */
+    etfType?: string;
     sortField?: string;
     sortOrder?: string;
   }) {
@@ -76,6 +81,17 @@ export class StockPoolService {
       }
     }
     if (params.stockSource) conditions.push(eq(stockPool.stockSource, params.stockSource));
+    if (params.stockType) conditions.push(eq(stockPool.stockType, params.stockType));
+    if (params.etfType) {
+      // ETF 类型不落库，先实时分类再按代码集合过滤；分类结果有 10 分钟缓存，页面进入时 /stockPool/etf-types 已预热
+      const classifications = await activeEtfService.classifyPoolEtfs(userId);
+      const codes = classifications
+        .filter((item) => item.etfType === params.etfType)
+        .map((item) => item.stockCode);
+      // 无匹配时直接返回空页，避免生成空 IN 条件
+      if (!codes.length) return { list: [], total: 0, page, pageSize };
+      conditions.push(inArray(stockPool.stockCode, codes));
+    }
 
     const where = and(...conditions);
     const totalResult = await db.select({ total: count() }).from(stockPool).where(where);

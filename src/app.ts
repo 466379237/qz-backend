@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { logger } from './utils/logger.js';
 import { errorHandler } from './middleware/errorHandler.middleware.js';
 import { rateLimiter } from './middleware/rateLimiter.middleware.js';
+import { authMiddleware } from './middleware/auth.middleware.js';
 import { registerRoutes } from './routes/index.js';
 
 /**
@@ -15,7 +16,7 @@ const app = new Hono();
 
 // CORS 跨域配置
 app.use('*', cors({
-  origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+  origin: process.env.CORS_ORIGIN || 'http://localhost:6081',
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowHeaders: ['Content-Type', 'Authorization'],
   maxAge: 86400,
@@ -29,7 +30,13 @@ app.use('*', async (c, next) => {
   logger.info(`${c.req.method} ${c.req.path} ${c.res.status} ${ms}ms`);
 });
 
+// JWT 认证中间件（必须先于限流执行，限流才能按已登录用户分桶）
+// 作用域与业务路由一致：仅 /api/v1/*，白名单在中间件内部处理
+app.use('/api/v1/*', authMiddleware);
+
 // 限流中间件
+// 注意：必须注册在 authMiddleware 之后，否则拿不到用户身份，
+// 所有请求会退化成按 IP（本地开发缺省 'local'）共用同一个计数桶
 app.use('*', rateLimiter);
 
 // 错误处理

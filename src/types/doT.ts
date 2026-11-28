@@ -46,6 +46,11 @@ export interface NormalizedDoTDraft {
   fees: DoTDraftFees | null;
   feeOverride: boolean;
   note: string | null;
+  /**
+   * 已成交标记：持股变动聊天提示登记的是「已经发生的买卖」，
+   * 不再做买入后仓位上限 / 现金预留这类事前风控（否则会把已持有数量重复计入）。
+   */
+  alreadyExecuted: boolean;
   force: boolean;
 }
 
@@ -179,6 +184,7 @@ export function normalizeDoTDraft(input: unknown): NormalizedDoTDraft {
     fees: normalizeFees(raw.fees),
     feeOverride: Boolean(raw.feeOverride),
     note: toTrimmed(raw.note) || null,
+    alreadyExecuted: Boolean(raw.alreadyExecuted),
     force: Boolean(raw.force),
   };
 }

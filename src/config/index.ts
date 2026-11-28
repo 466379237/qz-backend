@@ -36,7 +36,7 @@ if (process.env.NODE_ENV !== 'development' && databaseUrl === DEFAULT_DATABASE_U
 
 export const CONFIG = {
   // 服务配置
-  port: parseInt(process.env.PORT || '3000', 10),
+  port: parseInt(process.env.PORT || '6080', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
 
   // 数据库配置
@@ -55,7 +55,7 @@ export const CONFIG = {
   llmModel: process.env.LLM_MODEL || 'deepseek-chat',
 
   // CORS配置
-  corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+  corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:6081',
 
   // 日志配置
   logLevel: process.env.LOG_LEVEL || 'debug',

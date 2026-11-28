@@ -2636,6 +2636,48 @@ async function runMigrations() {
       throw error;
     }
 
+    // 232：个人复盘持股数量增减 → 聊天窗正T/反T 主动提示（chat_holding_change_v1）
+    try {
+      const chatHoldingChangeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '232SeedChatHoldingChangeWorkflow.sql'));
+      for (const stmt of chatHoldingChangeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('232SeedChatHoldingChangeWorkflow.sql 迁移完成（持股变动聊天提示工作流）');
+    } catch (error: any) {
+      logger.error('232SeedChatHoldingChangeWorkflow 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 233：统一周/月复盘 — weekly_analysis_runs 增加 period 列 + 复合唯一键
+    try {
+      const periodColumnStatements = parseSqlFile(join(__dirname, '..', 'migrations', '233AddPeriodToAnalysisRuns.sql'));
+      for (const stmt of periodColumnStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 返回已存在（1060 列 / 1061 键），视为已落地跳过
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('233AddPeriodToAnalysisRuns.sql 迁移完成（weekly_analysis_runs.period + uk_user_date_period）');
+    } catch (error: any) {
+      logger.error('233 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 234：统一周期复盘工作流定义 seed（period_review_v1，period=week|month）
+    try {
+      const periodReviewWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '234SeedPeriodReviewWorkflow.sql'));
+      for (const stmt of periodReviewWorkflowStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('234SeedPeriodReviewWorkflow.sql 迁移完成（period_review_v1 定义 seed）');
+    } catch (error: any) {
+      logger.error('234 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');
   } catch (error) {

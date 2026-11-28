@@ -151,6 +151,34 @@ export const chatController = {
     });
   },
 
+  /** POST /api/v1/chat/proactive/holding-change 持股变动 → 聊天窗主动提问（正T/反T） */
+  async promptHoldingChange(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json().catch(() => ({}));
+      const conversationUuid = String(body?.conversationUuid ?? '').trim();
+      const tradeDate = String(body?.tradeDate ?? '').trim();
+      const stockCode = String(body?.stockCode ?? '').trim();
+      const reviewUuid = body?.reviewUuid ? String(body.reviewUuid).trim() : undefined;
+
+      if (!conversationUuid) return c.json(fail(1001, '会话 uuid 不能为空'));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return c.json(fail(1001, 'tradeDate 格式应为 YYYY-MM-DD'));
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, 'stockCode 需为 6 位数字'));
+
+      const data = await chatOrchestratorService.promptHoldingChange({
+        userId,
+        conversationUuid,
+        tradeDate,
+        stockCode,
+        reviewUuid,
+      });
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('持股变动聊天提示失败:', error?.message || error);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '持股变动聊天提示失败'));
+    }
+  },
+
   /** POST /api/v1/chat/conversations/:uuid/confirmations/:approvalId 确认/取消挂起的工作流 */
   async confirm(c: Context) {
     try {

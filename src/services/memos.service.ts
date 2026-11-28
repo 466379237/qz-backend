@@ -86,6 +86,17 @@ export class MemoService {
 
     const targets = this.normalizeTargets(data.targets, data.stockCode, data.stockName, data.sectorName);
     const dates = this.normalizeEventDates(data.eventStartDate, data.eventEndDate);
+    // 去重护栏：同用户同标题（规范化）+同事件起始日已存在则返回既有行，避免重复插入
+    const normTitle = (s: string) => String(s || '').toLowerCase().replace(/[\s\p{P}]+/gu, '');
+    const startKey = dates.startDate ? String(dates.startDate).slice(0, 10) : '';
+    const existingRows = await getDb()
+      .select({ id: memos.id, title: memos.title, eventStartDate: memos.eventStartDate })
+      .from(memos)
+      .where(and(eq(memos.userId, userId), isNull(memos.deletedAt)));
+    const dup = existingRows.find(
+      (r) => normTitle(r.title) === normTitle(title) && String(r.eventStartDate || '').slice(0, 10) === startKey,
+    );
+    if (dup) return this.getById(userId, dup.id);
     const primaryStock = targets.find((item) => item.targetType === 'STOCK');
     const primarySector = targets.find((item) => item.targetType === 'SECTOR');
 

@@ -172,3 +172,48 @@ export function assertConsecutiveTradingDays(
     `期望下一交易日为 ${expected}（须逐交易日导入，周末与节假日自动跳过）`
   );
 }
+
+/** 复盘周期：周复盘 / 月复盘（统一工作流 period_review_v1） */
+export type ReviewPeriod = 'week' | 'month';
+
+/**
+ * 复盘「回顾」窗口（内容 A 热点 / B 个股统计用）：
+ * - week：本周一 → 最近交易日
+ * - month：最近交易日往前推 1 个自然月 → 最近交易日
+ * 周/月共用同一算法，仅窗口不同，保证统计口径一致。
+ */
+export function getReviewPeriodRange(period: ReviewPeriod, baseDate?: string): { start: string; end: string } {
+  const end = latestTradingDay(baseDate);
+  const endDate = parseDate(end);
+  const startDate = new Date(endDate);
+  if (period === 'week') {
+    const day = endDate.getDay();
+    startDate.setDate(startDate.getDate() + (day === 0 ? -6 : 1 - day)); // 本周一
+  } else {
+    startDate.setMonth(startDate.getMonth() - 1); // 近一月
+  }
+  return { start: formatDate(startDate), end };
+}
+
+/**
+ * 复盘「前瞻」窗口（内容 C 未来事件用）：今天 → 未来一周 / 未来一月。
+ * 与回顾窗口区分：C 块梳理的是即将发生的事件/政策/催化。
+ */
+export function getForwardPeriodRange(period: ReviewPeriod, baseDate?: string): { start: string; end: string } {
+  const start = baseDate && DATE_RE.test(baseDate) ? baseDate : formatDate(new Date());
+  const d = parseDate(start);
+  if (period === 'week') d.setDate(d.getDate() + 7);
+  else d.setMonth(d.getMonth() + 1);
+  return { start, end: formatDate(d) };
+}
+
+/** 取窗口内的法定节假日（含名称），供复盘事件块「节假日」来源使用 */
+export function getHolidaysInRange(start: string, end: string): Array<{ name: string; date: string }> {
+  const out: Array<{ name: string; date: string }> = [];
+  for (const h of HOLIDAYS) {
+    for (const d of h.dates) {
+      if (d >= start && d <= end) out.push({ name: h.name, date: d });
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date));
+}

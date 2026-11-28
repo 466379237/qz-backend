@@ -18,8 +18,11 @@ export const INVESTMENT_EVENT_WORKFLOW_KEY = 'investment_event_v1';
 /** 定时 AI 盯盘工作流的稳定业务键（M1 第 2 条链路） */
 export const SCHEDULED_AI_WATCH_WORKFLOW_KEY = 'scheduled_ai_watch_v1';
 
-/** 热点周度复盘工作流的稳定业务键（M1 第 3 条链路） */
+/** 热点周度复盘工作流的稳定业务键（已废弃：由统一周期复盘 period_review_v1 取代，保留回显） */
 export const HOTSPOT_WEEKLY_REVIEW_WORKFLOW_KEY = 'hotspot_weekly_review_v1';
+
+/** 统一周期复盘工作流的稳定业务键（周/月共用，period=week|month 入参驱动） */
+export const PERIOD_REVIEW_WORKFLOW_KEY = 'period_review_v1';
 
 /** 热点风向查询工作流的稳定业务键（M2 第 1 条链路） */
 export const HOTSPOT_QUERY_WORKFLOW_KEY = 'hotspot_query_v1';

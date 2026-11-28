@@ -856,6 +856,8 @@ export const weeklyAnalysisRuns = mysqlTable('weekly_analysis_runs', {
   runTime: varchar('run_time', { length: 5 }),
   /** SCHEDULE=定时 / MANUAL=手动 */
   source: varchar('source', { length: 16 }).default('SCHEDULE').notNull(),
+  /** 复盘周期：week=周复盘 / month=月复盘（统一工作流 period_review_v1，同日同周期一份） */
+  period: varchar('period', { length: 8 }).default('week').notNull(),
   /** 关联 scheduled_plans.id，手动为 NULL */
   ruleId: bigint('rule_id', { mode: 'number' }),
   /** 权威数据时间（来自 refreshForAiQuery） */
