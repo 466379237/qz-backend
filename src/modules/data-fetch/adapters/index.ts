@@ -92,6 +92,22 @@ export const SOURCE_CATALOG: SourceCatalogItem[] = [
     description: '新浪日K兜底（volume 单位股→÷100 归一为手）',
   },
   {
+    sourceKey: 'sina-5m',
+    sourceName: '新浪5分钟K',
+    category: 'KLINE',
+    level: 'L2',
+    host: 'quotes.sina.cn',
+    description: '训练分时回放：5 分钟K（可回溯约 42 个交易日，只能取最近 N 根）',
+  },
+  {
+    sourceKey: 'eastmoney-5m',
+    sourceName: '东财5分钟K',
+    category: 'KLINE',
+    level: 'L2',
+    host: 'push2his.eastmoney.com',
+    description: '训练分时回放：5 分钟K（按 beg/end 精确取日，窗口约 31 个交易日）',
+  },
+  {
     sourceKey: 'mx-data',
     sourceName: '妙想权威数据',
     category: 'SECTOR',

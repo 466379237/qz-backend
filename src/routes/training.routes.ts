@@ -14,6 +14,8 @@ export function registerTrainingRoutes(app: Hono) {
   router.post('/sessions', (c) => trainingController.createSession(c));
   router.get('/sessions', (c) => trainingController.listSessions(c));
   router.get('/sessions/:uuid', (c) => trainingController.getSession(c));
+  // 单日 5 分钟分时（服务端校验 date <= cursor_date，防止未来行情泄露）
+  router.get('/sessions/:uuid/minutes', (c) => trainingController.getMinutes(c));
   router.post('/sessions/:uuid/advance', (c) => trainingController.advance(c));
   router.post('/sessions/:uuid/trades', (c) => trainingController.manualTrade(c));
   router.post('/sessions/:uuid/orders', (c) => trainingController.createOrder(c));

@@ -8,6 +8,10 @@ import {
   trainingTrade,
 } from '../db/schema.js';
 import { dataFetch } from '../modules/data-fetch/index.js';
+import { minuteKlineProvider } from '../modules/data-fetch/providers/minuteKline.provider.js';
+import { previewIntradayTriggers } from './trainingTriggerPreview.js';
+import type { MinuteSeries } from '../modules/data-fetch/types.js';
+import { sysConfigService } from './sysConfig.service.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { round2, round3, roundPrice, trainingEngine } from './trainingEngine.service.js';
@@ -71,6 +75,24 @@ export class TrainingBizError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'TrainingBizError';
+  }
+}
+
+/** 读取布尔型开关（缺省/异常时用 fallback，避免因配置表不可用阻断训练） */
+async function readTrainingFlag(key: string, fallback: boolean): Promise<boolean> {
+  const text = await readTrainingFlagText(key, '');
+  if (!text) return fallback;
+  return text.toLowerCase() === 'true' || text === '1';
+}
+
+/** 读取文本型开关 */
+async function readTrainingFlagText(key: string, fallback: string): Promise<string> {
+  try {
+    const row: any = await sysConfigService.getByKey(key);
+    if (!row || row.deletedAt || row.enabled === false) return fallback;
+    return String(row.configValue ?? '').trim() || fallback;
+  } catch {
+    return fallback;
   }
 }
 
@@ -1440,6 +1462,85 @@ export class TrainingService {
     }
 
     throw new TrainingBizError('不支持的条件单模式');
+  }
+
+  /**
+   * 取单日分钟序列（股感训练分时回放）
+   *
+   * 安全红线：只能取 cursorDate 及以前、且落在训练区间内的交易日。
+   * 校验必须在服务端做——前端只传 date，不能信任前端裁剪，否则会泄露"未来行情"。
+   */
+  async getMinutes(userId: number, uuid: string, date: string): Promise<MinuteSeries> {
+    const day = String(date ?? '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new TrainingBizError('日期格式错误');
+
+    const enabled = await readTrainingFlag('training_minute_playback_enabled', false);
+    if (!enabled) throw new TrainingBizError('分时回放未开启');
+
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(trainingSession)
+      .where(and(eq(trainingSession.uuid, uuid), eq(trainingSession.userId, userId)))
+      .limit(1);
+    if (!rows.length) throw new TrainingBizError('训练会话不存在');
+
+    const session = rows[0];
+    const cursorDate = toDateStr(session.cursorDate);
+    const startDate = toDateStr(session.startDate);
+    if (day > cursorDate) throw new TrainingBizError('不能查看游标日之后的行情');
+    if (day < startDate) throw new TrainingBizError('日期超出训练区间');
+
+    const bars = JSON.parse(session.barsJson) as TrainingBar[];
+    const dailyBar = bars.find((bar) => bar.date === day);
+    if (!dailyBar) throw new TrainingBizError('该日期不在训练行情内');
+
+    const allowSynthetic = await readTrainingFlag('training_minute_synthetic_fallback', true);
+    const granularity = (await readTrainingFlagText('training_minute_granularity', '5m')) === '1m' ? '1m' : '5m';
+    const series = await minuteKlineProvider.getDay({
+      code: session.stockCode,
+      date: day,
+      granularity,
+      dailyBar: {
+        open: dailyBar.open,
+        high: dailyBar.high,
+        low: dailyBar.low,
+        close: dailyBar.close,
+        volume: dailyBar.volume,
+      },
+      allowSynthetic,
+    });
+    if (!series) throw new TrainingBizError('该日暂无可用的分时数据（超出免费行情窗口）');
+
+    // 仅游标日计算盘中触价提示：已揭晓的历史日不再提示，避免回看时反复弹窗
+    if (day === cursorDate) {
+      const orderRows = await db
+        .select()
+        .from(trainingOrder)
+        .where(and(
+          eq(trainingOrder.sessionId, session.id),
+          inArray(trainingOrder.status, ['pending', 'working']),
+        ));
+      const previewOrders = orderRows.map((row) => ({
+        id: Number(row.id),
+        mode: String(row.mode),
+        side: String(row.side || 'buy'),
+        params: (typeof row.triggerParams === 'string'
+          ? JSON.parse(row.triggerParams)
+          : (row.triggerParams || {})) as Record<string, any>,
+        anchorPrice: row.anchorPrice != null ? Number(row.anchorPrice) : null,
+        targetPrice: row.targetPrice != null ? Number(row.targetPrice) : null,
+        tpPrice: row.tpPrice != null ? Number(row.tpPrice) : null,
+        slPrice: row.slPrice != null ? Number(row.slPrice) : null,
+      }));
+      series.triggers = previewIntradayTriggers(
+        previewOrders,
+        series.points,
+        Number(dailyBar.prevClose) || 0,
+        session.stockCode,
+      );
+    }
+    return series;
   }
 }
 

@@ -3074,6 +3074,44 @@ export const stockDailyBars = mysqlTable('stock_daily_bars', {
 }));
 
 /**
+ * 分钟K线 stock_minute_bars（股感训练分时回放）
+ *
+ * 为什么落库：分时可回放的历史日期会被同一会话反复打开、也会被多个用户/会话复用；
+ * 免费源（新浪/东财）有窗口限制且不适合被当行情代理高频调用，落库后可按需离线回放。
+ * 唯一键保证重复抓取幂等；synthetic=1 表示该日无真实分钟数据、由日K插值生成（前端必须标注"示意"）。
+ */
+export const stockMinuteBars = mysqlTable('stock_minute_bars', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 粒度：5m（当前唯一落地）/ 1m（预留） */
+  granularity: varchar('granularity', { length: 8 }).default('5m').notNull(),
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  /** 区间结束时刻 HH:mm（5 分钟K的 09:35 覆盖 09:30–09:35） */
+  minuteTime: varchar('minute_time', { length: 5 }).notNull(),
+  open: decimal('open', { precision: 12, scale: 3 }).notNull(),
+  high: decimal('high', { precision: 12, scale: 3 }).notNull(),
+  low: decimal('low', { precision: 12, scale: 3 }).notNull(),
+  close: decimal('close', { precision: 12, scale: 3 }).notNull(),
+  /** 成交量（手，与日K口径一致） */
+  volume: bigint('volume', { mode: 'number' }).default(0).notNull(),
+  amount: decimal('amount', { precision: 20, scale: 2 }),
+  /** 命中源：sina-5m / eastmoney-5m / synthetic */
+  source: varchar('source', { length: 32 }).default('').notNull(),
+  /** 1=日K插值示意，0=真实分钟数据 */
+  synthetic: int('synthetic', { unsigned: true }).default(0).notNull(),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukSmbCodeGranDateTime: unique('uk_smb_code_gran_date_time').on(
+    table.stockCode,
+    table.granularity,
+    table.tradeDate,
+    table.minuteTime,
+  ),
+  idxSmbDate: index('idx_smb_date').on(table.tradeDate),
+}));
+
+/**
  * 系统告警记录 sys_alert_logs
  *
  * 为什么落库：行情工作流触发配额上限时，仅有一条 logger.warn 容易被淹没；

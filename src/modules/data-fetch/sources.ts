@@ -35,6 +35,8 @@ export const DATA_SOURCES: DataSourceMeta[] = [
   { id: 'tencent-qq-proxy', level: 'L2', host: 'proxy.finance.qq.com', priority: 13, timeoutMs: 8000, retry: 0, remark: '腾讯日K备用（同结构同单位）' },
   { id: 'tencent-qt', level: 'L2', host: 'qt.gtimg.cn', priority: 14, timeoutMs: 8000, retry: 0, remark: '腾讯指数/流通股本兜底' },
   { id: 'sina-kline', level: 'L2', host: 'quotes.sina.cn', priority: 15, timeoutMs: 8000, retry: 0, remark: '新浪日K兜底（volume 单位股→÷100）' },
+  { id: 'sina-5m', level: 'L2', host: 'quotes.sina.cn', priority: 16, timeoutMs: 8000, retry: 0, remark: '新浪5分钟K（训练分时，回溯约42个交易日）' },
+  { id: 'eastmoney-5m', level: 'L2', host: 'push2his.eastmoney.com', priority: 17, timeoutMs: 8000, retry: 0, remark: '东财5分钟K（训练分时，按日精确取数，窗口约31个交易日）' },
   // ---- L3 延迟镜像：主域被 WAF 拦截时的同构镜像 ----
   { id: 'eastmoney-push2delay', level: 'L3', host: 'push2delay.eastmoney.com', priority: 20, timeoutMs: 8000, retry: 0, remark: '东财 push2 延迟镜像' },
   // ---- L4 合成兜底：无直接接口时的推算 ----

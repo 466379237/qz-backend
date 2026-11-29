@@ -228,7 +228,13 @@ async function execute<T>(
       });
     }
     const fallback = await options?.fallback?.().catch(() => null);
-    if (fallback) return fallback;
+    if (fallback) {
+      // 配额触顶与其他故障的兜底文案区分开，供前端按原因展示（正常缓存命中无 staleReason）
+      if (errorCodeName === 'QUOTA_DAILY_EXCEEDED') {
+        return { ...fallback, market: { ...fallback.market, staleReason: '行情服务今日额度已用尽，已回退本地缓存' } };
+      }
+      return fallback;
+    }
     return fail<T>(describeFetchFailure(errorCodeName), errorCodeName);
   }
 }

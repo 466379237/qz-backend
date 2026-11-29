@@ -82,6 +82,18 @@ export const trainingController = {
     }
   },
 
+  /** GET /api/v1/training/sessions/:uuid/minutes?date=YYYY-MM-DD */
+  async getMinutes(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const date = c.req.query('date') || '';
+      const data = await trainingService.getMinutes(userId, c.req.param('uuid'), date);
+      return c.json(success(data));
+    } catch (error: any) {
+      return handleError(c, error, '获取训练分时');
+    }
+  },
+
   /** POST /api/v1/training/sessions/:uuid/advance { days: 1|5 } */
   async advance(c: Context) {
     try {

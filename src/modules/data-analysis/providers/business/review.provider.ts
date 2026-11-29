@@ -55,6 +55,7 @@ import {
 } from '../../../ai-workflow/rollout.service.js';
 import type { WorkflowRunOutcome } from '../../../ai-workflow/types.js';
 import { resolveModeLlmCallFactor } from '../../../ai-workflow/llmCallFactor.js';
+import { reviewThemeService } from '../../../../services/reviewTheme.service.js';
 import {
   buildFailureOutcome,
   buildSuccessOutcome,
@@ -2154,6 +2155,8 @@ export class ReviewService {
           const input = [
             '【任务】持仓总览复盘。只输出总览，不要逐股长文。',
             '【输出 JSON 顶层字段】summary、overallAnalysis、eventReview、suggestions；stocks 必须为 []。',
+            // 结构化行情适合度：驱动系统主题色（后端在复盘完成时按此结论切换正常/轻松/警戒）
+            '【行情适合度】summary 必须额外输出 marketSuitability（仅取 SUITABLE=适合投资 / NEUTRAL=中性观望 / UNSUITABLE=不适合投资）与 marketSuitabilityReason（≤50字，结合大盘环境、板块强弱与持仓风险说明理由）。',
             'eventReview 为数组：对输入【关注事件】逐条复盘，每项 { "title": "<事件标题，须与输入一致>", "review": "<复盘评估：事件当前进展判断 + 对持仓操作的影响与建议，≤80字>" }；无【关注事件】输入时 eventReview 输出 []。',
             '【权威行情｜price/changePct/volume/dataDate 禁止编造假日期】',
             '代码 | 名称 | 数量 | 成本价 | 现价',
@@ -2186,6 +2189,13 @@ export class ReviewService {
           [],
         );
         summary = this.mergeAuthoritativeSummary(overallParsed.summary, authoritativeAfterOverall);
+        // 归一化行情适合度结论：只保留 SUITABLE/NEUTRAL/UNSUITABLE，非法或缺省置 null（后续按“保持当前主题”处理）
+        summary.marketSuitability = reviewThemeService.normalizeMarketSuitability(
+          summary.marketSuitability ?? (overallParsed as any).marketSuitability,
+        );
+        if (typeof summary.marketSuitabilityReason === 'string') {
+          summary.marketSuitabilityReason = summary.marketSuitabilityReason.slice(0, 100);
+        }
         overallAnalysis = overallParsed.overallAnalysis ?? null;
         suggestions = Array.isArray(overallParsed.suggestions) ? overallParsed.suggestions : [];
         // 关注事件复盘结果归一化：仅保留 title/review 均非空的条目
@@ -2354,6 +2364,12 @@ export class ReviewService {
       }
 
       await this.persistAiReviewResult(userId, reviewId, finalResult);
+      // 复盘 AI 完成后按「行情适合度 + 日期兜底」切换全系统主题色；失败只记日志，不影响复盘结果
+      try {
+        await reviewThemeService.applyFromSummary(finalResult.summary);
+      } catch (themeError: any) {
+        logger.warn(`复盘主题色更新失败(不阻断复盘): reviewId=${reviewId}, error=${themeError?.message || themeError}`);
+      }
       logger.info(`AI复盘完成: reviewId=${reviewId}, 逐股 ${stocks.length}/${holdings.length}`);
       return finalResult;
     } catch (error: any) {

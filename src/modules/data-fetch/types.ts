@@ -111,3 +111,54 @@ export interface SourceScope {
   /** 限定命中源 id；传空则允许任意源（默认） */
   sourceId?: string;
 }
+
+// ---------------- 分钟K线（股感训练分时回放） ----------------
+
+/** 分钟K粒度（当前只落地 5m，1m 预留） */
+export type MinuteGranularity = '5m' | '1m';
+
+/**
+ * 分钟K单根
+ * 为什么 time 用 HH:mm 而不是完整日期：一个交易日一次请求，日期由外层 date 统一表达，
+ * 前端 x 轴只需要时刻，避免每根重复携带日期字符串。
+ */
+export interface MinuteBar {
+  /** 区间结束时刻 HH:mm（5 分钟K的 09:35 覆盖 09:30–09:35） */
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  /** 成交量（手，与日K口径一致） */
+  volume: number;
+  amount: number;
+}
+
+/** 单日分钟序列（供训练分时回放；不含未来日期，日期由调用方校验） */
+export interface MinuteSeries {
+  code: string;
+  date: string; // YYYY-MM-DD
+  granularity: MinuteGranularity;
+  /** 当日开盘价（曲线基准；synthetic 时等于日K open） */
+  open: number;
+  /** 命中源：sina-5m / eastmoney-5m / synthetic */
+  source: string;
+  /** 是否为日K插值示意数据（前端需标注） */
+  synthetic: boolean;
+  points: MinuteBar[];
+  /** 当日盘中触价提示（仅游标日计算，前端用于暂停提示；不产生成交） */
+  triggers?: MinuteTriggerHint[];
+}
+
+/** 盘中触价提示（示意：成交仍以收盘撮合为准） */
+export interface MinuteTriggerHint {
+  orderId: number;
+  mode: string;
+  side: 'buy' | 'sell';
+  /** 触发所在档的时刻 HH:mm */
+  time: string;
+  /** 触发价（条件单价线） */
+  triggerPrice: number;
+  /** 触发档收盘价（供 UI 对比） */
+  barPrice: number;
+}

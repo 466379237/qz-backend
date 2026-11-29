@@ -2678,9 +2678,26 @@ async function runMigrations() {
       throw error;
     }
 
+    // 235：股感训练分时回放 — 分钟K缓存表 + 开关（默认关闭）
+    try {
+      const minuteBarStatements = parseSqlFile(join(__dirname, '..', 'migrations', '235AddStockMinuteBars.sql'));
+      for (const stmt of minuteBarStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时 DDL 返回已存在（1050 表 / 1061 键），视为已落地跳过
+          if (error?.errno === 1050 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('235AddStockMinuteBars.sql 迁移完成（stock_minute_bars + 训练分时开关）');
+    } catch (error: any) {
+      logger.error('235 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
-    logger.info('数据库迁移全部完成');
-  } catch (error) {
+    logger.info('数据库迁移全部完成');  } catch (error) {
     logger.error('数据库迁移失败:', error);
     process.exit(1);
   }

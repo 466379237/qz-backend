@@ -82,3 +82,9 @@ export interface KlineRowsAndSource {
   rows: KlineRowData[];
   source: string;
 }
+
+/**
+ * 分钟K单根 — 直接复用 data-fetch 顶层契约
+ * 为什么不做第二套定义：adapter 与 provider 共用同一份字段，避免两边字段漂移。
+ */
+export type { MinuteBar } from '../types.js';

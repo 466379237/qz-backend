@@ -12,6 +12,7 @@
     "migrate:ai-workflow": "tsx scripts/run-ai-workflow-p0-migration.ts",
     "test:dot": "tsx scripts/do-t-calc-check.ts",
     "test:training": "tsx scripts/training-engine-check.ts",
+    "test:training:minute": "tsx scripts/training-minute-check.ts",
     "test:training:api": "tsx scripts/training-api-smoke.ts",
     "test:kline:cache": "tsx scripts/kline-cache-smoke.ts",
     "test:dot:api": "tsx scripts/do-t-api-smoke.ts",
