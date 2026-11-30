@@ -1,5 +1,6 @@
 import { channelService } from './channel.service.js';
 import { stockLookupService } from '../modules/data-fetch/providers/stockLookup.provider.js';
+import { latestTradingDay } from '../utils/tradingDays.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -38,6 +39,8 @@ export interface PrepareChatFormInput {
   formSchema: any;
   /** 用户原话：draft 没带渠道商名称时用于兜底匹配 */
   question?: string;
+  /** 做T 首腿日期的业务基准（持股变动上下文里的复盘交易日），缺省取最近交易日 */
+  defaultOpenTime?: string;
 }
 
 export interface PrepareChatFormResult {
@@ -168,6 +171,51 @@ async function resolveStockPair(item: Record<string, any>): Promise<void> {
 }
 
 /**
+ * 旧版 trigger* 字段 → 条件单模式字段（参数名对齐股感训练）
+ * 为什么放在预填层：本轮不改意图提示词，旧草稿仍只带
+ * triggerMonitorPrice/triggerPct/triggerTargetPrice，不映射的话新表单这些值会丢失。
+ */
+function mapLegacyTriggerDraft(item: Record<string, any>): void {
+  const mode = String(item?.triggerMode ?? '').trim();
+  if (!mode) return;
+  const monitor = Number(item.triggerMonitorPrice) || null;
+  const pct = Number(item.triggerPct) || null;
+  const target = Number(item.triggerTargetPrice) || null;
+  const fill = (key: string, value: any) => {
+    if (value === null || value === undefined || value === '') return;
+    if (item[key] === undefined || item[key] === null || item[key] === '') item[key] = value;
+  };
+  fill('validDays', 5);
+  fill('repeatPolicy', 'once');
+  fill('maxFills', 1);
+  if (mode === 'DIP_BUY') {
+    fill('monitorPrice', monitor);
+    fill('bouncePct', pct);
+    fill('priceMode', 'trigger');
+  } else if (mode === 'PULLBACK_SELL') {
+    fill('monitorPrice', monitor);
+    fill('pullbackPct', pct);
+    fill('priceMode', 'trigger');
+  } else if (mode === 'RISE_SELL') {
+    fill('riseType', 'price');
+    fill('basis', 'high');
+    fill('targetPrice', target);
+  } else if (mode === 'TP_SL') {
+    fill('tpMode', 'price');
+    fill('tpPrice', target);
+    fill('slMode', 'pct');
+    fill('orderPriceType', 'trigger');
+  } else if (mode === 'GRID') {
+    fill('stepType', 'pct');
+    fill('basePrice', monitor);
+    fill('riseStepValue', pct);
+    fill('fallStepValue', pct);
+    fill('buyPriceType', 'trigger');
+    fill('sellPriceType', 'trigger');
+  }
+}
+
+/**
  * 确认单生成前统一处理 draft / formSchema。
  * 幂等：同一份入参重复执行结果一致（选项只依赖当前业务数据）。
  */
@@ -187,6 +235,19 @@ export const chatFormPrefillService = {
     // 1) 股票代码补全（逐条，接口失败不影响其他字段）
     for (const item of records) {
       await resolveStockPair(item);
+      // 旧版 trigger* → 条件单模式字段（表单已改为训练同名字段）
+      mapLegacyTriggerDraft(item);
+    }
+
+    // 做T 确认卡的首腿日期是选填项：预填最近交易日（当天是交易日就是当天），
+    // 避免用户不填时卡片空白、回填载荷缺 openTime 导致写节点校验失败；
+    // 后端写节点用同一口径兜底（持股变动上下文优先），双保险。
+    if (input.toolKey === 'write.dot.createRecords') {
+      const contextDate = String(input.defaultOpenTime ?? '').slice(0, 10);
+      const fallbackDate = /^\d{4}-\d{2}-\d{2}$/.test(contextDate) ? contextDate : latestTradingDay();
+      for (const item of records) {
+        if (!String(item.openTime ?? '').trim()) item.openTime = fallbackDate;
+      }
     }
 
     const fields = Array.isArray(formSchema?.fields) ? formSchema.fields : [];

@@ -52,6 +52,35 @@ export const DOT_TARGET_MODE = {
 } as const;
 export type DoTTargetMode = (typeof DOT_TARGET_MODE)[keyof typeof DOT_TARGET_MODE];
 
+/**
+ * 做T条件单（聊天回复或训练条件单带入，空=不设条件）
+ * 只做记录与展示，不参与首腿算价与风控；模式与字段口径对齐股感训练条件单。
+ */
+export const DOT_TRIGGER_MODE = {
+  DIP_BUY: 'DIP_BUY',
+  PULLBACK_SELL: 'PULLBACK_SELL',
+  RISE_SELL: 'RISE_SELL',
+  GRID: 'GRID',
+  TP_SL: 'TP_SL',
+} as const;
+export type DoTTriggerMode = (typeof DOT_TRIGGER_MODE)[keyof typeof DOT_TRIGGER_MODE];
+
+/** 条件单模式 → 中文文案（与股感训练 TRAINING_MODES 一致） */
+export const DOT_TRIGGER_MODE_LABEL: Record<DoTTriggerMode, string> = {
+  DIP_BUY: '反弹买入',
+  PULLBACK_SELL: '回落卖出',
+  RISE_SELL: '上涨卖出',
+  GRID: '网格',
+  TP_SL: '止盈止损',
+};
+
+/** 条件单最小交易单位：股票/ETF 100 股，可转债 10 张 */
+export const DOT_LOT_BY_SECURITY: Record<DoTSecurityType, number> = {
+  STOCK: 100,
+  ETF: 100,
+  CB: 10,
+};
+
 /** 条件单标记状态（4 值枚举，批量标记整批事务） */
 export const DOT_CONDITION_ORDER_STATUS = {
   NONE: 'NONE',

@@ -3,6 +3,7 @@ import { eq, and, isNull } from 'drizzle-orm';
 import { getCurrentUserId } from '../utils/auth.js';
 import { reviewService } from '../modules/data-analysis/providers/business/review.provider.js';
 import { activeEtfService } from '../modules/data-analysis/providers/business/activeEtf.provider.js';
+import { holdingReconcileService } from '../services/holdingReconcile.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getDb } from '../config/database.js';
@@ -524,6 +525,42 @@ export const reviewController = {
       return c.json(success(result));
     } catch (error: any) {
       logger.error('查询MA3/MA8相差值历史失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * 持仓做T对账检查（进入个股页自动调用）
+   * 纯规则工作流，异步执行；失败返回结构化 error 由前端回退旧提示逻辑。
+   */
+  async runReconcileCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json().catch(() => ({}));
+      const stockCode = String(body?.stockCode || '').trim();
+      const tradeDate = String(body?.tradeDate || '').trim();
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, '股票代码需为 6 位数字'));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return c.json(fail(1001, '日期格式应为 YYYY-MM-DD'));
+      const result = await holdingReconcileService.runCheck({ userId, stockCode, tradeDate });
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('持仓做T对账检查失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /** 最近一次对账记录（页面标签/排查） */
+  async getReconcileCheck(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const stockCode = String(c.req.query('stockCode') || '').trim();
+      const tradeDate = String(c.req.query('tradeDate') || '').trim();
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, '股票代码需为 6 位数字'));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return c.json(fail(1001, '日期格式应为 YYYY-MM-DD'));
+      const record = await holdingReconcileService.getLatest(userId, stockCode, tradeDate);
+      return c.json(success(record));
+    } catch (error: any) {
+      logger.error('获取持仓对账记录失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

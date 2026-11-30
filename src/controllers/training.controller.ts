@@ -162,6 +162,19 @@ export const trainingController = {
     }
   },
 
+  /** POST /api/v1/training/sessions/:uuid/orders/:orderId/resume-buy */
+  async resumeBuy(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const orderId = Number(c.req.param('orderId'));
+      if (!Number.isFinite(orderId)) return c.json(fail(4001, '条件单 ID 非法'));
+      const data = await trainingService.resumeBuy(userId, c.req.param('uuid'), orderId);
+      return c.json(success(data, '买入已恢复'));
+    } catch (error: any) {
+      return handleError(c, error, '恢复买入');
+    }
+  },
+
   /** DELETE /api/v1/training/sessions/:uuid */
   async abandonSession(c: Context) {
     try {

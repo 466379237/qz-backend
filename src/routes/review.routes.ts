@@ -12,6 +12,9 @@ export function registerReviewRoutes(app: Hono) {
   review.get('/previous-holding-review', (c) => reviewController.getPreviousHoldingReview(c));
   review.get('/previous-holding-review-list', (c) => reviewController.getPreviousHoldingReviewList(c));
   review.get('/ma-diff-history', (c) => reviewController.getMaDiffHistory(c));
+  // 持仓做T对账：进入个股页触发（纯规则工作流，异步不阻塞）
+  review.post('/personal/reconcile-check', (c) => reviewController.runReconcileCheck(c));
+  review.get('/personal/reconcile-check', (c) => reviewController.getReconcileCheck(c));
   review.post('/:id/complete', (c) => reviewController.completeReview(c));
   review.post('/:id/holdings/:holdingId/run-ai', (c) => reviewController.runHoldingAi(c));
   review.post('/:id/holdings/:holdingId/save-ai-result', (c) => reviewController.saveHoldingAiResult(c));

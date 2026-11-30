@@ -20,6 +20,8 @@ export function registerTrainingRoutes(app: Hono) {
   router.post('/sessions/:uuid/trades', (c) => trainingController.manualTrade(c));
   router.post('/sessions/:uuid/orders', (c) => trainingController.createOrder(c));
   router.post('/sessions/:uuid/orders/:orderId/extend', (c) => trainingController.extendOrder(c));
+  // 网格买入因资金不足暂停后，由用户手动恢复
+  router.post('/sessions/:uuid/orders/:orderId/resume-buy', (c) => trainingController.resumeBuy(c));
   router.delete('/sessions/:uuid/orders/:orderId', (c) => trainingController.cancelOrder(c));
   router.delete('/sessions/:uuid', (c) => trainingController.abandonSession(c));
 

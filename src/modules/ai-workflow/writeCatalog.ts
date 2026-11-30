@@ -41,6 +41,8 @@ export const DOT_CHAT_WRITE_SPEC: WriteNodeSpec = {
   allowedFields: [
     'direction', 'stockCode', 'stockName', 'openPrice', 'openQty', 'openTime',
     'targetMode', 'targetRate', 'source', 'note',
+    'triggerMode', 'triggerParams',
+    'triggerMonitorPrice', 'triggerPct', 'triggerTargetPrice', 'trainingOrderId',
   ],
   keyFields: ['idempotencyKey'],
   maxRowsPerRun: 10,

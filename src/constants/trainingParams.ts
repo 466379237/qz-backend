@@ -67,6 +67,19 @@ export const TRAINING_PERIOD_PRESETS = [1, 5, 20, 0] as const;
 /** 条件单延期可选交易日（与前端下拉档位一致） */
 export const TRAINING_EXTEND_DAYS_OPTIONS = [1, 3, 5, 10];
 
+/**
+ * 条件单可循环执行的模式（大小写兼容 training 的 grid 与做T的 GRID）
+ *
+ * 规则：仅网格支持多次循环，其余模式一律单次执行（触发并完成一次后结束）。
+ * 引擎、建单服务、做T参数归一化都从这里取，避免多处各写一份字符串判断。
+ */
+export function isLoopableConditionMode(mode: string | null | undefined): boolean {
+  return String(mode ?? '').toLowerCase() === 'grid';
+}
+
+/** 网格不限成交次数：引擎与落库统一用 0 表示（不按成交次数结束） */
+export const CONDITION_ORDER_UNLIMITED_FILLS = 0;
+
 /** 盈亏持平判定容差（元） */
 export const TRAINING_FLAT_TOLERANCE = 0.005;
 

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, lte, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import {
   trainingFill,
@@ -16,6 +16,7 @@ import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
 import { round2, round3, roundPrice, trainingEngine } from './trainingEngine.service.js';
 import {
+  CONDITION_ORDER_UNLIMITED_FILLS,
   TRAINING_BOUNCE_MAX_PCT,
   TRAINING_BOUNCE_MIN_PCT,
   TRAINING_DEFAULT_CASH,
@@ -661,6 +662,10 @@ export class TrainingService {
             fills: order.fills,
             lastFillDate: order.lastFillDate,
             armed: order.armed,
+            buyPaused: order.buyPaused,
+            buyPausedAt: order.buyPausedAt ? new Date(order.buyPausedAt) : null,
+            buyPausedReason: order.buyPausedReason || null,
+            buyResumedAt: order.buyResumedAt ? new Date(order.buyResumedAt) : null,
             anchorPrice: order.anchorPrice ? String(round3(order.anchorPrice)) : null,
             tpPrice: order.tpPrice ? String(round3(order.tpPrice)) : null,
             slPrice: order.slPrice ? String(round3(order.slPrice)) : null,
@@ -1040,6 +1045,46 @@ export class TrainingService {
     return this.getSessionView(userId, uuid);
   }
 
+  /**
+   * 网格买入手动恢复
+   * 规则：仅网格支持多次循环；因可用资金不足暂停买入后卖出仍可执行，买入需用户手动恢复。
+   * 恢复只清除暂停标记，下次触发时重新校验资金；保留最近一次暂停原因与时间作为历史。
+   */
+  async resumeBuy(userId: number, uuid: string, orderId: number): Promise<TrainingSessionView> {
+    const db = getDb();
+    await db.transaction(async (tx: any) => {
+      const session = await this.lockSession(tx, userId, uuid);
+      if (session.status !== 'RUNNING') throw new TrainingBizError('训练已结束');
+
+      const rows = await tx
+        .select()
+        .from(trainingOrder)
+        .where(and(eq(trainingOrder.id, orderId), eq(trainingOrder.sessionId, session.id)))
+        .limit(1);
+      if (!rows.length) throw new TrainingBizError('条件单不存在');
+      const order = rows[0];
+
+      if (order.mode !== 'grid') throw new TrainingBizError('仅网格条件单支持恢复买入');
+      if (order.status !== 'pending' && order.status !== 'working') {
+        throw new TrainingBizError('该条件单已结束，无法恢复买入');
+      }
+      if (order.buyPaused !== true) throw new TrainingBizError('该条件单买入未暂停');
+
+      await tx
+        .update(trainingOrder)
+        .set({
+          buyPaused: false,
+          buyResumedAt: new Date(),
+          status: 'working',
+          statusReason: '买入已恢复（用户手动恢复）',
+          updatedAt: new Date(),
+        })
+        .where(eq(trainingOrder.id, order.id));
+    });
+
+    return this.getSessionView(userId, uuid);
+  }
+
   /** 放弃训练：置 ENDED + 撤销未完成单 + 释放预留 */
   async abandonSession(userId: number, uuid: string): Promise<{ ok: boolean }> {
     const db = getDb();
@@ -1100,7 +1145,8 @@ export class TrainingService {
       params,
       fillPriceRule: row.fillPriceRule || '',
       repeatPolicy: row.repeatPolicy === 'repeat' ? 'repeat' : 'once',
-      maxFills: Number(row.maxFills) || 1,
+      // 网格用 0 表示不限次数，不能回退成 1
+      maxFills: Number(row.maxFills) >= 0 ? Number(row.maxFills) : 1,
       dailyFillLimit: Number(row.dailyFillLimit) || 1,
       sameBarPolicy: (row.sameBarPolicy || 'skip') as EngineOrder['sameBarPolicy'],
       reservedQty: Number(row.reservedQty) || 0,
@@ -1111,6 +1157,12 @@ export class TrainingService {
       fills: Number(row.fills) || 0,
       lastFillDate: row.lastFillDate ? toDateStr(row.lastFillDate) : null,
       armed: row.armed !== false,
+      buyPaused: row.buyPaused === true,
+      buyPausedAt: row.buyPausedAt ? toDateStr(row.buyPausedAt) : null,
+      buyPausedReason: row.buyPausedReason || '',
+      buyResumedAt: row.buyResumedAt
+        ? (row.buyResumedAt instanceof Date ? row.buyResumedAt.toISOString() : String(row.buyResumedAt))
+        : null,
       anchorPrice: num(row.anchorPrice),
       tpPrice: num(row.tpPrice),
       slPrice: num(row.slPrice),
@@ -1143,7 +1195,8 @@ export class TrainingService {
       params: typeof row.triggerParams === 'string' ? JSON.parse(row.triggerParams) : row.triggerParams,
       fillPriceRule: row.fillPriceRule,
       repeatPolicy: row.repeatPolicy,
-      maxFills: Number(row.maxFills) || 1,
+      // 网格用 0 表示不限次数，保留原值供前端展示
+      maxFills: Number(row.maxFills) >= 0 ? Number(row.maxFills) : 1,
       sameBarPolicy: row.sameBarPolicy,
       reservedQty: Number(row.reservedQty) || 0,
       validDays,
@@ -1155,6 +1208,12 @@ export class TrainingService {
       fills: Number(row.fills) || 0,
       lastFillDate: row.lastFillDate ? toDateStr(row.lastFillDate) : null,
       armed: row.armed !== false,
+      buyPaused: row.buyPaused === true,
+      buyPausedAt: row.buyPausedAt ? toDateStr(row.buyPausedAt) : null,
+      buyPausedReason: row.buyPausedReason || null,
+      buyResumedAt: row.buyResumedAt
+        ? (row.buyResumedAt instanceof Date ? row.buyResumedAt.toISOString() : String(row.buyResumedAt))
+        : null,
       anchorPrice: num(row.anchorPrice),
       tpPrice: num(row.tpPrice),
       slPrice: num(row.slPrice),
@@ -1194,8 +1253,6 @@ export class TrainingService {
     const params = dto.params || {};
     const qty = Number(dto.qty);
     const validDays = Number.isFinite(Number(dto.validDays)) ? Number(dto.validDays) : 5;
-    const repeatRaw = dto.repeatPolicy === 'repeat' ? 'repeat' : 'once';
-    const maxFills = Math.max(1, Number(dto.maxFills) || 1);
 
     const assertQty = (value: number) => {
       if (!(value > 0)) throw new TrainingBizError('委托数量必须大于 0');
@@ -1275,7 +1332,7 @@ export class TrainingService {
         fillPriceRule: `买入${priceLabel(buyPriceType)} / 卖出${priceLabel(sellPriceType)}`,
         repeatPolicy: 'repeat',
         // 0 = 不按成交次数结束（参考产品无「最多成交格数」）
-        maxFills: 0,
+        maxFills: CONDITION_ORDER_UNLIMITED_FILLS,
         // 日线无法分辨同日先后，引擎固定先买后卖；此字段仅保留落库兼容
         sameBarPolicy: 'buy_first',
         validDays,
@@ -1379,8 +1436,9 @@ export class TrainingService {
         params: { monitorPrice, bouncePct, priceMode },
         actionParams: { qty },
         fillPriceRule: priceMode === 'close' ? '收盘价成交' : '触发价委托；跳空按更优开盘价成交',
-        repeatPolicy: repeatRaw,
-        maxFills: repeatRaw === 'repeat' ? maxFills : 1,
+        // 规则：仅网格循环执行，反弹买入为单次执行
+        repeatPolicy: 'once',
+        maxFills: 1,
         sameBarPolicy: 'skip',
         validDays,
         shouldReserve: false,
@@ -1402,11 +1460,10 @@ export class TrainingService {
         );
       }
       assertQty(qty);
-      const shouldReserve = repeatRaw === 'once';
-      if (shouldReserve) {
-        const free = account.availablePosition - account.reservedPosition;
-        if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
-      }
+      // 单次卖出单创建即预留，避免手动卖出把条件单要用的股数卖掉
+      const shouldReserve = true;
+      const free = account.availablePosition - account.reservedPosition;
+      if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
       return {
         side: 'sell',
         qtyMode: 'fixed',
@@ -1414,8 +1471,9 @@ export class TrainingService {
         params: { monitorPrice, pullbackPct, priceMode },
         actionParams: { qty },
         fillPriceRule: priceMode === 'close' ? '收盘价成交' : '触发价委托；跳空按更优开盘价成交',
-        repeatPolicy: repeatRaw,
-        maxFills: repeatRaw === 'repeat' ? maxFills : 1,
+        // 规则：仅网格循环执行，回落卖出为单次执行
+        repeatPolicy: 'once',
+        maxFills: 1,
         sameBarPolicy: 'skip',
         validDays,
         shouldReserve,
@@ -1440,11 +1498,10 @@ export class TrainingService {
         targetPrice = roundPrice(account.avgCost * (1 + gainPct / 100), stockCode);
       }
       assertQty(qty);
-      const shouldReserve = repeatRaw === 'once';
-      if (shouldReserve) {
-        const free = account.availablePosition - account.reservedPosition;
-        if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
-      }
+      // 单次卖出单创建即预留，避免手动卖出把条件单要用的股数卖掉
+      const shouldReserve = true;
+      const free = account.availablePosition - account.reservedPosition;
+      if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
       return {
         side: 'sell',
         qtyMode: 'fixed',
@@ -1452,8 +1509,9 @@ export class TrainingService {
         params: { riseType, basis, gainPct },
         actionParams: { qty },
         fillPriceRule: basis === 'close' ? 'close' : 'max(open, 触发价)',
-        repeatPolicy: repeatRaw,
-        maxFills: repeatRaw === 'repeat' ? maxFills : 1,
+        // 规则：仅网格循环执行，上涨卖出为单次执行
+        repeatPolicy: 'once',
+        maxFills: 1,
         sameBarPolicy: 'skip',
         validDays,
         shouldReserve,
@@ -1470,6 +1528,114 @@ export class TrainingService {
    * 安全红线：只能取 cursorDate 及以前、且落在训练区间内的交易日。
    * 校验必须在服务端做——前端只传 date，不能信任前端裁剪，否则会泄露"未来行情"。
    */
+  /**
+   * 取某股票某交易日可用的训练条件单（供聊天意图识别预填做T触发条件）
+   *
+   * 口径：最近一个 RUNNING 会话；条件单 created_date <= tradeDate，
+   * 且（状态 pending/working，或当日有成交），保证「已挂上但还没触发」的单也能被引用。
+   * 失败由调用方降级为空数组，不影响聊天主流程。
+   */
+  async listOrdersForDate(
+    userId: number,
+    stockCode: string,
+    tradeDate: string,
+  ): Promise<{
+    sessionId: number | null;
+    orders: Array<Record<string, any>>;
+  }> {
+    if (!/^\d{6}$/.test(stockCode) || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) {
+      return { sessionId: null, orders: [] };
+    }
+    const db = getDb();
+    const [session] = await db
+      .select({ id: trainingSession.id })
+      .from(trainingSession)
+      .where(and(
+        eq(trainingSession.userId, userId),
+        eq(trainingSession.stockCode, stockCode),
+        eq(trainingSession.status, 'RUNNING'),
+      ))
+      .orderBy(desc(trainingSession.id))
+      .limit(1);
+    if (!session) return { sessionId: null, orders: [] };
+
+    const rows = await db
+      .select()
+      .from(trainingOrder)
+      .where(and(
+        eq(trainingOrder.sessionId, Number(session.id)),
+        eq(trainingOrder.userId, userId),
+        lte(trainingOrder.createdDate, tradeDate),
+      ))
+      .orderBy(asc(trainingOrder.createdSeq), asc(trainingOrder.id));
+    if (!rows.length) return { sessionId: Number(session.id), orders: [] };
+
+    const orderIds = rows.map((row) => Number(row.id));
+    const fills = await db
+      .select()
+      .from(trainingFill)
+      .where(and(
+        inArray(trainingFill.orderId, orderIds),
+        eq(trainingFill.tradeDate, tradeDate),
+      ));
+    const fillMap = new Map<number, Array<Record<string, any>>>();
+    for (const fill of fills) {
+      const key = Number(fill.orderId);
+      const list = fillMap.get(key) ?? [];
+      list.push({
+        legNo: Number(fill.legNo),
+        side: String(fill.side),
+        price: num(fill.price),
+        qty: Number(fill.qty),
+        fee: num(fill.fee),
+      });
+      fillMap.set(key, list);
+    }
+
+    const orders = rows
+      .filter((row) => ['pending', 'working'].includes(String(row.status)) || fillMap.has(Number(row.id)))
+      .map((row) => {
+        const params = (row.triggerParams ?? {}) as Record<string, any>;
+        const mode = String(row.mode);
+        let triggerMode: string | null = null;
+        let triggerMonitorPrice: number | null = null;
+        let triggerPct: number | null = null;
+        let triggerTargetPrice: number | null = null;
+        if (mode === 'dip_buy') {
+          triggerMode = 'DIP_BUY';
+          triggerMonitorPrice = num(row.targetPrice) || null;
+          triggerPct = num(params.bouncePct) || null;
+        } else if (mode === 'pullback_sell') {
+          triggerMode = 'PULLBACK_SELL';
+          triggerMonitorPrice = num(row.targetPrice) || null;
+          triggerPct = num(params.pullbackPct) || null;
+        } else if (mode === 'rise_sell') {
+          triggerMode = 'RISE_SELL';
+          triggerTargetPrice = num(row.targetPrice) || null;
+        } else if (mode === 'grid') {
+          triggerMode = 'GRID';
+          triggerMonitorPrice = num(row.anchorPrice) || null;
+        } else if (mode === 'tp_sl') {
+          triggerMode = 'TP_SL';
+          triggerTargetPrice = num(row.tpPrice) || null;
+        }
+        return {
+          id: Number(row.id),
+          mode,
+          side: String(row.side),
+          qty: Number(row.qty),
+          status: String(row.status),
+          triggerMode,
+          triggerMonitorPrice,
+          triggerPct,
+          triggerTargetPrice,
+          lastFillDate: row.lastFillDate ?? null,
+          fills: fillMap.get(Number(row.id)) ?? [],
+        };
+      });
+    return { sessionId: Number(session.id), orders };
+  }
+
   async getMinutes(userId: number, uuid: string, date: string): Promise<MinuteSeries> {
     const day = String(date ?? '').slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new TrainingBizError('日期格式错误');

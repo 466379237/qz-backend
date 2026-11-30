@@ -16,6 +16,8 @@ import { resumeRunAndAncestors } from './aiWorkflowResumeChain.service.js';
 import { chatWriteActionService } from './chatWriteAction.service.js';
 import { doTChatService } from './doTChat.service.js';
 import { doTHoldingChangeHintService } from './doTHoldingChangeHint.service.js';
+import { holdingReconcileService } from './holdingReconcile.service.js';
+import { trainingService } from './training.service.js';
 import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
 import type { ChatAskResult, ChatStreamHandlers } from '../modules/data-analysis/providers/chat.provider.js';
 
@@ -413,6 +415,10 @@ class ChatOrchestratorService {
     try {
       // 渠道商清单是动态的：随入参传给总流程的意图节点，定义里只放固定的 JSON 契约
       const catalog = await chatCapabilityRegistry.list({ userId });
+      // 意图识别统一走专用模式（chat_intent_ai_mode_id），未配置时回退当前聊天模式
+      const intentModeId = Number(await getConfigValue('chat_intent_ai_mode_id')) || Number(agent.id);
+      // 近 3 条内存在持股变动总结时，把业务上下文注入意图节点，让「做T 0.882*5800」能挂到该股票上
+      const holdingChangeContext = await this.buildHoldingChangeChatContext(userId, conv.uuid);
       const outcome = await runWorkflow({
         workflowKey: masterWorkflowKey,
         userId,
@@ -422,8 +428,10 @@ class ChatOrchestratorService {
           question,
           modeId: Number(agent.id),
           modelId: Number(model.id),
+          intentModeId,
           history: history.slice(-6),
           catalogText: this.buildCatalogText(catalog),
+          ...(holdingChangeContext ? { holdingChangeContext } : {}),
         },
       });
 
@@ -487,6 +495,41 @@ class ChatOrchestratorService {
       }
 
       if (outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
+        // 子流程失败兜底：做T 子流程的校验失败属于用户可修正的输入问题，
+        // 不应把整个聊天流程打成硬错误（旧行为：父流程 FAILED → 前端只看到 2001）。
+        const recovery = await this.buildDotChildFailureReply(Number(outcome.runId));
+        if (recovery) {
+          this.streamText(recovery.content, handlers);
+          orchestration.route = { type: 'chat', targetKey: null, args: {}, reason: '做T 子流程失败，已转为提示' };
+          orchestration.executions = [{
+            targetKey: 'write.dot.createRecords',
+            runId: recovery.childRunId,
+            status: 'FAILED',
+            error: recovery.error,
+          }];
+          orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
+          const durationMs = Date.now() - started;
+          await chat.finalize(assistant.uuid, Number(conv.id), {
+            content: recovery.content,
+            status: 'success',
+            durationMs,
+            contextSummary,
+            model,
+            orchestrationJson: orchestration,
+            routeType: 'workflow',
+            routeKey: masterWorkflowKey,
+          });
+          return {
+            conversationUuid: conv.uuid,
+            messageUuid: assistant.uuid,
+            content: recovery.content,
+            status: 'success',
+            durationMs,
+            agentName: agent.modeName,
+            modelName: model.modelName,
+            contextSummary,
+          };
+        }
         throw new Error(outcome.errorMessage || `总工作流执行失败（${outcome.status}）`);
       }
 
@@ -504,7 +547,19 @@ class ChatOrchestratorService {
         completionTokens: outcome.completionTokens,
       };
 
-      if (CHAT_WRITE_ROUTES.has(routeKey)) {
+      if (routeKey === 'dot_ask') {
+        // 信息不足（笔数对不上 / 缺价格数量）：直接下发追问文本，不调模型、不建确认卡
+        content = String(intent.question ?? '').trim() || '请补充这次做T的笔数，以及每笔的价格和数量。';
+        this.streamText(content, handlers);
+        orchestration.route = {
+          type: 'chat',
+          targetKey: null,
+          args: {},
+          reason: intent.reason,
+        };
+        orchestration.executions = [];
+        orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
+      } else if (CHAT_WRITE_ROUTES.has(routeKey)) {
         content = this.extractWorkflowReply(outcome.output) || '已执行完成';
         this.streamText(content, handlers);
         orchestration.route = {
@@ -597,6 +652,89 @@ class ChatOrchestratorService {
     }
   }
 
+  /**
+   * 取最近一条持股变动主动消息的业务上下文（仅在最近 3 条消息内注入）
+   *
+   * 为什么限制 3 条：用户可能在总结之后问别的；上下文离得太远时强行挂靠会误解析。
+   * 训练条件单读取失败只降级为空数组，不影响意图识别主流程。
+   */
+  private async buildHoldingChangeChatContext(
+    userId: number,
+    conversationUuid: string,
+  ): Promise<Record<string, any> | null> {
+    try {
+      const recent = await chatService.getConversation(userId, conversationUuid, 10);
+      const messages = recent.messages || [];
+      const tail = messages.slice(-3);
+      const proactiveMsg = [...tail].reverse().find(
+        (item: any) => item?.orchestration?.proactive?.kind === 'holdingChange',
+      );
+      if (!proactiveMsg) return null;
+      const proactive = proactiveMsg.orchestration.proactive;
+
+      let trainingOrders: any[] = [];
+      try {
+        const training = await trainingService.listOrdersForDate(
+          userId,
+          String(proactive.stockCode ?? ''),
+          String(proactive.tradeDate ?? ''),
+        );
+        trainingOrders = training?.orders ?? [];
+      } catch (error: any) {
+        logger.warn(`[chat-orchestrator] 读取训练条件单失败: ${error?.message || error}`);
+      }
+
+      return {
+        stockCode: proactive.stockCode,
+        stockName: proactive.stockName,
+        securityType: proactive.securityType,
+        tradeDate: proactive.tradeDate,
+        direction: proactive.direction,
+        residualQty: proactive.residualQty,
+        prevQty: proactive.prevQty,
+        currentQty: proactive.currentQty,
+        avgPrice: proactive.avgPrice,
+        suggestedQty: proactive.suggestedQty,
+        availableCash: proactive.availableCash,
+        trainingOrders,
+      };
+    } catch (error: any) {
+      logger.warn(`[chat-orchestrator] 组装持股变动上下文失败: ${error?.message || error}`);
+      return null;
+    }
+  }
+
+  /**
+   * 做T 子流程失败 → 可读提示
+   *
+   * 只处理 chat_dot_confirm_v1：日期/数量/底仓等校验失败是用户可在确认卡里修正的输入问题，
+   * 因此在聊天层转成一句可操作的提示，避免整个父流程以 2001 终止、用户只看到「执行失败」。
+   * 其它子流程/系统错误仍按原逻辑抛错，不做静默降级。
+   */
+  private async buildDotChildFailureReply(
+    parentRunId: number,
+  ): Promise<{ content: string; childRunId: number; error: string } | null> {
+    try {
+      const child = await aiWorkflowRunService.findLatestChildRun(parentRunId);
+      if (!child || String(child.workflowKey) !== 'chat_dot_confirm_v1') return null;
+      const detail = await aiWorkflowRunService.getRunById(Number(child.id));
+      if (!detail || String(detail.status) !== 'FAILED') return null;
+      // run.error_message 形如「[1001] NODE_FAILED: 第 1 笔：xxx」，去掉机器码只留业务原因
+      const reason = String(detail.errorMessage ?? '')
+        .replace(/^\[\d+\]\s*[A-Z_]+:\s*/, '')
+        .trim();
+      const hint = reason || '请检查日期、价格与数量后重试';
+      return {
+        childRunId: Number(child.id),
+        error: hint,
+        content: `这次做T登记没有完成：${hint}。请在确认卡里修正后重新确认，或补充信息后重新发送。`,
+      };
+    } catch (error: any) {
+      logger.warn(`[chat-orchestrator] 读取做T子流程失败原因异常: ${error?.message || error}`);
+      return null;
+    }
+  }
+
   /** 取父 run 当前挂起的子流程确认单，组装成前端确认卡载荷（带可编辑表单） */
   private async buildWorkflowConfirmation(
     masterWorkflowKey: string,
@@ -617,12 +755,26 @@ class ChatOrchestratorService {
         const tool = (await aiToolService.getAllowedWriteTools()).find((item) => item.toolKey === toolKey);
         if (tool?.formSchema) {
           const childInput = await aiWorkflowRunService.getRunInput(Number(childRun.id));
+          // 多笔登记：intent 输出 records 数组时，确认卡按多记录形态渲染
+          const inputRecords = (childInput as any)?.records;
+          const hasHoldingContext = Boolean((childInput as any)?.holdingChangeContext);
+          let draftSource: any = (childInput as any)?.params ?? null;
+          if (Array.isArray(inputRecords) && inputRecords.length) {
+            draftSource = {
+              records: inputRecords.map((row: any) => (
+                hasHoldingContext ? { ...row, alreadyExecuted: true } : row
+              )),
+              params: (childInput as any)?.params ?? null,
+            };
+          }
           const prepared = await chatFormPrefillService.prepare({
             userId: Number(ctx.userId),
             toolKey,
-            draft: (childInput as any)?.params ?? null,
+            draft: draftSource,
             formSchema: tool.formSchema,
             question: ctx.question,
+            // 与写节点同一口径：持股变动上下文的交易日优先，缺省最近交易日
+            defaultOpenTime: (childInput as any)?.holdingChangeContext?.tradeDate,
           });
           formSchema = prepared.formSchema;
           draft = prepared.draft;
@@ -1037,16 +1189,18 @@ class ChatOrchestratorService {
   }
 
   /**
-   * 个人复盘：持股数量较上一交易日变动 → 聊天窗主动提问（正T / 反T）
+   * 个人复盘：持股数量较上一交易日变动 → 聊天窗主动询问（多笔登记闭环）
    *
-   * 为什么放在编排服务：
-   *   需要复用「跑工作流 → 取子流程 approval → 组装确认卡 → 落 assistant 消息」这一整条链路，
-   *   与用户主动发消息时的确认卡完全同源，确认后仍走 confirmWorkflowApproval 续跑落库。
+   * 新口径（对账驱动）：
+   *   1) 页面先跑 stock_reconcile_v1，把「上一快照 + 已登记做T」与最新持股的差额落库；
+   *   2) 失衡时调用本方法，用 chat_new_trade_inquiry_v1 生成总结文案（不带确认卡）；
+   *   3) 用户回复「做T N笔 ...」后由 chat_master_v1 v4 解析成多笔并渲染 N 张表单；
+   *   4) 确认落库后 holdingReconcileService.markResolved 把对账行置 RESOLVED。
    *
-   * 口径：
-   *   - 多 → BUY_FIRST（正T，先买后卖）；少 → SELL_FIRST（反T，先卖后买）；
-   *   - 只读检测，不写库；用户确认后才由写节点 createRecord 落库；
-   *   - 同一会话同一「股票 + 复盘日」只推送一次（消息 orchestration.proactive 标记）。
+   * 去重（不再依赖 approval）：
+   *   - 总结消息之后没有用户消息 → 复用原总结消息（刷新后不重复推送）；
+   *   - 已回复且存在待处理做T卡 → 返回 triggered，前端据此恢复多笔确认卡；
+   *   - 已回复且无待处理卡 → 视为已处理（含回复「不用登记」），不再推送。
    */
   async promptHoldingChange(params: {
     userId: number;
@@ -1069,119 +1223,211 @@ class ChatOrchestratorService {
     if (promptEnabled === 'false' || promptEnabled === '0') {
       return { triggered: false, handled: false, reason: '持股变动聊天提示已关闭' };
     }
-    const workflowKey = (await getConfigValue('chat_holding_change_workflow_key')) || 'chat_holding_change_v1';
 
     const conv = await chatService.getConversationMeta(userId, conversationUuid);
     if (!conv) throw new Error('会话不存在或已删除');
 
-    const hint = await doTHoldingChangeHintService.getHoldingChangeHint(userId, tradeDate, stockCode);
-    if (!hint) return { triggered: false, handled: false, reason: '当日持股数量无变化' };
-    if (!hint.eligible) return { triggered: false, handled: false, reason: hint.reason || '当前变动无法登记做T' };
-
-    // 当日去重：同一会话里已经推送过同股同日的持股变动消息，直接视为已处理
-    const recent = await chatService.getConversation(userId, conversationUuid, 20);
-    const existing = (recent.messages || []).find((item: any) => {
+    // 当日去重：找最后一条同股同日的持股变动主动消息
+    const recent = await chatService.getConversation(userId, conversationUuid, 50);
+    const messages: any[] = recent.messages || [];
+    const existingList = messages.filter((item: any) => {
       const proactive = item?.orchestration?.proactive;
       return proactive?.kind === 'holdingChange'
         && String(proactive?.stockCode ?? '') === String(stockCode)
         && String(proactive?.tradeDate ?? '') === String(tradeDate);
     });
+    const existing = existingList[existingList.length - 1];
     if (existing) {
-      return { triggered: false, handled: true, reason: '今日已推送过该股票的持股变动提示' };
+      const existingAt = new Date(existing.createdAt).getTime();
+      const replied = messages.some(
+        (item: any) => item.role === 'user' && new Date(item.createdAt).getTime() > existingAt,
+      );
+      if (!replied) {
+        // 用户还没回复：复用同一条总结消息，刷新/切股回来仍能看到
+        return {
+          triggered: true,
+          handled: true,
+          reason: '该股票当日持股变动待回复',
+          conversationUuid: conv.uuid,
+          messageUuid: existing.uuid,
+          content: existing.content,
+        };
+      }
+
+      // 已回复且有做T确认卡待处理：返回 triggered，前端才会恢复卡片且不写本地标记
+      const pendingCard = [...messages].reverse().find((item: any) => (
+        item.status === 'waiting_approval'
+        && item?.orchestration?.confirmation?.approvalId
+        && item?.orchestration?.confirmation?.toolKey === WRITE_DOT_TOOL_KEY
+        && new Date(item.createdAt).getTime() > existingAt
+      ));
+      if (pendingCard) {
+        return {
+          triggered: true,
+          handled: true,
+          reason: '该股票当日做T登记待确认',
+          conversationUuid: conv.uuid,
+          messageUuid: pendingCard.uuid,
+          content: pendingCard.content,
+          confirmation: pendingCard.orchestration?.confirmation,
+        };
+      }
+
+      // 已回复且无待处理卡：视为已处理（确认完成 / 回复不用登记）
+      return { triggered: false, handled: true, reason: '该股票当日持股变动已处理' };
     }
 
-    const isBuyFirst = hint.direction === 'BUY_FIRST';
-    const deltaAbs = Math.abs(hint.deltaQty);
-    const content = isBuyFirst
-      ? `检测到 ${hint.stockName}（${hint.stockCode}）今日持股 ${hint.currentQty} 股，较上一交易日（${hint.prevSnapshotDate}）${hint.prevQty} 股多了 ${deltaAbs} 股，按「正T（先买后卖）」首腿处理。请确认后登记；若这不是做T 买入（如送股/配股/加仓），点取消即可。`
-      : `检测到 ${hint.stockName}（${hint.stockCode}）今日持股 ${hint.currentQty} 股，较上一交易日（${hint.prevSnapshotDate}）${hint.prevQty} 股少了 ${deltaAbs} 股，按「反T（先卖后买）」首腿处理。请确认后登记；若这不是做T 卖出（如减仓），点取消即可。`;
+    // 组装询问上下文：优先对账结果（更贴合新口径），缺失时回退旧检测
+    const context = await this.resolveHoldingInquiryContext(userId, tradeDate, stockCode);
+    if (!context) return { triggered: false, handled: false, reason: '当日持股数量无变化' };
 
+    const inquiryKey = (await getConfigValue('chat_new_trade_inquiry_workflow_key')) || 'chat_new_trade_inquiry_v1';
     const started = Date.now();
+    let inquiryOut: Record<string, any> = {};
+    let runId = 0;
+    let runStatus = 'FAILED';
     try {
       const outcome = await runWorkflow({
-        workflowKey,
+        workflowKey: inquiryKey,
         userId,
         triggerType: 'API',
         bizKey: conv.uuid,
-        input: {
-          stockCode: hint.stockCode,
-          stockName: hint.stockName,
-          securityType: hint.securityType,
-          tradeDate: hint.tradeDate,
-          deltaQty: hint.deltaQty,
-          suggestedQty: hint.suggestedQty,
-          avgPrice: hint.avgPrice,
-          text: content,
-        },
+        input: { ...context },
       });
-      if (outcome.status !== 'WAITING_APPROVAL' && outcome.status !== 'SUCCESS' && outcome.status !== 'PARTIAL') {
-        logger.warn(`[chat-orchestrator] 持股变动提示工作流未成功: ${outcome.errorMessage || outcome.status}`);
-        return { triggered: false, handled: false, reason: outcome.errorMessage || '持股变动提示工作流执行失败' };
+      runId = Number(outcome.runId) || 0;
+      runStatus = String(outcome.status);
+      if (outcome.status === 'SUCCESS' || outcome.status === 'PARTIAL') {
+        inquiryOut = (outcome.output ?? {}) as Record<string, any>;
+      } else {
+        logger.warn(`[chat-orchestrator] 新增交易询问流程未成功: ${outcome.errorMessage || outcome.status}`);
       }
-
-      const agent = await chatService.resolveAgent();
-      const model = await chatService.resolveModel();
-      const assistant = await chatService.createAssistantMessage(userId, Number(conv.id), agent, model);
-
-      const confirmation = outcome.status === 'WAITING_APPROVAL'
-        ? await this.buildWorkflowConfirmation(workflowKey, Number(outcome.runId), assistant.uuid, {
-          userId,
-          question: content,
-        })
-        : null;
-
-      const route = {
-        type: 'action',
-        targetKey: confirmation?.toolKey ?? 'write.dot.createRecords',
-        targetName: confirmation?.formSchema?.title ?? '做T登记',
-        args: confirmation?.draft ?? {},
-      };
-      const executions = [{
-        targetKey: confirmation?.toolKey ?? workflowKey,
-        runId: Number(outcome.runId),
-        status: outcome.status,
-      }];
-      const orchestration: Record<string, any> = {
-        masterWorkflowKey: workflowKey,
-        usedWorkflow: true,
-        workflow: { workflowKey, runId: outcome.runId, status: outcome.status },
-        route,
-        executions,
-        pipeline: this.buildPipeline(route, executions),
-        confirmation: confirmation ?? undefined,
-        proactive: {
-          kind: 'holdingChange',
-          stockCode: hint.stockCode,
-          tradeDate: hint.tradeDate,
-          deltaQty: hint.deltaQty,
-          direction: hint.direction,
-          reviewUuid: params.reviewUuid ?? null,
-        },
-      };
-
-      await chatService.finalize(assistant.uuid, Number(conv.id), {
-        content,
-        status: outcome.status === 'WAITING_APPROVAL' ? 'waiting_approval' : 'success',
-        durationMs: Date.now() - started,
-        contextSummary: { route: 'workflow', targetKey: workflowKey },
-        model,
-        orchestrationJson: orchestration,
-        routeType: 'workflow',
-        routeKey: workflowKey,
-      });
-
-      return {
-        triggered: true,
-        handled: true,
-        conversationUuid: conv.uuid,
-        messageUuid: assistant.uuid,
-        content,
-        confirmation,
-      };
     } catch (error: any) {
-      logger.warn(`[chat-orchestrator] 持股变动聊天提示失败: ${error?.message || error}`);
-      return { triggered: false, handled: false, reason: error?.message || '持股变动聊天提示失败' };
+      logger.warn(`[chat-orchestrator] 新增交易询问流程异常: ${error?.message || error}`);
     }
+
+    const absResidual = Math.abs(context.residualQty);
+    const fallbackContent = `检测到 ${context.stockName}（${context.stockCode}）${tradeDate} 持股 ${context.prevQty} → ${context.currentQty} 股，`
+      + `已登记做T 买入 ${context.tBuyQty} 股 / 卖出 ${context.tSellQty} 股，仍差 ${absResidual} 股未说明。\n`
+      + '请回复这次新增交易怎么做、做几笔，例如：做T 0.882*5800。不是做T 请回复「不用登记」。';
+    const content = String(inquiryOut.content ?? '').trim() || fallbackContent;
+
+    const agent = await chatService.resolveAgent();
+    const model = await chatService.resolveModel();
+    const assistant = await chatService.createAssistantMessage(userId, Number(conv.id), agent, model);
+
+    const orchestration: Record<string, any> = {
+      usedWorkflow: true,
+      workflow: { workflowKey: inquiryKey, runId, status: runStatus },
+      route: { type: 'chat', targetKey: null, args: {} },
+      proactive: {
+        kind: 'holdingChange',
+        stockCode: context.stockCode,
+        stockName: context.stockName,
+        securityType: context.securityType,
+        tradeDate,
+        prevQty: context.prevQty,
+        currentQty: context.currentQty,
+        deltaQty: context.currentQty - context.prevQty,
+        direction: inquiryOut.direction ?? context.direction,
+        avgPrice: context.avgPrice,
+        suggestedQty: inquiryOut.suggestedQty ?? context.suggestedQty,
+        availableCash: inquiryOut.availableCash ?? null,
+        residualQty: context.residualQty,
+        reviewUuid: params.reviewUuid ?? null,
+      },
+    };
+
+    await chatService.finalize(assistant.uuid, Number(conv.id), {
+      content,
+      status: 'success',
+      durationMs: Date.now() - started,
+      contextSummary: { route: 'chat', targetKey: inquiryKey },
+      model,
+      orchestrationJson: orchestration,
+      routeType: 'chat',
+      routeKey: inquiryKey,
+    });
+
+    return {
+      triggered: true,
+      handled: true,
+      conversationUuid: conv.uuid,
+      messageUuid: assistant.uuid,
+      content,
+    };
+  }
+
+  /**
+   * 组装「新增交易询问」入参：对账结果优先，旧持股变动检测兜底
+   * 返回 null 表示既无失衡也无净变动。
+   */
+  private async resolveHoldingInquiryContext(
+    userId: number,
+    tradeDate: string,
+    stockCode: string,
+  ): Promise<{
+    stockCode: string;
+    stockName: string;
+    securityType: string;
+    tradeDate: string;
+    prevQty: number;
+    currentQty: number;
+    tBuyQty: number;
+    tSellQty: number;
+    residualQty: number;
+    direction: string | null;
+    avgPrice: number;
+    sellableQty: number;
+    suggestedQty: number;
+  } | null> {
+    const hint = await doTHoldingChangeHintService
+      .getHoldingChangeHint(userId, tradeDate, stockCode)
+      .catch(() => null);
+    const reconcile = await holdingReconcileService
+      .getLatest(userId, stockCode, tradeDate)
+      .catch(() => null);
+
+    if (reconcile && String(reconcile.status) === 'UNBALANCED' && Number(reconcile.residualQty) !== 0) {
+      const resultJson = (reconcile.resultJson ?? {}) as Record<string, any>;
+      const residualQty = Number(reconcile.residualQty);
+      const absResidual = Math.abs(residualQty);
+      const securityType = String(resultJson.securityType || hint?.securityType || 'STOCK');
+      const avgPrice = Number(hint?.avgPrice ?? 0) || 0;
+      return {
+        stockCode,
+        stockName: String(reconcile.stockName || hint?.stockName || stockCode),
+        securityType,
+        tradeDate,
+        prevQty: Number(reconcile.prevQty ?? 0),
+        currentQty: Number(reconcile.currentQty ?? 0),
+        tBuyQty: Number(reconcile.tBuyQty ?? 0),
+        tSellQty: Number(reconcile.tSellQty ?? 0),
+        residualQty,
+        direction: residualQty > 0 ? 'BUY_FIRST' : 'SELL_FIRST',
+        avgPrice,
+        sellableQty: Number(hint?.sellableQty ?? absResidual),
+        suggestedQty: Number(hint?.suggestedQty ?? absResidual),
+      };
+    }
+
+    if (!hint || !hint.eligible) return null;
+    const signedResidual = hint.deltaQty - Math.sign(hint.deltaQty) * hint.registeredQty;
+    if (signedResidual === 0) return null;
+    return {
+      stockCode: hint.stockCode,
+      stockName: hint.stockName,
+      securityType: hint.securityType,
+      tradeDate: hint.tradeDate,
+      prevQty: hint.prevQty,
+      currentQty: hint.currentQty,
+      tBuyQty: hint.direction === 'BUY_FIRST' ? hint.registeredQty : 0,
+      tSellQty: hint.direction === 'SELL_FIRST' ? hint.registeredQty : 0,
+      residualQty: signedResidual,
+      direction: hint.direction,
+      avgPrice: hint.avgPrice,
+      sellableQty: hint.sellableQty,
+      suggestedQty: hint.suggestedQty,
+    };
   }
 
   /**
@@ -1348,7 +1594,18 @@ class ChatOrchestratorService {
 
     // 可编辑确认卡：先把用户回填的参数写入待办，子流程的 approvalPayload 节点会读取它
     if (payload && typeof payload === 'object' && Object.keys(payload).length) {
-      await aiWorkflowApprovalService.setDecisionPayload(approvalId, payload);
+      let decisionPayload: any = payload;
+      // 多笔登记：带持股变动上下文时，每笔都视为「已发生的买卖」，跳过事前仓位/现金风控
+      if (Array.isArray((payload as any).records) && (payload as any).records.length) {
+        const parentInput = await aiWorkflowRunService.getRunInput(Number(parentRunId)).catch(() => null);
+        if (parentInput && (parentInput as any).holdingChangeContext) {
+          decisionPayload = {
+            ...payload,
+            records: (payload as any).records.map((row: any) => ({ ...row, alreadyExecuted: true })),
+          };
+        }
+      }
+      await aiWorkflowApprovalService.setDecisionPayload(approvalId, decisionPayload);
     }
     await aiWorkflowApprovalService.decide(approvalId, actor, 'APPROVE', comment ?? null);
     const resumed = await resumeRunAndAncestors(approval.runId);

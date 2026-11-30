@@ -27,6 +27,9 @@
  *   D5 下跌买入：旧版目标价/回撤参数失效
  *   R1 上涨卖出：最高价触及，按 max(open, 目标价) 成交
  *   L1 预留持仓：创建后 maxSellable 下降，释放后恢复
+ *   G9 网格资金不足：暂停买入并记录原因/时间，卖出仍正常成交
+ *   G10 网格买入暂停后不再重复尝试买入
+ *   G11 非网格条件单即使传入重复策略也只成交一次后结束
  *
  * 运行：npm run test:training
  */
@@ -94,6 +97,10 @@ function createOrder(overrides: Partial<EngineOrder>): EngineOrder {
     fills: 0,
     lastFillDate: null,
     armed: true,
+    buyPaused: false,
+    buyPausedAt: null,
+    buyPausedReason: '',
+    buyResumedAt: null,
     anchorPrice: 0,
     tpPrice: 0,
     slPrice: 0,
@@ -339,7 +346,7 @@ check('D3 反弹买入：收盘价口径按 close 成交', () => {
   assert.equal(second.trades[0].price, 9.8, '收盘价口径按 close 成交');
 });
 
-check('D4 反弹买入：重复单成交后重置监控，可再次触发', () => {
+check('D4 反弹买入：即使传入重复策略也只成交一次后结束', () => {
   const account = createAccount();
   const order = createOrder({
     mode: 'dip_buy',
@@ -353,15 +360,14 @@ check('D4 反弹买入：重复单成交后重置监控，可再次触发', () =
 
   const first = runDay(order, createBar({ open: 9.5, high: 9.9, low: 9.4, close: 9.85 }), account, 1);
   assert.equal(first.trades.length, 1, '第一次反弹应成交');
-  assert.equal(order.anchorPrice, 0, '成交后应重置监控最低价');
-  assert.equal(order.status, 'working');
+  assert.equal(order.status, 'filled', '非网格单次执行，成交一次后结束');
+  assert.equal(order.repeatPolicy, 'once', '运行时强制收敛为单次执行');
+  assert.equal(order.maxFills, 1);
 
-  // 重新跌回监控价并反弹：9.3×1.03=9.58
+  // 规则：已结束的订单不再触发
   const second = runDay(order, createBar({ open: 9.6, high: 9.7, low: 9.3, close: 9.6 }), account, 2);
-  assert.equal(second.trades.length, 1, '重新监控后再次反弹应成交');
-  assert.equal(second.trades[0].price, 9.6, '开盘价高于触发价时按开盘价成交');
-  assert.equal(order.fills, 2);
-  assert.equal(order.status, 'completed');
+  assert.equal(second.trades.length, 0, '单次执行结束后不再成交');
+  assert.equal(order.fills, 1);
 });
 
 check('D5 反弹买入：旧版目标价/回撤参数直接失效', () => {
@@ -582,8 +588,8 @@ check('P2 回落卖出：跟踪最高价，回落达幅度按 min(open, 回落�
   assert.equal(order.status, 'filled');
 });
 
-/* ---------------- P3 回落卖出收盘价与重复单 ---------------- */
-check('P3 回落卖出：收盘价口径按 close 成交，重复单成交后重置监控', () => {
+/* ---------------- P3 回落卖出收盘价与单次执行 ---------------- */
+check('P3 回落卖出：收盘价口径按 close 成交，单次执行后结束', () => {
   const account = createAccount({ position: 200, availablePosition: 200, avgCost: 10 });
   const order = createOrder({
     mode: 'pullback_sell',
@@ -598,8 +604,117 @@ check('P3 回落卖出：收盘价口径按 close 成交，重复单成交后重
   assert.equal(day.trades.length, 1);
   assert.equal(day.trades[0].price, 10.4, '收盘价口径按 close 10.4 成交');
   assert.equal(order.fills, 1);
-  assert.equal(order.anchorPrice, 0, '重复单成交后重置监控');
+  assert.equal(order.status, 'filled', '非网格单次执行，成交一次后结束');
+  assert.equal(order.anchorPrice, 10.8, '单次执行不再重置监控最高价');
+});
+
+/* ---------------- G9-G11 条件单执行规则 ---------------- */
+check('G9 网格资金不足：暂停买入并记录原因/时间，卖出仍正常成交', () => {
+  // 现金只够卖不触发，买入 100 股必失败；持仓足够卖出
+  const account = createAccount({ cash: 100, position: 200, availablePosition: 200, avgCost: 9.5 });
+  const order = createOrder({
+    mode: 'grid',
+    side: 'both',
+    qty: 100,
+    anchorPrice: 10,
+    maxFills: 0,
+    repeatPolicy: 'repeat',
+    params: {
+      stepType: 'pct',
+      riseStepValue: 5,
+      fallStepValue: 5,
+      lower: 8,
+      upper: 12,
+      multipleOrder: false,
+      buyQty: 100,
+      sellQty: 100,
+    },
+  });
+
+  // 同日先买后卖：买入触发但资金不足 → 暂停买入
+  const buyDay = runDay(
+    order,
+    createBar({ date: '2025-01-03', open: 9.6, high: 10.6, low: 9.4, close: 10.5 }),
+    account,
+    1,
+  );
+  assert.equal(buyDay.trades.length, 0, '资金不足不应产生买入成交');
+  assert.equal(order.buyPaused, true, '应标记买入暂停');
+  assert.equal(order.buyPausedAt, '2025-01-03', '记录暂停时间节点');
+  assert.match(order.buyPausedReason, /可用资金不足/);
   assert.equal(order.status, 'working');
+  assert.match(order.statusReason, /卖出不受影响/);
+
+  // 下一交易日触发卖出：买入暂停不影响卖出
+  const sellDay = runDay(
+    order,
+    createBar({ date: '2025-01-04', open: 10.6, high: 10.7, low: 10.2, close: 10.6 }),
+    account,
+    2,
+  );
+  assert.equal(sellDay.trades.length, 1, '买入暂停后卖出仍应成交');
+  assert.equal(sellDay.trades[0].side, 'sell');
+  assert.equal(sellDay.trades[0].price, 10.6, '跳空高开按开盘价成交');
+  assert.equal(order.buyPaused, true, '卖出成交不解除买入暂停');
+  assert.equal(order.fills, 1);
+});
+
+check('G10 网格买入暂停后不再重复尝试买入', () => {
+  const account = createAccount({ cash: 100, position: 100, availablePosition: 100, avgCost: 10 });
+  const order = createOrder({
+    mode: 'grid',
+    side: 'both',
+    qty: 100,
+    anchorPrice: 10,
+    maxFills: 0,
+    repeatPolicy: 'repeat',
+    buyPaused: true,
+    buyPausedAt: '2025-01-02',
+    buyPausedReason: '可用资金不足：本格买入需约 ¥955，当前可用 ¥100',
+    params: {
+      stepType: 'pct',
+      riseStepValue: 5,
+      fallStepValue: 5,
+      lower: 8,
+      upper: 12,
+      multipleOrder: false,
+      buyQty: 100,
+      sellQty: 100,
+    },
+  });
+
+  // 价格继续下跌到买线以下，但暂停后不再买入
+  const day = runDay(
+    order,
+    createBar({ date: '2025-01-03', open: 9.3, high: 9.4, low: 9.2, close: 9.3 }),
+    account,
+    1,
+  );
+  assert.equal(day.trades.length, 0, '暂停后不应再尝试买入');
+  assert.equal(order.buyPausedAt, '2025-01-02', '不刷新暂停时间节点');
+  assert.equal(order.fills, 0);
+  assert.match(order.statusReason, /买入暂停中/);
+});
+
+check('G11 上涨卖出：即使传入重复策略也只成交一次后结束', () => {
+  const account = createAccount({ position: 200, availablePosition: 200, avgCost: 9 });
+  const order = createOrder({
+    mode: 'rise_sell',
+    side: 'sell',
+    qty: 100,
+    targetPrice: 11,
+    repeatPolicy: 'repeat',
+    maxFills: 2,
+    params: { riseType: 'price', basis: 'high' },
+  });
+
+  const first = runDay(order, createBar({ open: 10.8, high: 11.2, low: 10.7, close: 11.1 }), account, 1);
+  assert.equal(first.trades.length, 1);
+  assert.equal(order.status, 'filled', '非网格单次执行，成交一次后结束');
+
+  const second = runDay(order, createBar({ open: 11.2, high: 11.6, low: 11.1, close: 11.5 }), account, 2);
+  assert.equal(second.trades.length, 0, '结束后不再成交');
+  assert.equal(order.fills, 1);
 });
 
 /* ---------------- 费用口径 ---------------- */

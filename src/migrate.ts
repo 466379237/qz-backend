@@ -2696,6 +2696,139 @@ async function runMigrations() {
       throw error;
     }
 
+    // 236：持仓做T对账结果表 + 对账开关
+    try {
+      const reconcileStatements = parseSqlFile(join(__dirname, '..', 'migrations', '236CreateStockReconcileChecks.sql'));
+      for (const stmt of reconcileStatements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 重复执行时表已存在（1050），视为已落地跳过
+          if (error?.errno === 1050) continue;
+          throw error;
+        }
+      }
+      logger.info('236CreateStockReconcileChecks.sql 迁移完成（stock_reconcile_checks + 对账开关）');
+    } catch (error: any) {
+      logger.error('236 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 237：持仓做T对账工作流 stock_reconcile_v1
+    try {
+      const reconcileWorkflowStatements = parseSqlFile(join(__dirname, '..', 'migrations', '237SeedStockReconcileWorkflow.sql'));
+      for (const stmt of reconcileWorkflowStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('237SeedStockReconcileWorkflow.sql 迁移完成（stock_reconcile_v1 定义 seed）');
+    } catch (error: any) {
+      logger.error('237 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 238：新增交易询问流程 chat_new_trade_inquiry_v1
+    try {
+      const newTradeInquiryStatements = parseSqlFile(join(__dirname, '..', 'migrations', '238SeedNewTradeInquiryWorkflow.sql'));
+      for (const stmt of newTradeInquiryStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('238SeedNewTradeInquiryWorkflow.sql 迁移完成（chat_new_trade_inquiry_v1 定义 seed）');
+    } catch (error: any) {
+      logger.error('238 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 239：聊天意图识别智能体（多笔解析）+ chat_master_v1 v4
+    try {
+      const chatIntentStatements = parseSqlFile(join(__dirname, '..', 'migrations', '239SeedChatIntentAgent.sql'));
+      for (const stmt of chatIntentStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('239SeedChatIntentAgent.sql 迁移完成（chat-dot-intent + 聊天意图识别模式 + chat_master_v1 v4）');
+    } catch (error: any) {
+      logger.error('239 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 240：做T首腿触发条件字段 + 聊天确认表单扩容
+    try {
+      const doTTriggerStatements = parseSqlFile(join(__dirname, '..', 'migrations', '240AddDoTTriggerFields.sql'));
+      for (const stmt of doTTriggerStatements) {
+        try {
+          // 含 SET @变量 / PREPARE / EXECUTE，prepared statement 协议不支持，必须用文本协议
+          await connection.query(stmt);
+        } catch (error: any) {
+          // 列已存在（1060）/ 键已存在（1061）视为已落地
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('240AddDoTTriggerFields.sql 迁移完成（intraday_t_records 触发条件 5 列 + 表单扩容）');
+    } catch (error: any) {
+      logger.error('240 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 241：做T聊天确认表单字段精简（去掉可用资金/目标收益率，取消「首腿」说法）
+    try {
+      const doTConfirmStatements = parseSqlFile(join(__dirname, '..', 'migrations', '241UpdateDoTConfirmFields.sql'));
+      for (const stmt of doTConfirmStatements) {
+        await connection.query(stmt);
+      }
+      logger.info('241UpdateDoTConfirmFields.sql 迁移完成（form_schema 字段精简与改名）');
+    } catch (error: any) {
+      logger.error('241 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 242：做T聊天确认卡「条件单」对齐股感训练（trigger_params + 表单扩容）
+    try {
+      const doTConditionStatements = parseSqlFile(join(__dirname, '..', 'migrations', '242AddDoTConditionParams.sql'));
+      for (const stmt of doTConditionStatements) {
+        try {
+          await connection.query(stmt);
+        } catch (error: any) {
+          // 列已存在（1060）/ 键已存在（1061）视为已落地
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('242AddDoTConditionParams.sql 迁移完成（trigger_params + 条件单表单）');
+    } catch (error: any) {
+      logger.error('242 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 243：股感训练网格条件单买入暂停（可用资金不足）
+    try {
+      const trainingBuyPauseStatements = parseSqlFile(join(__dirname, '..', 'migrations', '243AddTrainingOrderBuyPause.sql'));
+      for (const stmt of trainingBuyPauseStatements) {
+        try {
+          await connection.query(stmt);
+        } catch (error: any) {
+          // 列已存在（1060）/ 键已存在（1061）视为已落地
+          if (error?.errno === 1060 || error?.errno === 1061) continue;
+          throw error;
+        }
+      }
+      logger.info('243AddTrainingOrderBuyPause.sql 迁移完成（training_order 买入暂停 4 列）');
+    } catch (error: any) {
+      logger.error('243 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 244：做T聊天确认表单移除「日期」字段（openTime 改由后端按复盘日补默认值）
+    try {
+      const dotRemoveOpenTimeStatements = parseSqlFile(join(__dirname, '..', 'migrations', '244RemoveDotOpenTimeField.sql'));
+      for (const stmt of dotRemoveOpenTimeStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('244RemoveDotOpenTimeField.sql 迁移完成（form_schema 移除 openTime 字段）');
+    } catch (error: any) {
+      logger.error('244 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');  } catch (error) {
     logger.error('数据库迁移失败:', error);

@@ -136,6 +136,13 @@ export class DoTQueryService {
         conditionOrderStatus: intradayTRecords.conditionOrderStatus,
         conditionOrderNote: intradayTRecords.conditionOrderNote,
         conditionOrderUpdatedAt: intradayTRecords.conditionOrderUpdatedAt,
+        // 条件单：列表展示需要（详情已由 formatDoTRecord 输出）
+        triggerMode: intradayTRecords.triggerMode,
+        triggerParams: intradayTRecords.triggerParams,
+        triggerMonitorPrice: intradayTRecords.triggerMonitorPrice,
+        triggerPct: intradayTRecords.triggerPct,
+        triggerTargetPrice: intradayTRecords.triggerTargetPrice,
+        trainingOrderId: intradayTRecords.trainingOrderId,
         note: intradayTRecords.note,
         createdAt: intradayTRecords.createdAt,
         updatedAt: intradayTRecords.updatedAt,

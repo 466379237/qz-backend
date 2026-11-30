@@ -1,54 +1,11 @@
 {
-  "fetchedAt": "2026-11-28 11:35:32",
+  "fetchedAt": "2026-11-30 10:03:40",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "电子",
-      "sectorCode": "BK1201",
+      "sectorName": "机器人",
+      "sectorCode": "BK1408",
       "stocks": [
-        {
-          "code": "920438",
-          "name": "戈碧迦",
-          "changePct": 23.52,
-          "analysis": null
-        },
-        {
-          "code": "920179",
-          "name": "凯德石英",
-          "changePct": 22.6,
-          "analysis": null
-        },
-        {
-          "code": "688371",
-          "name": "菲沃泰",
-          "changePct": 20.03,
-          "analysis": null
-        },
-        {
-          "code": "688141",
-          "name": "杰华特",
-          "changePct": 20.01,
-          "analysis": null
-        },
-        {
-          "code": "688172",
-          "name": "燕东微",
-          "changePct": 20.01,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "计算机",
-      "sectorCode": "BK1207",
-      "stocks": [
-        {
-          "code": "920799",
-          "name": "艾融软件",
-          "changePct": 30,
-          "analysis": null
-        },
         {
           "code": "920092",
           "name": "汉鑫科技",
@@ -56,21 +13,27 @@
           "analysis": null
         },
         {
-          "code": "920493",
-          "name": "并行科技",
-          "changePct": 27.23,
+          "code": "300047",
+          "name": "天源迪科",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "920592",
-          "name": "华信永道",
-          "changePct": 26.13,
+          "code": "300695",
+          "name": "兆丰股份",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "920790",
-          "name": "联迪信息",
-          "changePct": 21.46,
+          "code": "300843",
+          "name": "胜蓝股份",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "688827",
+          "name": "钶锐锶",
+          "changePct": 20,
           "analysis": null
         }
       ],
@@ -81,70 +44,107 @@
       "sectorCode": "BK1215",
       "stocks": [
         {
-          "code": "920045",
-          "name": "蘅东光",
-          "changePct": 22.54,
+          "code": "920249",
+          "name": "利尔达",
+          "changePct": 16.98,
           "analysis": null
         },
         {
-          "code": "920924",
-          "name": "广脉科技",
-          "changePct": 21.86,
+          "code": "603220",
+          "name": "中贝通信",
+          "changePct": 10.03,
           "analysis": null
         },
         {
-          "code": "688143",
-          "name": "长盈通",
-          "changePct": 20,
+          "code": "002281",
+          "name": "光迅科技",
+          "changePct": 10.01,
           "analysis": null
         },
         {
-          "code": "688205",
-          "name": "德科立",
-          "changePct": 20,
+          "code": "002897",
+          "name": "意华股份",
+          "changePct": 10.01,
           "analysis": null
         },
         {
-          "code": "688313",
-          "name": "仕佳光子",
-          "changePct": 19.99,
+          "code": "000889",
+          "name": "中嘉博创",
+          "changePct": 10,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "机械设备",
-      "sectorCode": "BK1205",
+      "sectorName": "算力概念",
+      "sectorCode": "BK1134",
       "stocks": [
         {
-          "code": "920298",
-          "name": "腾信精密",
-          "changePct": 30,
+          "code": "920092",
+          "name": "汉鑫科技",
+          "changePct": 29.97,
           "analysis": null
         },
         {
-          "code": "920186",
-          "name": "中科仪",
-          "changePct": 27.24,
-          "analysis": null
-        },
-        {
-          "code": "920125",
-          "name": "鸿仕达",
-          "changePct": 20.53,
-          "analysis": null
-        },
-        {
-          "code": "300461",
-          "name": "田中精机",
+          "code": "300047",
+          "name": "天源迪科",
           "changePct": 20,
           "analysis": null
         },
         {
-          "code": "300567",
-          "name": "精测电子",
+          "code": "300339",
+          "name": "润和软件",
+          "changePct": 18.91,
+          "analysis": null
+        },
+        {
+          "code": "300688",
+          "name": "创业黑马",
+          "changePct": 18.37,
+          "analysis": null
+        },
+        {
+          "code": "301178",
+          "name": "天亿马",
+          "changePct": 13.65,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "消费电子",
+      "sectorCode": "BK1037",
+      "stocks": [
+        {
+          "code": "300843",
+          "name": "胜蓝股份",
           "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "688827",
+          "name": "钶锐锶",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "920249",
+          "name": "利尔达",
+          "changePct": 16.86,
+          "analysis": null
+        },
+        {
+          "code": "688141",
+          "name": "杰华特",
+          "changePct": 14.42,
+          "analysis": null
+        },
+        {
+          "code": "301499",
+          "name": "维科精密",
+          "changePct": 13.75,
           "analysis": null
         }
       ],

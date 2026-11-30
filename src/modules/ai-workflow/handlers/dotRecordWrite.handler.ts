@@ -1,5 +1,9 @@
 import { aiWorkflowApprovalService } from '../../../services/aiWorkflowApproval.service.js';
 import { doTRecordService } from '../../../services/doTRecord.service.js';
+import { loadDoTConfig } from '../../../services/doTConfig.service.js';
+import { holdingReconcileService } from '../../../services/holdingReconcile.service.js';
+import { logger } from '../../../utils/logger.js';
+import { latestTradingDay } from '../../../utils/tradingDays.js';
 import {
   ENGINE_ERRORS,
   WorkflowError,
@@ -43,14 +47,93 @@ function parseJson(raw: any): any {
   }
 }
 
+/**
+ * 登记成功后把对应对账行标记为 RESOLVED
+ * 为什么吞异常：对账状态只用于页面提示，不能反过来让已经成功的登记失败。
+ */
+async function markReconcileResolved(userId: number, rows: any[]): Promise<void> {
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const stockCode = String(row?.stockCode ?? '').trim();
+    const day = String(row?.openTime ?? '').slice(0, 10);
+    if (!/^\d{6}$/.test(stockCode) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    const key = `${stockCode}:${day}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    await holdingReconcileService.markResolved(userId, stockCode, day);
+  }
+}
+
+/** 正T 可用资金预填倍数：成本 × 1.2 可满足默认 10% 现金预留 */
+const BUY_CASH_COVER_RATIO = 1.2;
+
+function roundMoney(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * 首腿日期缺省值：优先持股变动上下文里的交易日，否则取最近交易日（当天是交易日就用当天）。
+ *
+ * 为什么必须在这里兜底：聊天意图模型只在用户「明确说了日期」时才输出 openTime，
+ * 而确认卡上的日期是选填项，用户不填时回填载荷里没有这个字段；
+ * 若此处不补默认值，写节点会把 undefined 交给 validateDoTDraft，
+ * 报「登记日期格式无效」并让整条子流程失败（历史上的 chat_dot_confirm_v1 FAILED 即此因）。
+ *
+ * 为什么不是简单的「今天」：复盘页在周末/盘后登记的是最近交易日的成交，
+ * 直接用自然日会撞上「不是交易日，无法登记做 T」。
+ */
+function resolveDefaultOpenTime(ctx: NodeContext): string {
+  const holdingDate = String((ctx.input as any)?.holdingChangeContext?.tradeDate ?? '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(holdingDate)) return `${holdingDate} 00:00:00`;
+  return `${latestTradingDay()} 00:00:00`;
+}
+
+/**
+ * 确认卡已不再收集「可用资金」「目标收益率」：落库前补默认值，DB 列继续有值。
+ * 已经带值的（如持股变动上下文预填 / 旧确认单快照）优先，不覆盖。
+ */
+function fillHiddenDefaults(row: any, targetRateDefault: number, defaultOpenTime: string): any {
+  if (!row || typeof row !== 'object') return row;
+  const openPrice = Number(row.openPrice) || 0;
+  const openQty = Number(row.openQty) || 0;
+  const cash = Number(row.availableCash);
+  const hasOpenTime = row.openTime !== undefined && row.openTime !== null && String(row.openTime).trim() !== '';
+  return {
+    ...row,
+    openTime: hasOpenTime ? row.openTime : defaultOpenTime,
+    targetMode: row.targetMode ?? 'RATE',
+    targetRate: Number(row.targetRate) > 0 ? Number(row.targetRate) : targetRateDefault,
+    availableCash: cash > 0
+      ? cash
+      : (row.direction === 'BUY_FIRST' && openPrice > 0 && openQty > 0
+        ? roundMoney(openPrice * openQty * BUY_CASH_COVER_RATIO)
+        : null),
+  };
+}
+
+/** 统一补齐隐藏字段默认值（直接确认单与工作流审批两条路径共用） */
+async function withHiddenDefaults(
+  payload: { draft: any; records: any[]; source: string },
+  defaultOpenTime: string,
+) {
+  const cfg = await loadDoTConfig();
+  const fill = (row: any) => fillHiddenDefaults(row, cfg.threshold.targetRateDefault, defaultOpenTime);
+  return {
+    draft: payload.draft ? fill(payload.draft) : null,
+    records: payload.records.map(fill),
+    source: payload.source,
+  };
+}
+
 async function resolvePayload(ctx: NodeContext): Promise<{ draft: any; records: any[]; source: string }> {
+  const defaultOpenTime = resolveDefaultOpenTime(ctx);
   // 聊天确认单直接执行路径：优先读注入的最终回填载荷，绕过 approval/工作流 run
   if (ctx.confirmPayload) {
     const p = ctx.confirmPayload as any;
     const records = Array.isArray(p.records) ? p.records : [];
     const draft = p.draft ?? (records.length === 1 ? records[0] : null);
     const text = String(p.text ?? p.question ?? '').slice(0, 60);
-    return { draft, records, source: `聊天登记：${text}` };
+    return withHiddenDefaults({ draft, records, source: `聊天登记：${text}` }, defaultOpenTime);
   }
 
   const approval = await aiWorkflowApprovalService.findLatestByRun(ctx.runId);
@@ -74,7 +157,7 @@ async function resolvePayload(ctx: NodeContext): Promise<{ draft: any; records: 
     : fallbackRecords.map(mergeTechnicalFields);
   const draft = override?.draft ?? preview?.draft ?? (records.length === 1 ? records[0] : null);
   const text = String(ctx.input?.text ?? ctx.input?.question ?? '').slice(0, 60);
-  return { draft, records, source: `聊天登记：${text}` };
+  return withHiddenDefaults({ draft, records, source: `聊天登记：${text}` }, defaultOpenTime);
 }
 
 export const dotRecordWriteHandler: WriteNodeHandler = {
@@ -106,6 +189,12 @@ export const dotRecordWriteHandler: WriteNodeHandler = {
         targetMode: row.targetMode,
         targetRate: row.targetRate,
         source: 'CHAT',
+        triggerMode: row.triggerMode ?? null,
+        triggerParams: row.triggerParams ?? null,
+        triggerMonitorPrice: row.triggerMonitorPrice ?? null,
+        triggerPct: row.triggerPct ?? null,
+        triggerTargetPrice: row.triggerTargetPrice ?? null,
+        trainingOrderId: row.trainingOrderId ?? null,
       })),
       affectedRows: rows.length,
       wouldCreate: rows.length,
@@ -165,6 +254,13 @@ export const dotRecordWriteHandler: WriteNodeHandler = {
       record: isBatch ? null : detail,
       batch: isBatch ? detail : null,
     };
+
+    // 对账闭环：本次登记覆盖到的「股票 + 日期」，把对账行置 RESOLVED
+    try {
+      await markReconcileResolved(ctx.userId, records.length ? records : (draft ? [draft] : []));
+    } catch (error: any) {
+      logger.warn(`[dot-write] 标记对账已处理失败: ${error?.message || error}`);
+    }
     return result;
   },
 };

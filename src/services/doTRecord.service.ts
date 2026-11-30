@@ -2,7 +2,7 @@ import { and, asc, desc, eq, gte, isNull, lte, ne } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { intradayTRecords, intradayTFills, intradayTConditionLogs, stockPool } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
-import { isTradingDay } from '../utils/tradingDays.js';
+import { isTradingDay, latestTradingDay } from '../utils/tradingDays.js';
 import { loadDoTConfig } from './doTConfig.service.js';
 import {
   DoTError,
@@ -79,6 +79,9 @@ interface PreparedRecord {
 function expectedCloseSide(direction: DoTDirection): string {
   return closeSideOf(direction);
 }
+
+/** 正T 可用资金覆盖倍数（与 dotRecordWrite.handler / newTradeInquiry.handler 同口径 1.2） */
+const BUY_CASH_COVER_RATIO = 1.2;
 
 export class DoTRecordService {
   /** 读取持仓（只读，供校验与审计快照） */
@@ -631,6 +634,24 @@ export class DoTRecordService {
     prepared: PreparedRecord,
     sourceChannel: 'FORM' | 'CHAT',
   ): Promise<number> {
+    // 条件单摘要列：完整参数存 trigger_params，旧三列继续回填供列表/历史逻辑使用
+    const cond = (prepared.draft.triggerParams ?? {}) as Record<string, any>;
+    const condMode = prepared.draft.triggerMode;
+    const condNum = (value: unknown) => {
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const condMonitor: number | null = condMode === 'DIP_BUY' || condMode === 'PULLBACK_SELL'
+      ? condNum(cond.monitorPrice)
+      : (condMode === 'GRID' || condMode === 'TP_SL' ? condNum(cond.basePrice) : null);
+    let condPct: number | null = null;
+    if (condMode === 'DIP_BUY') condPct = condNum(cond.bouncePct);
+    else if (condMode === 'PULLBACK_SELL') condPct = condNum(cond.pullbackPct);
+    else if (condMode === 'GRID' && cond.stepType === 'pct') condPct = condNum(cond.riseStepValue);
+    const condTarget: number | null = condMode === 'RISE_SELL'
+      ? condNum(cond.targetPrice)
+      : (condMode === 'TP_SL' ? condNum(cond.tpPrice) : null);
+
     const inserted = await tx.insert(intradayTRecords).values({
       uuid: generateUuid(),
       userId,
@@ -667,6 +688,13 @@ export class DoTRecordService {
       forcedByUser: prepared.draft.force,
       sourceChannel,
       conditionOrderStatus: DOT_CONDITION_ORDER_STATUS.NONE,
+      // 条件单：可选记录项，不参与算价/风控；完整参数见 trigger_params
+      triggerMode: condMode,
+      triggerParams: prepared.draft.triggerParams ?? null,
+      triggerMonitorPrice: condMonitor === null ? null : priceStr(condMonitor),
+      triggerPct: condPct === null ? null : condPct.toFixed(2),
+      triggerTargetPrice: condTarget === null ? null : priceStr(condTarget),
+      trainingOrderId: prepared.draft.trainingOrderId,
       note: prepared.draft.note,
     }).$returningId();
     const id = inserted[0]?.id;
@@ -692,11 +720,42 @@ export class DoTRecordService {
     return id;
   }
 
+  /**
+   * 补齐确认卡/表单不再收集的隐藏字段默认值（openTime / targetMode / targetRate / availableCash）。
+   * 与 dotRecordWrite.handler.fillHiddenDefaults 同口径：有值不覆盖，缺省才补。
+   * 为什么下沉到 service：直接 POST /records（表单/条件单录入）不走工作流写节点，
+   * 历史上会因 openTime / availableCash 缺失被 validateDoTDraft 拒绝；统一在此补全让所有入口安全。
+   * 登记日默认取最近交易日；前端传入复盘日（openTime）时优先使用，不覆盖。
+   */
+  private async applyHiddenDefaults(body: unknown): Promise<unknown> {
+    if (!body || typeof body !== 'object') return body;
+    const row = body as Record<string, any>;
+    const cfg = await loadDoTConfig();
+    const openPrice = Number(row.openPrice) || 0;
+    const openQty = Number(row.openQty) || 0;
+    const cash = Number(row.availableCash);
+    const hasOpenTime = row.openTime !== undefined && row.openTime !== null && String(row.openTime).trim() !== '';
+    const defaultOpenTime = `${latestTradingDay()} 00:00:00`;
+    return {
+      ...row,
+      openTime: hasOpenTime ? row.openTime : defaultOpenTime,
+      targetMode: row.targetMode ?? DOT_TARGET_MODE.RATE,
+      targetRate: Number(row.targetRate) > 0 ? Number(row.targetRate) : cfg.threshold.targetRateDefault,
+      availableCash: cash > 0
+        ? cash
+        : (row.direction === DOT_DIRECTION.BUY_FIRST && openPrice > 0 && openQty > 0
+          ? roundMoney(openPrice * openQty * BUY_CASH_COVER_RATIO)
+          : null),
+    };
+  }
+
   /** 创建首腿记录（主表 + OPEN 明细同事务；幂等键冲突返回 duplicated） */
   async createRecord(userId: number, body: unknown) {
     // 来源渠道：表单（默认）或聊天确认卡片；validateDoTDraft 会丢弃未知字段，须在规范化前取出
     const sourceChannel = (body as any)?.source === 'CHAT' ? 'CHAT' : 'FORM';
-    const validation = validateDoTDraft(body);
+    // 直接接口入口不走工作流写节点，先补齐隐藏字段默认值再校验
+    const filledBody = await this.applyHiddenDefaults(body);
+    const validation = validateDoTDraft(filledBody);
     if (!validation.ok) {
       throw new DoTError(1001, validation.errors[0], { errors: validation.errors });
     }

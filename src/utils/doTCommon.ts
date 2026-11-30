@@ -104,6 +104,18 @@ export function isTradingSession(date: Date): boolean {
     || (minutes >= 13 * 60 && minutes < 15 * 60);
 }
 
+/** JSON 列可能是对象或字符串，统一成对象；空值返回 null */
+function parseJsonObject(value: unknown): Record<string, any> | null {
+  if (!value) return null;
+  if (typeof value === 'object') return value as Record<string, any>;
+  try {
+    const parsed = JSON.parse(String(value));
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, any> : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 记录统一出参格式化（详情 / 列表共用，列表投影缺的字段会返回 null） */
 export function formatDoTRecord(row: any) {
   return {
@@ -157,6 +169,13 @@ export function formatDoTRecord(row: any) {
     conditionOrderStatus: row.conditionOrderStatus,
     conditionOrderNote: row.conditionOrderNote ?? null,
     conditionOrderUpdatedAt: formatLocalDateTime(row.conditionOrderUpdatedAt),
+    // 条件单：列表/详情展示优先读 triggerParams，旧三列作为历史数据兜底
+    triggerMode: row.triggerMode ?? null,
+    triggerParams: parseJsonObject(row.triggerParams),
+    triggerMonitorPrice: nullableNum(row.triggerMonitorPrice),
+    triggerPct: nullableNum(row.triggerPct),
+    triggerTargetPrice: nullableNum(row.triggerTargetPrice),
+    trainingOrderId: row.trainingOrderId ? Number(row.trainingOrderId) : null,
     note: row.note ?? null,
     createdAt: formatLocalDateTime(row.createdAt),
     updatedAt: formatLocalDateTime(row.updatedAt),

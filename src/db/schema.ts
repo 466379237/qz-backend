@@ -2018,6 +2018,18 @@ export const intradayTRecords = mysqlTable('intraday_t_records', {
   conditionOrderNote: varchar('condition_order_note', { length: 128 }),
   conditionOrderUpdatedAt: datetime('condition_order_updated_at'),
   conditionOrderUpdatedBy: bigint('condition_order_updated_by', { mode: 'number' }),
+  /** 触发条件：DIP_BUY / PULLBACK_SELL / RISE_SELL / GRID / TP_SL（来自回复或训练条件单） */
+  triggerMode: varchar('trigger_mode', { length: 16 }),
+  /** 触发条件-监控价 */
+  triggerMonitorPrice: decimal('trigger_monitor_price', { precision: 10, scale: 3 }),
+  /** 触发条件-幅度(%) */
+  triggerPct: decimal('trigger_pct', { precision: 6, scale: 2 }),
+  /** 触发条件-目标价 */
+  triggerTargetPrice: decimal('trigger_target_price', { precision: 10, scale: 3 }),
+  /** 条件单参数：与股感训练 trigger_params 同名同义（validDays/repeatPolicy/maxFills + 模式专属字段） */
+  triggerParams: json('trigger_params'),
+  /** 来源训练条件单 id（可空） */
+  trainingOrderId: bigint('training_order_id', { mode: 'number' }),
   /**
    * 转为基数的时刻（非空 = 已转）。
    * 为什么独立于 status：ABANDONED 已被「结束做T」占用，新增状态会波及前端状态枚举；
@@ -2039,6 +2051,64 @@ export const intradayTRecords = mysqlTable('intraday_t_records', {
   idxDotUserDirection: index('idx_dot_user_direction').on(table.userId, table.direction, table.tradeDate, table.status),
   idxDotCondition: index('idx_dot_condition').on(table.userId, table.conditionOrderStatus, table.tradeDate),
   idxDotSort: index('idx_dot_sort').on(table.userId, table.tradeDate, table.openTime),
+}));
+
+/**
+ * 持仓做T对账检查结果表 stock_reconcile_checks
+ *
+ * 按「用户 + 股票 + 复盘日」保存一次对账结果：
+ *   上一交易日快照数量 + 当日正T首腿买入 - 当日反T首腿卖出 = 最新持有数量
+ * result_json 保留全部检查项与异常明细，供页面标签与排查；
+ * RESOLVED 表示用户已完成多笔登记，后续重复检查不再覆盖该状态。
+ */
+export const stockReconcileChecks = mysqlTable('stock_reconcile_checks', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 所属用户 */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull().default(''),
+  /** 复盘日 */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  /** 上一交易日快照日期 */
+  prevSnapshotDate: date('prev_snapshot_date', { mode: 'string' }),
+  /** 上一交易日快照数量 */
+  prevQty: int('prev_qty').notNull().default(0),
+  /** 当日最新持有数量 */
+  currentQty: int('current_qty').notNull().default(0),
+  /** 当日正T首腿买入合计 */
+  tBuyQty: int('t_buy_qty').notNull().default(0),
+  /** 当日反T首腿卖出合计 */
+  tSellQty: int('t_sell_qty').notNull().default(0),
+  /** 当日做T记录笔数 */
+  tCount: int('t_count').notNull().default(0),
+  /** 期望数量（上一快照 + 买 - 卖） */
+  expectedQty: int('expected_qty').notNull().default(0),
+  /** 差额（当前 - 期望）：正=未登记买入，负=未登记卖出 */
+  residualQty: int('residual_qty').notNull().default(0),
+  /** 1=平衡 */
+  balanced: boolean('balanced').notNull().default(false),
+  /** BALANCED / UNBALANCED / RESOLVED / SKIPPED */
+  status: varchar('status', { length: 16 }).notNull().default('PENDING'),
+  /** NONE / LOW / MEDIUM / HIGH */
+  riskLevel: varchar('risk_level', { length: 8 }).notNull().default('NONE'),
+  /** 检查项/异常明细/快照/做T汇总全量 */
+  resultJson: json('result_json'),
+  /** 处理建议 */
+  suggestion: varchar('suggestion', { length: 255 }),
+  /** 对账工作流 run id */
+  runId: bigint('run_id', { mode: 'number' }),
+  /** 最近一次检查时间 */
+  checkedAt: datetime('checked_at'),
+  /** 标记已处理时间 */
+  resolvedAt: datetime('resolved_at'),
+  /** 标记已处理的用户 */
+  resolvedBy: bigint('resolved_by', { mode: 'number' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukSrcUserStockDate: unique('uk_src_user_stock_date').on(table.userId, table.stockCode, table.tradeDate),
+  idxSrcUserDate: index('idx_src_user_date').on(table.userId, table.tradeDate, table.balanced),
 }));
 
 /**
@@ -2958,6 +3028,14 @@ export const trainingOrder = mysqlTable('training_order', {
   lastFillDate: date('last_fill_date', { mode: 'string' }),
   /** 重复单成交后需价格反向越过触发线才重新武装，避免连续无脑成交 */
   armed: boolean('armed').default(true).notNull(),
+  /** 网格买入是否因可用资金不足暂停（仅网格；暂停后卖出仍正常执行） */
+  buyPaused: boolean('buy_paused').default(false).notNull(),
+  /** 最近一次暂停买入的时间节点（触发交易日） */
+  buyPausedAt: datetime('buy_paused_at'),
+  /** 暂停买入原因（可用资金不足的金额口径） */
+  buyPausedReason: varchar('buy_paused_reason', { length: 255 }),
+  /** 最近一次手动恢复买入的时间 */
+  buyResumedAt: datetime('buy_resumed_at'),
   anchorPrice: decimal('anchor_price', { precision: 12, scale: 3 }),
   tpPrice: decimal('tp_price', { precision: 12, scale: 3 }),
   slPrice: decimal('sl_price', { precision: 12, scale: 3 }),

@@ -50,6 +50,8 @@ import {
 } from './reviewActiveEtf.handlers.js';
 import { approvalPayloadHandler } from './approvalPayload.handler.js';
 import { holdingChangeDirectionHandler } from './holdingChange.handlers.js';
+import { holdingReconcileCheckHandler } from './holdingReconcile.handler.js';
+import { newTradeInquiryPromptHandler } from './newTradeInquiry.handler.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -185,6 +187,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** 个人复盘持股变动：多=正T / 少=反T，组装做T 首腿草稿（不取数、不写库） */
   holdingChangeDirection: holdingChangeDirectionHandler,
+
+  /** 持仓做T对账：快照 + 当日首腿 = 最新持股，输出检查项/异常/风险等级（只读） */
+  holdingReconcileCheck: holdingReconcileCheckHandler,
+
+  /** 新增交易询问：按对账差额生成总结与回复示例（只读、0 LLM） */
+  newTradeInquiryPrompt: newTradeInquiryPromptHandler,
 };
 
 /**
@@ -225,6 +233,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   reviewActiveEtfAggregate: [],
   approvalPayload: [],
   holdingChangeDirection: [],
+  holdingReconcileCheck: [],
+  newTradeInquiryPrompt: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   stockEvalDataGuard: ['required', 'maxAttempts', 'onIncomplete'],
   outputContractValidate: [
@@ -275,6 +285,8 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   reviewActiveEtfAggregate: '主动ETF：持仓占比/行业分布/关联标的去重汇总（不写库）',
   approvalPayload: '确认回填：读取 approval 的最终载荷并转成 { params }（不取数、不写库）',
   holdingChangeDirection: '持股变动：按净变动正负判断正T/反T，并组装做T 首腿草稿（不取数、不写库）',
+  holdingReconcileCheck: '持仓做T对账：上一快照 + 当日正T买入 - 反T卖出 = 最新持股，输出实时性/完整性/依赖/异常检查项与风险等级（只读）',
+  newTradeInquiryPrompt: '新增交易询问：按对账差额生成净变动总结与「做几笔」回复示例（只读、0 LLM）',
 };
 
 export function getRuleHandler(handlerKey: string): NodeHandler | undefined {
