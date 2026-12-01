@@ -52,7 +52,7 @@ import type {
 } from '../types/training.js';
 
 /** 合法模式 */
-const VALID_MODES: TrainingMode[] = ['grid', 'tp_sl', 'pullback_sell', 'dip_buy', 'rise_sell'];
+const VALID_MODES: TrainingMode[] = ['grid', 'tp_sl', 'pullback_sell', 'dip_buy'];
 
 /** decimal 列返回字符串，统一转 number */
 function num(value: unknown, fallback = 0): number {
@@ -1482,43 +1482,6 @@ export class TrainingService {
       };
     }
 
-    if (mode === 'rise_sell') {
-      const riseType = params.riseType === 'gain' ? 'gain' : 'price';
-      const basis = params.basis === 'close' ? 'close' : 'high';
-      let targetPrice: number;
-      let gainPct = 0;
-      if (riseType === 'price') {
-        targetPrice = roundPrice(Number(params.targetPrice), stockCode);
-        if (!(targetPrice > 0)) throw new TrainingBizError('目标价必须大于 0');
-        if (targetPrice <= bar.close) throw new TrainingBizError('上涨卖出的目标价需高于当前收盘价');
-      } else {
-        if (account.avgCost <= 0) throw new TrainingBizError('按成本上涨卖出需要先有持仓');
-        gainPct = Number(params.gainPct);
-        if (!(gainPct > 0)) throw new TrainingBizError('涨幅比例必须大于 0');
-        targetPrice = roundPrice(account.avgCost * (1 + gainPct / 100), stockCode);
-      }
-      assertQty(qty);
-      // 单次卖出单创建即预留，避免手动卖出把条件单要用的股数卖掉
-      const shouldReserve = true;
-      const free = account.availablePosition - account.reservedPosition;
-      if (qty > free) throw new TrainingBizError(`可卖不足，当前可用 ${Math.max(0, free)} 股`);
-      return {
-        side: 'sell',
-        qtyMode: 'fixed',
-        qty,
-        params: { riseType, basis, gainPct },
-        actionParams: { qty },
-        fillPriceRule: basis === 'close' ? 'close' : 'max(open, 触发价)',
-        // 规则：仅网格循环执行，上涨卖出为单次执行
-        repeatPolicy: 'once',
-        maxFills: 1,
-        sameBarPolicy: 'skip',
-        validDays,
-        shouldReserve,
-        targetPrice,
-      };
-    }
-
     throw new TrainingBizError('不支持的条件单模式');
   }
 
@@ -1609,7 +1572,8 @@ export class TrainingService {
           triggerMode = 'PULLBACK_SELL';
           triggerMonitorPrice = num(row.targetPrice) || null;
           triggerPct = num(params.pullbackPct) || null;
-        } else if (mode === 'rise_sell') {
+        } else if (String(mode) === 'rise_sell') {
+          // 历史订单降级映射：该模式已下线，只保留 DoT 记录展示，不再新建
           triggerMode = 'RISE_SELL';
           triggerTargetPrice = num(row.targetPrice) || null;
         } else if (mode === 'grid') {

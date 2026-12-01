@@ -1,7 +1,6 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { stockReconcileChecks } from '../db/schema.js';
-import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
@@ -11,7 +10,7 @@ import { logger } from '../utils/logger.js';
  *
  * 职责边界：
  *   - 工作流只做「只读计算 + 结构化输出」（holdingReconcileCheck），天然留下 run/step 日志；
- *   - 本服务负责开关、跑工作流、把结果按（用户+股票+复盘日）落库、标记 RESOLVED；
+ *   - 本服务负责开关、跑工作流、把结果按（用户+股票+复盘日）落库（始终覆盖为最新结果）；
  *   - 页面调用异步且带超时，不阻塞页面交互。
  */
 
@@ -44,6 +43,18 @@ export interface ReconcileResult {
   tradeDate?: string;
 }
 
+/**
+ * 工作流引擎按需加载
+ *
+ * 为什么不用静态 import：engine → writeRegistry → dotRecordWrite.handler 又会引回本服务，
+ * 形成 engine ↔ 对账服务的循环依赖；当调用方先加载写节点时会踩到 TDZ
+ * （Cannot access 'dotRecordWriteHandler' before initialization）。
+ * 动态 import 把这条边挪到运行时，模块图变成单向，语义不变。
+ */
+async function loadEngine() {
+  return import('../modules/ai-workflow/engine.js');
+}
+
 async function getConfigValue(key: string): Promise<string> {
   const row: any = await sysConfigService.getByKey(key);
   if (!row || row.deletedAt || row.enabled === false) return '';
@@ -70,6 +81,7 @@ class HoldingReconcileService {
 
     let outcome: any;
     try {
+      const { runWorkflow } = await loadEngine();
       outcome = await runWorkflow({
         workflowKey,
         userId,
@@ -113,7 +125,14 @@ class HoldingReconcileService {
     };
   }
 
-  /** 按（用户+股票+复盘日）落库；已 RESOLVED 的记录不再被覆盖 */
+  /**
+   * 按（用户+股票+复盘日）落库，始终以最新计算结果为准。
+   *
+   * 历史口径是「RESOLVED 的行不再覆盖」，本意是保留人工处理痕迹，
+   * 实际后果是做T 记录被删/被追加后，对账行永远停在「已解决、差额 0」，
+   * 页面据此判定已对平 → 持股数字失真、也不再重新询问。
+   * 现在 RESOLVED 只是「当时已处理」的标记：重新算出来不平衡就如实写回 UNBALANCED。
+   */
   private async saveResult(
     userId: number,
     stockCode: string,
@@ -128,6 +147,7 @@ class HoldingReconcileService {
 
     const values = {
       stockName: String(result.stockName ?? ''),
+      // prev_* 列沿用旧名，但 2026-11-30 起存的是「对账基准」= 股票基数（日期 + 余额）
       prevSnapshotDate: result.prev?.snapshotDate ?? null,
       prevQty: Number(result.prev?.quantity ?? 0),
       currentQty: Number(result.current?.quantity ?? 0),
@@ -167,13 +187,34 @@ class HoldingReconcileService {
       return inserted?.id ?? null;
     }
 
-    if (existing.status === 'RESOLVED') return Number(existing.id);
-
     await db.update(stockReconcileChecks).set({
       ...values,
+      // 重算结果只有 BALANCED / UNBALANCED / SKIPPED，一律清掉旧的「已解决」痕迹，
+      // 避免出现「status=UNBALANCED 但 resolvedAt 还有值」的自相矛盾行
+      resolvedAt: null,
+      resolvedBy: null,
       resultJson: values.resultJson as any,
     } as any).where(eq(stockReconcileChecks.id, existing.id));
     return Number(existing.id);
+  }
+
+  /**
+   * 做T 记录增删后重算对账（影响面：持股差额与「是否还需要询问」）。
+   * 失败只记日志：记录本身已经写成功了，不能因为对账算不出来反而报错。
+   */
+  async refresh(userId: number, stockCode: string, tradeDate: string): Promise<ReconcileResult | null> {
+    if (!/^\d{6}$/.test(String(stockCode ?? '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(tradeDate ?? ''))) return null;
+    try {
+      const result = await this.runCheck({ userId, stockCode, tradeDate });
+      logger.info(
+        `[reconcile] 重算 user=${userId} stock=${stockCode} date=${tradeDate} `
+        + `balanced=${result.balanced} residual=${result.residualQty}`,
+      );
+      return result;
+    } catch (error: any) {
+      logger.warn(`[reconcile] 重算失败 user=${userId} stock=${stockCode} date=${tradeDate}: ${error?.message || error}`);
+      return null;
+    }
   }
 
   /** 最近的检查结果（页面标签/排查） */

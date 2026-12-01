@@ -11,6 +11,38 @@ import { activeEtfService } from '../modules/data-analysis/providers/business/ac
 import { roundPriceByType } from '../utils/securityType.js';
 
 /**
+ * 冻结数量（网格冻结 + 股票锁定）不能超过持仓。
+ *
+ * 为什么要在保存时拦：做T 的「可卖底仓」= 持仓 − 冻结 − 今日已卖。
+ * 冻结一旦大于持仓，可卖直接变 0，聊天/表单登记做T 全部报「可卖底仓不足」；
+ * 而聊天确认卡在写节点报错前已经被消费，用户改完也提不上去
+ * （000063 网格冻结 2700 / 实际持仓 2200 就是踩到这个）。
+ *
+ * 只拦不自动改：冻结是用户按真实挂单填的，程序不替他改数，只把矛盾点说出来。
+ * 持仓还没同步（新建股池 / 快照未回填，quantity=0）时放行，避免误伤新增流程。
+ */
+function checkFrozenWithinHolding(params: {
+  quantity: number;
+  gridFrozenQty: unknown;
+  stockLock: unknown;
+}): { ok: boolean; message?: string } {
+  const holding = Number(params.quantity) || 0;
+  const frozen = (Number(params.gridFrozenQty) || 0) + (Number(params.stockLock) || 0);
+  if (frozen <= 0) return { ok: true };
+  if (holding <= 0) {
+    return { ok: true, message: `当前持仓为 0，暂无法判断冻结 ${frozen} 股是否合理` };
+  }
+  if (frozen > holding) {
+    return {
+      ok: false,
+      message: `冻结数量 ${frozen} 股超过持仓 ${holding} 股（网格冻结 + 股票锁定），请先调整冻结数量`,
+    };
+  }
+  return { ok: true };
+}
+
+
+/**
  * 股池服务 — CRUD + 批量查询
  */
 export class StockPoolService {
@@ -163,6 +195,13 @@ export class StockPoolService {
    */
   async create(userId: number, data: SaveStockPoolDto): Promise<StockPoolItem> {
     const db = getDb();
+    // 新建时持仓通常还是 0（等快照回填），这里只留痕不拦截，避免误伤新增流程
+    const frozenHint = checkFrozenWithinHolding({
+      quantity: 0,
+      gridFrozenQty: data.gridFrozenQty,
+      stockLock: data.stockLock,
+    });
+    if (frozenHint.message) logger.warn(`股池新建冻结校验提示: ${data.stockCode} ${frozenHint.message}`);
     // 从数据字典读取回跌线默认值
     const pullbackDefaults = await dataDictService.getPullbackLineDefaults();
     // 板块未填且为股票时，自动从东财拉取个股所属板块补齐（失败不阻断创建）
@@ -225,6 +264,16 @@ export class StockPoolService {
    */
   async update(userId: number, id: number, data: SaveStockPoolDto): Promise<StockPoolItem> {
     const db = getDb();
+    const current = await this.getById(userId, id);
+    if (!current) throw new Error('股池记录不存在');
+    // 冻结不能超过持仓：拦在保存前，否则做T 的「可卖底仓」会被算成 0
+    const frozenCheck = checkFrozenWithinHolding({
+      quantity: Number((current as any).quantity) || 0,
+      gridFrozenQty: data.gridFrozenQty !== undefined ? data.gridFrozenQty : (current as any).gridFrozenQty,
+      stockLock: data.stockLock !== undefined ? data.stockLock : (current as any).stockLock,
+    });
+    if (!frozenCheck.ok) throw new Error(frozenCheck.message);
+    if (frozenCheck.message) logger.warn(`股池冻结校验提示: id=${id} ${frozenCheck.message}`);
     const updateData: Record<string, any> = { updatedAt: new Date() };
 
     if (data.stockCode) updateData.stockCode = data.stockCode;

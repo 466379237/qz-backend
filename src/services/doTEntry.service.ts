@@ -9,6 +9,7 @@ import {
   formatLocalDateTime,
   num,
   nullableNum,
+  toDateKey,
 } from '../utils/doTCommon.js';
 import { formatRemainingText } from '../utils/doTWatchWindow.js';
 import {
@@ -29,7 +30,7 @@ import type {
 import { loadDoTConfig } from './doTConfig.service.js';
 import { calcFloatProfit, doTQuoteService } from './doTQuote.service.js';
 import type { DoTFloatProfitInput, DoTQuoteReason } from './doTQuote.service.js';
-import { buildRecordParent, distancePct, quoteSnapshot, STATUS_ORDER, toTime } from './doTEntryGroup.js';
+import { distancePct, quoteSnapshot, STATUS_ORDER, toTime } from './doTEntryGroup.js';
 
 /**
  * 统一列表查询（做T 记录 + 监听股票，GET /do-t/entries）
@@ -259,8 +260,8 @@ export class DoTEntryService {
           : undefined,
       ];
 
-      // 状态筛选不在这里下推：父行聚合后要「任一子行命中即整股展示」，
-      // 因此先取满足其余筛选条件的全部子行，再在分组阶段按状态过滤。
+      // 状态筛选不在这里下推：先取满足其余筛选条件的记录，再逐笔按状态过滤
+      // （列表已改为逐笔一行，状态就是该行自己的状态）。
 
       const rows = await db
         .select({
@@ -526,35 +527,24 @@ export class DoTEntryService {
       }
     }
 
-    // 按股票聚合 RECORD（WATCH 本来就一只一条，保持独立行）：
-    // 父行只在「任一子行命中状态筛选」时出现，但子行全量返回，
-    // 避免筛「待回买」时把同股已完成的子行藏掉、父行状态也继续按聚合口径展示。
-    const groups = new Map<string, DoTEntryItem[]>();
-    for (const item of records) {
-      const list = groups.get(item.stockCode);
-      if (list) list.push(item);
-      else groups.set(item.stockCode, [item]);
-    }
-    const recordUnits: Array<DoTEntryItem & DoTEntryGroup> = [...groups.values()]
-      .filter((children) => status === null || children.some((child) => child.status === status))
-      .map((children) => {
-        if (children.length === 1) {
-          const single = children[0];
-          return {
-            ...single,
-            isGroup: false,
-            childCount: 1,
-            children: [] as DoTEntryItem[],
-            totalQty: single.openQty ?? 0,
-            selectedChildId: single.id,
-            statusSummary: null,
-            directionSummary: null,
-            conditionOrderSummary: null,
-            quote: quoteSnapshot(single),
-          };
-        }
-        return buildRecordParent(children);
-      });
+    // RECORD 逐笔一行（不再按股票聚合成父子行）：
+    // 之前同股多笔会合成一个父行，分页显示「共 1 条」，聊天里却说登记了 2 笔，
+    // 用户根本看不出到底登记了几笔；现在每条记录就是一行，笔数与行数一致。
+    // 聚合相关字段（isGroup/children/totalQty 等）保留为单行口径，前端无需分支渲染。
+    const recordUnits: Array<DoTEntryItem & DoTEntryGroup> = records
+      .filter((item) => status === null || item.status === status)
+      .map((single) => ({
+        ...single,
+        isGroup: false,
+        childCount: 1,
+        children: [] as DoTEntryItem[],
+        totalQty: single.openQty ?? 0,
+        selectedChildId: single.id,
+        statusSummary: null,
+        directionSummary: null,
+        conditionOrderSummary: null,
+        quote: quoteSnapshot(single),
+      }));
 
     // 归并排序：默认 updatedAt 倒序；同时间用 (entryType, id) 兜底，保证翻页稳定无重复
     const merged: Array<DoTEntryItem & DoTEntryGroup> = [...recordUnits, ...watches];
@@ -639,7 +629,11 @@ export class DoTEntryService {
     const db = getDb();
     return db.transaction(async (tx) => {
       const recordRows = recordIds.length > 0
-        ? await tx.select({ id: intradayTRecords.id })
+        ? await tx.select({
+          id: intradayTRecords.id,
+          stockCode: intradayTRecords.stockCode,
+          tradeDate: intradayTRecords.tradeDate,
+        })
           .from(intradayTRecords)
           .where(and(
             eq(intradayTRecords.userId, userId),
@@ -688,9 +682,19 @@ export class DoTEntryService {
           ));
       }
 
+      // 受影响的对账键（股票 + 交易日）：调用方据此重跑对账，避免删除后还停在「已解决」
+      const affectedMap = new Map<string, { stockCode: string; tradeDate: string }>();
+      for (const row of recordRows) {
+        const stockCode = String(row.stockCode ?? '');
+        const tradeDate = toDateKey(row.tradeDate);
+        if (!stockCode || !tradeDate) continue;
+        affectedMap.set(`${stockCode}:${tradeDate}`, { stockCode, tradeDate });
+      }
+
       return {
         deleted: { records: recordIds.length, watches: watchIds.length },
         total: uniqueItems.length,
+        affected: [...affectedMap.values()],
       };
     });
   }

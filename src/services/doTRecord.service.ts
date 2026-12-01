@@ -16,6 +16,7 @@ import {
   num,
   priceStr,
   rateStr,
+  toDateKey,
 } from '../utils/doTCommon.js';
 import {
   DOT_BATCH_MAX_RECORDS,
@@ -486,21 +487,48 @@ export class DoTRecordService {
   }
 
   /**
-   * 批量创建首腿记录（聊天一句话多笔）
+   * 批量预检（只校验、不落库）
    *
-   * 为什么单独开接口而不是前端循环调 POST /records：
-   *   循环调用每笔各自一个事务，中途失败会留下「写了一半」；这里把 N 笔放进同一事务，
-   *   任一笔校验/写入失败整批回滚。幂等按每笔独立键判断：已存在的复用原记录，
-   *   全部已存在时返回 duplicated=true。
+   * 为什么需要：聊天确认卡一旦「消费审批」就作废，之后写节点再报错（可卖底仓不足 /
+   * 重复笔 / 非交易日），用户改完也没法重提，卡片和输入一起废掉（run 1961/2305 即此因）。
+   * 所以确认接口在 decide 之前先跑这一遍，错误原样抛给前端，审批保持 PENDING。
+   *
+   * 与 createBatch 共用 planBatch，保证「预检通过 = 落库不会再因校验失败」。
    */
-  async createBatch(userId: number, body: unknown) {
+  async precheckBatch(userId: number, body: unknown) {
+    const plan = await this.planBatch(userId, body);
+    return {
+      ok: true,
+      total: plan.drafts.length,
+      toCreate: plan.preparedByIndex.size,
+      duplicated: plan.preparedByIndex.size === 0,
+      rows: plan.drafts.map((draft, i) => ({
+        index: i + 1,
+        stockCode: draft.stockCode,
+        direction: draft.direction,
+        openPrice: Number(draft.openPrice),
+        openQty: Number(draft.openQty),
+        alreadyExists: plan.existingIds.has(plan.keys[i]),
+        sellableQty: plan.preparedByIndex.get(i)?.sellableQty ?? null,
+      })),
+    };
+  }
+
+  /**
+   * 批量校验内核：草稿校验 → 同批重复键 → 逐笔算价与累计可卖底仓（不写库）
+   * 创建与预检共用，任一步报错都带「第几笔」。
+   */
+  private async planBatch(userId: number, body: unknown) {
     const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const sourceChannel: 'FORM' | 'CHAT' = payload.source === 'CHAT' ? 'CHAT' : 'FORM';
-    const records = Array.isArray(payload.records) ? payload.records : [];
-    if (!records.length) throw new DoTError(1001, '批量登记至少需要 1 笔记录');
-    if (records.length > DOT_BATCH_MAX_RECORDS) {
-      throw new DoTError(1001, `一次最多登记 ${DOT_BATCH_MAX_RECORDS} 笔（当前 ${records.length} 笔），请拆分后再提交`);
+    const rawRecords = Array.isArray(payload.records) ? payload.records : [];
+    if (!rawRecords.length) throw new DoTError(1001, '批量登记至少需要 1 笔记录');
+    if (rawRecords.length > DOT_BATCH_MAX_RECORDS) {
+      throw new DoTError(1001, `一次最多登记 ${DOT_BATCH_MAX_RECORDS} 笔（当前 ${rawRecords.length} 笔），请拆分后再提交`);
     }
+    // 隐藏字段（登记日期/目标口径/可用资金）与单笔 createRecord 同口径补齐：
+    // 否则预检会报「请填写目标收益率」，而真正落库时却因为补了默认值能过——两边不一致
+    const records = await Promise.all(rawRecords.map((row) => this.applyHiddenDefaults(row)));
 
     // 1) 逐笔校验：错误必须指出第几笔
     const drafts: NormalizedDoTDraft[] = [];
@@ -535,7 +563,6 @@ export class DoTRecordService {
     }
 
     // 3) 仅对未登记的笔逐笔算价 + 累计底仓校验（与 previewRecords 同一口径）
-    const db = getDb();
     const preparedByIndex = new Map<number, PreparedRecord>();
     const cumulative = new Map<string, number>();
     for (let i = 0; i < drafts.length; i += 1) {
@@ -560,6 +587,21 @@ export class DoTRecordService {
       }
       preparedByIndex.set(i, prepared);
     }
+
+    return { drafts, keys, existingIds, preparedByIndex, sourceChannel };
+  }
+
+  /**
+   * 批量创建首腿记录（聊天一句话多笔）
+   *
+   * 为什么单独开接口而不是前端循环调 POST /records：
+   *   循环调用每笔各自一个事务，中途失败会留下「写了一半」；这里把 N 笔放进同一事务，
+   *   任一笔校验/写入失败整批回滚。幂等按每笔独立键判断：已存在的复用原记录，
+   *   全部已存在时返回 duplicated=true。
+   */
+  async createBatch(userId: number, body: unknown) {
+    const { drafts, keys, existingIds, preparedByIndex, sourceChannel } = await this.planBatch(userId, body);
+    const db = getDb();
 
     // 4) 未登记的笔整批一个事务写入（任一笔失败全部回滚）
     const createdIds = new Map<number, number>();
@@ -893,7 +935,13 @@ export class DoTRecordService {
     return this.getRecordDetail(userId, id, false);
   }
 
-  /** 软删除（列表/详情不可见；不触碰持仓表） */
+  /**
+   * 软删除（列表/详情不可见；不触碰持仓表）
+   *
+   * 返回 affected：这条记录对应的（股票 + 交易日）。
+   * 调用方必须拿它去重跑对账——删掉的是「已经发生过的买入/卖出」，
+   * 不重算的话对账行还停在「已解决」，持股差额和再次询问都会失真。
+   */
   async deleteRecord(userId: number, id: number) {
     const existing = await this.findRecord(userId, id);
     if (!existing) throw new DoTError(1005, '做T 记录不存在');
@@ -902,7 +950,14 @@ export class DoTRecordService {
     await db.update(intradayTRecords)
       .set({ deletedAt: now, deletedBy: userId, updatedAt: now })
       .where(eq(intradayTRecords.id, id));
-    return { id, deletedAt: formatLocalDateTime(now) };
+    return {
+      id,
+      deletedAt: formatLocalDateTime(now),
+      affected: [{
+        stockCode: String(existing.stockCode ?? ''),
+        tradeDate: toDateKey(existing.tradeDate),
+      }],
+    };
   }
 
   /** 以 fills 为事实源重算主表累计字段（调用方必须已持有事务/行锁） */

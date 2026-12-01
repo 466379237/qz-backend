@@ -1,24 +1,33 @@
-import { and, desc, eq, gte, isNull, lt, lte } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, lte } from 'drizzle-orm';
 import { getDb } from '../../../config/database.js';
 import { holdingSnapshots, intradayTRecords, stockPool } from '../../../db/schema.js';
 import { dateKeyToDayEnd, dateKeyToDayStart, num, toDateKey } from '../../../utils/doTCommon.js';
 import { isTradingDay } from '../../../utils/tradingDays.js';
 import { classifySecurityType } from '../../../utils/securityType.js';
 import { DOT_DIRECTION } from '../../../constants/doTParams.js';
+import { BASELINE_STATUS } from '../../../constants/buyPlanParams.js';
+import { buyPlanBaselineService } from '../../../services/buyPlanBaseline.service.js';
 import type { NodeContext, NodeExecutionResult, NodeHandler, WorkflowNodeDef } from '../types.js';
 
 /**
  * 持仓做T对账检查（holdingReconcileCheck）
  *
- * 口径：上一交易日快照数量 + 当日正T(BUY_FIRST)首腿买入 - 当日反T(SELL_FIRST)首腿卖出 = 最新持有数量
+ * 口径（2026-11-30 改）：股票基数余额 + 未完成做T净额 = 应有持有数量
+ *
+ *   为什么不再用「上一交易日快照」：快照是每日一个点，缺一天（休市/漏传/跳空）就对不上，
+ *   而且昨天的持股里已经含了未平的做T，隔天再拿它当基准会把做T重复计入。
+ *   基数是「用户 × 标的」的稳定锚（首次成交/手动设定），做T统一按未完成部分动态折算，
+ *   与 buyPlanDetect / 持股数量三分口径共用同一个算法（buyPlanBaselineService.getExpectedBalance）。
+ *
+ *   未完成做T净额：正T(BUY_FIRST) 未回卖的 (openQty - closeQty) 记 +，反T(SELL_FIRST) 未回买的记 -，
+ *   已 FILLED 的净影响为 0；已转基数的记录不再参与，避免与基数重复计算。
  *
  * 为什么放在 rule 节点：
  *   对账是纯规则计算，0 次大模型；结果只读，不写业务表（落库由 holdingReconcile.service 负责），
  *   这样工作流 run/step 天然留下执行日志，且可以被编辑器试跑与回归。
  *
- * 检查项覆盖原始 5 条要求：
- *   实时性 → QUOTE_FRESHNESS；字段完整性 → HOLDING_FIELDS / CURRENT_SNAPSHOT；
- *   关联依赖 → PREV_SNAPSHOT / T_RECORDS；异常状态 → RESIDUAL / MIXED_DIRECTION / SUSPENDED。
+ * 检查项：实时性 → QUOTE_FRESHNESS；字段完整性 → HOLDING_FIELDS / CURRENT_SNAPSHOT；
+ *   基准 → BASELINE / T_RECORDS；异常状态 → RESIDUAL / MIXED_DIRECTION / SUSPENDED。
  */
 
 type CheckStatus = 'PASS' | 'WARN' | 'FAIL' | 'SKIP';
@@ -141,20 +150,16 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
     .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
     .limit(1);
 
-  const [prevSnap] = await db
-    .select({
-      quantity: holdingSnapshots.quantity,
-      snapshotDate: holdingSnapshots.snapshotDate,
-    })
-    .from(holdingSnapshots)
-    .where(and(
-      eq(holdingSnapshots.userId, userId),
-      eq(holdingSnapshots.stockCode, stockCode),
-      // 上一快照：早于当日零点
-      lt(holdingSnapshots.snapshotDate, dayStart),
-    ))
-    .orderBy(desc(holdingSnapshots.snapshotDate), desc(holdingSnapshots.id))
-    .limit(1);
+  // 基准 = 股票基数（不是上一交易日快照）
+  const baseline = await buyPlanBaselineService.getBaseline(userId, stockCode).catch(() => null);
+  if (!baseline || String(baseline.status) !== BASELINE_STATUS.SET) {
+    return skipped('该股票还没有设置基数（基数建立后才会做持股对账）', { stockCode, tradeDate });
+  }
+  const baseQty = toNumber(baseline.baselineShareBalance);
+  // 未完成做T净额（正T未回卖记 +，反T未回买记 -；已转基数的记录不算）
+  const openAdjust = await buyPlanBaselineService
+    .computeOpenTAdjust(userId, stockCode, tradeDate)
+    .catch(() => 0);
 
   const tRows = await db
     .select({
@@ -199,12 +204,14 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
     checks.push({ code: 'HOLDING_FIELDS', label: '持仓字段完整性', status: 'PASS', level: 'NONE', detail: '持股数量与证券类型完整' });
   }
 
-  // 3) 上一快照：对账基准
-  if (!prevSnap) {
-    checks.push({ code: 'PREV_SNAPSHOT', label: '上一交易日快照', status: 'SKIP', level: 'MEDIUM', detail: '缺少上一交易日快照，无法建立对账基准' });
-  } else {
-    checks.push({ code: 'PREV_SNAPSHOT', label: '上一交易日快照', status: 'PASS', level: 'NONE', detail: `基准 ${toDateKey(prevSnap.snapshotDate)} 持股 ${toNumber(prevSnap.quantity)} 股` });
-  }
+  // 3) 股票基数：对账基准
+  checks.push({
+    code: 'BASELINE',
+    label: '股票基数',
+    status: 'PASS',
+    level: 'NONE',
+    detail: `基数余额 ${baseQty} 股（${String(baseline.baselineTradeDate).slice(0, 10)} 建立，来源 ${String(baseline.baselineSource)}）`,
+  });
 
   // 4) 当日快照：缺失时用股池数量兜底
   const currentQty = currentSnap ? toNumber(currentSnap.quantity) : (poolQty ?? 0);
@@ -222,10 +229,23 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
     .filter((row) => String(row.direction) === DOT_DIRECTION.SELL_FIRST)
     .reduce((sum, row) => sum + toNumber(row.openQty), 0);
   const tCount = tRows.length;
+  const adjustText = `${openAdjust >= 0 ? '+' : ''}${openAdjust}`;
   if (tCount > 0) {
-    checks.push({ code: 'T_RECORDS', label: '当日做T记录', status: 'PASS', level: 'NONE', detail: `已登记 ${tCount} 笔（买入 ${tBuyQty} 股 / 卖出 ${tSellQty} 股）` });
+    checks.push({
+      code: 'T_RECORDS',
+      label: '做T记录',
+      status: 'PASS',
+      level: 'NONE',
+      detail: `当日登记 ${tCount} 笔（买入 ${tBuyQty} 股 / 卖出 ${tSellQty} 股）；未完成做T合计 ${adjustText} 股`,
+    });
   } else {
-    checks.push({ code: 'T_RECORDS', label: '当日做T记录', status: 'SKIP', level: 'NONE', detail: '当日无做T记录' });
+    checks.push({
+      code: 'T_RECORDS',
+      label: '做T记录',
+      status: 'SKIP',
+      level: 'NONE',
+      detail: `当日无做T记录；未完成做T合计 ${adjustText} 股`,
+    });
   }
 
   // 6) 双向混做：同日正T + 反T 都有，提示核对
@@ -234,18 +254,42 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
   }
 
   // 7) 差额：核心对账项
-  const prevQty = prevSnap ? toNumber(prevSnap.quantity) : 0;
-  const expectedQty = prevQty + tBuyQty - tSellQty;
-  const residualQty = currentQty - expectedQty;
-  let suggestion = '持股数量与快照及做T记录一致';
+  //   差额     = 实际持股 − 基数            （相对基数的总变动，要解释的就是它）
+  //   未说明   = 差额 − 未回做T净额          （扣掉已登记的做T后还剩多少没来路）
+  //   平衡条件 = 未说明为 0
+  const deltaQty = currentQty - baseQty;
+  const expectedQty = baseQty + openAdjust;
+  const residualQty = deltaQty - openAdjust;
+  const sign = (value: number) => `${value > 0 ? '+' : ''}${value}`;
+  const formula = `基数 ${baseQty} 股 → 实际 ${currentQty} 股，差额 ${sign(deltaQty)} 股；`
+    + `未回做T ${sign(openAdjust)} 股`;
+  let suggestion = '持股变动已被基数和做T解释清楚';
   if (residualQty === 0) {
-    checks.push({ code: 'RESIDUAL', label: '数量对账', status: 'PASS', level: 'NONE', detail: `期望 ${expectedQty} 股，实际 ${currentQty} 股，完全平衡` });
+    checks.push({
+      code: 'RESIDUAL',
+      label: '数量对账',
+      status: 'PASS',
+      level: 'NONE',
+      detail: `${formula}，没有未说明的数量`,
+    });
   } else if (residualQty < 0) {
-    checks.push({ code: 'RESIDUAL', label: '数量对账', status: 'FAIL', level: 'HIGH', detail: `实际持股比期望少 ${Math.abs(residualQty)} 股，可能存在未登记的卖出` });
-    suggestion = `较期望少 ${Math.abs(residualQty)} 股，请在聊天窗回复新增交易（反T/减仓）`;
+    checks.push({
+      code: 'RESIDUAL',
+      label: '数量对账',
+      status: 'FAIL',
+      level: 'HIGH',
+      detail: `${formula}，还有 ${Math.abs(residualQty)} 股没说明（实际比「基数+做T」少），可能存在未登记的卖出/减仓`,
+    });
+    suggestion = `还有 ${Math.abs(residualQty)} 股没说明，请在聊天窗回复新增交易（反T/减仓）`;
   } else {
-    checks.push({ code: 'RESIDUAL', label: '数量对账', status: 'FAIL', level: 'HIGH', detail: `实际持股比期望多 ${residualQty} 股，可能存在未登记的买入或送转` });
-    suggestion = `较期望多 ${residualQty} 股，请在聊天窗回复新增交易（正T/加仓）`;
+    checks.push({
+      code: 'RESIDUAL',
+      label: '数量对账',
+      status: 'FAIL',
+      level: 'HIGH',
+      detail: `${formula}，还有 ${residualQty} 股没说明（实际比「基数+做T」多），可能存在未登记的买入/加仓`,
+    });
+    suggestion = `还有 ${residualQty} 股没说明，请在聊天窗回复新增交易（正T/加仓）`;
   }
 
   // 8) 停牌：不可做T
@@ -267,12 +311,27 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
         balanced: residualQty === 0,
         skipped: false,
         skipReason: '',
-        prev: prevSnap ? { snapshotDate: toDateKey(prevSnap.snapshotDate), quantity: prevQty } : null,
-        current: { snapshotDate: currentSnap ? toDateKey(currentSnap.snapshotDate) : null, quantity: currentQty, fromSnapshot: Boolean(currentSnap) },
+        /** 基准=股票基数（prev 为兼容老字段，含义同基数余额） */
+        baseline: {
+          baselineQty: toNumber(baseline.baselineQty),
+          shareBalance: baseQty,
+          tradeDate: String(baseline.baselineTradeDate).slice(0, 10),
+          source: String(baseline.baselineSource),
+        },
+        prev: { snapshotDate: String(baseline.baselineTradeDate).slice(0, 10), quantity: baseQty },
+        current: {
+          snapshotDate: currentSnap ? toDateKey(currentSnap.snapshotDate) : null,
+          quantity: currentQty,
+          fromSnapshot: Boolean(currentSnap),
+          /** 现价（给询问文案里的示例价兜底，没有操作记录均价时用它） */
+          latestPrice: toNumber(currentSnap?.latestPrice ?? holding.latestPrice),
+        },
         tRecords: {
           buyQty: tBuyQty,
           sellQty: tSellQty,
           count: tCount,
+          /** 未完成做T对持仓的净影响（正=多、负=少），对账口径就是它 */
+          openAdjust,
           rows: tRows.map((row) => ({
             direction: String(row.direction),
             openQty: toNumber(row.openQty),
@@ -280,7 +339,11 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
             openTime: row.openTime instanceof Date ? toDateKey(row.openTime) : String(row.openTime ?? ''),
           })),
         },
+        /** 差额 = 实际 − 基数（总变动） */
+        deltaQty,
+        /** 基数 + 未回做T（仅供展示，判定看 residualQty） */
         expectedQty,
+        /** 未说明 = 差额 − 未回做T */
         residualQty,
         checks,
         anomalies,

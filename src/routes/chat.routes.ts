@@ -13,6 +13,8 @@ export function registerChatRoutes(app: Hono) {
   router.post('/conversations', (c) => chatController.create(c));
   // 持股变动主动提示（个人复盘进入个股页时调用；静态路径无 :uuid 冲突）
   router.post('/proactive/holding-change', (c) => chatController.promptHoldingChange(c));
+  // 切股时作废上一只股票的待确认做T卡（避免串单 + 让切回时重新询问）
+  router.post('/proactive/invalidate-pending', (c) => chatController.invalidatePendingForStock(c));
   router.get('/conversations', (c) => chatController.list(c));
   router.get('/conversations/:uuid', (c) => chatController.detail(c));
   router.patch('/conversations/:uuid', (c) => chatController.update(c));

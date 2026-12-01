@@ -1,8 +1,10 @@
 import axios from 'axios';
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lte, ne, or } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { chatConversations, chatMessages } from '../db/schema.js';
+import { chatConversations, chatMessages, intradayTRecords } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
+import { formatLocalDateTime } from '../utils/doTCommon.js';
+import { doTRecordService } from './doTRecord.service.js';
 import { logger } from '../utils/logger.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { chatCapabilityRegistry, type ChatCapabilityCatalog } from './chatCapabilityRegistry.service.js';
@@ -17,6 +19,7 @@ import { chatWriteActionService } from './chatWriteAction.service.js';
 import { doTChatService } from './doTChat.service.js';
 import { doTHoldingChangeHintService } from './doTHoldingChangeHint.service.js';
 import { holdingReconcileService } from './holdingReconcile.service.js';
+import { checkDoTBatchMatchesDelta } from './doTDeltaGuard.service.js';
 import { trainingService } from './training.service.js';
 import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
 import type { ChatAskResult, ChatStreamHandlers } from '../modules/data-analysis/providers/chat.provider.js';
@@ -202,6 +205,15 @@ class ChatOrchestratorService {
       agentName: agent.modeName,
       modelName: model.modelName,
     });
+
+    // 「第 N 笔结束」这类纯指令：直接结束对应条件单，不必绕一圈大模型
+    const closeReply = await this.tryHandleCloseCommand({
+      userId, conv, assistant, question, started, handlers, model,
+    }).catch((error) => {
+      logger.warn(`[chat-orchestrator] 结束条件单指令处理失败: ${error?.message || error}`);
+      return null;
+    });
+    if (closeReply) return closeReply;
 
     /**
      * 总工作流入口（开关控制）：chat_master_workflow_key 非空时先跑总工作流，
@@ -756,15 +768,21 @@ class ChatOrchestratorService {
         if (tool?.formSchema) {
           const childInput = await aiWorkflowRunService.getRunInput(Number(childRun.id));
           // 多笔登记：intent 输出 records 数组时，确认卡按多记录形态渲染
-          const inputRecords = (childInput as any)?.records;
+          // 兼容历史/自由的键名：部分模型会把多笔放在 params.records 或 params.trades
+          const childParams = (childInput as any)?.params ?? null;
+          const inputRecords = [
+            (childInput as any)?.records,
+            childParams?.records,
+            childParams?.trades,
+          ].find((item) => Array.isArray(item) && item.length) as any[] | undefined;
           const hasHoldingContext = Boolean((childInput as any)?.holdingChangeContext);
-          let draftSource: any = (childInput as any)?.params ?? null;
+          let draftSource: any = childParams;
           if (Array.isArray(inputRecords) && inputRecords.length) {
             draftSource = {
               records: inputRecords.map((row: any) => (
                 hasHoldingContext ? { ...row, alreadyExecuted: true } : row
               )),
-              params: (childInput as any)?.params ?? null,
+              params: childParams,
             };
           }
           const prepared = await chatFormPrefillService.prepare({
@@ -1189,13 +1207,201 @@ class ChatOrchestratorService {
   }
 
   /**
+   * 解析「第 N 笔结束」这类纯指令
+   *
+   * 为什么只认纯指令：用户也可能说「第 2 笔结束了，另外再做一笔 26.5*800」，
+   * 这种混合语义交给大模型更稳；这里只处理「就一句话让某笔收工」的场景，
+   * 匹配不上就原样交回原有链路，行为不变。
+   */
+  private parseCloseCommand(text: string): { all: boolean; indexes: number[] } | null {
+    const compact = String(text ?? '').replace(/[\s,，。！!？?：:；;]/g, '');
+    if (!compact || compact.length > 20) return null;
+    const verb = '(?:结束|平了|平仓|撤了|撤销|取消|关了|关闭|不做了|没做|作废)';
+    // 全部结束：两笔都结束 / 全部结束 / 都关了吧
+    if (new RegExp(`^(?:把|将)?(?:这|那)?(?:两笔|三笔|全部|全都|所有|都|它们?)(?:条件单)?(?:都|全)?${verb}(?:了|掉)?(?:吧|啊)?$`).test(compact)) {
+      return { all: true, indexes: [] };
+    }
+    const matched = compact.match(new RegExp(`^(?:把|将)?(?:第)?([0-9一二三四五六七八九十两、和]+)(?:笔|条)?(?:都|全)?${verb}(?:了|掉)?(?:吧|啊)?$`));
+    if (!matched) return null;
+    const nums = matched[1]
+      .split(/[、和]/)
+      .flatMap((part) => part.match(/[0-9]+|[一二三四五六七八九十两]/g) ?? [])
+      .map(cnNumber)
+      .filter((n) => n > 0);
+    const all = /都|全/.test(compact.replace(matched[1], ''));
+    if (!nums.length && !all) return null;
+    return { all, indexes: [...new Set(nums)] };
+  }
+
+  /**
+   * 「第 N 笔结束」→ 直接结束对应的未完成条件单（ABANDONED），并立刻给出新的对账结论
+   *
+   * 返回 null 表示不是这类指令，调用方继续走原有链路。
+   */
+  private async tryHandleCloseCommand(params: {
+    userId: number;
+    conv: any;
+    assistant: any;
+    question: string;
+    started: number;
+    handlers: ChatStreamHandlers;
+    model: any;
+  }): Promise<ChatAskResult | null> {
+    const { userId, conv, assistant, question, started, handlers, model } = params;
+    const parsed = this.parseCloseCommand(question);
+    if (!parsed) return null;
+
+    // 找到最近一条还生效的持股变动询问：股票、复盘日、以及「第 N 笔」的顺序都记在上面
+    const recent = await chatService.getConversation(userId, conv.uuid, 50).catch(() => null);
+    const messages: any[] = recent?.messages ?? [];
+    const inquiry = [...messages].reverse().find((item: any) => {
+      const proactive = item?.orchestration?.proactive;
+      return proactive?.kind === 'holdingChange' && proactive?.invalidated !== true;
+    });
+    if (!inquiry) return null;
+
+    const proactive = inquiry.orchestration.proactive;
+    const stockCode = String(proactive.stockCode ?? '').trim();
+    const tradeDate = String(proactive.tradeDate ?? '').trim();
+    if (!/^\d{6}$/.test(stockCode) || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return null;
+
+    const stored: any[] = Array.isArray(proactive.openRecords) && proactive.openRecords.length
+      ? proactive.openRecords
+      : await this.listOpenDoTRecords(userId, stockCode, tradeDate);
+    if (!stored.length) return null;
+
+    const picked: Array<{ index: number; record: any }> = parsed.all
+      ? stored.map((record, index) => ({ index: index + 1, record }))
+      : parsed.indexes
+        .filter((index) => index <= stored.length)
+        .map((index) => ({ index, record: stored[index - 1] }));
+
+    const closedLabels: string[] = [];
+    const failures: string[] = [];
+    for (const item of picked) {
+      try {
+        await doTRecordService.closeRecord(userId, Number(item.record.id), {});
+        closedLabels.push(
+          `第 ${item.index} 笔（${item.record.direction === 'BUY_FIRST' ? '正T' : '反T'} `
+          + `${Number(item.record.openPrice).toFixed(2)} × ${item.record.openQty} 股）`,
+        );
+      } catch (error: any) {
+        failures.push(`第 ${item.index} 笔：${error?.message || '结束失败'}`);
+      }
+    }
+
+    let content: string;
+    if (!closedLabels.length) {
+      content = failures.length
+        ? `没能结束：${failures.join('；')}。`
+        : `现在只有 ${stored.length} 笔未完成的条件单，你说的编号不在里面。`;
+      content += '\n' + stored.map((record, index) => (
+        `${index + 1}. ${record.direction === 'BUY_FIRST' ? '正T' : '反T'} `
+        + `${Number(record.openPrice).toFixed(2)} × ${record.openQty} 股（剩余 ${record.remainingQty} 股）`
+      )).join('\n');
+    }
+
+    // 结束做T会改持股口径：重算对账 + 作废旧询问，再给一条新的结论
+    await holdingReconcileService.refresh(userId, stockCode, tradeDate).catch(() => null);
+    await chatService.invalidateHoldingChangeInquiry(userId, stockCode, tradeDate).catch(() => 0);
+
+    let orchestration: Record<string, any> = {
+      usedWorkflow: true,
+      route: { type: 'chat', targetKey: null, args: {} },
+    };
+
+    if (closedLabels.length) {
+      const context = await this.resolveHoldingInquiryContext(userId, tradeDate, stockCode);
+      content = `已结束${closedLabels.join('、')}。`;
+      if (failures.length) content += `\n另外还有 ${failures.length} 笔没结束成功：${failures.join('；')}。`;
+      if (!context) {
+        content += '\n现在没有未完成的条件单，持股已对平，不用再处理。';
+        orchestration.pipeline = this.appendPipelineResult(orchestration, content);
+      } else {
+        content += '\n\n' + await this.buildInquiryText(userId, context);
+        orchestration = {
+          ...orchestration,
+          pipeline: this.appendPipelineResult(orchestration, content),
+          proactive: {
+            kind: 'holdingChange',
+            stockCode,
+            stockName: context.stockName,
+            securityType: context.securityType,
+            tradeDate,
+            prevQty: context.baselineQty,
+            currentQty: context.currentQty,
+            baselineQty: context.baselineQty,
+            expectedQty: context.expectedQty,
+            openAdjust: context.openAdjust,
+            deltaQty: context.deltaQty,
+            direction: context.direction,
+            avgPrice: context.avgPrice,
+            suggestedQty: context.suggestedQty,
+            availableCash: null,
+            residualQty: context.residualQty,
+            openRecords: context.openRecords,
+            reviewUuid: null,
+          },
+        };
+      }
+    }
+
+    const durationMs = Date.now() - started;
+    this.streamText(content, handlers);
+    await chatService.finalize(assistant.uuid, Number(conv.id), {
+      content,
+      status: 'success',
+      durationMs,
+      contextSummary: { route: 'chat', targetKey: 'holdingCloseCommand' },
+      model,
+      orchestrationJson: orchestration,
+      routeType: 'chat',
+      routeKey: 'chat_holding_close',
+    });
+
+    logger.info(
+      `[chat-orchestrator] 结束条件单指令 user=${userId} stock=${stockCode} closed=${closedLabels.length} `
+      + `indexes=${picked.map((item) => item.index).join(',') || '-'}`,
+    );
+
+    return {
+      conversationUuid: conv.uuid,
+      messageUuid: assistant.uuid,
+      content,
+      status: 'success',
+      durationMs,
+      modelName: model?.modelName,
+    };
+  }
+
+  /** 询问文案：优先走 chat_new_trade_inquiry_v1（纯规则），失败时退化成纯数字文案 */
+  private async buildInquiryText(userId: number, context: Record<string, any>): Promise<string> {
+    try {
+      const outcome = await runWorkflow({
+        workflowKey: 'chat_new_trade_inquiry_v1',
+        userId,
+        triggerType: 'API',
+        input: { ...context },
+      });
+      const text = String((outcome?.output as any)?.content ?? '').trim();
+      if (text) return text;
+    } catch (error: any) {
+      logger.warn(`[chat-orchestrator] 询问文案生成失败: ${error?.message || error}`);
+    }
+    const sign = (value: number) => `${value > 0 ? '+' : ''}${value}`;
+    return `基数 ${context.baselineQty} 股 → 实际 ${context.currentQty} 股，差额 ${sign(context.deltaQty)} 股；`
+      + `未回做T ${sign(context.openAdjust)} 股，还有 ${Math.abs(context.residualQty)} 股没说明。`;
+  }
+
+  /**
    * 个人复盘：持股数量较上一交易日变动 → 聊天窗主动询问（多笔登记闭环）
    *
    * 新口径（对账驱动）：
    *   1) 页面先跑 stock_reconcile_v1，把「上一快照 + 已登记做T」与最新持股的差额落库；
    *   2) 失衡时调用本方法，用 chat_new_trade_inquiry_v1 生成总结文案（不带确认卡）；
    *   3) 用户回复「做T N笔 ...」后由 chat_master_v1 v4 解析成多笔并渲染 N 张表单；
-   *   4) 确认落库后 holdingReconcileService.markResolved 把对账行置 RESOLVED。
+   *   4) 确认落库后写节点按新记录重跑对账（holdingReconcileService.refresh），
+   *      对不上就如实留在 UNBALANCED，下次进页面按新差额再问一次。
    *
    * 去重（不再依赖 approval）：
    *   - 总结消息之后没有用户消息 → 复用原总结消息（刷新后不重复推送）；
@@ -1227,12 +1433,37 @@ class ChatOrchestratorService {
     const conv = await chatService.getConversationMeta(userId, conversationUuid);
     if (!conv) throw new Error('会话不存在或已删除');
 
-    // 当日去重：找最后一条同股同日的持股变动主动消息
     const recent = await chatService.getConversation(userId, conversationUuid, 50);
     const messages: any[] = recent.messages || [];
+
+    // 待确认卡优先：卡还挂着就先把卡恢复给用户，避免重复生成一条新的询问。
+    // 关键：卡必须属于当前这只股票，否则切股时会把别股的卡捞出来接着做。
+    const pendingCard = [...messages].reverse().find((item: any) => {
+      if (item.status !== 'waiting_approval') return false;
+      if (!item?.orchestration?.confirmation?.approvalId) return false;
+      if (item?.orchestration?.confirmation?.toolKey !== WRITE_DOT_TOOL_KEY) return false;
+      if (!this.orchestrationMentionsStock(item?.orchestration ?? null, stockCode)) return false;
+      // 卡上的交易日（能读到时）必须与本次复盘日一致，避免把隔日的旧卡捞出来继续做
+      const cardDate = this.confirmationTradeDate(item?.orchestration ?? null);
+      return !cardDate || cardDate === String(tradeDate);
+    });
+    if (pendingCard) {
+      return {
+        triggered: true,
+        handled: true,
+        reason: '该股票当日做T登记待确认',
+        conversationUuid: conv.uuid,
+        messageUuid: pendingCard.uuid,
+        content: pendingCard.content,
+        confirmation: pendingCard.orchestration?.confirmation,
+      };
+    }
+
+    // 当日去重：找最后一条同股同日的持股变动主动消息
     const existingList = messages.filter((item: any) => {
       const proactive = item?.orchestration?.proactive;
       return proactive?.kind === 'holdingChange'
+        && proactive?.invalidated !== true
         && String(proactive?.stockCode ?? '') === String(stockCode)
         && String(proactive?.tradeDate ?? '') === String(tradeDate);
     });
@@ -1254,27 +1485,29 @@ class ChatOrchestratorService {
         };
       }
 
-      // 已回复且有做T确认卡待处理：返回 triggered，前端才会恢复卡片且不写本地标记
-      const pendingCard = [...messages].reverse().find((item: any) => (
-        item.status === 'waiting_approval'
-        && item?.orchestration?.confirmation?.approvalId
-        && item?.orchestration?.confirmation?.toolKey === WRITE_DOT_TOOL_KEY
-        && new Date(item.createdAt).getTime() > existingAt
-      ));
-      if (pendingCard) {
-        return {
-          triggered: true,
-          handled: true,
-          reason: '该股票当日做T登记待确认',
-          conversationUuid: conv.uuid,
-          messageUuid: pendingCard.uuid,
-          content: pendingCard.content,
-          confirmation: pendingCard.orchestration?.confirmation,
-        };
-      }
+      // 差额变了说明「上次的询问已经过期」：典型场景是登记完发现仍对不平、
+      // 或者把某条做T 记录删掉后持股重新失衡，此时必须按新的差额再问一次。
+      const latestReconcile = await holdingReconcileService
+        .getLatest(userId, stockCode, tradeDate)
+        .catch(() => null);
+      const latestResidual = latestReconcile && String(latestReconcile.status) !== 'SKIPPED'
+        ? Number(latestReconcile.residualQty)
+        : null;
+      const previousResidual = Number(existing?.orchestration?.proactive?.residualQty);
+      // 老消息可能没记差额，缺失时不判定为过期，避免历史会话被反复追问
+      const staleInquiry = latestResidual !== null
+        && latestResidual !== 0
+        && Number.isFinite(previousResidual)
+        && previousResidual !== latestResidual;
 
-      // 已回复且无待处理卡：视为已处理（确认完成 / 回复不用登记）
-      return { triggered: false, handled: true, reason: '该股票当日持股变动已处理' };
+      if (!staleInquiry) {
+        // 已回复、差额也没变：视为已处理（确认完成 / 回复不用登记）
+        return { triggered: false, handled: true, reason: '该股票当日持股变动已处理' };
+      }
+      logger.info(
+        `[chat-orchestrator] 持股差额变化，重新询问 stock=${stockCode} date=${tradeDate} `
+        + `old=${previousResidual} new=${latestResidual}`,
+      );
     }
 
     // 组装询问上下文：优先对账结果（更贴合新口径），缺失时回退旧检测
@@ -1306,9 +1539,11 @@ class ChatOrchestratorService {
     }
 
     const absResidual = Math.abs(context.residualQty);
-    const fallbackContent = `检测到 ${context.stockName}（${context.stockCode}）${tradeDate} 持股 ${context.prevQty} → ${context.currentQty} 股，`
-      + `已登记做T 买入 ${context.tBuyQty} 股 / 卖出 ${context.tSellQty} 股，仍差 ${absResidual} 股未说明。\n`
-      + '请回复这次新增交易怎么做、做几笔，例如：做T 0.882*5800。不是做T 请回复「不用登记」。';
+    const sign = (value: number) => `${value > 0 ? '+' : ''}${value}`;
+    const fallbackContent = `检测到 ${context.stockName}（${context.stockCode}）${tradeDate} 持股和基数对不上：`
+      + `基数 ${context.baselineQty} 股 → 实际 ${context.currentQty} 股，差额 ${sign(context.deltaQty)} 股；`
+      + `未回做T ${sign(context.openAdjust)} 股，还有 ${absResidual} 股没说明。\n`
+      + `请回复这 ${absResidual} 股怎么做、做几笔，例如：做T 0.882*5800。不是做T 请回复「不用登记」。`;
     const content = String(inquiryOut.content ?? '').trim() || fallbackContent;
 
     const agent = await chatService.resolveAgent();
@@ -1327,12 +1562,18 @@ class ChatOrchestratorService {
         tradeDate,
         prevQty: context.prevQty,
         currentQty: context.currentQty,
-        deltaQty: context.currentQty - context.prevQty,
+        // 对账口径：基数 + 未完成做T = 应有；deltaQty 保留为「实际 − 基数」
+        baselineQty: context.baselineQty,
+        expectedQty: context.expectedQty,
+        openAdjust: context.openAdjust,
+        deltaQty: context.currentQty - context.baselineQty,
         direction: inquiryOut.direction ?? context.direction,
         avgPrice: context.avgPrice,
         suggestedQty: inquiryOut.suggestedQty ?? context.suggestedQty,
         availableCash: inquiryOut.availableCash ?? null,
         residualQty: context.residualQty,
+        // 「第 N 笔」的编号来源：用户回「第2笔结束」时按这个顺序解析
+        openRecords: context.openRecords,
         reviewUuid: params.reviewUuid ?? null,
       },
     };
@@ -1358,6 +1599,176 @@ class ChatOrchestratorService {
   }
 
   /**
+   * 判断一条消息的编排信息是否属于指定股票。
+   * 做T 确认卡的股票代码可能在 route.args.records[]、route.args.stockCode、
+   * proactive.stockCode 或确认草稿里，全部兼容。
+   */
+  /** 从确认卡草稿里取交易日（取不到返回空串，表示不做日期校验） */
+  private confirmationTradeDate(orch: Record<string, any> | null): string {
+    const o = orch ?? {};
+    const confirmation = o?.confirmation ?? {};
+    const draft = confirmation?.draft ?? confirmation?.params ?? null;
+    const rows: any[] = Array.isArray(draft?.records)
+      ? draft.records
+      : (draft && typeof draft === 'object' ? [draft] : []);
+    const routeRecords = o?.route?.args?.records;
+    if (Array.isArray(routeRecords)) rows.push(...routeRecords);
+    for (const row of rows) {
+      const matched = String(row?.openTime ?? '').match(/^(\d{4}-\d{2}-\d{2})/);
+      if (matched) return matched[1];
+    }
+    return '';
+  }
+
+  private orchestrationMentionsStock(orch: Record<string, any> | null, stockCode: string): boolean {
+    const target = String(stockCode ?? '').trim();
+    if (!/^\d{6}$/.test(target)) return false;
+    const o = orch ?? {};
+    const codes: string[] = [];
+    const push = (v: any) => {
+      const s = String(v ?? '').trim();
+      if (/^\d{6}$/.test(s)) codes.push(s);
+    };
+    push(o?.proactive?.stockCode);
+    push(o?.route?.args?.stockCode);
+    const records = o?.route?.args?.records;
+    if (Array.isArray(records)) records.forEach((r: any) => push(r?.stockCode));
+    const draft = o?.confirmation?.draft ?? o?.confirmation?.params;
+    if (draft && typeof draft === 'object') {
+      push(draft.stockCode);
+      if (Array.isArray(draft.records)) draft.records.forEach((r: any) => push(r?.stockCode));
+    }
+    return codes.includes(target);
+  }
+
+  /**
+   * 切换个股时作废「上一只股票」遗留的待确认做T卡与主动询问。
+   *
+   * 为什么要显式作废：
+   *   - 聊天会话全局共用，卡片恢复只看 waiting_approval 不看股票 → 切股会串单；
+   *   - 审批可能已超时（EXPIRED）但消息仍是 waiting_approval，只靠审批超时清不掉卡片。
+   * 本方法把该股的待确认卡收敛成 cancelled（历史留痕不删），并给主动询问打
+   * invalidated 标记，让去重不再认为「已处理」——切回来时重新询问、重新输入。
+   */
+  async invalidatePendingForStock(params: {
+    userId: number;
+    conversationUuid: string;
+    stockCode: string;
+  }): Promise<{ cancelled: number; inquiryInvalidated: number }> {
+    const { userId, conversationUuid, stockCode } = params;
+    if (!/^\d{6}$/.test(stockCode)) return { cancelled: 0, inquiryInvalidated: 0 };
+    const conv = await chatService.getConversationMeta(userId, conversationUuid);
+    if (!conv) return { cancelled: 0, inquiryInvalidated: 0 };
+
+    const recent = await chatService.getConversation(userId, conversationUuid, 50);
+    const messages: any[] = recent.messages || [];
+    let cancelled = 0;
+
+    for (const item of messages) {
+      if (item.role !== 'assistant' || item.status !== 'waiting_approval') continue;
+      const orch = this.safeParse(item.orchestration) ?? {};
+      if (!this.orchestrationMentionsStock(orch, stockCode)) continue;
+
+      const confirmation = orch.confirmation ?? {};
+      const approvalId = Number(confirmation.approvalId);
+      if (approvalId) {
+        if (confirmation.kind === 'workflow') {
+          try {
+            const approval = await aiWorkflowApprovalService.getById(approvalId);
+            if (approval?.status === 'PENDING') {
+              await aiWorkflowApprovalService.decide(
+                approvalId,
+                { id: Number(userId), role: '' },
+                'REJECT',
+                '切换股票，作废未确认的做T登记',
+              );
+              await resumeRunAndAncestors(approval.runId).catch(() => null);
+            }
+          } catch (error: any) {
+            logger.warn(`[chat-orchestrator] 切股作废审批失败 id=${approvalId}: ${error?.message || error}`);
+          }
+        } else {
+          await chatWriteActionService.reject(userId, approvalId).catch(() => null);
+        }
+      }
+
+      await chatService.updateMessageOrchestration(userId, String(item.uuid), {
+        content: '已作废：切换股票后未确认的做T登记，请重新输入',
+        status: 'cancelled',
+        orchestrationJson: {
+          ...orch,
+          confirmation: { ...confirmation, status: 'cancelled' },
+          cancelledReason: 'SWITCH_STOCK',
+        },
+      });
+      cancelled += 1;
+    }
+
+    // 该股主动询问打失效标记：切回来时不再复用旧卡，重新发一条询问
+    let inquiryInvalidated = 0;
+    for (const item of messages) {
+      const orch = this.safeParse(item.orchestration) ?? {};
+      const proactive = orch.proactive;
+      if (proactive?.kind !== 'holdingChange') continue;
+      if (String(proactive.stockCode ?? '') !== String(stockCode)) continue;
+      if (proactive.invalidated) continue;
+      await chatService.updateMessageOrchestration(userId, String(item.uuid), {
+        orchestrationJson: { ...orch, proactive: { ...proactive, invalidated: true } },
+      });
+      inquiryInvalidated += 1;
+    }
+
+    if (cancelled || inquiryInvalidated) {
+      logger.info(`[chat-orchestrator] 切股作废 user=${userId} stock=${stockCode} cards=${cancelled} inquiries=${inquiryInvalidated}`);
+    }
+    return { cancelled, inquiryInvalidated };
+  }
+
+  /**
+   * 当前未完成的条件单（未平仓做T），顺序即询问文案里的「第 1 笔 / 第 2 笔」
+   *
+   * 为什么按 open_time 升序：用户是按登记先后认笔数的，按 id/时间倒序会让编号每天乱跳。
+   * 已转基数的记录不算（它们已经并入基数，不再是被挂起的条件单）。
+   */
+  private async listOpenDoTRecords(userId: number, stockCode: string, tradeDate: string) {
+    const rows = await getDb()
+      .select({
+        id: intradayTRecords.id,
+        direction: intradayTRecords.direction,
+        openPrice: intradayTRecords.openPrice,
+        openQty: intradayTRecords.openQty,
+        closeQty: intradayTRecords.closeQty,
+        openTime: intradayTRecords.openTime,
+      })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        eq(intradayTRecords.stockCode, stockCode),
+        isNull(intradayTRecords.deletedAt),
+        isNull(intradayTRecords.baselineConvertedAt),
+        inArray(intradayTRecords.status, ['OPEN', 'PARTIAL']),
+        lte(intradayTRecords.tradeDate, new Date(`${tradeDate}T23:59:59`)),
+        // 网格交易没有定量、不计入做T数，不列为「挂着的条件单」（避免被「第N笔结束」误操作）
+        or(isNull(intradayTRecords.triggerMode), ne(intradayTRecords.triggerMode, 'GRID')),
+      ))
+      .orderBy(asc(intradayTRecords.openTime), asc(intradayTRecords.id));
+
+    return rows.map((row) => {
+      const openQty = Number(row.openQty) || 0;
+      const closeQty = Number(row.closeQty) || 0;
+      return {
+        id: Number(row.id),
+        direction: String(row.direction),
+        openPrice: Number(row.openPrice) || 0,
+        openQty,
+        closeQty,
+        remainingQty: Math.max(0, openQty - closeQty),
+        openTime: formatLocalDateTime(row.openTime) ?? '',
+      };
+    });
+  }
+
+  /**
    * 组装「新增交易询问」入参：对账结果优先，旧持股变动检测兜底
    * 返回 null 表示既无失衡也无净变动。
    */
@@ -1374,7 +1785,26 @@ class ChatOrchestratorService {
     currentQty: number;
     tBuyQty: number;
     tSellQty: number;
+    /** 基数余额（对账基准） */
+    baselineQty: number;
+    /** 未完成做T净额（正=多、负=少） */
+    openAdjust: number;
+    /** 差额 = 实际 − 基数（总变动） */
+    deltaQty: number;
+    /** 基数 + 未完成做T（仅展示） */
+    expectedQty: number;
+    /** 未说明 = 差额 − 未完成做T */
     residualQty: number;
+    /** 当前未完成的条件单（顺序即「第N笔」的编号） */
+    openRecords: Array<{
+      id: number;
+      direction: string;
+      openPrice: number;
+      openQty: number;
+      closeQty: number;
+      remainingQty: number;
+      openTime: string;
+    }>;
     direction: string | null;
     avgPrice: number;
     sellableQty: number;
@@ -1392,16 +1822,26 @@ class ChatOrchestratorService {
       const residualQty = Number(reconcile.residualQty);
       const absResidual = Math.abs(residualQty);
       const securityType = String(resultJson.securityType || hint?.securityType || 'STOCK');
-      const avgPrice = Number(hint?.avgPrice ?? 0) || 0;
+      // 示例价：优先操作记录均价，其次当日现价（没有快照差值时 hint 会是空）
+      const avgPrice = Number(hint?.avgPrice ?? 0) || Number(resultJson.current?.latestPrice ?? 0) || 0;
+      const baselineQty = Number(
+        resultJson.baseline?.shareBalance ?? reconcile.prevQty ?? 0,
+      );
+      const openRecords = await this.listOpenDoTRecords(userId, stockCode, tradeDate);
       return {
         stockCode,
         stockName: String(reconcile.stockName || hint?.stockName || stockCode),
         securityType,
         tradeDate,
-        prevQty: Number(reconcile.prevQty ?? 0),
+        prevQty: baselineQty,
         currentQty: Number(reconcile.currentQty ?? 0),
         tBuyQty: Number(reconcile.tBuyQty ?? 0),
         tSellQty: Number(reconcile.tSellQty ?? 0),
+        baselineQty,
+        openAdjust: Number(resultJson.tRecords?.openAdjust ?? 0),
+        openRecords,
+        deltaQty: Number(resultJson.deltaQty ?? (Number(reconcile.currentQty ?? 0) - baselineQty)),
+        expectedQty: Number(reconcile.expectedQty ?? 0),
         residualQty,
         direction: residualQty > 0 ? 'BUY_FIRST' : 'SELL_FIRST',
         avgPrice,
@@ -1410,24 +1850,13 @@ class ChatOrchestratorService {
       };
     }
 
-    if (!hint || !hint.eligible) return null;
-    const signedResidual = hint.deltaQty - Math.sign(hint.deltaQty) * hint.registeredQty;
-    if (signedResidual === 0) return null;
-    return {
-      stockCode: hint.stockCode,
-      stockName: hint.stockName,
-      securityType: hint.securityType,
-      tradeDate: hint.tradeDate,
-      prevQty: hint.prevQty,
-      currentQty: hint.currentQty,
-      tBuyQty: hint.direction === 'BUY_FIRST' ? hint.registeredQty : 0,
-      tSellQty: hint.direction === 'SELL_FIRST' ? hint.registeredQty : 0,
-      residualQty: signedResidual,
-      direction: hint.direction,
-      avgPrice: hint.avgPrice,
-      sellableQty: hint.sellableQty,
-      suggestedQty: hint.suggestedQty,
-    };
+    // 对账不可用（没有基数 / 工作流失败）时不再回退「上一快照差值」口径：
+    // 那套口径和基数口径会给出两个不同的差额，用户只会更懵；宁可这次不问。
+    logger.info(
+      `[chat-orchestrator] 无可用对账结果，跳过持股询问 stock=${stockCode} date=${tradeDate} `
+      + `status=${reconcile?.status ?? 'none'}`,
+    );
+    return null;
   }
 
   /**
@@ -1513,6 +1942,15 @@ class ChatOrchestratorService {
       const preview = await doTChatService.previewDraft(Number(userId), params.payload);
       if (!preview?.feasible) {
         throw new Error(preview?.reason || '当前做T 方案不可行，请调整后再确认');
+      }
+      // 与工作流确认卡同一口径：这批记录解释不了持股差额就不写，卡片保留
+      const payloadAny = params.payload as any;
+      const guardRows = Array.isArray(payloadAny?.records)
+        ? payloadAny.records
+        : (payloadAny?.stockCode && payloadAny?.openQty ? [payloadAny] : []);
+      if (guardRows.length) {
+        const guard = await checkDoTBatchMatchesDelta(Number(userId), guardRows);
+        if (!guard.ok) throw new Error(guard.message || '这批登记和持股对不上，请调整后再提交');
       }
     }
 
@@ -1607,6 +2045,35 @@ class ChatOrchestratorService {
       }
       await aiWorkflowApprovalService.setDecisionPayload(approvalId, decisionPayload);
     }
+
+    // 做T 登记：在「消费审批」之前，把写节点要跑的整套校验（批次对账 → 交易日/停牌 →
+    // 可卖底仓 → 重复笔）先跑一遍，只校验不落库。
+    // 为什么必须在 decide 之前：审批一旦改成 APPROVED 就作废，写节点再报错，用户改完也没法重提
+    // （run 1961 的「两笔完全相同」、run 2305 的「可卖底仓不足」都是这么把确认卡烧掉的）。
+    if (String(orchestration?.confirmation?.toolKey ?? '') === WRITE_DOT_TOOL_KEY) {
+      const hasPayload = Boolean(payload && typeof payload === 'object' && Object.keys(payload).length);
+      try {
+        const childInput = await aiWorkflowRunService.getRunInput(Number(approval.runId)).catch(() => null);
+        // 运行时 import：写 handler 会牵到对账/引擎一侧，静态导入容易踩循环依赖的 TDZ
+        const { precheckDotWrite } = await import('../modules/ai-workflow/handlers/dotRecordWrite.handler.js');
+        await precheckDotWrite({
+          userId: Number(userId),
+          runId: Number(approval.runId),
+          input: (childInput as Record<string, any> | null) ?? null,
+        });
+      } catch (error: any) {
+        // 卡片保留 + 回写这次填的草稿：刷新页面也能回显上次输入，改完就在原卡片重提
+        if (hasPayload) {
+          await chatService.updateMessageOrchestration(userId, messageUuid, {
+            orchestrationJson: {
+              ...orchestration,
+              confirmation: { ...(orchestration.confirmation ?? {}), draft: payload },
+            },
+          }).catch(() => null);
+        }
+        throw error;
+      }
+    }
     await aiWorkflowApprovalService.decide(approvalId, actor, 'APPROVE', comment ?? null);
     const resumed = await resumeRunAndAncestors(approval.runId);
     if (resumed.error && !resumed.run) throw new Error(resumed.error);
@@ -1639,7 +2106,10 @@ class ChatOrchestratorService {
       content = this.extractWorkflowReply(output) || '已执行完成';
       messageStatus = 'success';
     } else {
-      content = `执行失败：${refreshedParent?.errorMessage || parentStatus || '未知状态'}`;
+      const cleanError = this.cleanWorkflowError(
+        String(refreshedParent?.errorMessage || parentStatus || '未知状态'),
+      );
+      content = `执行失败：${cleanError}`;
       messageStatus = 'error';
     }
 
@@ -1653,7 +2123,31 @@ class ChatOrchestratorService {
         pipeline: this.appendPipelineResult(orchestration, content),
       },
     });
+    // 执行失败不能伪装成 code=0：前端会因为「成功」把确认卡关掉，
+    // 用户既看不到失败原因，也丢了刚才填的内容。抛回接口层让它变成业务错误，
+    // 前端收到非 0 → 弹错误提示 + 保留确认卡（表单里的上次输入原样还在）。
+    if (messageStatus === 'error') throw new Error(content.replace(/^执行失败：/, ''));
     return { status: messageStatus, content };
+  }
+
+  /**
+   * 剥掉引擎层层包装的报错前缀，只留人话部分
+   *
+   * 典型形态：
+   *   "子工作流 chat_dot_confirm_v1 执行失败（runId=1，status=FAILED）：[1001] INVALID_INPUT: 这批登记和持股对不上…"
+   * 用户只需要最后那句。最多剥三层，防止异常串套娃。
+   */
+  private cleanWorkflowError(raw: string): string {
+    let text = String(raw ?? '').trim();
+    for (let i = 0; i < 3; i += 1) {
+      const next = text
+        .replace(/^子工作流[^：]*执行失败[^：]*：\s*/, '')
+        .replace(/^\[\d+\]\s*[A-Z_]+:\s*/, '')
+        .trim();
+      if (next === text) break;
+      text = next;
+    }
+    return text || '执行失败';
   }
 
   /** 从写 handler 结果生成确认后的简短文案 */
@@ -1683,6 +2177,15 @@ class ChatOrchestratorService {
       return null;
     }
   }
+}
+
+/** 中文/阿拉伯数字 → 数字（只覆盖「第几笔」会用到的范围） */
+function cnNumber(token: string): number {
+  const map: Record<string, number> = {
+    一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+  };
+  if (/^\d+$/.test(token)) return Number(token);
+  return map[token] ?? 0;
 }
 
 export const chatOrchestratorService = new ChatOrchestratorService();

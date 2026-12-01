@@ -6,7 +6,7 @@
  *   2) 正T、倒T 不直接改基数，检测时按「未完成做T的 (open_qty - close_qty)」动态折算；
  *   3) 用户可手动把某笔成交或某笔做T记录转为基数（MANUAL / T_RECORD）。
  */
-import { and, desc, eq, inArray, isNull, lte } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lte, ne, or } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { stockBaselines, intradayTRecords, stockPool } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
@@ -20,6 +20,19 @@ import { DOT_DIRECTION, DOT_STATUS } from '../constants/doTParams.js';
 
 /** 基数行（drizzle 推导类型别名，避免各处重复写） */
 export type StockBaselineRow = typeof stockBaselines.$inferSelect;
+
+/**
+ * 做T数口径：排除网格交易（trigger_mode = 'GRID'）。
+ *
+ * 网格没有「定量」—— 它是一组按档位反复买卖的规则，open_qty 只是某档的买入股数，
+ * 不是一笔待平仓的做T计划，也不计入做T数。
+ * trigger_mode 为 NULL 的是普通做T记录，必须保留。
+ * 与前端复盘条件单的 EXCLUDED_MODES 同一口径。
+ */
+const notGridCondition = () => or(
+  isNull(intradayTRecords.triggerMode),
+  ne(intradayTRecords.triggerMode, 'GRID'),
+);
 
 /** 写入基数入参 */
 export interface UpsertBaselineInput {
@@ -187,6 +200,8 @@ export const buyPlanBaselineService = {
         isNull(intradayTRecords.deletedAt),
         // 已转基数的记录不再参与折算，避免基数与做T数重复计算
         isNull(intradayTRecords.baselineConvertedAt),
+        // 网格没有定量，不计入做T数
+        notGridCondition(),
       ));
 
     return rows.reduce((sum, row) => {
@@ -319,6 +334,8 @@ export const buyPlanBaselineService = {
         inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
         isNull(intradayTRecords.deletedAt),
         isNull(intradayTRecords.baselineConvertedAt),
+        // 网格没有定量，不计入做T数（也不出现在「做T持股」列表里）
+        notGridCondition(),
       ))
       .orderBy(desc(intradayTRecords.tradeDate), desc(intradayTRecords.openTime));
 

@@ -2058,8 +2058,10 @@ export const intradayTRecords = mysqlTable('intraday_t_records', {
  *
  * 按「用户 + 股票 + 复盘日」保存一次对账结果：
  *   上一交易日快照数量 + 当日正T首腿买入 - 当日反T首腿卖出 = 最新持有数量
- * result_json 保留全部检查项与异常明细，供页面标签与排查；
- * RESOLVED 表示用户已完成多笔登记，后续重复检查不再覆盖该状态。
+ * result_json 保留全部检查项与异常明细，供页面标签与排查。
+ * 状态始终以最近一次重算为准（BALANCED / UNBALANCED / SKIPPED）：
+ * 做T 记录被删除或追加后必须能回到 UNBALANCED，页面才会重新提示补录；
+ * RESOLVED 仅作为历史「人工标记已处理」保留，不再阻止重算覆盖。
  */
 export const stockReconcileChecks = mysqlTable('stock_reconcile_checks', {
   id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
@@ -2070,9 +2072,12 @@ export const stockReconcileChecks = mysqlTable('stock_reconcile_checks', {
   stockName: varchar('stock_name', { length: 32 }).notNull().default(''),
   /** 复盘日 */
   tradeDate: date('trade_date', { mode: 'string' }).notNull(),
-  /** 上一交易日快照日期 */
+  /**
+   * 对账基准日期（2026-11-30 起 = 股票基数建立日；历史行是上一快照日期）
+   * 列名沿用 prev_* 是为了零迁移，语义见 holdingReconcile.handler 的 BASELINE 检查项。
+   */
   prevSnapshotDate: date('prev_snapshot_date', { mode: 'string' }),
-  /** 上一交易日快照数量 */
+  /** 对账基准数量（现在 = 基数余额 baseline_share_balance；历史行是上一快照数量） */
   prevQty: int('prev_qty').notNull().default(0),
   /** 当日最新持有数量 */
   currentQty: int('current_qty').notNull().default(0),

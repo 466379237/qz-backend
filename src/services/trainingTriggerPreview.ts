@@ -129,19 +129,6 @@ export function previewIntradayTriggers(
       continue;
     }
 
-    if (order.mode === 'rise_sell') {
-      const target = numOrNull(order.targetPrice) ?? numOrNull(p.targetPrice);
-      if (!target) continue;
-      for (const bar of bars) {
-        if (bar.high >= target) {
-          // 跳空高开按更优开盘价（与 engine 的 max(open, target) 一致）
-          hints.push(buildHint(order.id, order.mode, 'sell', bar, Math.max(bar.open, target), stockCode));
-          break;
-        }
-      }
-      continue;
-    }
-
     if (order.mode === 'pullback_sell') {
       // monitorPrice 在 engine 中存于 target_price；anchorPrice>0 表示已开始跟踪最高价
       const monitor = numOrNull(order.targetPrice);

@@ -176,6 +176,8 @@ export function formatDoTRecord(row: any) {
     triggerPct: nullableNum(row.triggerPct),
     triggerTargetPrice: nullableNum(row.triggerTargetPrice),
     trainingOrderId: row.trainingOrderId ? Number(row.trainingOrderId) : null,
+    /** 已转为基数的时间；非空表示这笔做T数已并入基数，前端不再给「转换」入口 */
+    baselineConvertedAt: formatLocalDateTime(row.baselineConvertedAt),
     note: row.note ?? null,
     createdAt: formatLocalDateTime(row.createdAt),
     updatedAt: formatLocalDateTime(row.updatedAt),

@@ -179,6 +179,29 @@ export const chatController = {
     }
   },
 
+  /** POST /api/v1/chat/proactive/invalidate-pending 切股时作废上一只股票的待确认做T卡 */
+  async invalidatePendingForStock(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json().catch(() => ({}));
+      const conversationUuid = String(body?.conversationUuid ?? '').trim();
+      const stockCode = String(body?.stockCode ?? '').trim();
+
+      if (!conversationUuid) return c.json(fail(1001, '会话 uuid 不能为空'));
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, 'stockCode 需为 6 位数字'));
+
+      const data = await chatOrchestratorService.invalidatePendingForStock({
+        userId,
+        conversationUuid,
+        stockCode,
+      });
+      return c.json(success(data));
+    } catch (error: any) {
+      logger.error('切股作废待确认卡失败:', error?.message || error);
+      return c.json(fail(bizCode(error?.message || ''), error?.message || '切股作废失败'));
+    }
+  },
+
   /** POST /api/v1/chat/conversations/:uuid/confirmations/:approvalId 确认/取消挂起的工作流 */
   async confirm(c: Context) {
     try {

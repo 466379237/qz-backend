@@ -12,10 +12,10 @@ import { DOT_DIRECTION } from '../constants/doTParams.js';
  * 为什么需要：
  *   个人复盘页需要感知「今日持股数量较上一交易日多了/少了多少」，由工作流判断
  *   多=正T（BUY_FIRST）、少=反T（SELL_FIRST），再在全局聊天窗主动询问是否登记首腿。
- *   既有 doTSellHintService 只覆盖「卖出/减少」，buyPlanDetect 又依赖操作记录，
- *   纯持股快照差值的变化没有任何入口，因此单独提供一份双向检测。
+ *   buyPlanDetect 依赖操作记录且只覆盖买入侧，纯持股快照差值的变化没有入口，
+ *   因此单独提供一份双向检测（聊天窗询问的唯一数据源）。
  *
- * 数据来源（与 doTSellHintService 同源）：
+ * 数据来源：
  *   1) operation_records 的「证券买入/证券卖出」成交（有价格/时间，最准确）；
  *   2) 未导入操作记录时，用 holding_snapshots 相邻两次持股数差值推断，
  *      价格按当日快照现价估算（用户可在确认卡片里改）。

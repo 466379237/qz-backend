@@ -1,5 +1,5 @@
 {
-  "fetchedAt": "2026-11-30 10:03:40",
+  "fetchedAt": "2026-11-30 14:36:45",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
@@ -7,33 +7,33 @@
       "sectorCode": "BK1408",
       "stocks": [
         {
+          "code": "920220",
+          "name": "朗信电气",
+          "changePct": 29.99,
+          "analysis": null
+        },
+        {
           "code": "920092",
           "name": "汉鑫科技",
           "changePct": 29.97,
           "analysis": null
         },
         {
-          "code": "300047",
-          "name": "天源迪科",
-          "changePct": 20,
+          "code": "920593",
+          "name": "鼎智科技",
+          "changePct": 29.94,
           "analysis": null
         },
         {
-          "code": "300695",
-          "name": "兆丰股份",
-          "changePct": 20,
+          "code": "300873",
+          "name": "海晨股份",
+          "changePct": 20.02,
           "analysis": null
         },
         {
-          "code": "300843",
-          "name": "胜蓝股份",
-          "changePct": 20,
-          "analysis": null
-        },
-        {
-          "code": "688827",
-          "name": "钶锐锶",
-          "changePct": 20,
+          "code": "300339",
+          "name": "润和软件",
+          "changePct": 20.01,
           "analysis": null
         }
       ],
@@ -44,33 +44,33 @@
       "sectorCode": "BK1215",
       "stocks": [
         {
+          "code": "688205",
+          "name": "德科立",
+          "changePct": 16.1,
+          "analysis": null
+        },
+        {
           "code": "920249",
           "name": "利尔达",
-          "changePct": 16.98,
+          "changePct": 15.34,
           "analysis": null
         },
         {
-          "code": "603220",
-          "name": "中贝通信",
-          "changePct": 10.03,
+          "code": "300563",
+          "name": "神宇股份",
+          "changePct": 13.9,
           "analysis": null
         },
         {
-          "code": "002281",
-          "name": "光迅科技",
-          "changePct": 10.01,
+          "code": "688313",
+          "name": "仕佳光子",
+          "changePct": 13.08,
           "analysis": null
         },
         {
-          "code": "002897",
-          "name": "意华股份",
-          "changePct": 10.01,
-          "analysis": null
-        },
-        {
-          "code": "000889",
-          "name": "中嘉博创",
-          "changePct": 10,
+          "code": "688027",
+          "name": "国盾量子",
+          "changePct": 12.05,
           "analysis": null
         }
       ],
@@ -87,27 +87,27 @@
           "analysis": null
         },
         {
+          "code": "300339",
+          "name": "润和软件",
+          "changePct": 20.01,
+          "analysis": null
+        },
+        {
           "code": "300047",
           "name": "天源迪科",
           "changePct": 20,
           "analysis": null
         },
         {
-          "code": "300339",
-          "name": "润和软件",
-          "changePct": 18.91,
-          "analysis": null
-        },
-        {
           "code": "300688",
           "name": "创业黑马",
-          "changePct": 18.37,
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "301178",
-          "name": "天亿马",
-          "changePct": 13.65,
+          "code": "300042",
+          "name": "朗科科技",
+          "changePct": 15.22,
           "analysis": null
         }
       ],
@@ -117,6 +117,18 @@
       "sectorName": "消费电子",
       "sectorCode": "BK1037",
       "stocks": [
+        {
+          "code": "300461",
+          "name": "田中精机",
+          "changePct": 20.01,
+          "analysis": null
+        },
+        {
+          "code": "300115",
+          "name": "长盈精密",
+          "changePct": 20,
+          "analysis": null
+        },
         {
           "code": "300843",
           "name": "胜蓝股份",
@@ -130,21 +142,9 @@
           "analysis": null
         },
         {
-          "code": "920249",
-          "name": "利尔达",
-          "changePct": 16.86,
-          "analysis": null
-        },
-        {
-          "code": "688141",
-          "name": "杰华特",
-          "changePct": 14.42,
-          "analysis": null
-        },
-        {
-          "code": "301499",
-          "name": "维科精密",
-          "changePct": 13.75,
+          "code": "301086",
+          "name": "鸿富瀚",
+          "changePct": 18.86,
           "analysis": null
         }
       ],

@@ -1,4 +1,4 @@
-import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
+import { eq, and, isNull, isNotNull, desc, inArray } from 'drizzle-orm';
 import axios from 'axios';
 import { getDb } from '../../../config/database.js';
 import {
@@ -737,6 +737,52 @@ export class ChatService {
     if (Object.keys(data).length) {
       await db.update(chatMessages).set(data).where(and(eq(chatMessages.uuid, messageUuid), eq(chatMessages.userId, userId)));
     }
+  }
+
+  /**
+   * 作废某只股票某日的「持股变动」主动询问（打 invalidated 标记，不删消息）
+   *
+   * 谁会用：做T 记录被删除后。删除会让持股差额回到旧值，如果只按差额去重，
+   * 会命中那条「已经回复过」的旧询问，于是既不重问也不提示，用户只能干瞪眼。
+   * 打上失效标记后，下一次进页面会按最新差额重新发一条询问。
+   */
+  async invalidateHoldingChangeInquiry(
+    userId: number,
+    stockCode: string,
+    tradeDate: string,
+  ): Promise<number> {
+    const code = String(stockCode ?? '').trim();
+    const day = String(tradeDate ?? '').trim();
+    if (!/^\d{6}$/.test(code) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return 0;
+
+    const db = getDb();
+    const rows = await db
+      .select({ uuid: chatMessages.uuid, orchestrationJson: chatMessages.orchestrationJson })
+      .from(chatMessages)
+      .where(and(eq(chatMessages.userId, userId), isNotNull(chatMessages.orchestrationJson)))
+      .orderBy(desc(chatMessages.id))
+      .limit(200);
+
+    let invalidated = 0;
+    for (const row of rows) {
+      let orchestration: any = null;
+      try {
+        orchestration = row.orchestrationJson ? JSON.parse(String(row.orchestrationJson)) : null;
+      } catch {
+        continue;
+      }
+      const proactive = orchestration?.proactive;
+      if (proactive?.kind !== 'holdingChange') continue;
+      if (proactive?.invalidated) continue;
+      if (String(proactive?.stockCode ?? '') !== code) continue;
+      if (String(proactive?.tradeDate ?? '') !== day) continue;
+
+      await db.update(chatMessages)
+        .set({ orchestrationJson: JSON.stringify({ ...orchestration, proactive: { ...proactive, invalidated: true } }) })
+        .where(and(eq(chatMessages.uuid, row.uuid), eq(chatMessages.userId, userId)));
+      invalidated += 1;
+    }
+    return invalidated;
   }
 
   /** 非流式问答（兜底 / 调试用） */

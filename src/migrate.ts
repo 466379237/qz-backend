@@ -2829,6 +2829,18 @@ async function runMigrations() {
       throw error;
     }
 
+    // 245：聊天确认卡条件单彻底统一（form_schema 瘦身 + 提示词只输出 triggerMode）
+    try {
+      const chatConditionFormStatements = parseSqlFile(join(__dirname, '..', 'migrations', '245SimplifyChatConditionForm.sql'));
+      for (const stmt of chatConditionFormStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('245SimplifyChatConditionForm.sql 迁移完成（聊天条件单统一组件）');
+    } catch (error: any) {
+      logger.error('245 迁移执行失败:', error.message);
+      throw error;
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');  } catch (error) {
     logger.error('数据库迁移失败:', error);

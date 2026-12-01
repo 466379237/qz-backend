@@ -25,6 +25,17 @@ function roundMoney(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+/** 序号圆圈：①~⑩，超过 10 笔退化成「11.」 */
+function circled(n: number): string {
+  const marks = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'];
+  return marks[n - 1] ?? `${n}.`;
+}
+
+function formatPrice(value: unknown, digits: number): string {
+  const n = toNumber(value);
+  return n > 0 ? n.toFixed(digits) : '—';
+}
+
 export const newTradeInquiryPromptHandler: NodeHandler = async (
   _node: WorkflowNodeDef,
   ctx: NodeContext,
@@ -39,13 +50,21 @@ export const newTradeInquiryPromptHandler: NodeHandler = async (
     return { output: { content: '', direction: null, suggestedQty: 0, availableCash: null } };
   }
 
-  const prevQty = toNumber(input.prevQty);
   const currentQty = toNumber(input.currentQty);
-  const tBuyQty = toNumber(input.tBuyQty);
-  const tSellQty = toNumber(input.tSellQty);
+  // 对账基准是「股票基数」，不是上一交易日持股
+  const baselineQty = input.baselineQty === undefined ? toNumber(input.prevQty) : toNumber(input.baselineQty);
+  const openAdjust = toNumber(input.openAdjust);
+  // 差额 = 实际 − 基数（总变动）；未说明 = 差额 − 未回做T
+  const deltaQty = input.deltaQty === undefined
+    ? currentQty - baselineQty
+    : toNumber(input.deltaQty);
   const securityType = String(input.securityType ?? '').trim() || classifySecurityType(stockCode, stockName);
   const avgPrice = toNumber(input.avgPrice);
   const priceDigits = securityType === 'STOCK' ? 2 : 3;
+
+  const openRecords: Array<{
+    id: number; direction: string; openPrice: number; openQty: number; remainingQty: number;
+  }> = Array.isArray(input.openRecords) ? input.openRecords : [];
 
   const direction = residualQty < 0
     ? DOT_DIRECTION.SELL_FIRST
@@ -67,14 +86,36 @@ export const newTradeInquiryPromptHandler: NodeHandler = async (
   const halfQty = Math.max(lot, Math.floor(exampleQty / 2 / lot) * lot);
   const restQty = Math.max(lot, exampleQty - halfQty);
 
+  const sign = (value: number) => `${value > 0 ? '+' : ''}${value}`;
   const lines = [
-    `检测到 ${stockName}（${stockCode}）${tradeDate} 持股 ${prevQty} → ${currentQty} 股；`,
-    `已登记做T 买入 ${tBuyQty} 股 / 卖出 ${tSellQty} 股，仍差 ${absResidual} 股未说明。`,
-    '请回复这次新增交易怎么做、做几笔，例如：',
+    `检测到 ${stockName}（${stockCode}）${tradeDate} 持股和基数对不上：`,
+    `基数 ${baselineQty} 股 → 实际 ${currentQty} 股，差额 ${sign(deltaQty)} 股；`
+    + `未回做T ${sign(openAdjust)} 股，还有 ${absResidual} 股没说明。`,
+  ];
+
+  // 把未完成的条件单逐笔列出来：差额对不上时，最常见的原因就是其中某笔已经结束了
+  if (openRecords.length) {
+    lines.push(`现在挂着 ${openRecords.length} 笔未完成的条件单：`);
+    openRecords.forEach((row, index) => {
+      const dirText = row.direction === 'BUY_FIRST' ? '正T' : '反T';
+      const remaining = Number.isFinite(row.remainingQty) ? row.remainingQty : row.openQty;
+      lines.push(
+        `${circled(index + 1)} ${dirText} ${formatPrice(row.openPrice, priceDigits)} × ${row.openQty} 股`
+        + `（剩余 ${remaining} 股）`,
+      );
+    });
+    lines.push(
+      `如果其中哪笔其实已经结束了，回复「第${openRecords.length > 1 ? 2 : 1}笔结束」；`,
+      '如果是新做的交易、或者是加仓不是做T，按下面示例回复。',
+    );
+  }
+
+  lines.push(
+    `请回复这 ${absResidual} 股怎么做、做几笔，例如：`,
     `· 做1笔：做T ${examplePrice}*${exampleQty}`,
     `· 做2笔：做T 2笔 ${examplePrice}*${halfQty}、${examplePrice}*${restQty}`,
     '不是做T（加仓/减仓）：回复「不用登记」。',
-  ];
+  );
 
   return {
     output: {

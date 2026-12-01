@@ -89,5 +89,4 @@ export const TRAINING_MODE_LABEL: Record<string, string> = {
   tp_sl: '止盈止损',
   pullback_sell: '回落卖出',
   dip_buy: '反弹买入',
-  rise_sell: '上涨卖出',
 };

@@ -237,8 +237,6 @@ function legacyTriggerParams(mode: DoTTriggerMode | null, raw: Record<string, un
     Object.assign(params, { monitorPrice: monitor, bouncePct: pct, priceMode: 'trigger' });
   } else if (mode === DOT_TRIGGER_MODE.PULLBACK_SELL) {
     Object.assign(params, { monitorPrice: monitor, pullbackPct: pct, priceMode: 'trigger' });
-  } else if (mode === DOT_TRIGGER_MODE.RISE_SELL) {
-    Object.assign(params, { riseType: 'price', basis: 'high', targetPrice: target });
   } else if (mode === DOT_TRIGGER_MODE.TP_SL) {
     Object.assign(params, { tpMode: 'price', tpPrice: target, slMode: 'pct' });
   } else if (mode === DOT_TRIGGER_MODE.GRID) {
@@ -325,15 +323,6 @@ function normalizeTriggerParams(
       priceMode: enumOr(src.priceMode, ['trigger', 'close'], 'trigger'),
     };
   }
-  if (mode === DOT_TRIGGER_MODE.RISE_SELL) {
-    return {
-      ...common,
-      riseType: enumOr(src.riseType, ['price', 'gain'], 'price'),
-      basis: enumOr(src.basis, ['high', 'close'], 'high'),
-      targetPrice: num('targetPrice'),
-      gainPct: num('gainPct'),
-    };
-  }
   return null;
 }
 
@@ -349,6 +338,12 @@ function validateTriggerParams(draft: NormalizedDoTDraft, errors: string[]): voi
       ? Object.keys(params).some((key) => !TRIGGER_COMMON_KEYS.includes(key) && params[key] !== null)
       : false;
     if (filled) errors.push('请选择条件单类型');
+    return;
+  }
+
+  // 已下线模式：历史记录仍可读取，但任何新写入口都拒绝（normalize 对它返回 null）
+  if (draft.triggerMode === DOT_TRIGGER_MODE.RISE_SELL) {
+    errors.push('上涨卖出已下线，请选择其他条件单类型');
     return;
   }
 
@@ -449,15 +444,6 @@ function validateTriggerParams(draft: NormalizedDoTDraft, errors: string[]): voi
     return;
   }
 
-  // 上涨卖出
-  const riseType = String(p.riseType);
-  if (!['price', 'gain'].includes(riseType)) errors.push('上涨卖出触发方式无效（指定目标价/较成本上涨）');
-  if (!['high', 'close'].includes(String(p.basis))) errors.push('判定基准无效（最高价触及/收盘确认）');
-  if (riseType === 'price') {
-    if (!(valueOf('targetPrice') > 0)) errors.push('目标价必须大于 0');
-  } else if (!(valueOf('gainPct') > 0)) {
-    errors.push('涨幅比例必须大于 0');
-  }
 }
 
 /**

@@ -143,6 +143,8 @@ export class DoTQueryService {
         triggerPct: intradayTRecords.triggerPct,
         triggerTargetPrice: intradayTRecords.triggerTargetPrice,
         trainingOrderId: intradayTRecords.trainingOrderId,
+        // 已转基数的记录不再给「转换」入口（个人复盘条件单卡片用）
+        baselineConvertedAt: intradayTRecords.baselineConvertedAt,
         note: intradayTRecords.note,
         createdAt: intradayTRecords.createdAt,
         updatedAt: intradayTRecords.updatedAt,

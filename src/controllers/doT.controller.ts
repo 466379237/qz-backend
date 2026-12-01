@@ -9,7 +9,8 @@ import { doTWatchService } from '../services/doTWatch.service.js';
 import { doTEntryService } from '../services/doTEntry.service.js';
 import { doTAlertService } from '../services/doTAlert.service.js';
 import { doTChatService } from '../services/doTChat.service.js';
-import { doTSellHintService } from '../services/doTSellHint.service.js';
+import { holdingReconcileService } from '../services/holdingReconcile.service.js';
+import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
 import { getDoTSettings } from '../services/doTConfig.service.js';
 import type { DoTListQuery } from '../services/doTQuery.service.js';
 
@@ -35,6 +36,27 @@ function parseId(value: string | undefined): number {
   const id = Number(value);
   if (!Number.isInteger(id) || id <= 0) throw new DoTError(1001, '记录 ID 无效');
   return id;
+}
+
+/**
+ * 记录删除后同步「对账 + 聊天询问」（股票 + 交易日粒度）
+ *
+ * 删掉的是一条「已经发生过的买卖」，两件事必须跟着回滚：
+ *   1) 对账行重算——否则它还停在 RESOLVED，页面以为已对平，持股差额是假数字；
+ *   2) 当天那条主动询问作废——否则差额回到旧值时会复用「已经回复过」的旧询问，
+ *      结果既不重问也不提示（就是用户看到的「刷新也不会再问」）。
+ */
+async function syncAfterRecordsDeleted(
+  userId: number,
+  affected: Array<{ stockCode?: string; tradeDate?: string }> | undefined,
+): Promise<void> {
+  for (const item of affected ?? []) {
+    const stockCode = String(item?.stockCode ?? '').trim();
+    const tradeDate = String(item?.tradeDate ?? '').trim();
+    if (!stockCode || !tradeDate) continue;
+    await holdingReconcileService.refresh(userId, stockCode, tradeDate);
+    await chatService.invalidateHoldingChangeInquiry(userId, stockCode, tradeDate).catch(() => 0);
+  }
 }
 
 /** 读取 JSON 请求体（解析失败返回 null，由服务层统一报「参数不能为空」） */
@@ -154,19 +176,6 @@ export const doTController = {
     }
   },
 
-  /** GET /api/v1/do-t/sell-hint —— 当日卖出未登记做T 的提示（只读，无卖出返回 null） */
-  async getSellHint(c: Context) {
-    try {
-      const userId = getCurrentUserId(c);
-      const tradeDate = String(c.req.query('tradeDate') ?? '').trim();
-      const stockCode = String(c.req.query('stockCode') ?? '').trim();
-      const data = await doTSellHintService.getSellHint(userId, tradeDate, stockCode);
-      return c.json(success(data));
-    } catch (error) {
-      return handleError(c, error, '查询做T 卖出提示');
-    }
-  },
-
   /** GET /api/v1/do-t/records/:id —— 详情（首腿 + 成交明细 + 条件单流水） */
   async getRecordDetail(c: Context) {
     try {
@@ -194,7 +203,9 @@ export const doTController = {
     try {
       const userId = getCurrentUserId(c);
       const data = await doTRecordService.deleteRecord(userId, parseId(c.req.param('id')));
-      return c.json(success(data));
+      await syncAfterRecordsDeleted(userId, (data as any).affected);
+      const { affected: _affected, ...payload } = data as any;
+      return c.json(success(payload));
     } catch (error) {
       return handleError(c, error, '删除做T 记录');
     }
@@ -267,7 +278,9 @@ export const doTController = {
     try {
       const userId = getCurrentUserId(c);
       const data = await doTEntryService.batchRemove(userId, await readJson(c));
-      return c.json(success(data, `已删除 ${data.total} 条（做T记录 ${data.deleted.records} / 监听股票 ${data.deleted.watches}）`));
+      await syncAfterRecordsDeleted(userId, (data as any).affected);
+      const { affected: _affected, ...payload } = data as any;
+      return c.json(success(payload, `已删除 ${payload.total} 条（做T记录 ${payload.deleted.records} / 监听股票 ${payload.deleted.watches}）`));
     } catch (error) {
       return handleError(c, error, '批量删除做T 列表条目');
     }

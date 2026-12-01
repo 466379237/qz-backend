@@ -2,6 +2,10 @@ import { aiWorkflowApprovalService } from '../../../services/aiWorkflowApproval.
 import { doTRecordService } from '../../../services/doTRecord.service.js';
 import { loadDoTConfig } from '../../../services/doTConfig.service.js';
 import { holdingReconcileService } from '../../../services/holdingReconcile.service.js';
+import {
+  checkDoTBatchMatchesDelta,
+  tradeDateOfRow,
+} from '../../../services/doTDeltaGuard.service.js';
 import { logger } from '../../../utils/logger.js';
 import { latestTradingDay } from '../../../utils/tradingDays.js';
 import {
@@ -48,20 +52,141 @@ function parseJson(raw: any): any {
 }
 
 /**
- * 登记成功后把对应对账行标记为 RESOLVED
- * 为什么吞异常：对账状态只用于页面提示，不能反过来让已经成功的登记失败。
+ * 做T 多笔的公共字段：模型可能把股票/方向放 params，只把价格数量放逐笔数组。
+ * 写库前必须下沉到每一笔，否则单条记录会缺 stockCode/openPrice 等必填项。
  */
-async function markReconcileResolved(userId: number, rows: any[]): Promise<void> {
+const DOT_COMMON_KEYS = [
+  'stockCode', 'stockName', 'direction', 'securityType',
+  'openTime', 'targetMode', 'targetRate', 'availableCash', 'alreadyExecuted',
+  'triggerMode', 'validDays', 'repeatPolicy', 'maxFills',
+  'triggerMonitorPrice', 'triggerPct', 'triggerTargetPrice', 'trainingOrderId',
+];
+
+function isRecord(value: any): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 取第一个非空对象数组（records / trades 等不同键名都兼容） */
+function firstRecordArray(...candidates: any[]): Record<string, any>[] {
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      const rows = candidate.filter(isRecord);
+      if (rows.length) return rows;
+    }
+  }
+  return [];
+}
+
+/** 公共字段补进每一笔：只补空值，逐笔自带的价格/数量优先 */
+function mergeCommonFields(
+  rows: Record<string, any>[],
+  common: Record<string, any> | null | undefined,
+): Record<string, any>[] {
+  if (!isRecord(common)) return rows;
+  return rows.map((row) => {
+    const next: Record<string, any> = { ...row };
+    for (const key of DOT_COMMON_KEYS) {
+      const value = common[key];
+      if (value === undefined || value === null || value === '') continue;
+      if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = value;
+    }
+    return next;
+  });
+}
+
+/**
+ * 从任意草稿/预览载荷里取出多笔记录
+ * 兼容：{records} / {trades} / {params:{records|trades}}，
+ * 顶层是单笔但带 trades 时（本次线上真实形态）也能展开成多笔。
+ */
+function pickRecords(source: any): Record<string, any>[] {
+  if (!isRecord(source)) return [];
+  const params = isRecord(source.params) ? source.params : null;
+  const rows = firstRecordArray(source.records, source.trades, params?.records, params?.trades);
+  return mergeCommonFields(rows, params ?? source);
+}
+
+/**
+ * 登记成功后的「真验证」：拿落库后的做T 记录重跑对账，而不是直接把对账行改成已解决。
+ *
+ * 为什么必须重算：登记只是把用户说的交易记下来，未必能把持股差额完全解释清楚。
+ * 历史实现无条件写 balanced=1、residual=0，于是「买了 1600 股、实际只多 900 股」
+ * 这种明显对不上的情况也会显示成功，且把对账行永久锁成 RESOLVED（删除记录后也不会回滚）。
+ *
+ * 为什么吞异常：对账只用于提示与二次询问，不能反过来让已经写成功的登记失败。
+ */
+interface ReconcileVerification {
+  stockCode: string;
+  tradeDate: string;
+  balanced: boolean | null;
+  residualQty: number | null;
+  expectedQty: number | null;
+  error?: string;
+}
+
+async function verifyReconcile(userId: number, rows: any[]): Promise<ReconcileVerification[]> {
   const seen = new Set<string>();
+  const results: ReconcileVerification[] = [];
   for (const row of rows) {
     const stockCode = String(row?.stockCode ?? '').trim();
-    const day = String(row?.openTime ?? '').slice(0, 10);
+    const day = tradeDateOfRow(row);
     if (!/^\d{6}$/.test(stockCode) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
     const key = `${stockCode}:${day}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    await holdingReconcileService.markResolved(userId, stockCode, day);
+
+    const result = await holdingReconcileService.refresh(userId, stockCode, day);
+    if (!result) {
+      results.push({ stockCode, tradeDate: day, balanced: null, residualQty: null, expectedQty: null, error: '对账重算失败' });
+      continue;
+    }
+    if (result.disabled || result.skipped) {
+      results.push({
+        stockCode,
+        tradeDate: day,
+        balanced: null,
+        residualQty: null,
+        expectedQty: null,
+        error: result.skipReason || '对账未启用',
+      });
+      continue;
+    }
+    results.push({
+      stockCode,
+      tradeDate: day,
+      balanced: result.balanced === true,
+      residualQty: Number(result.residualQty ?? 0),
+      expectedQty: Number(result.expectedQty ?? 0),
+    });
   }
+  return results;
+}
+
+/** 把验证结果拼成人话，作为聊天回复正文（让用户一眼看到到底对没对上） */
+function buildVerifyMessage(
+  base: string,
+  verifications: ReconcileVerification[],
+): string {
+  const checked = verifications.filter((item) => item.balanced !== null);
+  if (!checked.length) return base;
+  const unbalancing = checked.filter((item) => item.balanced === false);
+  if (!unbalancing.length) {
+    if (checked.length === 1) {
+      const current = Number(checked[0].expectedQty ?? 0) + Number(checked[0].residualQty ?? 0);
+      return `${base}，持股已对平（当前 ${current} 股）`;
+    }
+    return `${base}，${checked.length} 只股票持股均已对平`;
+  }
+  const detail = unbalancing.map((item) => {
+    const residual = Number(item.residualQty ?? 0);
+    const expected = Number(item.expectedQty ?? 0);
+    const current = expected + residual;
+    const prefix = checked.length > 1 ? `${item.stockCode} ` : '';
+    return residual > 0
+      ? `${prefix}按记录算出来是 ${expected} 股、实际 ${current} 股，多了 ${residual} 股，可能还有买入没登记`
+      : `${prefix}按记录算出来是 ${expected} 股、实际 ${current} 股，少了 ${Math.abs(residual)} 股，可能买入登记多了或还有卖出没登记`;
+  }).join('；');
+  return `${base}，但持股还没对上：${detail}`;
 }
 
 /** 正T 可用资金预填倍数：成本 × 1.2 可满足默认 10% 现金预留 */
@@ -130,7 +255,7 @@ async function resolvePayload(ctx: NodeContext): Promise<{ draft: any; records: 
   // 聊天确认单直接执行路径：优先读注入的最终回填载荷，绕过 approval/工作流 run
   if (ctx.confirmPayload) {
     const p = ctx.confirmPayload as any;
-    const records = Array.isArray(p.records) ? p.records : [];
+    const records = pickRecords(p);
     const draft = p.draft ?? (records.length === 1 ? records[0] : null);
     const text = String(p.text ?? p.question ?? '').slice(0, 60);
     return withHiddenDefaults({ draft, records, source: `聊天登记：${text}` }, defaultOpenTime);
@@ -140,7 +265,8 @@ async function resolvePayload(ctx: NodeContext): Promise<{ draft: any; records: 
   const override = approval?.decisionPayloadJson ? parseJson(approval.decisionPayloadJson) : null;
   const preview = (ctx.vars?.dotPreview ?? ctx.prevOutput ?? ctx.input) as any;
 
-  const fallbackRecords = Array.isArray(preview?.records) ? preview.records : [];
+  // 兼容 {records} / {trades} / {params:{records|trades}} 三种历史形态
+  const fallbackRecords = pickRecords(preview);
   // 确认卡只回填表单字段：技术字段（日期/目标口径/已成交标记）从上游草稿补回，
   // 避免用户在卡片上没动这些字段时丢失（如持股变动提示的 alreadyExecuted）。
   const mergeTechnicalFields = (row: any, index: number): any => {
@@ -209,6 +335,10 @@ export const dotRecordWriteHandler: WriteNodeHandler = {
       throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, '做T 写节点没有拿到草稿数据，无法登记');
     }
 
+    // 先对账再落库：算不平直接拒绝，前端保留确认卡与上次输入
+    const guard = await checkDoTBatchMatchesDelta(ctx.userId, records.length ? records : (draft ? [draft] : []));
+    if (!guard.ok) throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, guard.message);
+
     const isBatch = records.length > 1;
     let created = 0;
     let total = 0;
@@ -255,15 +385,60 @@ export const dotRecordWriteHandler: WriteNodeHandler = {
       batch: isBatch ? detail : null,
     };
 
-    // 对账闭环：本次登记覆盖到的「股票 + 日期」，把对账行置 RESOLVED
+    // 对账闭环：按落库后的记录重算「股票 + 日期」的对账，并把结果写进聊天回复
     try {
-      await markReconcileResolved(ctx.userId, records.length ? records : (draft ? [draft] : []));
+      const verifications = await verifyReconcile(
+        ctx.userId,
+        records.length ? records : (draft ? [draft] : []),
+      );
+      if (verifications.length) {
+        const base = created > 0
+          ? `已登记 ${created} 笔做T 记录`
+          : `这批 ${total} 笔已存在，未重复登记`;
+        result.verification = verifications;
+        result.message = buildVerifyMessage(base, verifications);
+      }
     } catch (error: any) {
-      logger.warn(`[dot-write] 标记对账已处理失败: ${error?.message || error}`);
+      logger.warn(`[dot-write] 登记后对账验证失败: ${error?.message || error}`);
     }
     return result;
   },
 };
+
+/**
+ * 确认前预检：把写节点要跑的「归一化 → 批次对账 guard → 做T 校验（交易日/停牌/可卖底仓/重复笔）」
+ * 提前跑一遍，**不落库**。
+ *
+ * 为什么需要：审批单一旦被 decide 就作废（status 从 PENDING 变成 APPROVED），
+ * 之后再在写节点报错，用户改完也没法重提，卡片和输入一起废掉
+ * （run 1961 重复笔、run 2305 可卖底仓不足都是这么烧掉的）。
+ *
+ * 归一化复用 resolvePayload：它优先读 approval.decision_payload_json，
+ * 也就是用户在卡片上改过的最终值，保证「预检的数据 = 真正要写的数据」。
+ */
+export async function precheckDotWrite(params: {
+  userId: number;
+  runId: number;
+  /** 子 run 的初始入参（提供 holdingChangeContext 与预览兜底记录） */
+  input?: Record<string, any> | null;
+}): Promise<{ total: number; toCreate: number; duplicated: boolean; rows: any[] }> {
+  const ctx = {
+    runId: params.runId,
+    userId: params.userId,
+    input: (params.input ?? {}) as Record<string, any>,
+    vars: {},
+    prevOutput: null,
+  } as unknown as NodeContext;
+
+  const { draft, records } = await resolvePayload(ctx);
+  const rows = records.length ? records : (draft ? [draft] : []);
+  if (!rows.length) throw new Error('做T 写节点没有拿到草稿数据，无法登记');
+
+  const guard = await checkDoTBatchMatchesDelta(params.userId, rows);
+  if (!guard.ok) throw new Error(guard.message || '这批登记和持股对不上，请调整后再提交');
+
+  return await doTRecordService.precheckBatch(params.userId, { records: rows, source: 'CHAT' });
+}
 
 // readPath 保留为后续扩展入参映射的工具（当前数据来自 vars/审批载荷）
 void readPath;

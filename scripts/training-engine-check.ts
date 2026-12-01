@@ -386,29 +386,6 @@ check('D5 反弹买入：旧版目标价/回撤参数直接失效', () => {
   assert.match(order.statusReason, /旧版下跌买入参数已停用/);
 });
 
-/* ---------------- R1 上涨卖出 ---------------- */
-check('R1 上涨卖出：最高价触及，按 max(open, 目标价) 成交', () => {
-  const account = createAccount({
-    cash: 50000,
-    position: 100,
-    availablePosition: 100,
-    avgCost: 9,
-  });
-  const order = createOrder({
-    mode: 'rise_sell',
-    side: 'sell',
-    qty: 100,
-    targetPrice: 11,
-    params: { riseType: 'price', basis: 'high' },
-  });
-  const bar = createBar({ open: 10.8, high: 11.1, low: 10.7, close: 11 });
-  const { trades } = runDay(order, bar, account);
-
-  assert.equal(trades.length, 1);
-  assert.equal(trades[0].price, 11, 'max(open 10.8, 目标价 11) = 11');
-  assert.equal(account.position, 0);
-});
-
 /* ---------------- L1 预留持仓 ---------------- */
 check('L1 预留持仓：创建后 maxSellable 下降，释放后恢复', () => {
   const account = createAccount({ position: 300, availablePosition: 300, avgCost: 10 });
@@ -694,27 +671,6 @@ check('G10 网格买入暂停后不再重复尝试买入', () => {
   assert.equal(order.buyPausedAt, '2025-01-02', '不刷新暂停时间节点');
   assert.equal(order.fills, 0);
   assert.match(order.statusReason, /买入暂停中/);
-});
-
-check('G11 上涨卖出：即使传入重复策略也只成交一次后结束', () => {
-  const account = createAccount({ position: 200, availablePosition: 200, avgCost: 9 });
-  const order = createOrder({
-    mode: 'rise_sell',
-    side: 'sell',
-    qty: 100,
-    targetPrice: 11,
-    repeatPolicy: 'repeat',
-    maxFills: 2,
-    params: { riseType: 'price', basis: 'high' },
-  });
-
-  const first = runDay(order, createBar({ open: 10.8, high: 11.2, low: 10.7, close: 11.1 }), account, 1);
-  assert.equal(first.trades.length, 1);
-  assert.equal(order.status, 'filled', '非网格单次执行，成交一次后结束');
-
-  const second = runDay(order, createBar({ open: 11.2, high: 11.6, low: 11.1, close: 11.5 }), account, 2);
-  assert.equal(second.trades.length, 0, '结束后不再成交');
-  assert.equal(order.fills, 1);
 });
 
 /* ---------------- 费用口径 ---------------- */

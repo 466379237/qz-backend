@@ -51,8 +51,49 @@ export interface PrepareChatFormResult {
 /** 做T 多记录场景：与写 handler 的 maxRowsPerRun 对齐，避免一次补全过多 */
 const MAX_RECORDS = 10;
 
+/**
+ * 做T 多笔的公共字段
+ * 意图模型可能把股票/方向放 params，只把价格数量放逐笔数组；
+ * 确认卡按 records 渲染前需要把这些公共字段下沉到每一笔。
+ */
+const DOT_COMMON_KEYS = [
+  'stockCode', 'stockName', 'direction', 'securityType',
+  'openTime', 'targetMode', 'targetRate', 'availableCash', 'alreadyExecuted',
+  'triggerMode', 'validDays', 'repeatPolicy', 'maxFills',
+  'triggerMonitorPrice', 'triggerPct', 'triggerTargetPrice', 'trainingOrderId',
+];
+
 function isPlainObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 取第一个非空对象数组（records / trades 等不同键名都兼容） */
+function firstNonEmptyArray(...candidates: unknown[]): Record<string, any>[] {
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      const rows = candidate.filter(isPlainObject);
+      if (rows.length) return rows;
+    }
+  }
+  return [];
+}
+
+/** 公共字段补进每一笔：只补空值，逐笔自带的价格/数量优先 */
+function mergeCommonFields(
+  records: Record<string, any>[],
+  common: Record<string, any> | null | undefined,
+): Record<string, any>[] {
+  const limited = records.slice(0, MAX_RECORDS);
+  if (!isPlainObject(common)) return limited;
+  return limited.map((row) => {
+    const next: Record<string, any> = { ...row };
+    for (const key of DOT_COMMON_KEYS) {
+      const value = common[key];
+      if (value === undefined || value === null || value === '') continue;
+      if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = value;
+    }
+    return next;
+  });
 }
 
 function clone<T>(value: T): T {
@@ -196,10 +237,6 @@ function mapLegacyTriggerDraft(item: Record<string, any>): void {
     fill('monitorPrice', monitor);
     fill('pullbackPct', pct);
     fill('priceMode', 'trigger');
-  } else if (mode === 'RISE_SELL') {
-    fill('riseType', 'price');
-    fill('basis', 'high');
-    fill('targetPrice', target);
   } else if (mode === 'TP_SL') {
     fill('tpMode', 'price');
     fill('tpPrice', target);
@@ -225,12 +262,24 @@ export const chatFormPrefillService = {
     let draft = clone(input.draft);
 
     // draft 归一：做T 是 { records: [...] }，其它写接口是平铺对象
+    // 兼容意图模型把多笔放在 trades（甚至 params.trades）里的历史输出，统一收敛成 records
     if (!isPlainObject(draft)) draft = {};
-    const isRecordsShape = Array.isArray(draft.records);
+    const draftParams = isPlainObject((draft as any).params) ? (draft as any).params : null;
+    const rawRecords = firstNonEmptyArray(
+      (draft as any).records,
+      (draft as any).trades,
+      draftParams?.records,
+      draftParams?.trades,
+    );
+    const isRecordsShape = rawRecords.length > 0;
     const records: Array<Record<string, any>> = isRecordsShape
-      ? draft.records.filter(isPlainObject).slice(0, MAX_RECORDS)
+      ? mergeCommonFields(rawRecords, draftParams ?? draft)
       : [draft];
-    if (isRecordsShape) draft.records = records;
+    if (isRecordsShape) {
+      draft = { ...draft, records };
+      // trades 只作为兼容输入，不能当作技术字段继续往下传
+      delete (draft as any).trades;
+    }
 
     // 1) 股票代码补全（逐条，接口失败不影响其他字段）
     for (const item of records) {

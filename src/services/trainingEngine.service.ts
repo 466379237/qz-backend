@@ -155,9 +155,6 @@ export class TrainingEngine {
       case 'dip_buy':
         this.runDipBuy(order, ctx);
         break;
-      case 'rise_sell':
-        this.runRiseSell(order, ctx);
-        break;
       default:
         break;
     }
@@ -454,33 +451,6 @@ export class TrainingEngine {
       order.lastFillDate = bar.date;
       // 规则：非网格单次执行，成交一次后结束
       this.finish(order, ctx.account, 'filled', '回落触发卖出');
-      return;
-    }
-    this.finish(order, ctx.account, 'rejected', '触发但可卖持仓不足');
-  }
-
-  /** 05 上涨卖出：只有单边目标，不设止损 */
-  private runRiseSell(order: EngineOrder, ctx: EngineRunContext): void {
-    const bar = ctx.bar;
-    const basis = String(order.params.basis || 'high');
-
-    if (!order.armed) {
-      if (bar.close < order.targetPrice) order.armed = true;
-      else return;
-    }
-
-    const hit = basis === 'close' ? bar.close >= order.targetPrice : bar.high >= order.targetPrice;
-    if (!hit) return;
-
-    const price = basis === 'close' ? bar.close : round2(Math.max(bar.open, order.targetPrice));
-    const qty = Math.min(order.qty, this.maxSellable(ctx.account) + order.reservedQty);
-    this.release(ctx.account, order);
-
-    if (qty > 0 && this.trySell(ctx, price, qty, '上涨卖出', order.id)) {
-      order.fills += 1;
-      order.lastFillDate = bar.date;
-      // 规则：非网格单次执行，成交一次后结束
-      this.finish(order, ctx.account, 'filled', '触发卖出');
       return;
     }
     this.finish(order, ctx.account, 'rejected', '触发但可卖持仓不足');
