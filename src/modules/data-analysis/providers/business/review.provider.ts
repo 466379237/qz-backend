@@ -46,7 +46,7 @@ import { watchlistService } from '../../../../services/watchlist.service.js';
 import { stopLossWatchService } from '../../../../services/stopLossWatch.service.js';
 import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from '../strategyIndicator.provider.js';
 import { boardMa38ScoreService } from './boardMa38Score.provider.js';
-import { runWorkflow } from '../../../ai-workflow/engine.js';
+import { runWorkflow, resolveWorkflowBatchMaxItems } from '../../../ai-workflow/engine.js';
 import {
   WATCHLIST_PURCHASE_WORKFLOW_KEY,
   CHANNEL_HOLDING_WORKFLOW_KEY,
@@ -3487,6 +3487,8 @@ export class ReviewService {
   /**
    * 工作流路径执行关注股购入检查（全量走 watchlist_purchase_v1，无灰度开关）
    * 失败按结构化失败项落库并返回，不再回落串行 legacy 路径。
+   * 项数超过 watchBatch.maxItems 时自动分批串行执行（77>48 拆 48+29），批间失败隔离：
+   * 单批 fail_fast 只标记本批项，其余批照常出结果。
    */
   private async runWatchlistPurchaseViaWorkflow(
     reviewId: number,
@@ -3521,97 +3523,121 @@ export class ReviewService {
     // 全部取数失败：无可扇出项，已按失败项落库，直接返回（不回落，避免重复取数）
     if (runnableIndexes.length === 0) return;
 
-    let outcome: WorkflowRunOutcome | null = null;
-    let thrown: any = null;
     // 每一项是一个 llm 节点调用，按该项模式的真实系数（单角色 1）折算总额
     const watchlistModeFactor = await resolveModeLlmCallFactor(mode.id);
+
+    // 批量上限与发布版 watchBatch.maxItems 同源（182 seed 当前为 48）；读取失败回退 48，行为不劣于现状
+    let chunkSize = 48;
     try {
-      outcome = await runWorkflow({
-        workflowKey: WATCHLIST_PURCHASE_WORKFLOW_KEY,
-        userId,
-        input: {
-          modeId: mode.id,
-          modelId: model.id,
-          items: runnableIndexes.map((i) => ({
-            watchlistId: items[i].watchlistId,
-            stockCode: items[i].stockCode,
-            stockName: items[i].stockName,
-            keyword: items[i].stockCode,
-            prompt: preparedList[i]!.prompt,
-          })),
-        },
-        bizKey: `watchlist_purchase:${reviewId}`,
-        triggerType: 'SCHEDULED',
-        // 预检取数：本批次实际可扇出项数 × 模式真实调用系数；不足则 0 次 LLM 直接失败
-        expectedLlmCalls: runnableIndexes.length * watchlistModeFactor.factor,
-      });
+      chunkSize = (await resolveWorkflowBatchMaxItems(WATCHLIST_PURCHASE_WORKFLOW_KEY, 'watchBatch')) ?? chunkSize;
     } catch (error: any) {
-      thrown = error;
       logger.warn(
-        `[ai-workflow] 关注股购入检查执行异常: reviewId=${reviewId}, error=${error?.message || error}`,
+        `[ai-workflow] 读取关注股工作流批量上限失败，回退 48: reviewId=${reviewId}, error=${error?.message || error}`,
       );
     }
 
-    if (outcome && (outcome.status === 'SUCCESS' || outcome.status === 'PARTIAL')) {
-      const output = outcome.output && typeof outcome.output === 'object'
-        ? (outcome.output as any)
-        : {};
-      const outItems = Array.isArray(output.items) ? output.items : [];
-      for (let pos = 0; pos < runnableIndexes.length; pos++) {
-        const i = runnableIndexes[pos];
-        const prepared = preparedList[i]!;
-        const outItem = outItems[pos];
-        if (!outItem || outItem.ok === false) {
-          // 聚合节点已给出稳定类别（LLM_CALL / QUOTA_BLOCKED / INVALID_DEFINITION），直接沿用
-          this.markWatchlistPurchaseItemFailed(items, i, {
-            category: (outItem?.error?.category as AiFailureCategory) || 'LLM_CALL',
-            errorCode: outItem?.error?.errorCode ?? null,
-            message: outItem?.error?.message || 'AI 分析失败',
-          });
-          continue;
+    // 单批结果处理：成功/PARTIAL 按下标回填（outItems 与本批 chunkIndexes 一一对应）；fail_fast 只标记本批项
+    const processWatchlistChunkOutcome = async (
+      chunkIndexes: number[],
+      outcome: WorkflowRunOutcome | null,
+      thrown: any,
+    ): Promise<void> => {
+      if (outcome && (outcome.status === 'SUCCESS' || outcome.status === 'PARTIAL')) {
+        const output = outcome.output && typeof outcome.output === 'object'
+          ? (outcome.output as any)
+          : {};
+        const outItems = Array.isArray(output.items) ? output.items : [];
+        for (let pos = 0; pos < chunkIndexes.length; pos++) {
+          const i = chunkIndexes[pos];
+          const prepared = preparedList[i]!;
+          const outItem = outItems[pos];
+          if (!outItem || outItem.ok === false) {
+            // 聚合节点已给出稳定类别（LLM_CALL / QUOTA_BLOCKED / INVALID_DEFINITION），直接沿用
+            this.markWatchlistPurchaseItemFailed(items, i, {
+              category: (outItem?.error?.category as AiFailureCategory) || 'LLM_CALL',
+              errorCode: outItem?.error?.errorCode ?? null,
+              message: outItem?.error?.message || 'AI 分析失败',
+            });
+            continue;
+          }
+          try {
+            // 回读 llm 节点记录的同一行 ai_mode_runs：parseResult/responseLog 与 legacy 兜底解析同源
+            const runRaw = await stockEvalService.loadWatchlistPurchaseRunRaw(outItem.aiModeRunId);
+            const evalResult = await stockEvalService.buildWatchlistPurchaseEvalFromRun(
+              items[i].stockCode,
+              prepared.prepared,
+              runRaw.parseResult ?? outItem.data ?? null,
+              runRaw.responseLog,
+            );
+            this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
+            await stockEvalService.persistWatchlistPurchaseSideEffects(userId, prepared.prepared);
+          } catch (error: any) {
+            logger.warn(
+              `关注股购入检查 AI 结果还原失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
+            );
+            this.markWatchlistPurchaseItemFailed(items, i, {
+              category: 'LLM_CALL',
+              errorCode: error?.errorCode ?? null,
+              message: error?.message || 'AI 分析失败',
+            });
+          }
         }
-        try {
-          // 回读 llm 节点记录的同一行 ai_mode_runs：parseResult/responseLog 与 legacy 兜底解析同源
-          const runRaw = await stockEvalService.loadWatchlistPurchaseRunRaw(outItem.aiModeRunId);
-          const evalResult = await stockEvalService.buildWatchlistPurchaseEvalFromRun(
-            items[i].stockCode,
-            prepared.prepared,
-            runRaw.parseResult ?? outItem.data ?? null,
-            runRaw.responseLog,
-          );
-          this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
-          await stockEvalService.persistWatchlistPurchaseSideEffects(userId, prepared.prepared);
-        } catch (error: any) {
-          logger.warn(
-            `关注股购入检查 AI 结果还原失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
-          );
-          this.markWatchlistPurchaseItemFailed(items, i, {
-            category: 'LLM_CALL',
-            errorCode: error?.errorCode ?? null,
-            message: error?.message || 'AI 分析失败',
-          });
-        }
+        return;
       }
-      return;
-    }
 
-    const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
-    const quotaBlocked = Boolean(outcome?.fallbackBlocked)
-      || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
+      const errorMessage = outcome?.errorMessage ?? String(thrown?.message || '');
+      const quotaBlocked = Boolean(outcome?.fallbackBlocked)
+        || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
 
-    // fail_fast：整体失败按结构化失败项落库，不再回落串行路径
-    const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
-    // 只标记真正参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
-    for (const i of runnableIndexes) {
-      this.markWatchlistPurchaseItemFailed(items, i, {
-        category: quotaBlocked ? 'QUOTA_BLOCKED' : 'LLM_CALL',
-        errorCode: outcome?.fallbackBlocked ?? (quotaBlocked ? 'QUOTA_PREFLIGHT_EXCEEDED' : null),
-        message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
-      });
+      // fail_fast：整体失败按结构化失败项落库，不再回落串行路径
+      const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
+      // 只标记本批参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
+      for (const i of chunkIndexes) {
+        this.markWatchlistPurchaseItemFailed(items, i, {
+          category: quotaBlocked ? 'QUOTA_BLOCKED' : 'LLM_CALL',
+          errorCode: outcome?.fallbackBlocked ?? (quotaBlocked ? 'QUOTA_PREFLIGHT_EXCEEDED' : null),
+          message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
+        });
+      }
+      logger.warn(
+        `[ai-workflow] 关注股购入检查批次失败(fail_fast): reviewId=${reviewId}, batchItems=${chunkIndexes.length}, error=${errorMessage}`,
+      );
+    };
+
+    // 自动分批：串行逐批执行（批内并发仍由容器 config.concurrency 控制），避免 items>maxItems 整批 fail_fast
+    for (let start = 0, partNo = 0; start < runnableIndexes.length; start += chunkSize) {
+      const chunkIndexes = runnableIndexes.slice(start, start + chunkSize);
+      partNo += 1;
+      let outcome: WorkflowRunOutcome | null = null;
+      let thrown: any = null;
+      try {
+        outcome = await runWorkflow({
+          workflowKey: WATCHLIST_PURCHASE_WORKFLOW_KEY,
+          userId,
+          input: {
+            modeId: mode.id,
+            modelId: model.id,
+            items: chunkIndexes.map((i) => ({
+              watchlistId: items[i].watchlistId,
+              stockCode: items[i].stockCode,
+              stockName: items[i].stockName,
+              keyword: items[i].stockCode,
+              prompt: preparedList[i]!.prompt,
+            })),
+          },
+          bizKey: `watchlist_purchase:${reviewId}:p${partNo}`,
+          triggerType: 'SCHEDULED',
+          // 预检取数：本批实际可扇出项数 × 模式真实调用系数；不足则 0 次 LLM 直接失败
+          expectedLlmCalls: chunkIndexes.length * watchlistModeFactor.factor,
+        });
+      } catch (error: any) {
+        thrown = error;
+        logger.warn(
+          `[ai-workflow] 关注股购入检查执行异常: reviewId=${reviewId}, part=${partNo}, error=${error?.message || error}`,
+        );
+      }
+      await processWatchlistChunkOutcome(chunkIndexes, outcome, thrown);
     }
-    logger.warn(
-      `[ai-workflow] 关注股购入检查失败(fail_fast): reviewId=${reviewId}, error=${errorMessage}`,
-    );
   }
 
   /**

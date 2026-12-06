@@ -1045,11 +1045,11 @@ export interface StockPoolItem {
   stockType?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
-  /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，数据字典：boll_status） */
+  /** BOLL指标（下轨蓄势/持续突破/下跌企稳/中轨附近/上轨整理/上涨迟滞/上轨回落/下轨下探/持续下跌，数据字典：boll_status） */
   bollStatus?: string;
   /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：skdj_status） */
   skdjStatus?: string;
-  /** MACD指标（零上金叉/零下金叉/趋势向上/红柱放大/下跌企稳/上涨迟滞/绿柱缩短/零上死叉/零下死叉/趋势向下，数据字典：macd_status） */
+  /** MACD指标（零轴上金叉/零轴下金叉/红柱放大/趋势向上/下跌企稳/绿柱缩短/上涨迟滞/零轴上死叉/零轴下死叉/趋势向下，数据字典：macd_status） */
   macdStatus?: string;
   /** 量能状态（数据字典：volume_status） */
   volumeStatus?: string | null;
@@ -1137,11 +1137,11 @@ export interface SaveStockPoolDto {
   stockType?: string;
   /** DK状态（D/K，数据字典：dk_status） */
   dkStatus?: string;
-  /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，数据字典：boll_status） */
+  /** BOLL指标（下轨蓄势/持续突破/下跌企稳/中轨附近/上轨整理/上涨迟滞/上轨回落/下轨下探/持续下跌，数据字典：boll_status） */
   bollStatus?: string;
   /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，数据字典：skdj_status） */
   skdjStatus?: string;
-  /** MACD指标（零上金叉/零下金叉/趋势向上/红柱放大/下跌企稳/上涨迟滞/绿柱缩短/零上死叉/零下死叉/趋势向下，数据字典：macd_status） */
+  /** MACD指标（零轴上金叉/零轴下金叉/红柱放大/趋势向上/下跌企稳/绿柱缩短/上涨迟滞/零轴上死叉/零轴下死叉/趋势向下，数据字典：macd_status） */
   macdStatus?: string;
   /** 量能状态（数据字典：volume_status） */
   volumeStatus?: string;

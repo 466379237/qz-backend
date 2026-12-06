@@ -248,6 +248,21 @@ export const doTController = {
     }
   },
 
+  /** PATCH /api/v1/do-t/records/:id/extend-validity —— 条件单延期（只改有效天数） */
+  async extendValidity(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const data = await doTRecordService.extendValidity(
+        userId,
+        parseId(c.req.param('id')),
+        await readJson(c),
+      );
+      return c.json(success(data, `已延期 ${data.extraDays} 天`));
+    } catch (error) {
+      return handleError(c, error, '条件单延期');
+    }
+  },
+
   /* ==================== 做T 监听名单（P1 候选集合，P0 只落数据） ==================== */
 
   /** GET /api/v1/do-t/entries —— 统一列表（做T 记录 + 监听股票，服务端分页） */

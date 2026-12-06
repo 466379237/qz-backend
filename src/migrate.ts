@@ -2841,6 +2841,42 @@ async function runMigrations() {
       throw error;
     }
 
+    // 246：做T 记录有效期（期末收敛）配置项
+    try {
+      const dotExpiryStatements = parseSqlFile(join(__dirname, '..', 'migrations', '246AddDoTExpiryConfig.sql'));
+      for (const stmt of dotExpiryStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('246AddDoTExpiryConfig.sql 迁移完成（做T有效期三个配置项）');
+    } catch (error: any) {
+      logger.error('246 迁移执行失败:', error.message);
+      throw error;
+    }
+
+    // 股票指标字典专家梳理：歧义值改名 + 三表回填 + 按看多/观望/看空重排 + 小白副文案
+    try {
+      const indicatorRenameStatements = parseSqlFile(join(__dirname, '..', 'migrations', '247RenameIndicatorStatusDicts.sql'));
+      for (const stmt of indicatorRenameStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('247RenameIndicatorStatusDicts.sql 迁移完成（指标字典改值回填三表 + 分组重排 + 小白副文案）');
+    } catch (error: any) {
+      logger.warn('247 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 248：stock_source 字典新增「不再持有」（NOT_HOLDING）
+    // 渠道商股票被取消后，个人复盘环节1确认时前端自动把持仓来源调整为该值
+    // 纯字典种子数据：SQL 内 NOT EXISTS 幂等守卫，重复执行影响 0 行
+    try {
+      const notHoldingDictStatements = parseSqlFile(join(__dirname, '..', 'migrations', '248AddNotHoldingStockSourceDict.sql'));
+      for (const stmt of notHoldingDictStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('248AddNotHoldingStockSourceDict.sql 迁移完成（stock_source 新增 不再持有/NOT_HOLDING）');
+    } catch (error: any) {
+      logger.warn('248 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');  } catch (error) {
     logger.error('数据库迁移失败:', error);

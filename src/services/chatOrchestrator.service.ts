@@ -1,8 +1,7 @@
 import axios from 'axios';
 import { and, asc, eq, inArray, isNull, lte, ne, or } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
-import { chatConversations, chatMessages, intradayTRecords } from '../db/schema.js';
-import { generateUuid } from '../utils/uuid.js';
+import { chatMessages, intradayTRecords } from '../db/schema.js';
 import { formatLocalDateTime } from '../utils/doTCommon.js';
 import { doTRecordService } from './doTRecord.service.js';
 import { logger } from '../utils/logger.js';
@@ -16,13 +15,12 @@ import { aiWorkflowRunService } from './aiWorkflowRun.service.js';
 import { aiWorkflowApprovalService } from './aiWorkflowApproval.service.js';
 import { resumeRunAndAncestors } from './aiWorkflowResumeChain.service.js';
 import { chatWriteActionService } from './chatWriteAction.service.js';
-import { doTChatService } from './doTChat.service.js';
 import { doTHoldingChangeHintService } from './doTHoldingChangeHint.service.js';
 import { holdingReconcileService } from './holdingReconcile.service.js';
-import { checkDoTBatchMatchesDelta } from './doTDeltaGuard.service.js';
 import { trainingService } from './training.service.js';
-import { chatService } from '../modules/data-analysis/providers/chat.provider.js';
-import type { ChatAskResult, ChatStreamHandlers } from '../modules/data-analysis/providers/chat.provider.js';
+import { chatService, isChatCancelled } from '../modules/data-analysis/providers/chat.provider.js';
+import type { ChatAskResult, ChatStreamHandlers, ChatTurn } from '../modules/data-analysis/providers/chat.provider.js';
+import { ENGINE_ERRORS } from '../modules/ai-workflow/types.js';
 
 /**
  * 聊天工作流编排服务
@@ -34,11 +32,24 @@ import type { ChatAskResult, ChatStreamHandlers } from '../modules/data-analysis
 
 interface ChatServiceLike {
   getConversationMeta(userId: number, uuid: string): Promise<any>;
+  resolveQuestionStockTarget(
+    userId: number,
+    question: string,
+    conversation: { stockCode?: string | null; stockName?: string | null },
+  ): Promise<{ target: { fromConversation?: boolean }; otherStock?: { code: string; name: string | null } }>;
   resolveAgent(): Promise<any>;
   resolveModel(): Promise<any>;
   loadAgentSkills(modeId: number): Promise<Array<{ skillName: string; skillKey: string; content: string }>>;
   loadHistory(conversationId: number): Promise<Array<{ role: string; content: string }>>;
   buildSystemContent(agent: any, skills: Array<{ skillName: string; skillKey: string; content: string }>): string;
+  beginTurn(params: {
+    userId: number;
+    conversationUuid: string;
+    question: string;
+    agent: any;
+    model: any;
+    clientRequestId?: string;
+  }): Promise<ChatTurn>;
   createAssistantMessage(userId: number, conversationId: number, agent: any, model: any): Promise<{ uuid: string; id: number }>;
   finalize(
     messageUuid: string,
@@ -161,6 +172,20 @@ async function getConfigValue(key: string): Promise<string> {
   return String(row.configValue ?? '').trim();
 }
 
+function isCancelled(error: any, signal?: AbortSignal): boolean {
+  return isChatCancelled(error, signal) || error?.errorCode === ENGINE_ERRORS.CANCELLED.errorCode;
+}
+
+function createAbortError(): Error {
+  const error = new Error('已停止生成');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw createAbortError();
+}
+
 class ChatOrchestratorService {
   /** 是否对当前用户启用编排链路 */
   async isEnabled(userId: number): Promise<boolean> {
@@ -195,20 +220,39 @@ class ChatOrchestratorService {
     const model = await chat.resolveModel();
     const skills = await chat.loadAgentSkills(Number(agent.id));
     const history = await chat.loadHistory(Number(conv.id));
-
-    await this.persistUserMessage(conv, userId, question);
-    const assistant = await chat.createAssistantMessage(userId, Number(conv.id), agent, model);
+    // 股票会话中的省略追问需要把默认标的显式传给意图识别与答复模型；
+    // 这里只生成模型输入，不改 question 原文，也不影响会话标题和消息持久化。
+    const stockResolution = await chat.resolveQuestionStockTarget(userId, question, conv);
+    const stockContext = stockResolution.target.fromConversation && conv.stockCode
+      ? {
+        code: String(conv.stockCode),
+        name: String(conv.stockName || ''),
+        prompt: `当前对话标的：${conv.stockName || conv.stockCode}（${conv.stockCode}）。用户本轮没有点名其他股票时，涉及个股、行情、持仓或做T的指令都归到该标的；若用户明确提到其他股票，以当轮文本为准。`,
+      }
+      : null;
+    const turn = await chat.beginTurn({
+      userId,
+      conversationUuid,
+      question,
+      agent,
+      model,
+      clientRequestId: handlers.clientRequestId,
+    });
+    if (turn.replay) return this.replayTurn(turn, handlers);
+    const { assistant, userMessageUuid } = turn;
 
     handlers.onMeta?.({
       conversationUuid: conv.uuid,
       messageUuid: assistant.uuid,
+      userMessageUuid,
+      clientRequestId: handlers.clientRequestId,
       agentName: agent.modeName,
       modelName: model.modelName,
     });
 
     // 「第 N 笔结束」这类纯指令：直接结束对应条件单，不必绕一圈大模型
     const closeReply = await this.tryHandleCloseCommand({
-      userId, conv, assistant, question, started, handlers, model,
+      userId, conv, assistant, question, started, handlers, model, signal: handlers.signal,
     }).catch((error) => {
       logger.warn(`[chat-orchestrator] 结束条件单指令处理失败: ${error?.message || error}`);
       return null;
@@ -231,6 +275,7 @@ class ChatOrchestratorService {
         skills,
         history,
         question,
+        stockContext,
         handlers,
         started,
         masterWorkflowKey,
@@ -238,15 +283,31 @@ class ChatOrchestratorService {
     }
 
     const orchestration: Record<string, any> = {};
+    let content = '';
+    let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+    // 经典路由同样需要会话标的；只用于模型/工具输入，不落库、不改用户原文
+    const awareQuestion = this.withConversationStockPrompt(question, stockContext);
     try {
+      throwIfCancelled(handlers.signal);
       const catalog = await chatCapabilityRegistry.list({ userId });
-      const route = await this.route(question, history, catalog, model);
+      const route = await this.route(awareQuestion, history, catalog, model, handlers.signal);
       orchestration.route = route;
       // 经典聊天链路不走工作流：显式标记，便于前端如实展示「未使用工作流」
       orchestration.usedWorkflow = false;
       handlers.onRoute?.(route);
+      this.logEvent(handlers, {
+        event: 'chat_route',
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        route: route.type,
+        routeKey: route.targetKey ?? null,
+        status: 'routed',
+        duration: Date.now() - started,
+      });
 
-      const executions = await this.executeRoute(route, userId, question, conv.uuid, assistant.uuid, handlers, catalog);
+      const executions = await this.executeRoute(
+        route, userId, awareQuestion, conv.uuid, assistant.uuid, handlers, catalog, handlers.signal,
+      );
       orchestration.executions = executions;
       orchestration.pipeline = this.buildPipeline(route, executions);
 
@@ -264,9 +325,10 @@ class ChatOrchestratorService {
           expiresAt: confirmation?.expiresAt ? confirmation.expiresAt.toISOString() : null,
           messageUuid: assistant.uuid,
         };
-        const content = '需要你确认后继续执行';
+        content = '需要你确认后继续执行';
         handlers.onConfirm?.(orchestration.confirmation);
         handlers.onDelta?.(content);
+        throwIfCancelled(handlers.signal);
         const durationMs = Date.now() - started;
         await chat.finalize(assistant.uuid, Number(conv.id), {
           content,
@@ -296,11 +358,9 @@ class ChatOrchestratorService {
       }
 
       const direct = this.extractDirectReply(executions);
-      let content = '';
-      let usage: { promptTokens?: number; completionTokens?: number } | undefined;
       if (direct) {
         content = direct;
-        this.streamText(content, handlers);
+        this.streamText(content, handlers, handlers.signal);
       } else {
         const streamed = await this.streamAnswer({
           chat,
@@ -308,16 +368,18 @@ class ChatOrchestratorService {
           model,
           skills,
           history,
-          question,
+          question: this.withConversationStockPrompt(question, stockContext),
           route,
           executions,
           signal: handlers.signal,
           onDelta: (text) => handlers.onDelta?.(text),
+          onContent: (accumulated) => { content = accumulated; },
         });
         content = streamed.content;
         usage = streamed.usage;
       }
 
+      throwIfCancelled(handlers.signal);
       const durationMs = Date.now() - started;
       const contextSummary = {
         route: route.type,
@@ -340,6 +402,16 @@ class ChatOrchestratorService {
         routeType: route.type,
         routeKey: route.targetKey ?? null,
       });
+      this.logEvent(handlers, {
+        event: 'chat_result',
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        route: route.type,
+        routeKey: route.targetKey ?? null,
+        status: 'success',
+        duration: durationMs,
+        token: { prompt: usage?.promptTokens ?? null, completion: usage?.completionTokens ?? null },
+      });
       return {
         conversationUuid: conv.uuid,
         messageUuid: assistant.uuid,
@@ -355,46 +427,78 @@ class ChatOrchestratorService {
       };
     } catch (error: any) {
       const durationMs = Date.now() - started;
-      const message = error?.message || '生成失败，请重试';
-      logger.warn(`[chat-orchestrator] 问答失败: ${message}`);
+      const aborted = isCancelled(error, handlers.signal);
+      const message = aborted ? '已停止生成' : (error?.message || '生成失败，请重试');
+      this.logEvent(handlers, {
+        event: 'chat_result',
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        route: orchestration.route?.type ?? null,
+        routeKey: orchestration.route?.targetKey ?? null,
+        status: aborted ? 'aborted' : 'error',
+        duration: durationMs,
+        token: {
+          prompt: usage?.promptTokens ?? null,
+          completion: usage?.completionTokens ?? null,
+        },
+        errorType: aborted ? 'AbortError' : (error?.name ?? 'Error'),
+      });
       orchestration.error = message;
       await chat.finalize(assistant.uuid, Number(conv.id), {
-        content: '',
-        status: 'error',
+        content,
+        status: aborted ? 'aborted' : 'error',
         durationMs,
+        usage,
         errorMessage: message,
         model,
         orchestrationJson: orchestration,
         routeType: orchestration.route?.type ?? null,
         routeKey: orchestration.route?.targetKey ?? null,
       });
+      if (aborted) {
+        return {
+          conversationUuid: conv.uuid,
+          messageUuid: assistant.uuid,
+          content,
+          status: 'aborted',
+          durationMs,
+          agentName: agent.modeName,
+          modelName: model.modelName,
+          promptTokens: usage?.promptTokens,
+          completionTokens: usage?.completionTokens,
+        };
+      }
       handlers.onError?.(message);
       throw new Error(message);
     }
   }
 
-  /** 落用户消息 + 会话标题/计数 */
-  private async persistUserMessage(conv: any, userId: number, question: string) {
-    const db = getDb();
-    const userMsgUuid = generateUuid();
-    await db.insert(chatMessages).values({
-      uuid: userMsgUuid,
-      conversationId: Number(conv.id),
-      userId,
-      role: 'user',
-      content: question,
-      status: 'success',
-    } as any);
-
-    const patch: Record<string, any> = {
-      messageCount: Number(conv.messageCount ?? 0) + 1,
-      lastMessageAt: new Date(),
-    };
-    if (!conv.messageCount && (!conv.title || conv.title === '新对话')) {
-      patch.title = question.replace(/\s+/g, ' ').slice(0, 20);
+  /** 幂等命中：回放已有结果与确认卡，不重复调用模型或工作流。 */
+  private replayTurn(turn: ChatTurn, handlers: ChatStreamHandlers): ChatAskResult {
+    const replay = turn.replay!;
+    handlers.onMeta?.({
+      conversationUuid: replay.result.conversationUuid,
+      messageUuid: replay.result.messageUuid,
+      userMessageUuid: turn.userMessageUuid,
+      clientRequestId: handlers.clientRequestId,
+      agentName: replay.result.agentName,
+      modelName: replay.result.modelName,
+    });
+    handlers.onContext?.(replay.result.contextSummary ?? {});
+    if (replay.result.content) handlers.onDelta?.(replay.result.content);
+    if (replay.result.status === 'waiting_approval' && replay.orchestration?.confirmation) {
+      handlers.onConfirm?.(replay.orchestration.confirmation);
     }
-    await db.update(chatConversations).set(patch).where(eq(chatConversations.id, Number(conv.id)));
-    return userMsgUuid;
+    return replay.result;
+  }
+
+  /** 结构化聊天日志：只记录标识、路由、状态、耗时和 token，不记录问题正文。 */
+  private logEvent(handlers: ChatStreamHandlers, payload: Record<string, any>) {
+    logger.info(`[chat-orchestrator] ${JSON.stringify({
+      requestId: handlers.requestId ?? null,
+      clientRequestId: handlers.clientRequestId ?? null,
+      ...payload,
+    })}`);
   }
 
   /**
@@ -414,17 +518,21 @@ class ChatOrchestratorService {
     skills: Array<{ skillName: string; skillKey: string; content: string }>;
     history: Array<{ role: string; content: string }>;
     question: string;
+    stockContext: { code: string; name: string; prompt: string } | null;
     handlers: ChatStreamHandlers;
     started: number;
     masterWorkflowKey: string;
   }): Promise<ChatAskResult> {
     const {
-      chat, userId, conv, assistant, agent, model, skills, history, question, handlers, started, masterWorkflowKey,
+      chat, userId, conv, assistant, agent, model, skills, history, question, stockContext, handlers, started, masterWorkflowKey,
     } = params;
     const orchestration: Record<string, any> = { masterWorkflowKey };
     const contextSummary = { route: 'workflow', targetKey: masterWorkflowKey };
+    let content = '';
+    let usage: { promptTokens?: number; completionTokens?: number } | undefined;
 
     try {
+      throwIfCancelled(handlers.signal);
       // 渠道商清单是动态的：随入参传给总流程的意图节点，定义里只放固定的 JSON 契约
       const catalog = await chatCapabilityRegistry.list({ userId });
       // 意图识别统一走专用模式（chat_intent_ai_mode_id），未配置时回退当前聊天模式
@@ -437,7 +545,9 @@ class ChatOrchestratorService {
         triggerType: 'API',
         bizKey: conv.uuid,
         input: {
-          question,
+          question: this.withConversationStockPrompt(question, stockContext),
+          originalQuestion: question,
+          stockContext,
           modeId: Number(agent.id),
           modelId: Number(model.id),
           intentModeId,
@@ -445,7 +555,10 @@ class ChatOrchestratorService {
           catalogText: this.buildCatalogText(catalog),
           ...(holdingChangeContext ? { holdingChangeContext } : {}),
         },
+        signal: handlers.signal,
       });
+      throwIfCancelled(handlers.signal);
+      if (outcome.status === 'CANCELLED') throw createAbortError();
 
       orchestration.run = { runId: outcome.runId, runNo: outcome.runNo, status: outcome.status };
       // 总工作流链路：标记「用了哪条工作流」，前端据此展示工作流与 runId
@@ -480,9 +593,10 @@ class ChatOrchestratorService {
           status: 'WAITING_APPROVAL',
         }];
         orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
-        const content = '需要你确认后继续执行';
+        content = '需要你确认后继续执行';
         handlers.onConfirm?.(confirmation);
         handlers.onDelta?.(content);
+        throwIfCancelled(handlers.signal);
         const durationMs = Date.now() - started;
         await chat.finalize(assistant.uuid, Number(conv.id), {
           content,
@@ -511,7 +625,8 @@ class ChatOrchestratorService {
         // 不应把整个聊天流程打成硬错误（旧行为：父流程 FAILED → 前端只看到 2001）。
         const recovery = await this.buildDotChildFailureReply(Number(outcome.runId));
         if (recovery) {
-          this.streamText(recovery.content, handlers);
+          content = recovery.content;
+          this.streamText(content, handlers, handlers.signal);
           orchestration.route = { type: 'chat', targetKey: null, args: {}, reason: '做T 子流程失败，已转为提示' };
           orchestration.executions = [{
             targetKey: 'write.dot.createRecords',
@@ -520,9 +635,10 @@ class ChatOrchestratorService {
             error: recovery.error,
           }];
           orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
+          throwIfCancelled(handlers.signal);
           const durationMs = Date.now() - started;
           await chat.finalize(assistant.uuid, Number(conv.id), {
-            content: recovery.content,
+            content,
             status: 'success',
             durationMs,
             contextSummary,
@@ -552,9 +668,7 @@ class ChatOrchestratorService {
         ? intentOutput.data as Record<string, any>
         : {};
       const routeKey = String(intent.route ?? 'chat').trim() || 'chat';
-
-      let content = '';
-      let usage: { promptTokens?: number; completionTokens?: number } | undefined = {
+      usage = {
         promptTokens: outcome.promptTokens,
         completionTokens: outcome.completionTokens,
       };
@@ -562,7 +676,7 @@ class ChatOrchestratorService {
       if (routeKey === 'dot_ask') {
         // 信息不足（笔数对不上 / 缺价格数量）：直接下发追问文本，不调模型、不建确认卡
         content = String(intent.question ?? '').trim() || '请补充这次做T的笔数，以及每笔的价格和数量。';
-        this.streamText(content, handlers);
+        this.streamText(content, handlers, handlers.signal);
         orchestration.route = {
           type: 'chat',
           targetKey: null,
@@ -573,7 +687,7 @@ class ChatOrchestratorService {
         orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
       } else if (CHAT_WRITE_ROUTES.has(routeKey)) {
         content = this.extractWorkflowReply(outcome.output) || '已执行完成';
-        this.streamText(content, handlers);
+        this.streamText(content, handlers, handlers.signal);
         orchestration.route = {
           type: 'action',
           targetKey: intent.toolKey ?? null,
@@ -609,16 +723,18 @@ class ChatOrchestratorService {
           model,
           skills,
           history,
-          question,
+          question: this.withConversationStockPrompt(question, stockContext),
           route,
           executions,
           signal: handlers.signal,
           onDelta: (text) => handlers.onDelta?.(text),
+          onContent: (accumulated) => { content = accumulated; },
         });
         content = streamed.content;
         usage = streamed.usage;
       }
 
+      throwIfCancelled(handlers.signal);
       orchestration.pipeline = this.buildPipeline(orchestration.route, orchestration.executions);
       const durationMs = Date.now() - started;
       await chat.finalize(assistant.uuid, Number(conv.id), {
@@ -631,6 +747,16 @@ class ChatOrchestratorService {
         orchestrationJson: orchestration,
         routeType: 'workflow',
         routeKey: masterWorkflowKey,
+      });
+      this.logEvent(handlers, {
+        event: 'chat_result',
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        route: 'workflow',
+        routeKey: masterWorkflowKey,
+        status: 'success',
+        duration: durationMs,
+        token: { prompt: usage?.promptTokens ?? null, completion: usage?.completionTokens ?? null },
       });
       return {
         conversationUuid: conv.uuid,
@@ -646,19 +772,47 @@ class ChatOrchestratorService {
       };
     } catch (error: any) {
       const durationMs = Date.now() - started;
-      const message = error?.message || '总工作流执行失败';
-      logger.warn(`[chat-orchestrator] 总工作流失败: ${message}`);
+      const aborted = isCancelled(error, handlers.signal);
+      const message = aborted ? '已停止生成' : (error?.message || '总工作流执行失败');
+      this.logEvent(handlers, {
+        event: 'chat_result',
+        conversationUuid: conv.uuid,
+        messageUuid: assistant.uuid,
+        route: 'workflow',
+        routeKey: masterWorkflowKey,
+        status: aborted ? 'aborted' : 'error',
+        duration: durationMs,
+        token: {
+          prompt: usage?.promptTokens ?? null,
+          completion: usage?.completionTokens ?? null,
+        },
+        errorType: aborted ? 'AbortError' : (error?.name ?? 'Error'),
+      });
       orchestration.error = message;
       await chat.finalize(assistant.uuid, Number(conv.id), {
-        content: '',
-        status: 'error',
+        content,
+        status: aborted ? 'aborted' : 'error',
         durationMs,
+        usage,
         errorMessage: message,
         model,
         orchestrationJson: orchestration,
         routeType: 'workflow',
         routeKey: masterWorkflowKey,
       });
+      if (aborted) {
+        return {
+          conversationUuid: conv.uuid,
+          messageUuid: assistant.uuid,
+          content,
+          status: 'aborted',
+          durationMs,
+          agentName: agent.modeName,
+          modelName: model.modelName,
+          promptTokens: usage?.promptTokens,
+          completionTokens: usage?.completionTokens,
+        };
+      }
       handlers.onError?.(message);
       throw new Error(message);
     }
@@ -838,6 +992,7 @@ class ChatOrchestratorService {
     history: Array<{ role: string; content: string }>,
     catalog: ChatCapabilityCatalog,
     model: any,
+    signal?: AbortSignal,
   ): Promise<Record<string, any>> {
     const catalogText = this.buildCatalogText(catalog);
     const historyText = history
@@ -855,9 +1010,11 @@ class ChatOrchestratorService {
       const resp = await this.callModelOnce(model, [
         { role: 'system', content: ROUTER_SYSTEM_PROMPT },
         { role: 'user', content: userContent },
-      ], 800);
+      ], 800, signal);
       content = resp.content;
     } catch (error: any) {
+      throwIfCancelled(signal);
+      if (isCancelled(error, signal)) throw error;
       logger.warn(`[chat-orchestrator] 路由模型调用失败，回落 chat: ${error?.message || error}`);
       return { type: 'chat', targetKey: null, args: {}, calls: [], reason: '路由不可用', confidence: 0 };
     }
@@ -975,12 +1132,15 @@ class ChatOrchestratorService {
     messageUuid: string,
     handlers: ChatStreamHandlers,
     catalog: ChatCapabilityCatalog,
+    signal?: AbortSignal,
   ): Promise<Array<{ targetKey: string; targetName?: string; runId?: number; status: string; output?: any; error?: string; confirmation?: any; formSchema?: any; draft?: any }>> {
+    throwIfCancelled(signal);
     if (route.type === 'chat') return [];
 
     if (route.type === 'tool') {
       const results = [];
       for (const call of route.calls ?? []) {
+        throwIfCancelled(signal);
         const targetKey = String(call.toolKey);
         const targetName = catalog.tools.find((tool) => tool.key === targetKey)?.name;
         handlers.onStep?.({ phase: 'execute', targetKey, status: 'running' });
@@ -992,9 +1152,12 @@ class ChatOrchestratorService {
             userId,
             audit: false,
           });
+          throwIfCancelled(signal);
           results.push({ targetKey, targetName, status: 'SUCCESS', output });
           handlers.onStep?.({ phase: 'execute', targetKey, status: 'success' });
         } catch (error: any) {
+          throwIfCancelled(signal);
+          if (isCancelled(error, signal)) throw error;
           const message = error?.message || `工具 ${targetKey} 执行失败`;
           handlers.onStep?.({ phase: 'execute', targetKey, status: 'failed', error: message });
           results.push({ targetKey, targetName, status: 'FAILED', error: message });
@@ -1003,6 +1166,7 @@ class ChatOrchestratorService {
       return results;
     }
 
+    throwIfCancelled(signal);
     const targetKey = String(route.targetKey);
     const targetName = catalog.writeTools.find((tool) => tool.key === targetKey)?.name;
     handlers.onStep?.({ phase: 'execute', targetKey, status: 'running' });
@@ -1016,6 +1180,7 @@ class ChatOrchestratorService {
         messageUuid,
         question,
       });
+      throwIfCancelled(signal);
       handlers.onStep?.({ phase: 'execute', targetKey, status: 'waiting_approval' });
       return [{
         targetKey,
@@ -1026,6 +1191,8 @@ class ChatOrchestratorService {
         draft: confirmation.draft,
       }];
     } catch (error: any) {
+      throwIfCancelled(signal);
+      if (isCancelled(error, signal)) throw error;
       const message = error?.message || `写接口 ${targetKey} 建确认单失败`;
       handlers.onStep?.({ phase: 'execute', targetKey, status: 'failed', error: message });
       return [{ targetKey, targetName, status: 'FAILED', error: message }];
@@ -1047,6 +1214,14 @@ class ChatOrchestratorService {
   }
 
   /** 组织答复：把真实执行结果交给聊天模型，流式输出 */
+  /** 把会话默认标的作为独立提示块加入模型输入，避免改写用户原话。 */
+  private withConversationStockPrompt(
+    question: string,
+    stockContext: { prompt: string } | null,
+  ): string {
+    return stockContext ? `【会话标的约束】\n${stockContext.prompt}\n\n【用户问题】\n${question}` : question;
+  }
+
   private async streamAnswer(params: {
     chat: ChatServiceLike;
     agent: any;
@@ -1058,6 +1233,7 @@ class ChatOrchestratorService {
     executions: Array<{ targetKey: string; status: string; output?: any; error?: string }>;
     signal?: AbortSignal;
     onDelta: (text: string) => void;
+    onContent?: (content: string) => void;
   }): Promise<{ content: string; usage?: { promptTokens?: number; completionTokens?: number } }> {
     const system = [
       params.chat.buildSystemContent(params.agent, params.skills),
@@ -1090,6 +1266,7 @@ class ChatOrchestratorService {
       Number(params.agent.maxTokens ?? 2000),
       params.signal,
       params.onDelta,
+      params.onContent,
     );
     return resp;
   }
@@ -1099,6 +1276,7 @@ class ChatOrchestratorService {
     model: any,
     messages: Array<{ role: string; content: string }>,
     maxTokens: number,
+    signal?: AbortSignal,
   ): Promise<{ content: string; usage?: { promptTokens?: number; completionTokens?: number } }> {
     const timeout = Number(model.timeout) > 0 ? Math.min(Number(model.timeout), 60000) : 30000;
     const body: Record<string, any> = {
@@ -1113,13 +1291,18 @@ class ChatOrchestratorService {
       response = await axios.post(model.apiUrl, body, {
         headers: { Authorization: `Bearer ${model.apiKey}`, 'Content-Type': 'application/json' },
         timeout,
+        signal,
       });
     } catch (error: any) {
+      throwIfCancelled(signal);
+      if (isCancelled(error, signal)) throw error;
       // 部分网关不支持 response_format，去掉后再试一次
       delete body.response_format;
+      throwIfCancelled(signal);
       response = await axios.post(model.apiUrl, body, {
         headers: { Authorization: `Bearer ${model.apiKey}`, 'Content-Type': 'application/json' },
         timeout,
+        signal,
       });
     }
     return {
@@ -1138,6 +1321,7 @@ class ChatOrchestratorService {
     maxTokens: number,
     signal: AbortSignal | undefined,
     onDelta: (text: string) => void,
+    onContent?: (content: string) => void,
   ): Promise<{ content: string; usage?: { promptTokens?: number; completionTokens?: number } }> {
     const response = await axios.post(model.apiUrl, {
       model: model.model,
@@ -1170,6 +1354,7 @@ class ChatOrchestratorService {
           if (typeof delta === 'string' && delta) {
             content += delta;
             onDelta(delta);
+            onContent?.(content);
           }
           if (json?.usage) {
             usage = {
@@ -1199,9 +1384,10 @@ class ChatOrchestratorService {
   }
 
   /** 直接文本也按小块推给前端，保持流式观感 */
-  private streamText(text: string, handlers: ChatStreamHandlers) {
+  private streamText(text: string, handlers: ChatStreamHandlers, signal?: AbortSignal) {
     const chunkSize = 24;
     for (let index = 0; index < text.length; index += chunkSize) {
+      throwIfCancelled(signal);
       handlers.onDelta?.(text.slice(index, index + chunkSize));
     }
   }
@@ -1246,8 +1432,9 @@ class ChatOrchestratorService {
     started: number;
     handlers: ChatStreamHandlers;
     model: any;
+    signal?: AbortSignal;
   }): Promise<ChatAskResult | null> {
-    const { userId, conv, assistant, question, started, handlers, model } = params;
+    const { userId, conv, assistant, question, started, handlers, model, signal } = params;
     const parsed = this.parseCloseCommand(question);
     if (!parsed) return null;
 
@@ -1279,6 +1466,7 @@ class ChatOrchestratorService {
     const closedLabels: string[] = [];
     const failures: string[] = [];
     for (const item of picked) {
+      throwIfCancelled(signal);
       try {
         await doTRecordService.closeRecord(userId, Number(item.record.id), {});
         closedLabels.push(
@@ -1318,7 +1506,7 @@ class ChatOrchestratorService {
         content += '\n现在没有未完成的条件单，持股已对平，不用再处理。';
         orchestration.pipeline = this.appendPipelineResult(orchestration, content);
       } else {
-        content += '\n\n' + await this.buildInquiryText(userId, context);
+        content += '\n\n' + await this.buildInquiryText(userId, context, signal);
         orchestration = {
           ...orchestration,
           pipeline: this.appendPipelineResult(orchestration, content),
@@ -1347,7 +1535,8 @@ class ChatOrchestratorService {
     }
 
     const durationMs = Date.now() - started;
-    this.streamText(content, handlers);
+    this.streamText(content, handlers, handlers.signal);
+    throwIfCancelled(signal);
     await chatService.finalize(assistant.uuid, Number(conv.id), {
       content,
       status: 'success',
@@ -1375,17 +1564,20 @@ class ChatOrchestratorService {
   }
 
   /** 询问文案：优先走 chat_new_trade_inquiry_v1（纯规则），失败时退化成纯数字文案 */
-  private async buildInquiryText(userId: number, context: Record<string, any>): Promise<string> {
+  private async buildInquiryText(userId: number, context: Record<string, any>, signal?: AbortSignal): Promise<string> {
     try {
       const outcome = await runWorkflow({
         workflowKey: 'chat_new_trade_inquiry_v1',
         userId,
         triggerType: 'API',
         input: { ...context },
+        signal,
       });
       const text = String((outcome?.output as any)?.content ?? '').trim();
       if (text) return text;
     } catch (error: any) {
+      throwIfCancelled(signal);
+      if (isCancelled(error, signal)) throw error;
       logger.warn(`[chat-orchestrator] 询问文案生成失败: ${error?.message || error}`);
     }
     const sign = (value: number) => `${value > 0 ? '+' : ''}${value}`;
@@ -1410,9 +1602,10 @@ class ChatOrchestratorService {
    */
   async promptHoldingChange(params: {
     userId: number;
-    conversationUuid: string;
+    conversationUuid?: string;
     tradeDate: string;
     stockCode: string;
+    stockName?: string;
     reviewUuid?: string;
   }): Promise<{
     triggered: boolean;
@@ -1424,16 +1617,25 @@ class ChatOrchestratorService {
     content?: string;
     confirmation?: any;
   }> {
-    const { userId, conversationUuid, tradeDate, stockCode } = params;
+    const { userId, tradeDate, stockCode } = params;
     const promptEnabled = (await getConfigValue('chat_holding_change_prompt_enabled')).toLowerCase();
     if (promptEnabled === 'false' || promptEnabled === '0') {
       return { triggered: false, handled: false, reason: '持股变动聊天提示已关闭' };
     }
 
-    const conv = await chatService.getConversationMeta(userId, conversationUuid);
-    if (!conv) throw new Error('会话不存在或已删除');
+    // 先判断是否真的有失衡/待处理内容，再确保会话存在，避免每次进复盘都新建空会话。
+    // 新提示只进入股票专属会话；params.conversationUuid 仅为旧客户端兼容保留，
+    // 不再回退写入旧的综合会话，否则不同股票仍会混在一起。
+    let conv = await chatService.findLatestStockConversation(userId, stockCode);
+    const resolveContext = async () => this.resolveHoldingInquiryContext(userId, tradeDate, stockCode);
 
-    const recent = await chatService.getConversation(userId, conversationUuid, 50);
+    if (!conv) {
+      const context = await resolveContext();
+      if (!context) return { triggered: false, handled: false, reason: '当日持股数量无变化' };
+      conv = await chatService.ensureStockConversation(userId, stockCode, params.stockName || context.stockName);
+    }
+
+    const recent = await chatService.getConversation(userId, conv.uuid, 50);
     const messages: any[] = recent.messages || [];
 
     // 待确认卡优先：卡还挂着就先把卡恢复给用户，避免重复生成一条新的询问。
@@ -1511,7 +1713,7 @@ class ChatOrchestratorService {
     }
 
     // 组装询问上下文：优先对账结果（更贴合新口径），缺失时回退旧检测
-    const context = await this.resolveHoldingInquiryContext(userId, tradeDate, stockCode);
+    const context = await resolveContext();
     if (!context) return { triggered: false, handled: false, reason: '当日持股数量无变化' };
 
     const inquiryKey = (await getConfigValue('chat_new_trade_inquiry_workflow_key')) || 'chat_new_trade_inquiry_v1';
@@ -1652,11 +1854,16 @@ class ChatOrchestratorService {
    */
   async invalidatePendingForStock(params: {
     userId: number;
-    conversationUuid: string;
+    conversationUuid?: string;
     stockCode: string;
   }): Promise<{ cancelled: number; inquiryInvalidated: number }> {
-    const { userId, conversationUuid, stockCode } = params;
+    const { userId, stockCode } = params;
     if (!/^\d{6}$/.test(stockCode)) return { cancelled: 0, inquiryInvalidated: 0 };
+
+    // 股票会话优先按 stock_code 定位；旧前端只传当前综合会话 uuid 时仍兼容原路径。
+    const latestStockConv = await chatService.findLatestStockConversation(userId, stockCode).catch(() => null);
+    const conversationUuid = latestStockConv?.uuid || params.conversationUuid;
+    if (!conversationUuid) return { cancelled: 0, inquiryInvalidated: 0 };
     const conv = await chatService.getConversationMeta(userId, conversationUuid);
     if (!conv) return { cancelled: 0, inquiryInvalidated: 0 };
 
@@ -1817,7 +2024,10 @@ class ChatOrchestratorService {
       .getLatest(userId, stockCode, tradeDate)
       .catch(() => null);
 
-    if (reconcile && String(reconcile.status) === 'UNBALANCED' && Number(reconcile.residualQty) !== 0) {
+    // 判定口径：只有「欠仓」（实际比「基数+做T」少）才发问；
+    // 多仓按加仓处理放行，不主动打扰（见 docs/system/DOT-EXPIRY-RECONCILE-PLAN.md 2.3）。
+    // 这里再加 residualQty < 0 是历史数据的双重保险：老库里可能残留 UNBALANCED 且 residual > 0。
+    if (reconcile && String(reconcile.status) === 'UNBALANCED' && Number(reconcile.residualQty) < 0) {
       const resultJson = (reconcile.resultJson ?? {}) as Record<string, any>;
       const residualQty = Number(reconcile.residualQty);
       const absResidual = Math.abs(residualQty);
@@ -1937,34 +2147,33 @@ class ChatOrchestratorService {
       return { status: 'cancelled', content };
     }
 
-    // approve：做T 允许带最终草稿，先按同一算价内核再校验一次
-    if (params.payload && confirmation.toolKey === WRITE_DOT_TOOL_KEY) {
-      const preview = await doTChatService.previewDraft(Number(userId), params.payload);
-      if (!preview?.feasible) {
-        throw new Error(preview?.reason || '当前做T 方案不可行，请调整后再确认');
-      }
-      // 与工作流确认卡同一口径：这批记录解释不了持股差额就不写，卡片保留
-      const payloadAny = params.payload as any;
-      const guardRows = Array.isArray(payloadAny?.records)
-        ? payloadAny.records
-        : (payloadAny?.stockCode && payloadAny?.openQty ? [payloadAny] : []);
-      if (guardRows.length) {
-        const guard = await checkDoTBatchMatchesDelta(Number(userId), guardRows);
-        if (!guard.ok) throw new Error(guard.message || '这批登记和持股对不上，请调整后再提交');
-      }
-    }
-
+    // 写接口自身会做字段/重复笔/可卖底仓等真实校验；对账差额只做落库后的提示，
+    // 不再在确认前硬拦截（分次登记、加仓都是合法场景）。
     let result: any;
     try {
       result = await chatWriteActionService.confirm(userId, confirmation.id, params.payload ?? {});
     } catch (error: any) {
       const messageText = error?.message || '执行失败';
-      await chatService.updateMessageOrchestration(userId, messageUuid, {
-        content: `确认后执行失败：${messageText}`,
-        status: 'error',
-        errorMessage: messageText,
-      });
-      throw new Error(messageText);
+      // 只有「参数/业务校验」类错误才允许用户在原卡片上改完重提；
+      // 无权、单据不存在、已处理/已过期等状态错误继续按失败收尾，避免刷新后复活旧卡片。
+      const nonRetryable = /无权|不存在|已删除|已处理|已超时|已过期|APPROVAL_/.test(messageText);
+      const retryable = !nonRetryable && (error?.code === 1001 || error?.code === 2001);
+      if (retryable) {
+        // 可修正的输入问题：保留确认卡与上次输入，用户改完可在原卡片重提
+        await chatService.updateMessageOrchestration(userId, messageUuid, {
+          orchestrationJson: {
+            ...orchestration,
+            confirmation: { ...(orchestration.confirmation ?? {}), draft: params.payload ?? {} },
+          },
+        }).catch(() => null);
+      } else {
+        await chatService.updateMessageOrchestration(userId, messageUuid, {
+          content: `确认后执行失败：${messageText}`,
+          status: 'error',
+          errorMessage: messageText,
+        });
+      }
+      throw error;
     }
 
     const content = this.formatWriteResult(result);
@@ -2134,7 +2343,7 @@ class ChatOrchestratorService {
    * 剥掉引擎层层包装的报错前缀，只留人话部分
    *
    * 典型形态：
-   *   "子工作流 chat_dot_confirm_v1 执行失败（runId=1，status=FAILED）：[1001] INVALID_INPUT: 这批登记和持股对不上…"
+   *   "子工作流 chat_dot_confirm_v1 执行失败（runId=1，status=FAILED）：[1001] INVALID_INPUT: 请填写数量"
    * 用户只需要最后那句。最多剥三层，防止异常串套娃。
    */
   private cleanWorkflowError(raw: string): string {

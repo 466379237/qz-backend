@@ -9,6 +9,11 @@ import {
   DOT_WATCH_WEEK_TRADING_DAYS_DEFAULT,
 } from '../constants/doTParams.js';
 import type { DoTFeeParams } from '../constants/doTParams.js';
+import {
+  DOT_EXPIRY_DEFAULT_DAYS,
+  DOT_EXPIRY_ENABLED_DEFAULT,
+  DOT_EXPIRY_MAX_DAYS,
+} from '../utils/doTExpiry.js';
 
 /**
  * 日内做T 配置读取（DB 值优先，缺失回退常量默认值）
@@ -43,6 +48,15 @@ export interface DoTConfig {
     /** 默认静音时长（分钟） */
     muteMin: number;
   };
+  /** 做T 记录有效期口径（到期后不再冲减持股差额，逾期量转为「欠仓」提示清理） */
+  expire: {
+    /** 总开关：关闭后回退旧口径（所有未完成记录都参与冲减） */
+    enabled: boolean;
+    /** validDays 缺失 / 非法时的默认有效期（交易日） */
+    defaultDays: number;
+    /** validDays = 0（长期有效）的兜底上限（交易日） */
+    maxDays: number;
+  };
 }
 
 export async function loadDoTConfig(): Promise<DoTConfig> {
@@ -56,6 +70,11 @@ export async function loadDoTConfig(): Promise<DoTConfig> {
   const readText = (key: string, fallback: string) => {
     const raw = map.get(key);
     return raw && /^\d{2}:\d{2}$/.test(raw) ? raw : fallback;
+  };
+  const readBool = (key: string, fallback: boolean) => {
+    const raw = map.get(key);
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    return raw === 'true' || raw === '1';
   };
   return {
     fee: {
@@ -81,6 +100,11 @@ export async function loadDoTConfig(): Promise<DoTConfig> {
       cooldownMin: readNum('do_t_alert_cooldown_min', DOT_ALERT_DEFAULTS.cooldownMin),
       maxPerCondition: readNum('do_t_alert_max_per_condition', DOT_ALERT_DEFAULTS.maxPerCondition),
       muteMin: readNum('do_t_alert_mute_min', DOT_ALERT_DEFAULTS.muteMin),
+    },
+    expire: {
+      enabled: readBool('do_t_expire_enabled', DOT_EXPIRY_ENABLED_DEFAULT),
+      defaultDays: Math.max(1, readNum('do_t_expire_default_days', DOT_EXPIRY_DEFAULT_DAYS)),
+      maxDays: Math.max(1, readNum('do_t_expire_max_days', DOT_EXPIRY_MAX_DAYS)),
     },
   };
 }

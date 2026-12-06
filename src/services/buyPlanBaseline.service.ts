@@ -10,13 +10,16 @@ import { and, desc, eq, inArray, isNull, lte, ne, or } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { stockBaselines, intradayTRecords, stockPool } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
-import { DoTError } from '../utils/doTCommon.js';
+import { DoTError, toDateKey } from '../utils/doTCommon.js';
+import { latestTradingDay } from '../utils/tradingDays.js';
 import {
   BASELINE_SOURCE,
   BASELINE_STATUS,
   type BaselineSource,
 } from '../constants/buyPlanParams.js';
 import { DOT_DIRECTION, DOT_STATUS } from '../constants/doTParams.js';
+import { evaluateRecordValidity, type DoTExpiryOptions } from '../utils/doTExpiry.js';
+import { loadDoTConfig } from './doTConfig.service.js';
 
 /** 基数行（drizzle 推导类型别名，避免各处重复写） */
 export type StockBaselineRow = typeof stockBaselines.$inferSelect;
@@ -79,6 +82,12 @@ export interface DoTHoldingItem {
   status: string;
   note: string | null;
   openTime: Date;
+  /** 是否已过有效期：过期的仍展示，但不再冲减持股差额 */
+  expired: boolean;
+  /** 有效期止 YYYY-MM-DD（不可判定时为空串） */
+  expiryDate: string;
+  /** 未计入做T数的原因，仅当事项未生效时有值 */
+  excludeReason?: 'NO_REMAINING' | 'GRID' | 'CONVERTED' | 'EXPIRED';
 }
 
 /** 单只股票持股数量三类口径 */
@@ -88,12 +97,16 @@ export interface StockShareQuantityView {
   baseline: StockBaselineRow | null;
   /** 实际持仓（stock_pool.quantity，快照口径，仅展示） */
   holdingQty: number;
-  /** 正T剩余合计 */
+  /** 正T剩余合计（只计未过期） */
   dotBuyQty: number;
-  /** 反T待回买合计 */
+  /** 反T待回买合计（只计未过期） */
   dotSellQty: number;
-  /** 做T数净额（正T − 反T） */
+  /** 做T数净额（正T − 反T，只计未过期） */
   dotQty: number;
+  /** 本次读取时被收敛为 EXPIRED 的条数（惰性物化） */
+  expiredCount: number;
+  /** 有效期收敛是否启用（关闭时为回退旧口径） */
+  expiryEnabled: boolean;
   items: DoTHoldingItem[];
 }
 
@@ -177,25 +190,49 @@ export const buyPlanBaselineService = {
   },
 
   /**
-   * 未完成做T对持仓的净影响（带符号）
+   * 未完成做T对持仓的净影响（带符号，只计未过期部分）
    *
    *   正T（BUY_FIRST）首腿买入 → 实际持仓比基数多 (openQty - closeQty)，符号为 +；
    *   倒T（SELL_FIRST）首腿卖出 → 实际持仓比基数少 (openQty - closeQty)，符号为 -；
    *   已 FILLED 的记录 openQty = closeQty，净影响为 0，不参与计算。
+   *
+   * 有效期（本次新增）：历史口径下做T记录不会自动 EXPIRED，跨日仍是 OPEN/PARTIAL，
+   *   导致僵尸记录永久冲减差额、掩盖真实持仓变动。现按「开仓交易日 + validDays 个交易日」
+   *   判定有效期，到期记录不再计入（详见 utils/doTExpiry.ts）。
+   *
+   * @param options.includeExpired true 时忽略有效期（取全量），用于审计与口径回退
    */
-  async computeOpenTAdjust(userId: number, stockCode: string, tradeDate: string): Promise<number> {
+  async computeOpenTAdjust(
+    userId: number,
+    stockCode: string,
+    tradeDate: string,
+    options?: { includeExpired?: boolean },
+  ): Promise<number> {
     const db = getDb();
+    const { expire } = await loadDoTConfig();
+    // 总开关关闭 = 回退旧口径；此时过期记录照常参与冲减
+    const ignoreExpiry = options?.includeExpired === true || !expire.enabled;
+    // 收敛后的记录状态已是 EXPIRED，回退口径必须一并捞出来，否则会凭空丢记录
+    const statuses = ignoreExpiry
+      ? [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL, DOT_STATUS.EXPIRED]
+      : [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL];
+
     const rows = await db
       .select({
+        id: intradayTRecords.id,
+        tradeDate: intradayTRecords.tradeDate,
         direction: intradayTRecords.direction,
         openQty: intradayTRecords.openQty,
         closeQty: intradayTRecords.closeQty,
+        triggerMode: intradayTRecords.triggerMode,
+        triggerParams: intradayTRecords.triggerParams,
+        baselineConvertedAt: intradayTRecords.baselineConvertedAt,
       })
       .from(intradayTRecords)
       .where(and(
         eq(intradayTRecords.userId, userId),
         eq(intradayTRecords.stockCode, stockCode),
-        inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
+        inArray(intradayTRecords.status, statuses),
         lte(intradayTRecords.tradeDate, new Date(`${tradeDate}T00:00:00`)),
         isNull(intradayTRecords.deletedAt),
         // 已转基数的记录不再参与折算，避免基数与做T数重复计算
@@ -204,17 +241,77 @@ export const buyPlanBaselineService = {
         notGridCondition(),
       ));
 
-    return rows.reduce((sum, row) => {
-      const remaining = (Number(row.openQty) || 0) - (Number(row.closeQty) || 0);
-      if (remaining <= 0) return sum;
-      return row.direction === DOT_DIRECTION.BUY_FIRST ? sum + remaining : sum - remaining;
-    }, 0);
+    const expiryOptions: DoTExpiryOptions = {
+      defaultDays: expire.defaultDays,
+      maxDays: expire.maxDays,
+    };
+
+    let adjust = 0;
+    for (const row of rows) {
+      const validity = evaluateRecordValidity(row, tradeDate, expiryOptions);
+      // 回退口径下不看有效期，但仍要有剩余才算（已平仓的数量不能重复影响差额）
+      const counted = ignoreExpiry ? validity.remainingQty > 0 : validity.valid;
+      if (!counted) continue;
+      adjust += row.direction === DOT_DIRECTION.BUY_FIRST
+        ? validity.remainingQty
+        : -validity.remainingQty;
+    }
+    return adjust;
   },
 
   /** 按基数 + 未完成做T 折算出的「应有持仓」 */
   async getExpectedBalance(userId: number, baseline: StockBaselineRow, tradeDate: string): Promise<number> {
     const adjust = await this.computeOpenTAdjust(userId, baseline.stockCode, tradeDate);
     return (Number(baseline.baselineShareBalance) || 0) + adjust;
+  },
+
+  /**
+   * 统计未完成做T里「已过有效期」的条数（对账展示用）。
+   *
+   * 只读，不收敛状态（收敛由 listStockShareQuantity 负责）。
+   * 用途：在持股对账的 checks 里告诉用户「有几笔做T已经不计入差额了」，
+   * 否则用户只会看到差额突然变化，却不知道是哪几笔到期导致的。
+   */
+  async countExpiredOpenT(
+    userId: number,
+    stockCode: string,
+    tradeDate: string,
+  ): Promise<{ openCount: number; expiredCount: number; expiredIds: number[] }> {
+    const db = getDb();
+    const { expire } = await loadDoTConfig();
+    const rows = await db
+      .select({
+        id: intradayTRecords.id,
+        tradeDate: intradayTRecords.tradeDate,
+        openQty: intradayTRecords.openQty,
+        closeQty: intradayTRecords.closeQty,
+        triggerMode: intradayTRecords.triggerMode,
+        triggerParams: intradayTRecords.triggerParams,
+        baselineConvertedAt: intradayTRecords.baselineConvertedAt,
+      })
+      .from(intradayTRecords)
+      .where(and(
+        eq(intradayTRecords.userId, userId),
+        eq(intradayTRecords.stockCode, stockCode),
+        inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
+        lte(intradayTRecords.tradeDate, new Date(`${tradeDate}T00:00:00`)),
+        isNull(intradayTRecords.deletedAt),
+        isNull(intradayTRecords.baselineConvertedAt),
+        notGridCondition(),
+      ));
+
+    const expiryOptions: DoTExpiryOptions = {
+      defaultDays: expire.defaultDays,
+      maxDays: expire.maxDays,
+    };
+    const expiredIds: number[] = [];
+    if (expire.enabled) {
+      for (const row of rows) {
+        const validity = evaluateRecordValidity(row, tradeDate, expiryOptions);
+        if (validity.reason === 'EXPIRED') expiredIds.push(Number(row.id));
+      }
+    }
+    return { openCount: rows.length, expiredCount: expiredIds.length, expiredIds };
   },
 
   /**
@@ -294,14 +391,26 @@ export const buyPlanBaselineService = {
   /**
    * 单只股票持股数量三类口径（基数 / 做T数 / 实际持仓）
    *
-   * 做T数来源：未完成（OPEN/PARTIAL）且未转基数的做T剩余数量，
+   * 做T数来源：未完成（OPEN/PARTIAL）且未转基数、且【未过有效期】的做T剩余数量，
    * 与 computeOpenTAdjust 同一口径（正T +，反T −）；三类口径分别统计、互不干扰。
+   *
+   * 惰性物化：读到已过有效期的记录时顺手把状态收敛成 EXPIRED（不做定时任务），
+   * 与 aiWorkflowApproval.service 的超时收敛同一思路。收敛后本条不再进入 items，
+   * 但 expiredCount 会把「刚过期几条」告诉前端，避免差额莫名其妙变化。
    */
   async listStockShareQuantity(userId: number, stockCode: string): Promise<StockShareQuantityView> {
     const code = String(stockCode ?? '').trim();
     if (!/^\d{6}$/.test(code)) throw new DoTError(1001, '股票代码需为 6 位数字');
 
     const db = getDb();
+    const { expire } = await loadDoTConfig();
+    // 判定基准用「最近交易日」：周末/节假日不推进过期，周一开盘才收敛
+    const today = latestTradingDay();
+    const ignoreExpiry = !expire.enabled;
+    const statuses = ignoreExpiry
+      ? [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL, DOT_STATUS.EXPIRED]
+      : [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL];
+
     const [baseline, poolRows] = await Promise.all([
       this.getBaseline(userId, code),
       db
@@ -326,12 +435,15 @@ export const buyPlanBaselineService = {
         status: intradayTRecords.status,
         note: intradayTRecords.note,
         openTime: intradayTRecords.openTime,
+        triggerMode: intradayTRecords.triggerMode,
+        triggerParams: intradayTRecords.triggerParams,
+        baselineConvertedAt: intradayTRecords.baselineConvertedAt,
       })
       .from(intradayTRecords)
       .where(and(
         eq(intradayTRecords.userId, userId),
         eq(intradayTRecords.stockCode, code),
-        inArray(intradayTRecords.status, [DOT_STATUS.OPEN, DOT_STATUS.PARTIAL]),
+        inArray(intradayTRecords.status, statuses),
         isNull(intradayTRecords.deletedAt),
         isNull(intradayTRecords.baselineConvertedAt),
         // 网格没有定量，不计入做T数（也不出现在「做T持股」列表里）
@@ -339,26 +451,57 @@ export const buyPlanBaselineService = {
       ))
       .orderBy(desc(intradayTRecords.tradeDate), desc(intradayTRecords.openTime));
 
+    const expiryOptions: DoTExpiryOptions = {
+      defaultDays: expire.defaultDays,
+      maxDays: expire.maxDays,
+    };
+
     const items: DoTHoldingItem[] = [];
+    const toExpireIds: number[] = [];
     let dotBuyQty = 0;
     let dotSellQty = 0;
+
     for (const row of rows) {
-      const remainingQty = (Number(row.openQty) || 0) - (Number(row.closeQty) || 0);
-      if (remainingQty <= 0) continue;
-      if (row.direction === DOT_DIRECTION.BUY_FIRST) dotBuyQty += remainingQty;
-      else dotSellQty += remainingQty;
+      const validity = evaluateRecordValidity(row, today, expiryOptions);
+      if (validity.reason === 'NO_REMAINING') continue;
+
+      // 已过期且状态还是未完成 → 本轮收敛；回退口径下不收敛，保持旧行为
+      const shouldExpire = validity.reason === 'EXPIRED'
+        && !ignoreExpiry
+        && (row.status === DOT_STATUS.OPEN || row.status === DOT_STATUS.PARTIAL);
+      if (shouldExpire) toExpireIds.push(Number(row.id));
+
+      if (validity.valid) {
+        if (row.direction === DOT_DIRECTION.BUY_FIRST) dotBuyQty += validity.remainingQty;
+        else dotSellQty += validity.remainingQty;
+      }
+
       items.push({
         id: Number(row.id),
-        tradeDate: String(row.tradeDate),
+        tradeDate: toDateKey(row.tradeDate),
         direction: row.direction,
         openPrice: String(row.openPrice),
         openQty: Number(row.openQty) || 0,
         closeQty: Number(row.closeQty) || 0,
-        remainingQty,
+        remainingQty: validity.remainingQty,
         status: row.status,
         note: row.note,
         openTime: row.openTime,
+        expired: validity.reason === 'EXPIRED',
+        expiryDate: validity.expiryDate,
+        excludeReason: validity.valid ? undefined : validity.reason,
       });
+    }
+
+    // 批量收敛，避免逐条 UPDATE
+    if (toExpireIds.length > 0) {
+      await db
+        .update(intradayTRecords)
+        .set({ status: DOT_STATUS.EXPIRED, updatedAt: new Date() })
+        .where(and(
+          eq(intradayTRecords.userId, userId),
+          inArray(intradayTRecords.id, toExpireIds),
+        ));
     }
 
     return {
@@ -369,6 +512,8 @@ export const buyPlanBaselineService = {
       dotBuyQty,
       dotSellQty,
       dotQty: dotBuyQty - dotSellQty,
+      expiredCount: toExpireIds.length,
+      expiryEnabled: expire.enabled,
       items,
     };
   },

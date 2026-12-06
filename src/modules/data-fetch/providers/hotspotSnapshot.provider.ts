@@ -21,6 +21,8 @@ interface PeriodChart {
   series?: Array<{ name: string; changePct: Array<number | null> }>;
   dates?: string[];
   chartType?: string;
+  /** 行情数据日期 YYYY-MM-DD */
+  dataDate?: string;
 }
 
 interface RecommendBundle {
@@ -140,6 +142,7 @@ export class HotspotSnapshotService {
       lines.push(`板块榜快照时间：${chart.fetchedAt || '未知'}；来源：${chart.source || 'mx-data'}`);
       const p = chart[period];
       if (p) {
+        if (p.dataDate) lines.push(`数据日期：${p.dataDate}`);
         lines.push(`排名口径：${p.rankMetric || '—'}`);
         const names = p.topNames || [];
         lines.push(`涨幅前${names.length || 0}板块（条数=${names.length}）：`);

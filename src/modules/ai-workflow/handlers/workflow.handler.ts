@@ -172,6 +172,7 @@ export const workflowNodeHandler: NodeHandler = async (
     shadowMode: config.shadowMode === true,
     parentRunId,
     parentNodeKey: parentRunId ? node.nodeKey : null,
+    signal: ctx.signal,
   });
 
   if (outcome.status === 'WAITING_APPROVAL') {

@@ -1584,7 +1584,7 @@ export class SnapshotService {
     bollStatus: string | null;
     /** SKDJ指标（金叉/趋势向上/死叉/趋势向下，从 stock_pool 读取用户配置的值） */
     skdjStatus: string | null;
-    /** MACD指标（零上金叉/零下金叉/红柱放大/趋势向上/零上死叉/零下死叉/绿柱缩短/趋势向下/顶背离/底背离） */
+    /** MACD指标（零轴上金叉/零轴下金叉/红柱放大/趋势向上/下跌企稳/绿柱缩短/上涨迟滞/零轴上死叉/零轴下死叉/趋势向下） */
     macdStatus: string | null;
     /** 量能状态（放量上涨/放量下跌/缩量上涨/缩量下跌/平量/天量/地量/放量滞涨） */
     volumeStatus: string | null;

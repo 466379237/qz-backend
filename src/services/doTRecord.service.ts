@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { intradayTRecords, intradayTFills, intradayTConditionLogs, stockPool } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { isTradingDay, latestTradingDay } from '../utils/tradingDays.js';
+import { isWithinExpiry, resolveExpiryDate } from '../utils/doTExpiry.js';
 import { loadDoTConfig } from './doTConfig.service.js';
 import {
   DoTError,
@@ -1149,6 +1150,70 @@ export class DoTRecordService {
       }).where(eq(intradayTRecords.id, record.id));
     });
     return this.getRecordDetail(userId, id, false);
+  }
+
+  /**
+   * 条件单延期：把 trigger_params.validDays 往后加，不碰成交腿/持仓/风控。
+   * 有效期 = 开仓交易日 + validDays 个交易日（见 utils/doTExpiry.ts），
+   * 所以加 N 天等价于把到期日往后推 N 个交易日。
+   *
+   * 复活：有效期收紧后，超期记录会被自动收敛成 EXPIRED（见 listStockShareQuantity）。
+   * 用户点延期就是想把这条救回来，所以延期后若新到期日已覆盖当前交易日，
+   * 必须把状态从 EXPIRED 恢复成 OPEN/PARTIAL，否则做T数永远是 0、白延期。
+   */
+  async extendValidity(userId: number, id: number, body: unknown) {
+    const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const extraDays = Number(payload.extraDays);
+    if (!Number.isInteger(extraDays) || extraDays <= 0 || extraDays > 365) {
+      throw new DoTError(1001, '延期天数必须是 1~365 的整数');
+    }
+
+    const db = getDb();
+    const result = await db.transaction(async (tx) => {
+      const record = await this.lockRecord(tx, userId, id);
+      // EXPIRED 允许延期（延期即复活）；FILLED / ABANDONED 是终结态，不再受理
+      if (record.status === DOT_STATUS.FILLED || record.status === DOT_STATUS.ABANDONED) {
+        throw new DoTError(2001, '已结束或已完成的条件单不能延期');
+      }
+      if (record.conditionOrderStatus === DOT_CONDITION_ORDER_STATUS.CANCELLED) {
+        throw new DoTError(2001, '已撤销的条件单不能延期');
+      }
+      if (!record.triggerMode) throw new DoTError(2001, '这不是条件单，不能延期');
+
+      const params = (record.triggerParams ?? {}) as Record<string, any>;
+      const current = Number(params.validDays);
+      if (!Number.isInteger(current) || current <= 0) {
+        throw new DoTError(2001, '这笔条件单没有有效期，不能延期');
+      }
+      const validDaysAfter = current + extraDays;
+      if (validDaysAfter > 3650) throw new DoTError(1001, '延期后有效期不能超过 10 年');
+
+      // 复活判定：新到期日是否已覆盖当前交易日（基准用最近交易日，周末不推进）
+      const today = latestTradingDay();
+      const newExpiry = resolveExpiryDate(toDateKey(record.tradeDate), validDaysAfter);
+      const revived = record.status === DOT_STATUS.EXPIRED && isWithinExpiry(newExpiry, today);
+      // 按成交进度还原未完成态：一笔第二腿都没成交是 OPEN，部分成交是 PARTIAL
+      const restoredStatus = Number(record.closeQty) > 0 ? DOT_STATUS.PARTIAL : DOT_STATUS.OPEN;
+
+      await tx.update(intradayTRecords).set({
+        triggerParams: { ...params, validDays: validDaysAfter },
+        ...(revived ? { status: restoredStatus } : {}),
+        updatedAt: new Date(),
+      }).where(eq(intradayTRecords.id, record.id));
+
+      return {
+        id: record.id,
+        validDaysBefore: current,
+        validDaysAfter,
+        extraDays,
+        expiryBefore: resolveExpiryDate(toDateKey(record.tradeDate), current),
+        expiryAfter: newExpiry,
+        /** 是否从 EXPIRED 复活成未完成态 */
+        revived,
+        statusAfter: revived ? restoredStatus : record.status,
+      };
+    });
+    return result;
   }
 }
 

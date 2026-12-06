@@ -9,15 +9,26 @@ import type { HotspotPeriod } from './hotspotSnapshot.provider.js';
 const MX_QUERY_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/query';
 const MX_XUANGU_URL = 'https://mkapi2.dfcfs.com/finskillshub/api/claw/stock-screen';
 
-const SECTOR_UNIVERSE = [
+/**
+ * 行业板块（申万一级）：今日榜主体，与东财「行业板块涨幅榜」口径对齐。
+ * 概念不与行业混排，避免用少量概念候选污染行业排名。
+ */
+const INDUSTRY_SECTORS = [
   '电子', '计算机', '通信', '传媒', '电力设备', '有色金属', '国防军工', '机械设备',
   '汽车', '家用电器', '食品饮料', '银行', '非银金融', '医药生物', '房地产', '建筑装饰',
   '建筑材料', '钢铁', '煤炭', '石油石化', '基础化工', '环保', '公用事业', '交通运输',
-  '商贸零售', '社会服务', '美容护理', '轻工制造', '纺织服饰', '农林牧渔',
+  '商贸零售', '社会服务', '美容护理', '轻工制造', '纺织服饰', '农林牧渔', '综合',
+];
+
+/** 概念板块：仅用于热度打分与概念补充，不参与今日行业榜排序 */
+const CONCEPT_SECTORS = [
   '半导体', '新能源', '白酒', '人工智能', '机器人', '光伏设备', '电池', '证券',
   '软件开发', '消费电子', '游戏', '券商', '保险', '航运', '稀土', '固态电池',
   '光模块', '算力', '芯片', '储能',
 ];
+
+/** 全部候选板块（周/月序列拉取沿用全量） */
+const SECTOR_UNIVERSE = [...INDUSTRY_SECTORS, ...CONCEPT_SECTORS];
 
 const BATCH_SIZE = 5;
 const TOP_N = 10;
@@ -49,6 +60,8 @@ interface PeriodChart {
   codes?: Array<string | null>;
   /** 今日榜热度引用：涨幅前10 + 跌幅后10（供热度打分与概念板块补充，仅 today 图写入） */
   heatRefs?: Array<{ name: string; code: string | null; changePct: number }>;
+  /** 行情数据日期 YYYY-MM-DD，前端据此判断快照是否过期 */
+  dataDate?: string;
 }
 
 interface ChartBundle {
@@ -121,6 +134,38 @@ function parsePct(raw: unknown): number | null {
   } catch {
     return null;
   }
+}
+
+/** 本地日期 YYYY-MM-DD（与快照时间同源，避免时区错位） */
+function todayDateStr(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** 表头/标题命中「区间、累计、加权平均」等非当日口径时，禁止当作当日涨跌幅 */
+const NON_DAILY_TITLE_RE = /区间|累计|加权平均|成份|成分/;
+/** 表头中明确不是涨跌幅的列 */
+const NON_PCT_COLUMN_RE = /区间|累计|加权|成交|换手|市值|量比|振幅|涨跌额|收盘|开盘|最高|最低/;
+/** 日期/时间点型表头（列是交易日或盘中时刻） */
+const DATE_HEAD_RE = /\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2}/;
+
+/**
+ * 定位「当日涨跌幅」列索引。
+ * 为什么：妙想同接口会返回多列（涨跌幅/区间涨跌幅/成交额…），旧实现恒定取 vals[0]，
+ * 列顺序变化时会把区间涨幅当成当日涨幅（曾出现电子单日 +20.06% 的错误数据）。
+ * @returns 列索引；-1 表示该表不可用于当日榜（应整表跳过）
+ */
+function resolvePctColumnIndex(heads: string[], title: string): number {
+  const nonDailyTitle = NON_DAILY_TITLE_RE.test(title);
+  // 时间点型表：列是日期/时刻，取值顺序为新→旧，首列即最新
+  const isTimeAxis = heads.length > 0 && heads.every((h) => DATE_HEAD_RE.test(h));
+  if (isTimeAxis) return nonDailyTitle ? -1 : 0;
+  // 无表头时只能退化为首列，但仍排除明确的区间口径标题
+  if (!heads.length) return nonDailyTitle ? -1 : 0;
+  let idx = heads.findIndex((h) => h.includes('涨跌幅') && !NON_PCT_COLUMN_RE.test(h));
+  if (idx < 0) idx = heads.findIndex((h) => h.includes('涨幅') && !NON_PCT_COLUMN_RE.test(h));
+  return idx;
 }
 
 function chunks<T>(items: T[], size: number): T[][] {
@@ -226,11 +271,20 @@ export class HotspotFetchService {
     for (const tableDto of this.iterTables(result)) {
       const table = tableDto?.table || {};
       const heads = (table.headName || []).map(String);
+      const title = String(tableDto?.title || '');
+      // 必须先定位「当日涨跌幅」列，取错列会直接把区间涨幅当当日涨幅
+      const pctIdx = resolvePctColumnIndex(heads, title);
+      if (pctIdx < 0) {
+        logger.warn(
+          `[hotspotFetch] 跳过无法定位当日涨跌幅列的表：title=${title || '—'} heads=${heads.join('|') || '—'}`,
+        );
+        continue;
+      }
       const items: SectorSnapshotItem[] = [];
       for (const [key, values] of Object.entries(table)) {
         if (key === 'headName') continue;
         const vals = Array.isArray(values) ? values : [values];
-        const num = parsePct(vals[0]);
+        const num = parsePct(vals[pctIdx]);
         if (num == null) continue;
         const name = cleanName(key);
         let code = resolveCodeFromTableDto(tableDto, key, name);
@@ -305,13 +359,10 @@ export class HotspotFetchService {
     return { dates: bestDates, seriesMap: bestMap, codeMap: bestCodeMap, title: bestTitle };
   }
 
-  /**
-   * 拉取 SECTOR_UNIVERSE 全部板块当日涨跌幅，按降序返回完整列表（不截断）。
-   * 供热度打分取「涨幅前10 + 跌幅后10」；chart 今日图仍只展示涨幅前10。
-   */
-  private async rankTodayFull(apiKey: string): Promise<SectorSnapshotItem[]> {
+  /** 按给定板块名单拉取当日涨跌幅，按降序返回（不截断） */
+  private async rankSectors(sectors: string[], apiKey: string): Promise<SectorSnapshotItem[]> {
     const merged = new Map<string, SectorSnapshotItem>();
-    for (const batch of chunks(SECTOR_UNIVERSE, BATCH_SIZE)) {
+    for (const batch of chunks(sectors, BATCH_SIZE)) {
       const query = `${batch.join('、')}板块最新涨跌幅`;
       logger.info(`[hotspotFetch:today] ${query}`);
       const result = await this.mxQuery(query, apiKey);
@@ -329,10 +380,6 @@ export class HotspotFetchService {
       await sleep(SLEEP_MS);
     }
     return [...merged.values()].sort((a, b) => b.changePct - a.changePct);
-  }
-
-  private async rankToday(apiKey: string): Promise<SectorSnapshotItem[]> {
-    return (await this.rankTodayFull(apiKey)).slice(0, TOP_N);
   }
 
   private async fetchUniverseSeries(period: 'week' | 'month', apiKey: string) {
@@ -370,9 +417,12 @@ export class HotspotFetchService {
   }
 
   private async buildToday(apiKey: string): Promise<PeriodChart> {
-    // 完整降序列表：图表仍只展示涨幅前10，但热度打分/补充需要跌幅板块，故取全量派生 heatRefs
-    const full = await this.rankTodayFull(apiKey);
-    const top = full.slice(0, TOP_N);
+    // 图表主体只用行业榜（对齐东财行业板块涨幅榜）；概念榜仅参与热度打分，不挤占行业排名
+    const industry = await this.rankSectors(INDUSTRY_SECTORS, apiKey);
+    const concept = await this.rankSectors(CONCEPT_SECTORS, apiKey);
+    const full = [...industry, ...concept].sort((a, b) => b.changePct - a.changePct);
+    // 行业榜整批解析失败时回退合并榜，避免卡片完全无数据
+    const top = (industry.length ? industry : full).slice(0, TOP_N);
     const names = top.map((x) => x.name);
     const heatRefs = pickHeatItems(full).map((x) => ({ name: x.name, code: x.code, changePct: x.changePct }));
     return {
@@ -380,11 +430,12 @@ export class HotspotFetchService {
       dates: [],
       categories: names,
       series: [{ name: '涨跌幅', changePct: top.map((x) => x.changePct) }],
-      title: '涨幅前10板块当日截面',
-      rankMetric: '今日涨跌幅',
+      title: '行业板块涨幅前10当日截面',
+      rankMetric: '今日行业板块涨跌幅',
       topNames: names,
       codes: top.map((x) => x.code),
       heatRefs,
+      dataDate: todayDateStr(),
     };
   }
 

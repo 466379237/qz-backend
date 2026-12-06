@@ -39,6 +39,9 @@ export function registerDoTRoutes(app: Hono) {
   // 静态子路径必须先注册，避免被 /records/:id 吞掉
   router.patch('/records/condition-order', (c) => doTController.markConditionOrder(c));
 
+  // 条件单延期（静态子路径先注册，避免被 /records/:id 吞掉）
+  router.patch('/records/:id/extend-validity', (c) => doTController.extendValidity(c));
+
   // 详情 / 编辑 / 删除
   router.get('/records/:id', (c) => doTController.getRecordDetail(c));
   router.put('/records/:id', (c) => doTController.updateRecord(c));

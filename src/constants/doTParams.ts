@@ -459,6 +459,24 @@ export const DOT_CONFIG_DEFINITIONS = [
     name: '做T提醒默认静音时长(分钟)',
     description: '用户点击「暂时静音」时的默认静音时长（分钟），期间只入库不下发',
   },
+  {
+    key: 'do_t_expire_default_days',
+    defaultValue: '1',
+    name: '做T默认有效期(交易日)',
+    description: '做T记录未填有效期时采用。到期后不再冲减持股差额，逾期部分会转为「欠仓」提示清理',
+  },
+  {
+    key: 'do_t_expire_max_days',
+    defaultValue: '10',
+    name: '做T最长挂账(交易日)',
+    description: '有效期选「长期有效」时的兜底上限，防止僵尸记录永久挂账、掩盖真实持仓变动',
+  },
+  {
+    key: 'do_t_expire_enabled',
+    defaultValue: 'true',
+    name: '做T有效期收敛开关',
+    description: '关闭后回退旧口径（所有未完成记录都参与差额冲减），仅在口径异常时紧急使用',
+  },
 ] as const;
 
 /** key → 默认值，便于 settings 接口区分「DB 值 / 默认值」 */

@@ -263,19 +263,31 @@ export class ScheduledPlanExecutorService {
   }
 
   /** 热点刷新（完整 AI 查询链路） */
-  private async executeHotspotRefresh(userId: number, recurValue: string) {
+  /**
+   * 定时刷新热点风向：只刷新板块快照，不跑 LLM 荐股分析。
+   * 为什么：原实现走 hotspotService.query() 全链路（数十次妙想调用 + 多次 LLM），
+   * 单轮 2~3 分钟且任一环节失败都会让图表停在旧快照；定时任务只需要行情新鲜。
+   */
+  private async executeHotspotRefresh(_userId: number, recurValue: string) {
     const periodRaw = (recurValue || 'today').toLowerCase();
     const periods: HotspotPeriod[] =
       periodRaw === 'all' ? ['today', 'week', 'month'] : [periodRaw as HotspotPeriod];
     const results: unknown[] = [];
     for (const period of periods) {
-      const out = await hotspotService.query(userId, { period });
-      results.push({
-        period,
-        dataFetchedAt: out.dataFetchedAt,
-        dataSource: out.dataSource,
-        stockAnalysis: out.stockAnalysis,
-      });
+      try {
+        const out = await hotspotFetchService.refreshPeriodLive(period);
+        results.push({
+          period,
+          dataSource: 'live',
+          chartFetchedAt: out.chartFetchedAt,
+          recommendFetchedAt: out.recommendFetchedAt,
+        });
+      } catch (e: any) {
+        // 单个周期失败不影响其余周期；保留旧快照并记录原因
+        const msg = e?.message || String(e);
+        logger.warn(`[scheduledPlanExecutor] 热点刷新失败 period=${period}: ${msg}`);
+        results.push({ period, dataSource: 'stale_snapshot', liveError: msg });
+      }
     }
     return results;
   }

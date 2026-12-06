@@ -11,6 +11,9 @@ export function registerChatRoutes(app: Hono) {
 
   // 会话
   router.post('/conversations', (c) => chatController.create(c));
+  // 股票专属会话（静态路径必须排在 /conversations/:uuid 之前）
+  router.post('/conversations/ensure-stock', (c) => chatController.ensureStock(c));
+  router.get('/conversations/by-stock/:stockCode', (c) => chatController.latestByStock(c));
   // 持股变动主动提示（个人复盘进入个股页时调用；静态路径无 :uuid 冲突）
   router.post('/proactive/holding-change', (c) => chatController.promptHoldingChange(c));
   // 切股时作废上一只股票的待确认做T卡（避免串单 + 让切回时重新询问）

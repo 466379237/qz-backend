@@ -518,6 +518,23 @@ async function loadWorkflowByIds(workflowId: number, versionId: number, workflow
 }
 
 /**
+ * 读取发布版工作流中 batch 节点的生效项数上限（config.maxItems ?? definition.limits.batchMaxItems）
+ *
+ * 为什么给调用方用：大数组入参（如关注股 77 项 > watchBatch.maxItems=48）会在引擎 fail_fast
+ * 整批失败；调用方按本上限分批提交即可根治，且批大小跟随发布版定义，编辑器改配置无需改代码。
+ * nodeKey 缺省取定义中第一个 batch 节点；无 batch 节点返回 null（调用方自行决定是否分批）。
+ */
+export async function resolveWorkflowBatchMaxItems(workflowKey: string, nodeKey?: string): Promise<number | null> {
+  const loaded = await loadWorkflowByKey(workflowKey);
+  const batchNode = (nodeKey
+    ? loaded.definition.nodes.find((n) => n.nodeType === 'batch' && n.nodeKey === nodeKey)
+    : loaded.definition.nodes.find((n) => n.nodeType === 'batch'));
+  if (!batchNode) return null;
+  const batchConfig = normalizeBatchConfig(batchNode);
+  return batchConfig.maxItems ?? loaded.definition.limits?.batchMaxItems ?? null;
+}
+
+/**
  * branch 节点执行（C-B）
  *
  * 选边逻辑放在 branch.handlers.selectBranchEdge（纯函数，可离线单测）；
@@ -703,6 +720,8 @@ interface ExecuteCoreParams {
   shadowMode: boolean;
   /** 调用方按本次真实 N 预估的 LLM 调用次数（预检用，优先于引擎静态推算） */
   expectedLlmCalls?: number | null;
+  /** 外部取消信号：转发给当前 run 的内部 controller */
+  signal?: AbortSignal;
 }
 
 /**
@@ -850,7 +869,6 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
   if (!isWriteSwitchEnabled(effectiveConfig, workflowKey)) writeBlockReasons.push('write_switch_off');
   const writeGuarded = writeBlockReasons.length > 0;
 
-  const controller = registerRun(runId);
   // resume 时把已执行步数带进计数器：既保证 seq 连续，也让步数上限对跨进程续跑同样有效
   const priorSteps = isResume ? await countExecutedSteps(runId) : 0;
   const counters: Counters = {
@@ -897,7 +915,15 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
   const attemptCounters = new Map<string, { next: number }>();
   let rewindFeedback: NodeContext['rewindFeedback'] = null;
 
+  const controller = registerRun(runId);
+  const forwardAbort = () => controller.abort();
+  if (params.signal?.aborted) forwardAbort();
+  else params.signal?.addEventListener('abort', forwardAbort, { once: true });
+
   try {
+    if (controller.signal.aborted) {
+      throw WorkflowError.from(ENGINE_ERRORS.CANCELLED, '执行已取消');
+    }
     await aiWorkflowRunService.markRunning(runId, currentNodeKey);
 
     // 开跑前配额预检：不够就一次 LLM 都不发（0 消耗），用独立错误码失败且不回落 legacy。
@@ -1352,6 +1378,7 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
     });
     return outcome;
   } finally {
+    params.signal?.removeEventListener('abort', forwardAbort);
     unregisterRun(runId);
   }
 }
@@ -1735,7 +1762,10 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
       ? 'quota_preflight'
       : 'quota_exceeded')
     : null;
-  const fallbackRequired = failed && params.config.fallbackPolicy === 'legacy_on_error' && !quotaBlocked;
+  const fallbackRequired = params.status !== 'CANCELLED'
+    && failed
+    && params.config.fallbackPolicy === 'legacy_on_error'
+    && !quotaBlocked;
   const noteText = params.notes && params.notes.length ? params.notes.join(' | ') : null;
 
   await aiWorkflowRunService.finishRun(params.runId, {
@@ -1815,6 +1845,8 @@ export interface RunWorkflowOptions {
   parentRunId?: number | null;
   /** 父 run 中发起调用的 workflow 节点 key */
   parentNodeKey?: string | null;
+  /** 外部取消信号（例如聊天客户端断开） */
+  signal?: AbortSignal;
 }
 
 /** 幂等命中：返回既有 run 的最小结果（不重跑、不新增写库） */
@@ -1903,6 +1935,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
     isResume: false,
     shadowMode: Boolean(options.shadowMode),
     expectedLlmCalls: options.expectedLlmCalls ?? null,
+    signal: options.signal,
   });
 }
 

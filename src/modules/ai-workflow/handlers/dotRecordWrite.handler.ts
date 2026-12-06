@@ -2,10 +2,7 @@ import { aiWorkflowApprovalService } from '../../../services/aiWorkflowApproval.
 import { doTRecordService } from '../../../services/doTRecord.service.js';
 import { loadDoTConfig } from '../../../services/doTConfig.service.js';
 import { holdingReconcileService } from '../../../services/holdingReconcile.service.js';
-import {
-  checkDoTBatchMatchesDelta,
-  tradeDateOfRow,
-} from '../../../services/doTDeltaGuard.service.js';
+import { toDateKey } from '../../../utils/doTCommon.js';
 import { logger } from '../../../utils/logger.js';
 import { latestTradingDay } from '../../../utils/tradingDays.js';
 import {
@@ -115,7 +112,7 @@ function pickRecords(source: any): Record<string, any>[] {
  *
  * 为什么吞异常：对账只用于提示与二次询问，不能反过来让已经写成功的登记失败。
  */
-interface ReconcileVerification {
+export interface ReconcileVerification {
   stockCode: string;
   tradeDate: string;
   balanced: boolean | null;
@@ -129,7 +126,8 @@ async function verifyReconcile(userId: number, rows: any[]): Promise<ReconcileVe
   const results: ReconcileVerification[] = [];
   for (const row of rows) {
     const stockCode = String(row?.stockCode ?? '').trim();
-    const day = tradeDateOfRow(row);
+    // 与写库同一口径：openTime 统一取日期部分（Date / YYYY-MM-DD / YYYY-MM-DD HH:mm:ss 都兼容）
+    const day = toDateKey(row?.openTime);
     if (!/^\d{6}$/.test(stockCode) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
     const key = `${stockCode}:${day}`;
     if (seen.has(key)) continue;
@@ -162,31 +160,51 @@ async function verifyReconcile(userId: number, rows: any[]): Promise<ReconcileVe
   return results;
 }
 
-/** 把验证结果拼成人话，作为聊天回复正文（让用户一眼看到到底对没对上） */
-function buildVerifyMessage(
+/**
+ * 把验证结果拼成人话，作为聊天回复正文。
+ *
+ * 口径：差额只做提示，不再决定是否写入。分次登记时第一次可能仍欠仓，
+ * 这里必须明确告诉用户「还差多少、可以继续登记」，而不是让用户以为登记失败。
+ */
+export function buildVerifyMessage(
   base: string,
   verifications: ReconcileVerification[],
 ): string {
+  // balanced=null 表示对账没跑成（无基数/工作流失败），不展示对账结论
   const checked = verifications.filter((item) => item.balanced !== null);
   if (!checked.length) return base;
-  const unbalancing = checked.filter((item) => item.balanced === false);
-  if (!unbalancing.length) {
-    if (checked.length === 1) {
-      const current = Number(checked[0].expectedQty ?? 0) + Number(checked[0].residualQty ?? 0);
-      return `${base}，持股已对平（当前 ${current} 股）`;
-    }
-    return `${base}，${checked.length} 只股票持股均已对平`;
-  }
-  const detail = unbalancing.map((item) => {
+
+  const describe = (item: ReconcileVerification) => {
     const residual = Number(item.residualQty ?? 0);
     const expected = Number(item.expectedQty ?? 0);
     const current = expected + residual;
     const prefix = checked.length > 1 ? `${item.stockCode} ` : '';
-    return residual > 0
-      ? `${prefix}按记录算出来是 ${expected} 股、实际 ${current} 股，多了 ${residual} 股，可能还有买入没登记`
-      : `${prefix}按记录算出来是 ${expected} 股、实际 ${current} 股，少了 ${Math.abs(residual)} 股，可能买入登记多了或还有卖出没登记`;
-  }).join('；');
-  return `${base}，但持股还没对上：${detail}`;
+    if (residual < 0) {
+      return `${prefix}还差 ${Math.abs(residual)} 股没说明`
+        + `（按记录应有 ${expected} 股、实际 ${current} 股）`;
+    }
+    if (residual > 0) {
+      return `${prefix}多出 ${residual} 股`
+        + `（按记录应有 ${expected} 股、实际 ${current} 股，按加仓处理）`;
+    }
+    return `${prefix}已对平（当前 ${current} 股）`;
+  };
+
+  const shortfalls = checked.filter((item) => Number(item.residualQty ?? 0) < 0);
+  if (shortfalls.length) {
+    return `${base}，但持股还没对上：${shortfalls.map(describe).join('；')}。`
+      + '可继续登记剩余数量，或回复「不用登记」';
+  }
+
+  const longs = checked.filter((item) => Number(item.residualQty ?? 0) > 0);
+  if (longs.length) {
+    return `${base}，${longs.map(describe).join('；')}`;
+  }
+
+  if (checked.length === 1) {
+    return `${base}，${describe(checked[0])}`;
+  }
+  return `${base}，${checked.length} 只股票持股均已对平`;
 }
 
 /** 正T 可用资金预填倍数：成本 × 1.2 可满足默认 10% 现金预留 */
@@ -335,10 +353,7 @@ export const dotRecordWriteHandler: WriteNodeHandler = {
       throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, '做T 写节点没有拿到草稿数据，无法登记');
     }
 
-    // 先对账再落库：算不平直接拒绝，前端保留确认卡与上次输入
-    const guard = await checkDoTBatchMatchesDelta(ctx.userId, records.length ? records : (draft ? [draft] : []));
-    if (!guard.ok) throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, guard.message);
-
+    // 对账差额只做落库后的提示，不参与写入决策：分次登记、加仓等合法场景不应被拦截
     const isBatch = records.length > 1;
     let created = 0;
     let total = 0;
@@ -432,11 +447,9 @@ export async function precheckDotWrite(params: {
 
   const { draft, records } = await resolvePayload(ctx);
   const rows = records.length ? records : (draft ? [draft] : []);
-  if (!rows.length) throw new Error('做T 写节点没有拿到草稿数据，无法登记');
+  if (!rows.length) throw WorkflowError.from(ENGINE_ERRORS.INVALID_INPUT, '做T 写节点没有拿到草稿数据，无法登记');
 
-  const guard = await checkDoTBatchMatchesDelta(params.userId, rows);
-  if (!guard.ok) throw new Error(guard.message || '这批登记和持股对不上，请调整后再提交');
-
+  // 只做字段/重复笔/可卖底仓等真实校验；对账差额在落库后由 verifyReconcile 提示
   return await doTRecordService.precheckBatch(params.userId, { records: rows, source: 'CHAT' });
 }
 

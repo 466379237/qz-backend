@@ -102,11 +102,11 @@ export const stockPool = mysqlTable('stock_pool', {
   stockType: varchar('stock_type', { length: 16 }).default('NORMAL'),
   /** DK状态（D/K，用户在策略配置中手动设置，数据字典：dk_status） */
   dkStatus: varchar('dk_status', { length: 16 }),
-  /** BOLL指标（上区待涨/上区下跌/下区待涨/下区下跌/中间/持续突破/持续下跌/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：boll_status） */
+  /** BOLL指标（下轨蓄势/持续突破/下跌企稳/中轨附近/上轨整理/上涨迟滞/上轨回落/下轨下探/持续下跌，用户在股票指标中手动设置，数据字典：boll_status） */
   bollStatus: varchar('boll_status', { length: 16 }),
   /** SKDJ指标（金叉/趋势向上/死叉/趋势向下/上涨迟滞/下跌企稳，用户在股票指标中手动设置，数据字典：skdj_status） */
   skdjStatus: varchar('skdj_status', { length: 16 }),
-  /** MACD指标（零上金叉/零下金叉/趋势向上/红柱放大/下跌企稳/上涨迟滞/绿柱缩短/零上死叉/零下死叉/趋势向下，用户在股票指标中手动设置，数据字典：macd_status） */
+  /** MACD指标（零轴上金叉/零轴下金叉/红柱放大/趋势向上/下跌企稳/绿柱缩短/上涨迟滞/零轴上死叉/零轴下死叉/趋势向下，用户在股票指标中手动设置，数据字典：macd_status） */
   macdStatus: varchar('macd_status', { length: 16 }),
   /** 量能状态（放量上涨/放量下跌/缩量上涨/缩量下跌/平量/天量/地量/放量滞涨，用户在股票指标中手动设置，数据字典：volume_status） */
   volumeStatus: varchar('volume_status', { length: 16 }),
@@ -1844,6 +1844,8 @@ export const chatMessages = mysqlTable('chat_messages', {
   conversationId: bigint('conversation_id', { mode: 'number' }).notNull(),
   /** 所属用户ID（冗余，便于直接查） */
   userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 客户端请求幂等键（仅用户消息写入，同一用户内唯一） */
+  clientRequestId: varchar('client_request_id', { length: 36 }),
   /** 角色：user/assistant/system */
   role: varchar('role', { length: 16 }).notNull(),
   /** 消息正文（Markdown） */
@@ -1879,6 +1881,7 @@ export const chatMessages = mysqlTable('chat_messages', {
   createdAt: datetime('created_at').default(new Date()).notNull(),
 }, (table) => ({
   idxChatMsgConv: index('idx_chat_msg_conv').on(table.conversationId, table.id),
+  ukChatMsgUserRequest: unique('uk_chat_msg_user_request').on(table.userId, table.clientRequestId),
 }));
 
 /**

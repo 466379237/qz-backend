@@ -56,6 +56,36 @@ function highestRisk(checks: ReconcileCheck[]): RiskLevel {
   return level;
 }
 
+export interface ReconcileNumbers {
+  /** 差额 = 实际 − 基数（相对基数的总变动） */
+  deltaQty: number;
+  /** 基数 + 未回做T（仅供展示） */
+  expectedQty: number;
+  /** 未说明 = 差额 − 未回做T；< 0 表示欠仓，> 0 表示多仓 */
+  residualQty: number;
+  /** 欠仓量（= max(0, −residualQty)） */
+  shortfallQty: number;
+  /** 只拦欠仓：residualQty >= 0 视为通过（0=对平，>0=多仓放行） */
+  balanced: boolean;
+}
+
+/**
+ * 持股对账的核心数值（唯一口径）
+ *
+ * 抽成纯函数是为了让测试直接验证生产同款公式，避免测试脚本复制一份公式后与实现漂移。
+ */
+export function computeReconcileNumbers(params: {
+  baselineQty: number;
+  currentQty: number;
+  openAdjust: number;
+}): ReconcileNumbers {
+  const deltaQty = params.currentQty - params.baselineQty;
+  const expectedQty = params.baselineQty + params.openAdjust;
+  const residualQty = deltaQty - params.openAdjust;
+  const shortfallQty = Math.max(0, -residualQty);
+  return { deltaQty, expectedQty, residualQty, shortfallQty, balanced: residualQty >= 0 };
+}
+
 function daysSince(value: unknown): number | null {
   if (!value) return null;
   const date = value instanceof Date ? value : new Date(String(value));
@@ -161,6 +191,12 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
     .computeOpenTAdjust(userId, stockCode, tradeDate)
     .catch(() => 0);
 
+  // 有效期收窄：超期做T不再计入未完成净额，必须单独告知，
+  // 否则用户只会看到差额突然变化、却不知道是哪几笔到期导致的
+  const expiryStat = await buyPlanBaselineService
+    .countExpiredOpenT(userId, stockCode, tradeDate)
+    .catch(() => ({ openCount: 0, expiredCount: 0, expiredIds: [] as number[] }));
+
   const tRows = await db
     .select({
       direction: intradayTRecords.direction,
@@ -248,18 +284,48 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
     });
   }
 
+  // 5.1) 做T有效期：超期记录已不再冲减差额，必须显式告知
+  if (expiryStat.openCount === 0) {
+    checks.push({
+      code: 'DOT_EXPIRY',
+      label: '做T有效期',
+      status: 'SKIP',
+      level: 'NONE',
+      detail: '没有未完成的做T记录',
+    });
+  } else if (expiryStat.expiredCount > 0) {
+    checks.push({
+      code: 'DOT_EXPIRY',
+      label: '做T有效期',
+      status: 'WARN',
+      level: 'MEDIUM',
+      detail: `${expiryStat.openCount} 笔未完成做T中已有 ${expiryStat.expiredCount} 笔超期`
+        + `（id: ${expiryStat.expiredIds.join(', ')}），已不计入差额；请回买、转基数或标记放弃`,
+    });
+  } else {
+    checks.push({
+      code: 'DOT_EXPIRY',
+      label: '做T有效期',
+      status: 'PASS',
+      level: 'NONE',
+      detail: `${expiryStat.openCount} 笔未完成做T均在有效期内`,
+    });
+  }
+
   // 6) 双向混做：同日正T + 反T 都有，提示核对
   if (tBuyQty > 0 && tSellQty > 0) {
     checks.push({ code: 'MIXED_DIRECTION', label: '双向混做', status: 'WARN', level: 'MEDIUM', detail: '当日同时存在正T与反T记录，请确认对账口径' });
   }
 
   // 7) 差额：核心对账项
-  //   差额     = 实际持股 − 基数            （相对基数的总变动，要解释的就是它）
+  //   差额     = 实际持股 − 基数            （相对基数的总变动）
   //   未说明   = 差额 − 未回做T净额          （扣掉已登记的做T后还剩多少没来路）
-  //   平衡条件 = 未说明为 0
-  const deltaQty = currentQty - baseQty;
-  const expectedQty = baseQty + openAdjust;
-  const residualQty = deltaQty - openAdjust;
+  //   判定口径 = 只拦「欠仓」（未说明 < 0），多仓按加仓处理放行：
+  //              实际比「基数+做T」少 → 可能卖飞未回补/卖出漏记，风险敞口必须解释
+  //              实际比「基数+做T」多 → 加仓是主动行为，不强制说明
+  const {
+    deltaQty, expectedQty, residualQty, shortfallQty, balanced,
+  } = computeReconcileNumbers({ baselineQty: baseQty, currentQty, openAdjust });
   const sign = (value: number) => `${value > 0 ? '+' : ''}${value}`;
   const formula = `基数 ${baseQty} 股 → 实际 ${currentQty} 股，差额 ${sign(deltaQty)} 股；`
     + `未回做T ${sign(openAdjust)} 股`;
@@ -282,14 +348,14 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
     });
     suggestion = `还有 ${Math.abs(residualQty)} 股没说明，请在聊天窗回复新增交易（反T/减仓）`;
   } else {
+    // 多仓放行：不置 UNBALANCED、不主动发问，仅在对账详情里如实记录
     checks.push({
       code: 'RESIDUAL',
       label: '数量对账',
-      status: 'FAIL',
-      level: 'HIGH',
-      detail: `${formula}，还有 ${residualQty} 股没说明（实际比「基数+做T」多），可能存在未登记的买入/加仓`,
+      status: 'PASS',
+      level: 'NONE',
+      detail: `${formula}，多出 ${residualQty} 股（实际比「基数+做T」多），按加仓处理，无需说明`,
     });
-    suggestion = `还有 ${residualQty} 股没说明，请在聊天窗回复新增交易（正T/加仓）`;
   }
 
   // 8) 停牌：不可做T
@@ -308,7 +374,7 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
         stockName,
         tradeDate,
         securityType,
-        balanced: residualQty === 0,
+        balanced,
         skipped: false,
         skipReason: '',
         /** 基准=股票基数（prev 为兼容老字段，含义同基数余额） */
@@ -343,8 +409,16 @@ export const holdingReconcileCheckHandler: NodeHandler = async (
         deltaQty,
         /** 基数 + 未回做T（仅供展示，判定看 residualQty） */
         expectedQty,
-        /** 未说明 = 差额 − 未回做T */
+        /** 未说明 = 差额 − 未回做T；< 0 表示欠仓（唯一需要说明的方向） */
         residualQty,
+        /** 欠仓量（= max(0, −residualQty)），> 0 才需要用户解释 */
+        shortfallQty,
+        /** 做T有效期统计：openCount 未完成笔数 / expiredCount 其中已超期笔数 */
+        dotExpiry: {
+          openCount: expiryStat.openCount,
+          expiredCount: expiryStat.expiredCount,
+          expiredIds: expiryStat.expiredIds,
+        },
         checks,
         anomalies,
         riskLevel: highestRisk(checks),
