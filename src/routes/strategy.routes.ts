@@ -1,9 +1,10 @@
 import { Hono } from 'hono';
 import { strategyController } from '../controllers/strategy.controller.js';
+import { strategyTestController } from '../controllers/strategyTest.controller.js';
 
 /**
  * 战法管理路由
- * 注意：静态路由（/performance）必须注册在参数路由（/:id）之前，避免路径冲突
+ * 注意：静态路由（/performance、/test-compare）必须注册在参数路由（/:id）之前，避免路径冲突
  */
 export function registerStrategyRoutes(app: Hono) {
   const strategy = new Hono();
@@ -13,6 +14,21 @@ export function registerStrategyRoutes(app: Hono) {
 
   // GET /api/v1/strategies/performance - 绩效统计（?strategyId= 可选）
   strategy.get('/performance', (c) => strategyController.performance(c));
+
+  // POST /api/v1/strategies/test-compare - 多战法批量对比（静态路径，必须在 /:id 前）
+  strategy.post('/test-compare', (c) => strategyTestController.runCompare(c));
+
+  // POST /api/v1/strategies/test-compare-stream - 多战法逐个执行（SSE 进度）
+  strategy.post('/test-compare-stream', (c) => strategyTestController.runCompareStream(c));
+
+  // 测试模版 CRUD（:id 下挂子路径，放在 /:id 参数路由前）
+  strategy.get('/:id/test-templates', (c) => strategyTestController.listTemplates(c));
+  strategy.post('/:id/test-templates', (c) => strategyTestController.createTemplate(c));
+  strategy.put('/:id/test-templates/:templateId', (c) => strategyTestController.updateTemplate(c));
+  strategy.delete('/:id/test-templates/:templateId', (c) => strategyTestController.removeTemplate(c));
+
+  // POST /api/v1/strategies/:id/test - 单战法测试
+  strategy.post('/:id/test', (c) => strategyTestController.runTest(c));
 
   // POST /api/v1/strategies - 新增战法
   strategy.post('/', (c) => strategyController.create(c));

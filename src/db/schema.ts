@@ -554,15 +554,37 @@ export const watchlist = mysqlTable('watchlist', {
   aiRaw: mediumtext('ai_raw'),
   /** 测评时间 */
   evaluatedAt: datetime('evaluated_at'),
-  status: mysqlEnum('status', ['WATCHING', 'HOLDING', 'PAST_HOLDING']).default('WATCHING').notNull(),
-  /** 关注股累计积分（默认0，随每日复盘「关注股购入检查」人工决策增减：建议购入+1/观望0/不购入-1） */
+  /** 关注状态：WATCHING关注中 / HOLDING持有 / EXITED积分自动退出（手动删除仍走 deleted_at） */
+  status: mysqlEnum('status', ['WATCHING', 'HOLDING', 'EXITED']).default('WATCHING').notNull(),
+  /** 关注股累计积分（默认0，随每日复盘「关注股购入检查」人工决策增减：建议购入+1/观望0/不购入-1；<=-5 置 EXITED） */
   watchScore: int('watch_score').notNull().default(0),
-  /** 派生关注级别：ACTIVE积极关注/ NORMAL普通关注/ CAUTION谨慎观察（由 watch_score 计算） */
-  watchLevel: varchar('watch_level', { length: 16 }).notNull().default('NORMAL'),
   /** 关注标识：STOP_LOSS_BREAK=止损破位（复盘创建时检测到跌破止损价自动打标） */
   watchTag: varchar('watch_tag', { length: 32 }),
   promotedTradeId: bigint('promoted_trade_id', { mode: 'number' }),
   promotedAt: datetime('promoted_at'),
+  /** ---------- 趋势筛选参数快照（交易日收盘后刷新，供关注股购入检查预筛） ---------- */
+  /** 参数所属交易日（行情 dataDate / 日K tradeDate） */
+  paramsTradeDate: date('params_trade_date', { mode: 'string' }),
+  /** 收盘价/最近成交价 */
+  lastPrice: decimal('last_price', { precision: 10, scale: 3 }),
+  /** 当日涨跌幅(%) */
+  lastChangePct: decimal('last_change_pct', { precision: 8, scale: 2 }),
+  /** 当日换手率(%) */
+  lastTurnoverRate: decimal('last_turnover_rate', { precision: 8, scale: 2 }),
+  /** 近 20 个交易日均换手率(%) */
+  turnoverMa20: decimal('turnover_ma20', { precision: 8, scale: 2 }),
+  /** 所属板块（逗号分隔） */
+  lastSectorNames: varchar('last_sector_names', { length: 512 }),
+  /** 命中的热门板块（逗号分隔） */
+  lastHotSectors: varchar('last_hot_sectors', { length: 255 }),
+  /** 命中热门板块的最高热度分 */
+  lastHotSectorScore: decimal('last_hot_sector_score', { precision: 8, scale: 2 }),
+  /** 是否趋势命中（true=进入 AI 候选） */
+  trendFlag: boolean('trend_flag').default(false).notNull(),
+  /** 趋势命中原因（分号分隔） */
+  trendReasons: varchar('trend_reasons', { length: 255 }),
+  /** 参数刷新时间（按天幂等依据） */
+  paramsRefreshedAt: datetime('params_refreshed_at'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
   updatedAt: datetime('updated_at').default(new Date()).notNull(),
   deletedAt: datetime('deleted_at'),
@@ -3230,3 +3252,92 @@ export const sysAlertLogs = mysqlTable('sys_alert_logs', {
   idxSalType: index('idx_sal_type').on(table.alertType),
 }));
 
+
+/**
+ * 战法信号状态表 stock_strategy_runs（迁移 249）
+ *
+ * 个人复盘个股页「三号战法 v9」卡片的数据源。信号引擎（services/strategyV9.engine.ts）
+ * 是纯函数，每天按 K 线日期推进一次；回测里放在内存的趋势 / 基准价 / 锁定基数 / 盈利峰值
+ * 等状态在这里跨日落库，第二天取最新一行接着算。
+ * 按（用户 + 股票 + 战法 + 信号日）唯一，同一天重复运行覆盖为最新结果。
+ */
+export const stockStrategyRuns = mysqlTable('stock_strategy_runs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  /** 所属用户 */
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull().default(''),
+  /** 战法 id，如 GRID_TREND_V9 */
+  strategy: varchar('strategy', { length: 32 }).notNull(),
+  /** 战法版本号（升 v10 后可区分历史状态） */
+  version: int('version').notNull(),
+  /** 信号日（所用 K 线最后一根的日期） */
+  tradeDate: date('trade_date', { mode: 'string' }).notNull(),
+  /** 本次计算所用 K 线的截止日期 */
+  klineDate: date('kline_date', { mode: 'string' }),
+  /** 当日实际持仓数量 */
+  position: int('position').notNull().default(0),
+  /** 当日信号 BUY/SELL/HOLD */
+  action: varchar('action', { length: 8 }).notNull().default('HOLD'),
+  /** 信号触发价 */
+  triggerPrice: decimal('trigger_price', { precision: 12, scale: 3 }),
+  /** 信号对应数量（股） */
+  qty: int('qty').notNull().default(0),
+  /** 信号说明 */
+  reason: varchar('reason', { length: 255 }).notNull().default(''),
+  /** 1=本行是启用日初始化状态 */
+  initialized: boolean('initialized').notNull().default(false),
+  /** 1=本次计算做了复权因子校正 */
+  adjusted: boolean('adjusted').notNull().default(false),
+  /** 可继续推进的策略状态 */
+  stateJson: json('state_json'),
+  /** 当日全部中间值（趋势/偏离度/三指标/浮盈等） */
+  metaJson: json('meta_json'),
+  /** 下一买/卖挂单价与数量等展示值 */
+  planJson: json('plan_json'),
+  /** 本次使用的参数（含用户覆盖项） */
+  paramsJson: json('params_json'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukSsrUserStockStrategyDate: unique('uk_ssr_user_stock_strategy_date').on(table.userId, table.stockCode, table.strategy, table.tradeDate),
+  idxSsrUserStrategyDate: index('idx_ssr_user_strategy_date').on(table.userId, table.strategy, table.tradeDate),
+}));
+
+/**
+ * 战法测试模版 strategy_test_templates
+ *
+ * 为什么单独建表：战法管理页需要为同一战法保存多套「股票 + 区间 + 金额 + 规则」，
+ * 并保留最近一次测试结果；放在 strategies 表里只能存一套，也不利于按用户/战法查询。
+ * rule_type 为空表示内置战法默认 direction_follow；自建战法必须指定指标规则或条件单规则。
+ */
+export const strategyTestTemplates = mysqlTable('strategy_test_templates', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  strategyId: bigint('strategy_id', { mode: 'number' }).notNull(),
+  name: varchar('name', { length: 64 }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  stockName: varchar('stock_name', { length: 32 }).notNull().default(''),
+  startDate: date('start_date', { mode: 'string' }).notNull(),
+  endDate: date('end_date', { mode: 'string' }).notNull(),
+  initialCash: decimal('initial_cash', { precision: 14, scale: 2 }).notNull(),
+  orderAmount: decimal('order_amount', { precision: 14, scale: 2 }).notNull(),
+  /** 空 = 内置战法 direction_follow；指标规则或条件单规则 */
+  ruleType: varchar('rule_type', { length: 32 }),
+  /** 规则参数 */
+  ruleParams: json('rule_params'),
+  /** 1 = 该战法默认模版 */
+  isDefault: boolean('is_default').default(false).notNull(),
+  /** 最近一次测试结果（指标 + 成交 + 权益曲线） */
+  lastResultJson: json('last_result_json'),
+  lastRunAt: datetime('last_run_at'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+  deletedAt: datetime('deleted_at'),
+}, (table) => ({
+  ukSttUuid: unique('uk_stt_uuid').on(table.uuid),
+  idxSttUserStrategy: index('idx_stt_user_strategy').on(table.userId, table.strategyId, table.updatedAt),
+  idxSttUserDefault: index('idx_stt_user_default').on(table.userId, table.strategyId, table.isDefault),
+}));

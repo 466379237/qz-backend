@@ -6,6 +6,7 @@ import { comparePassword, hashPassword } from '../utils/crypto.js';
 import { buildPermissions } from '../utils/permissions.js';
 import { CONFIG } from '../config/index.js';
 import { logger } from '../utils/logger.js';
+import { watchlistParamRefreshService } from './watchlistParamRefresh.service.js';
 
 /**
  * 认证服务 — 登录验证 + JWT生成/验证 + 用户管理
@@ -45,6 +46,11 @@ export class AuthService {
       .update(users)
       .set({ lastLoginAt: new Date() })
       .where(eq(users.id, user.id));
+
+    // 15:00 后登录且当天尚未刷新关注股参数时补刷一次（fire-and-forget，失败不影响登录）
+    void watchlistParamRefreshService.refreshIfStale(user.id).catch((error: any) => {
+      logger.warn(`登录后关注股参数兜底刷新失败: userId=${user.id}, ${error?.message || error}`);
+    });
 
     // 生成 JWT
     const token = this.generateJwt(user);

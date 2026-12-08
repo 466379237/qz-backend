@@ -29,6 +29,8 @@ import { registerStockPoolRoutes } from './stockPool.routes.js';
 
 // 导入复盘管理路由注册函数
 import { registerReviewRoutes } from './review.routes.js';
+// 导入复盘创建页截图识别路由（只识别，不写业务数据）
+import { registerReviewImageImportRoutes } from './reviewImageImport.routes.js';
 
 // 导入计划模板路由注册函数
 import { registerPlanTemplateRoutes } from './planTemplate.routes.js';
@@ -160,6 +162,8 @@ export function registerRoutes(app: Hono) {
 
   // 复盘管理
   registerReviewRoutes(app);
+  // 复盘创建页截图识别（独立前缀，避免 /reviews/:id 参数路由吞路径）
+  registerReviewImageImportRoutes(app);
 
   // 计划模板管理
   registerPlanTemplateRoutes(app);

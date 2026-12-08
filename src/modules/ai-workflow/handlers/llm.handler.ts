@@ -222,16 +222,24 @@ export async function executeLlmNode(
     const runRow = (result?.run ?? {}) as Record<string, any>;
     const runStatus = String(runRow.status ?? '');
     if (runStatus !== 'success') {
-      // 区分「调用失败」与「模型有返回但输出不可用」：
-      // 后者 parseStatus=failed，单独记 LLM_OUTPUT_INVALID，避免统一淹没在 NODE_FAILED 里；
-      // 两种都带上 ai_mode_run_id，便于直接回查 ai_mode_runs.responseLog。
+      // 三段归类，避免把「余额/鉴权/网络」误报成「输出无法解析」：
+      //   providerFailure：请求根本没成功（HTTP 402/401/403/404、超时、连接失败）；
+      //   outputInvalid ：请求成功但模型输出不可解析；
+      //   其余          ：普通节点调用失败。
+      // 三种都带上 ai_mode_run_id，便于直接回查 ai_mode_runs.responseLog。
       const parseStatus = String(result?.parseStatus ?? 'none');
-      const outputInvalid = parseStatus === 'failed';
+      const errorMessage = String(result?.errorMessage || runStatus || '未知原因');
+      const providerFailure = runStatus === 'error'
+        && /HTTP\s*\d{3}|鉴权失败|请求超时|无法连接|API 地址|API Key/i.test(errorMessage);
+      const outputInvalid = !providerFailure && parseStatus === 'failed';
+      const label = providerFailure ? '供应商调用失败' : outputInvalid ? '输出无法解析' : '调用失败';
       throw WorkflowError.from(
-        outputInvalid ? ENGINE_ERRORS.LLM_OUTPUT_INVALID : ENGINE_ERRORS.NODE_FAILED,
-        `llm 节点 ${node.nodeKey} ${outputInvalid ? '输出无法解析' : '调用失败'}: ${
-          result?.errorMessage || runStatus || '未知原因'
-        }（parseStatus=${parseStatus}, ai_mode_run_id=${runRow.id ?? '-'}）`,
+        providerFailure
+          ? ENGINE_ERRORS.LLM_PROVIDER_ERROR
+          : outputInvalid
+            ? ENGINE_ERRORS.LLM_OUTPUT_INVALID
+            : ENGINE_ERRORS.NODE_FAILED,
+        `llm 节点 ${node.nodeKey} ${label}: ${errorMessage}（parseStatus=${parseStatus}, ai_mode_run_id=${runRow.id ?? '-'}）`,
       );
     }
 

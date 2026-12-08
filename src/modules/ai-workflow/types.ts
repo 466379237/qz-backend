@@ -55,6 +55,12 @@ export const ENGINE_ERRORS = {
   NODE_TIMEOUT: { code: 2001, errorCode: 'NODE_TIMEOUT' },
   NODE_FAILED: { code: 2001, errorCode: 'NODE_FAILED' },
   /**
+   * 供应商调用失败（HTTP 401/402/403/404、网络不可达、超时等）。
+   * 与 LLM_OUTPUT_INVALID 分开：前者是「请求没成功」，后者是「模型答了但无法解析」。
+   * 典型场景：DeepSeek 返回 402 Insufficient Balance，不应被展示成「输出无法解析」。
+   */
+  LLM_PROVIDER_ERROR: { code: 2001, errorCode: 'LLM_PROVIDER_ERROR' },
+  /**
    * 模型调用成功但输出不可用（无法解析为 JSON / 内容为空）。
    * 与 NODE_FAILED 分开命名，便于区分「网络/鉴权失败」与「模型答了但用不了」；
    * 数值仍沿用 2001，不新增对外错误码。
@@ -420,6 +426,11 @@ export interface WorkflowRunOutcome {
   errorMessage: string | null;
   /** 终态 output（end 节点的 prevOutput 或最后成功节点输出） */
   output: any;
+  /**
+   * 批量容器因致命错误中止时，仍可回填的完整结果数组（按输入下标）。
+   * 仅失败 run 可能出现；调用方据此保留已完成项，避免整批标失败。
+   */
+  batchOutput?: any;
   /** 是否「需要回落旧路径」：fallback_policy=legacy_on_error 且执行失败时为 true（真正回落由 B5 rollout 完成） */
   fallbackRequired: boolean;
   /**

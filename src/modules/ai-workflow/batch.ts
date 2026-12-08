@@ -198,6 +198,27 @@ function isFailureItem(item: any): boolean {
   return Boolean(item && typeof item === 'object' && !Array.isArray(item) && item._error);
 }
 
+/**
+ * 批量因致命错误中止时，把「已完成的项」原样保留，只把未启动项补成失败占位。
+ *
+ * 为什么需要：配额/供应商类错误会中止后续项，但已完成项已经花过钱，
+ * 直接抛错会让调用方把整批都当失败（历史上 28 只成功被覆盖成 82 只全失败）。
+ * 这里只负责补齐数组，是否把结果回传给调用方由执行器决定。
+ */
+export function padFatalBatchResults(
+  results: any[],
+  total: number,
+  nodeKey: string,
+  error: { code?: number; errorCode?: string; message?: string },
+): any[] {
+  for (let index = 0; index < total; index += 1) {
+    if (results[index] === undefined) {
+      results[index] = batchFailureItem(index, nodeKey, error);
+    }
+  }
+  return results;
+}
+
 export interface BatchAggregateResult {
   /** 容器节点 output（array 按输入序；summaryVar 返回 { [var]: summary }） */
   value: any;

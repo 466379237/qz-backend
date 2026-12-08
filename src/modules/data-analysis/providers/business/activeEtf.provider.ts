@@ -20,6 +20,7 @@ import { generateUuid } from '../../../../utils/uuid.js';
 import { logger } from '../../../../utils/logger.js';
 import { etfFundProvider } from '../../../data-fetch/providers/etfFund.provider.js';
 import type { EtfHoldingItem, EtfHoldingsResult } from '../../../data-fetch/providers/etfFund.provider.js';
+import { stockPriceService } from '../../../data-fetch/providers/stockPrice.provider.js';
 
 export type ActiveEtfType = 'ACTIVE' | 'PASSIVE' | 'UNKNOWN';
 
@@ -102,6 +103,14 @@ export interface ActiveEtfAggregateResult {
 
 export type ActiveEtfCheckStatus = 'PENDING' | 'RUNNING' | 'DONE' | 'FAILED';
 
+/** 实时行情快照（读取结果时附加，不落库） */
+export interface ActiveEtfQuoteItem {
+  price: number;
+  prevClose: number;
+  /** 当日涨跌幅（%），相对昨收 */
+  changePct: number;
+}
+
 export interface ActiveEtfCheckPayload {
   status: ActiveEtfCheckStatus;
   updatedAt: string;
@@ -113,6 +122,9 @@ export interface ActiveEtfCheckPayload {
   stocks?: ActiveEtfStockAggregate[];
   industries?: ActiveEtfIndustryAggregate[];
   failures?: ActiveEtfAggregateResult['failures'];
+  /** 读取时附加的实时行情（code → 快照），不写库 */
+  quotes?: Record<string, ActiveEtfQuoteItem>;
+  quotesUpdatedAt?: string;
 }
 
 /** 分类缓存：避免 ETF 页与复盘工作流对同一代码重复打外部接口 */
@@ -121,6 +133,9 @@ const classifyCache = new Map<string, { at: number; value: EtfClassification }>(
 
 /** RUNNING 超过该时长视为中断（前端可重试） */
 const RUNNING_STALE_MS = 10 * 60 * 1000;
+
+/** 行情单批代码数：控制新浪批量接口 URL 长度，单批失败不影响其它批 */
+const QUOTE_CHUNK_SIZE = 60;
 
 /** 进行中的复盘（进程内防重，避免同一复盘被并发触发两次） */
 const runningReviews = new Set<number>();
@@ -498,6 +513,55 @@ export const activeEtfService = {
       }
     }
     return raw;
+  },
+
+  /**
+   * 为读取结果附加实时行情（不落库）
+   * 为什么在读取时附加：行情时效性强，落库会迅速过期；仅 DONE 时取，
+   * 避免 RUNNING 轮询期间重复打外部行情接口。
+   */
+  async attachRealtimeQuotes(payload: ActiveEtfCheckPayload | null): Promise<ActiveEtfCheckPayload | null> {
+    if (!payload || payload.status !== 'DONE') return payload;
+    const etfs = Array.isArray(payload.etfs) ? payload.etfs : [];
+    const stocks = Array.isArray(payload.stocks) ? payload.stocks : [];
+    if (!etfs.length && !stocks.length) return payload;
+
+    // ETF 自身 + 当前持仓股票（已删除的标的无行情意义，跳过）
+    const codes = new Set<string>();
+    for (const etf of etfs) {
+      if (etf.etfCode) codes.add(etf.etfCode);
+      for (const holding of etf.holdings ?? []) {
+        if (holding.stockCode) codes.add(holding.stockCode);
+      }
+    }
+    for (const stock of stocks) {
+      if (stock.changeType !== 'REMOVED' && stock.stockCode) codes.add(stock.stockCode);
+    }
+    const list = [...codes].filter((code) => /^\d{6}$/.test(code));
+    if (!list.length) return payload;
+
+    const quotes: Record<string, ActiveEtfQuoteItem> = {};
+    for (let i = 0; i < list.length; i += QUOTE_CHUNK_SIZE) {
+      const chunk = list.slice(i, i + QUOTE_CHUNK_SIZE);
+      try {
+        const snapshots = await stockPriceService.getBatchRealtimeQuoteSnapshots(chunk);
+        for (const [code, snap] of Object.entries(snapshots)) {
+          const price = Number(snap?.price);
+          if (!Number.isFinite(price) || price <= 0) continue;
+          const prevClose = Number(snap?.prevClose) || 0;
+          quotes[code] = {
+            price,
+            prevClose,
+            changePct: prevClose > 0 ? round2(((price - prevClose) / prevClose) * 100) : 0,
+          };
+        }
+      } catch (error: any) {
+        // 单批失败不影响其它批次与已落库的采集结果
+        logger.warn(`主动ETF行情附加失败（${chunk.length} 只）: ${error?.message || error}`);
+      }
+    }
+    if (!Object.keys(quotes).length) return payload;
+    return { ...payload, quotes, quotesUpdatedAt: nowIso() };
   },
 
   /** 写复盘的主动ETF结果（仅写 active_etf_check 列） */

@@ -43,6 +43,7 @@ import { investmentEventService } from '../../../../services/investmentEvent.ser
 import { memosService } from '../../../../services/memos.service.js';
 import { buildMemoContextBlock } from '../../../ai-workflow/reviewMemoContext.js';
 import { watchlistService } from '../../../../services/watchlist.service.js';
+import { watchlistParamRefreshService } from '../../../../services/watchlistParamRefresh.service.js';
 import { stopLossWatchService } from '../../../../services/stopLossWatch.service.js';
 import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from '../strategyIndicator.provider.js';
 import { boardMa38ScoreService } from './boardMa38Score.provider.js';
@@ -59,9 +60,59 @@ import { reviewThemeService } from '../../../../services/reviewTheme.service.js'
 import {
   buildFailureOutcome,
   buildSuccessOutcome,
+  classifyFailureCategory,
   type AiFailureCategory,
   type AiOutcome,
 } from '../../../ai-workflow/aiOutcome.js';
+import {
+  buildScoreDeltas,
+  inferLegacyScoredIds,
+  isAllAnalyzed,
+  selectRetryIndexes,
+} from '../../../../utils/watchlistCheckPolicy.js';
+
+/**
+ * 关注股购入检查的「不可跳过」错误码：
+ * 命中后继续逐只扇出只会让每一项都失败（余额/配额/定义问题），必须整批中止并交给前端弹框说明。
+ * 普通单只失败（LLM_OUTPUT_INVALID / NODE_FAILED / DATA_FETCH）不在其中：跳过该股、记日志、继续剩余项。
+ */
+const FATAL_WATCHLIST_PURCHASE_ERROR_CODES = new Set<string>([
+  'LLM_PROVIDER_ERROR',
+  'MAX_LLM_CALLS_EXCEEDED',
+  'MAX_STEPS_EXCEEDED',
+  'MAX_COST_YUAN_EXCEEDED',
+  'QUOTA_PREFLIGHT_EXCEEDED',
+  'QUOTA_DAILY_EXCEEDED',
+  'INVALID_DEFINITION',
+  'HANDLER_NOT_REGISTERED',
+  'BATCH_SOURCE_INVALID',
+  'BATCH_MAX_ITEMS_EXCEEDED',
+]);
+
+/** 由引擎错误码判定致命错误类别；未命中返回 null（可逐股跳过） */
+function classifyWatchlistFatalError(
+  errorCode: string,
+  message: string,
+): WatchlistPurchaseAiFatalError | null {
+  if (!FATAL_WATCHLIST_PURCHASE_ERROR_CODES.has(errorCode)) return null;
+  const category: WatchlistPurchaseAiFatalError['category'] = errorCode.startsWith('QUOTA_')
+    || errorCode === 'MAX_LLM_CALLS_EXCEEDED'
+    || errorCode === 'MAX_STEPS_EXCEEDED'
+    || errorCode === 'MAX_COST_YUAN_EXCEEDED'
+    ? 'QUOTA_BLOCKED'
+    : errorCode === 'INVALID_DEFINITION'
+      || errorCode === 'HANDLER_NOT_REGISTERED'
+      || errorCode === 'BATCH_SOURCE_INVALID'
+      || errorCode === 'BATCH_MAX_ITEMS_EXCEEDED'
+      ? 'INVALID_DEFINITION'
+      : 'LLM_CALL';
+  return {
+    category,
+    errorCode,
+    message: message || '关注股 AI 分析遇到不可恢复错误',
+    occurredAt: new Date().toISOString(),
+  };
+}
 
 /** 复盘持股行（用于权威 summary 汇总） */
 type SummaryHoldingRow = {
@@ -72,7 +123,6 @@ type SummaryHoldingRow = {
   unrealizedPnl?: any;
   pnlRatio?: any;
 };
-
 /** AI 复盘逐股遍历用的宽松持股行（来自 review_holdings 全字段，字段可选） */
 type AiHoldingRow = {
   id?: number;
@@ -188,8 +238,30 @@ export type WatchlistPurchaseCheckItem = {
   manualNote?: string | null;
   /** 关注股当前累计积分（用于卡片展示当前级别/积分，仅提示用） */
   watchScore?: number | null;
-  /** 关注股当前派生级别（ACTIVE/NORMAL/CAUTION，仅提示用） */
-  watchLevel?: string | null;
+  /** ---------- 趋势筛选参数快照（交易日收盘后刷新） ---------- */
+  /** 当日换手率(%) */
+  turnoverRate?: number | null;
+  /** 近 20 个交易日均换手率(%) */
+  turnoverMa20?: number | null;
+  /** 所属板块 */
+  sectorNames?: string[];
+  /** 命中的近期热门板块 */
+  hotSectors?: string[];
+  /** 是否趋势命中（true=进入本轮 AI 候选） */
+  trendFlag?: boolean;
+  /** 趋势命中原因 */
+  trendReasons?: string[];
+};
+
+/** 关注股购入检查的致命错误（不可逐股跳过，需前端弹框说明） */
+export type WatchlistPurchaseAiFatalError = {
+  /** 失败类别：LLM_CALL=供应商/调用类，QUOTA_BLOCKED=配额类，INVALID_DEFINITION=定义类 */
+  category: 'LLM_CALL' | 'QUOTA_BLOCKED' | 'INVALID_DEFINITION';
+  /** 引擎细分错误码（如 LLM_PROVIDER_ERROR） */
+  errorCode?: string | null;
+  message: string;
+  /** 发生时间（ISO），前端据此做一次性弹框去重 */
+  occurredAt: string;
 };
 
 /** 关注股购入检查整体 */
@@ -197,14 +269,29 @@ export type WatchlistPurchaseCheck = {
   status: WatchlistPurchaseCheckStatus;
   updatedAt: string;
   items: WatchlistPurchaseCheckItem[];
+  /** 本轮 AI 的致命错误：不可逐股跳过，需前端弹框说明；下一轮成功执行时清空 */
+  aiFatalError?: WatchlistPurchaseAiFatalError | null;
   /** 已累计过积分标志：确认真人决策后置 true，避免同一复盘重复确认时重复累计（幂等） */
   scoreApplied?: boolean;
+  /** 已计分的关注股 ID（逐项幂等：部分失败重试成功时只给此前未计分项补分） */
+  scoredWatchlistIds?: number[];
   /** 本次确认后达标被自动退出的关注股（仅确认响应返回，不持久化） */
   exitedStocks?: Array<{ stockCode: string; stockName: string; score: number }>;
   /** 今日清零提醒（仅当天动态生成，不持久化到 review_records.watchlistPurchaseCheck）：
    *  从 cleared_holdings_history 查询今日清零且 cleared_condition_types 非空的记录，
    *  生成「xxx 已清仓转入关注，条件交易类型 yyy 已自动清空」文案供前端横幅展示 */
   todayClearedReminders?: string[];
+  /** 参数预刷新摘要（读取时动态计算，不落库）：刷新 N 只关注股、命中 M 只有趋势 */
+  paramSummary?: {
+    /** 参数所属交易日 */
+    tradeDate: string | null;
+    /** 最近刷新时间（ISO） */
+    refreshedAt: string | null;
+    /** 关注股总数 */
+    totalWatch: number;
+    /** 本轮进入 AI 候选的趋势命中数 */
+    trendCount: number;
+  };
 };
 
 /** 渠道商持仓检查状态 */
@@ -1027,7 +1114,7 @@ export class ReviewService {
         }
 
         try {
-          // 2) 转入关注列表（幂等：createIfAbsent 内部处理 HOLDING→PAST_HOLDING）
+          // 2) 转入关注列表（幂等：createIfAbsent 内部处理 HOLDING/EXITED → WATCHING）
           await watchlistService.createIfAbsent({
             stockCode: snap.stockCode,
             stockName: snap.stockName,
@@ -3102,7 +3189,19 @@ export class ReviewService {
       status: (obj.status as WatchlistPurchaseCheckStatus) || 'PENDING',
       updatedAt: String(obj.updatedAt || ''),
       items: obj.items as WatchlistPurchaseCheckItem[],
+      // 致命错误标记：兼容旧记录（字段缺失 → undefined）
+      aiFatalError: obj.aiFatalError && typeof obj.aiFatalError === 'object'
+        ? {
+          category: String(obj.aiFatalError.category || 'LLM_CALL') as WatchlistPurchaseAiFatalError['category'],
+          errorCode: obj.aiFatalError.errorCode != null ? String(obj.aiFatalError.errorCode) : null,
+          message: String(obj.aiFatalError.message || ''),
+          occurredAt: String(obj.aiFatalError.occurredAt || ''),
+        }
+        : null,
       scoreApplied: obj.scoreApplied === true,
+      scoredWatchlistIds: Array.isArray(obj.scoredWatchlistIds)
+        ? (obj.scoredWatchlistIds as any[]).map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)
+        : undefined,
       todayClearedReminders: Array.isArray(obj.todayClearedReminders)
         ? (obj.todayClearedReminders as string[])
         : undefined,
@@ -3179,7 +3278,13 @@ export class ReviewService {
     return s as WatchlistPurchaseSuggest;
   }
 
-  /** 从当前 WATCHING 关注股生成候选（排除本复盘已持仓） */
+  /**
+   * 从当前 WATCHING 关注股生成候选（排除本复盘已持仓）
+   *
+   * 趋势筛选：只保留 trend_flag=1 的关注股，避免对当天无趋势的股票逐只调用大模型。
+   * 参数刷新采用「不阻塞本轮」策略：触发后立刻用现有快照生成候选，
+   * 首次部署/新用户尚无任何参数快照时才退回全量，刷新完成后自动收窄。
+   */
   private async buildWatchlistPurchaseCandidates(
     userId: number,
     review: { holdings?: Array<{ stockCode?: string | null }> },
@@ -3191,14 +3296,26 @@ export class ReviewService {
         .filter(Boolean),
     );
 
+    // 交易日 15:00 后/首次使用时按需刷新；不阻塞候选生成，失败只记日志
+    void watchlistParamRefreshService.refreshIfStale(userId).catch((error: any) => {
+      logger.warn(`关注股候选生成前参数刷新失败: userId=${userId}, ${error?.message || error}`);
+    });
+
+    const paramMeta = await watchlistParamRefreshService.getParamMeta(userId).catch(() => null);
+    // 有任意一次刷新记录后即启用趋势过滤；完全没有快照时退回全量，避免面板空放行
+    const applyTrendFilter = Boolean(paramMeta?.refreshedAt);
+
+    const conditions = [
+      eq(watchlist.userId, userId),
+      eq(watchlist.status, 'WATCHING'),
+      isNull(watchlist.deletedAt),
+    ];
+    if (applyTrendFilter) conditions.push(eq(watchlist.trendFlag, true));
+
     const rows = await db
       .select()
       .from(watchlist)
-      .where(and(
-        eq(watchlist.userId, userId),
-        eq(watchlist.status, 'WATCHING'),
-        isNull(watchlist.deletedAt),
-      ))
+      .where(and(...conditions))
       .orderBy(desc(watchlist.createdAt));
 
     return rows
@@ -3209,9 +3326,9 @@ export class ReviewService {
         stockName: row.stockName,
         dkStatus: row.dkStatus,
         bollStatus: row.bollStatus,
-        price: null,
-        changePct: null,
-        dataDate: null,
+        price: row.lastPrice != null ? Number(row.lastPrice) : null,
+        changePct: row.lastChangePct != null ? Number(row.lastChangePct) : null,
+        dataDate: row.paramsTradeDate ? String(row.paramsTradeDate) : null,
         aiSuggest: '',
         aiReason: '',
         aiAssessment: null,
@@ -3220,24 +3337,29 @@ export class ReviewService {
         manualDecision: '',
         manualNote: '',
         watchScore: row.watchScore,
-        watchLevel: row.watchLevel,
+        turnoverRate: row.lastTurnoverRate != null ? Number(row.lastTurnoverRate) : null,
+        turnoverMa20: row.turnoverMa20 != null ? Number(row.turnoverMa20) : null,
+        sectorNames: row.lastSectorNames ? String(row.lastSectorNames).split(',').filter(Boolean) : [],
+        hotSectors: row.lastHotSectors ? String(row.lastHotSectors).split(',').filter(Boolean) : [],
+        trendFlag: Boolean(row.trendFlag),
+        trendReasons: row.trendReasons ? String(row.trendReasons).split('；').filter(Boolean) : [],
       }));
   }
 
   /**
-   * 用 watchlist 表当前值刷新检查项的 watchScore/watchLevel。
-   * 为什么需要：检查结果以 JSON 持久化在 review_records 中，等级/积分随时会被
-   * 手动调整或 AI 计分改写，直接用旧快照会导致刷新页面后等级回退。
+   * 用 watchlist 表当前值刷新检查项的 watchScore。
+   * 为什么需要：检查结果以 JSON 持久化在 review_records 中，积分随时会被 AI 计分改写，
+   * 直接用旧快照会导致刷新页面后积分回退。
    * 已退出关注列表（不存在/已软删）的条目保留原值，不做改动。
    */
-  private async hydrateWatchScoreLevel(items: WatchlistPurchaseCheckItem[]) {
+  private async hydrateWatchScore(items: WatchlistPurchaseCheckItem[]) {
     const ids = items
       .map((it) => Number(it.watchlistId))
       .filter((n) => Number.isFinite(n) && n > 0);
     if (!ids.length) return;
     const db = getDb();
     const rows = await db
-      .select({ id: watchlist.id, watchScore: watchlist.watchScore, watchLevel: watchlist.watchLevel })
+      .select({ id: watchlist.id, watchScore: watchlist.watchScore })
       .from(watchlist)
       .where(inArray(watchlist.id, ids));
     const map = new Map(rows.map((r) => [Number(r.id), r]));
@@ -3245,7 +3367,6 @@ export class ReviewService {
       const row = map.get(Number(it.watchlistId));
       if (!row) continue;
       it.watchScore = row.watchScore;
-      it.watchLevel = row.watchLevel;
     }
   }
 
@@ -3306,25 +3427,61 @@ export class ReviewService {
     // 1. 动态计算今日提醒（任何返回分支都需注入）
     const todayClearedReminders = await this.buildTodayClearedReminders(userId);
 
+    // 参数刷新摘要：读取时动态计算，保证 15:00 刷新后打开面板能看到最新的「刷新 N / 命中 M」
+    const attachParamSummary = async (check: WatchlistPurchaseCheck): Promise<WatchlistPurchaseCheck> => {
+      try {
+        const meta = await watchlistParamRefreshService.getParamMeta(userId);
+        return {
+          ...check,
+          paramSummary: {
+            tradeDate: meta.tradeDate,
+            refreshedAt: meta.refreshedAt,
+            totalWatch: meta.totalWatch,
+            trendCount: Array.isArray(check.items) ? check.items.length : 0,
+          },
+        };
+      } catch (error: any) {
+        logger.warn(`关注股检查参数摘要计算失败: reviewId=${reviewId}, ${error?.message || error}`);
+        return check;
+      }
+    };
+
     const existing = this.asPurchaseCheck(review.watchlistPurchaseCheck);
     if (existing) {
       // 已存结果中的关注等级/积分随时会被手动调整或 AI 计分改写，
       // 返回前用 watchlist 表当前值刷新，避免刷新页面后等级回退成旧快照
-      await this.hydrateWatchScoreLevel(existing.items);
+      await this.hydrateWatchScore(existing.items);
+      // 旧逻辑即使有失败项也会自动置 CONFIRMED 并计分，导致「重新跑 AI」被幂等短路。
+      // 这里自愈为 AI_DONE：保留失败项、允许只重试失败项；已成功项不重复计费。
+      if (existing.status === 'CONFIRMED' && !isAllAnalyzed(existing.items)) {
+        const healed = await this.saveWatchlistPurchaseCheck(reviewId, {
+          ...existing,
+          status: 'AI_DONE',
+          scoredWatchlistIds: existing.scoredWatchlistIds?.length
+            ? existing.scoredWatchlistIds
+            : inferLegacyScoredIds(existing.items, existing.scoreApplied === true),
+        });
+        logger.info(
+          `关注股购入检查自愈为 AI_DONE: reviewId=${reviewId}, `
+            + `retryItems=${selectRetryIndexes(existing.items).length}`,
+        );
+        return { ...(await attachParamSummary(healed)), todayClearedReminders };
+      }
       // 已确认或 AI 已完成：直接返回；PENDING 且空列表时仍可刷新候选
       if (existing.status === 'CONFIRMED' || existing.status === 'AI_DONE') {
-        return { ...existing, todayClearedReminders };
+        return { ...(await attachParamSummary(existing)), todayClearedReminders };
       }
       // 僵尸 AI_RUNNING 恢复：进程重启后 DB 状态遗留 AI_RUNNING，而进程内任务已不存在，
       // 若直接返回会导致前端完成门禁永久拦截、AI 也无法重新触发（见 recoverZombieWatchlistCheck）
       if (existing.status === 'AI_RUNNING' && !this.runningAiTasks.has(`watchlist:${reviewId}`)) {
-        return {
-          ...(await this.recoverZombieWatchlistCheck(reviewId, existing, userId)),
-          todayClearedReminders,
-        };
+        const recovered = await this.recoverZombieWatchlistCheck(reviewId, existing, userId);
+        return { ...(await attachParamSummary(recovered)), todayClearedReminders };
       }
-      if (existing.items.length > 0) {
-        return { ...existing, todayClearedReminders };
+      // 改造前生成的全量候选（无 trendFlag 字段）在未完成状态下重建，
+      // 避免继续对无趋势项跑 AI；已完成/已确认的历史复盘保持原样。
+      const isLegacyCandidate = existing.items.some((item) => item.trendFlag === undefined);
+      if (existing.items.length > 0 && !isLegacyCandidate) {
+        return { ...(await attachParamSummary(existing)), todayClearedReminders };
       }
     }
 
@@ -3336,7 +3493,7 @@ export class ReviewService {
       // todayClearedReminders 暂时不填，saveWatchlistPurchaseCheck 会剥离不落库，然后返回时补回我们计算的值
     };
     const saved = await this.saveWatchlistPurchaseCheck(reviewId, check);
-    return { ...saved, todayClearedReminders };
+    return { ...(await attachParamSummary(saved)), todayClearedReminders };
   }
 
   /**
@@ -3372,7 +3529,13 @@ export class ReviewService {
     const todayClearedReminders = await this.buildTodayClearedReminders(userId);
 
     let check = this.asPurchaseCheck(review.watchlistPurchaseCheck);
-    if (!check || check.status === 'PENDING' || !check.items.length) {
+    if (
+      !check
+      || check.status === 'PENDING'
+      || !check.items.length
+      // 旧记录：全部/部分失败却被置 CONFIRMED；先自愈，否则下面的 CONFIRMED 分支会直接返回
+      || (check.status === 'CONFIRMED' && !isAllAnalyzed(check.items))
+    ) {
       check = await this.getWatchlistPurchaseCheck(userId, reviewId);
     }
     if (!check.items.length) {
@@ -3416,19 +3579,20 @@ export class ReviewService {
     items: WatchlistPurchaseCheckItem[],
     userId: number,
   ) {
+    let aiFatal: WatchlistPurchaseAiFatalError | null = null;
     try {
-      await this.runWatchlistPurchaseViaWorkflow(reviewId, items, userId);
-      // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
-      await this.saveWatchlistPurchaseCheck(reviewId, {
-        status: 'AI_RUNNING',
-        updatedAt: this.nowIso(),
-        items: [...items],
-      });
+      // 只重试失败项：已成功的项不重复取数、不重复调用模型
+      const retryIndexes = selectRetryIndexes(items);
+      if (retryIndexes.length) {
+        // 结果先回填到内存 items，由 finalize 统一落库，避免中途覆盖 scoreApplied/scoredWatchlistIds
+        aiFatal = await this.runWatchlistPurchaseViaWorkflow(reviewId, items, userId, retryIndexes);
+      }
 
-      // AI 全部完成：自动确认（CONFIRMED）并按 AI 建议计分，放行后续环节
-      await this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, items, userId);
+      // 全部成功才自动确认（CONFIRMED）并按 AI 建议计分；仍有失败则落 AI_DONE 供再次重试
+      // 致命错误（余额/配额/定义）随检查结果落库，供前端弹框说明
+      await this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, items, userId, aiFatal);
     } catch (err: any) {
-      await this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, items, userId);
+      await this.finalizeWatchlistPurchaseCheckConfirmed(reviewId, items, userId, aiFatal);
       throw err;
     } finally {
       this.runningAiTasks.delete(taskKey);
@@ -3487,29 +3651,38 @@ export class ReviewService {
   /**
    * 工作流路径执行关注股购入检查（全量走 watchlist_purchase_v1，无灰度开关）
    * 失败按结构化失败项落库并返回，不再回落串行 legacy 路径。
-   * 项数超过 watchBatch.maxItems 时自动分批串行执行（77>48 拆 48+29），批间失败隔离：
-   * 单批 fail_fast 只标记本批项，其余批照常出结果。
+   * 项数超过 watchBatch.maxItems 时自动分批串行执行（77>48 拆 48+29）。
+   * 错误分层：
+   *   - 可跳过的单只错误（输出解析失败/节点失败/取数失败）：跳过该股、记日志、继续剩余项；
+   *   - 不可跳过的致命错误（余额/鉴权/配额/定义）：记录日志并中止后续批次，剩余项统一标记，
+   *     返回致命错误对象供 finalize 落库，前端轮询后弹框说明。
    */
   private async runWatchlistPurchaseViaWorkflow(
     reviewId: number,
     items: WatchlistPurchaseCheckItem[],
     userId: number,
-  ): Promise<void> {
+    targetIndexes?: number[],
+  ): Promise<WatchlistPurchaseAiFatalError | null> {
     const mode = await stockEvalService.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
     const model = await stockEvalService.resolveWatchlistPurchaseAiModel();
 
+    // 默认跑全部项；重试时只传失败项下标，已成功项不重复取数、不重复调用模型
+    const indexes = Array.from(new Set(
+      (targetIndexes && targetIndexes.length ? targetIndexes : items.map((_, i) => i))
+        .filter((i) => Number.isInteger(i) && i >= 0 && i < items.length),
+    ));
+
     // 逐项只读取数 + 拼装（与 legacy 同一函数）；prepared 留在本地用于结果还原与战法落库
     // 单只取数失败不终止整批：记为失败项，其余项继续扇出（与 LLM 单只失败的 continue 同语义）
-    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareWatchlistPurchaseWorkflowItem>> | null> = [];
+    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareWatchlistPurchaseWorkflowItem>> | null>
+      = new Array(items.length).fill(null);
     const runnableIndexes: number[] = [];
-    for (let i = 0; i < items.length; i++) {
+    for (const i of indexes) {
       try {
-        preparedList.push(
-          await stockEvalService.prepareWatchlistPurchaseWorkflowItem(items[i].stockCode, userId, mode),
-        );
+        preparedList[i] = await stockEvalService.prepareWatchlistPurchaseWorkflowItem(items[i].stockCode, userId, mode);
         runnableIndexes.push(i);
       } catch (error: any) {
-        preparedList.push(null);
+        preparedList[i] = null;
         logger.warn(
           `[ai-workflow] 关注股购入检查单只取数失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
         );
@@ -3521,7 +3694,7 @@ export class ReviewService {
       }
     }
     // 全部取数失败：无可扇出项，已按失败项落库，直接返回（不回落，避免重复取数）
-    if (runnableIndexes.length === 0) return;
+    if (runnableIndexes.length === 0) return null;
 
     // 每一项是一个 llm 节点调用，按该项模式的真实系数（单角色 1）折算总额
     const watchlistModeFactor = await resolveModeLlmCallFactor(mode.id);
@@ -3536,33 +3709,82 @@ export class ReviewService {
       );
     }
 
-    // 单批结果处理：成功/PARTIAL 按下标回填（outItems 与本批 chunkIndexes 一一对应）；fail_fast 只标记本批项
+    // 可跳过的单只错误：跳过该股并记日志，继续处理剩余项（不打断整批）
+    const markItemFailed = (
+      index: number,
+      failure: { category: AiFailureCategory; errorCode?: string | number | null; message?: string | null },
+    ) => {
+      this.markWatchlistPurchaseItemFailed(items, index, failure);
+      logger.warn(
+        `[ai-workflow] 关注股分析失败，已跳过: reviewId=${reviewId}, code=${items[index]?.stockCode ?? '-'}, `
+        + `name=${items[index]?.stockName ?? '-'}, category=${failure.category}, `
+        + `errorCode=${failure.errorCode ?? '-'}, message=${String(failure.message || '').slice(0, 200)}`,
+      );
+    };
+
+    // 单批结果处理：按下标回填已完成项，缺失/失败项才标失败。
+    // 致命错误（配额/供应商 402）会中止整批，但已完成项已经花过钱，
+    // 执行器通过 thrown.batchOutput 把完整数组带回来，这里必须保留它们。
     const processWatchlistChunkOutcome = async (
       chunkIndexes: number[],
       outcome: WorkflowRunOutcome | null,
       thrown: any,
     ): Promise<void> => {
-      if (outcome && (outcome.status === 'SUCCESS' || outcome.status === 'PARTIAL')) {
-        const output = outcome.output && typeof outcome.output === 'object'
-          ? (outcome.output as any)
-          : {};
-        const outItems = Array.isArray(output.items) ? output.items : [];
+      const thrownBatch = (thrown as any)?.batchOutput ?? (outcome as any)?.batchOutput;
+      const outcomeItems = outcome && outcome.output && typeof outcome.output === 'object'
+        ? (outcome.output as any).items
+        : null;
+      const outItems: any[] | null = Array.isArray(thrownBatch)
+        ? thrownBatch
+        : Array.isArray(outcomeItems) ? outcomeItems : null;
+
+      if (outItems) {
         for (let pos = 0; pos < chunkIndexes.length; pos++) {
           const i = chunkIndexes[pos];
-          const prepared = preparedList[i]!;
           const outItem = outItems[pos];
-          if (!outItem || outItem.ok === false) {
+          if (!outItem) {
+            markItemFailed(i, {
+              category: 'LLM_CALL',
+              errorCode: null,
+              message: 'AI 分析未返回结果',
+            });
+            continue;
+          }
+          // 批量失败占位：保留真实错误码（如 MAX_LLM_CALLS_EXCEEDED），不要统一降级成 LLM_CALL
+          if ((outItem as any)._error) {
+            const rawError = (outItem as any)._error;
+            markItemFailed(i, {
+              category: classifyFailureCategory(String(rawError.nodeKey ?? 'watchLlm'), rawError.errorCode ?? null),
+              errorCode: rawError.errorCode ?? null,
+              message: rawError.message || 'AI 分析失败',
+            });
+            continue;
+          }
+          if (outItem.ok === false) {
             // 聚合节点已给出稳定类别（LLM_CALL / QUOTA_BLOCKED / INVALID_DEFINITION），直接沿用
-            this.markWatchlistPurchaseItemFailed(items, i, {
+            markItemFailed(i, {
               category: (outItem?.error?.category as AiFailureCategory) || 'LLM_CALL',
               errorCode: outItem?.error?.errorCode ?? null,
               message: outItem?.error?.message || 'AI 分析失败',
             });
             continue;
           }
+          const prepared = preparedList[i];
+          if (!prepared) {
+            markItemFailed(i, {
+              category: 'DATA_FETCH',
+              errorCode: null,
+              message: '缺少取数上下文，无法还原 AI 结果',
+            });
+            continue;
+          }
           try {
             // 回读 llm 节点记录的同一行 ai_mode_runs：parseResult/responseLog 与 legacy 兜底解析同源
-            const runRaw = await stockEvalService.loadWatchlistPurchaseRunRaw(outItem.aiModeRunId);
+            const aiModeRunId = Number(outItem.aiModeRunId);
+            if (!Number.isFinite(aiModeRunId) || aiModeRunId <= 0) {
+              throw new Error('AI 结果缺少 aiModeRunId');
+            }
+            const runRaw = await stockEvalService.loadWatchlistPurchaseRunRaw(aiModeRunId);
             const evalResult = await stockEvalService.buildWatchlistPurchaseEvalFromRun(
               items[i].stockCode,
               prepared.prepared,
@@ -3572,10 +3794,7 @@ export class ReviewService {
             this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
             await stockEvalService.persistWatchlistPurchaseSideEffects(userId, prepared.prepared);
           } catch (error: any) {
-            logger.warn(
-              `关注股购入检查 AI 结果还原失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
-            );
-            this.markWatchlistPurchaseItemFailed(items, i, {
+            markItemFailed(i, {
               category: 'LLM_CALL',
               errorCode: error?.errorCode ?? null,
               message: error?.message || 'AI 分析失败',
@@ -3589,11 +3808,10 @@ export class ReviewService {
       const quotaBlocked = Boolean(outcome?.fallbackBlocked)
         || String(thrown?.errorCode || '') === 'QUOTA_PREFLIGHT_EXCEEDED';
 
-      // fail_fast：整体失败按结构化失败项落库，不再回落串行路径
+      // 没有任何可回填结果（预检拒绝/定义错误等）：按整体失败落库，不再回落串行路径
       const reason = outcome?.fallbackBlocked ?? (quotaBlocked ? 'quota_preflight' : 'fail_fast');
-      // 只标记本批参与扇出的项；取数失败项已带自身错误原因，避免被配额文案覆盖
       for (const i of chunkIndexes) {
-        this.markWatchlistPurchaseItemFailed(items, i, {
+        markItemFailed(i, {
           category: quotaBlocked ? 'QUOTA_BLOCKED' : 'LLM_CALL',
           errorCode: outcome?.fallbackBlocked ?? (quotaBlocked ? 'QUOTA_PREFLIGHT_EXCEEDED' : null),
           message: `[${reason}] ${errorMessage || 'AI 分析失败'}`,
@@ -3604,7 +3822,28 @@ export class ReviewService {
       );
     };
 
+    /** 判定本批是否为不可跳过的致命错误；命中后不再启动后续批次 */
+    const detectFatal = (
+      outcome: WorkflowRunOutcome | null,
+      thrown: any,
+    ): WatchlistPurchaseAiFatalError | null => {
+      const errorCode = String(outcome?.errorCodeName || thrown?.errorCode || '').trim();
+      const message = String(outcome?.errorMessage || thrown?.message || '').trim();
+      const byCode = classifyWatchlistFatalError(errorCode, message);
+      if (byCode) return byCode;
+      // 预检阻断（0 次调用）可能只有 fallbackBlocked，没有细分码
+      if (outcome?.fallbackBlocked) {
+        return classifyWatchlistFatalError(
+          outcome.fallbackBlocked === 'quota_preflight' ? 'QUOTA_PREFLIGHT_EXCEEDED' : 'MAX_LLM_CALLS_EXCEEDED',
+          message || 'AI 配额不足，分析已中止',
+        );
+      }
+      return null;
+    };
+
     // 自动分批：串行逐批执行（批内并发仍由容器 config.concurrency 控制），避免 items>maxItems 整批 fail_fast
+    let aiFatal: WatchlistPurchaseAiFatalError | null = null;
+    let stoppedAt = runnableIndexes.length;
     for (let start = 0, partNo = 0; start < runnableIndexes.length; start += chunkSize) {
       const chunkIndexes = runnableIndexes.slice(start, start + chunkSize);
       partNo += 1;
@@ -3637,39 +3876,84 @@ export class ReviewService {
         );
       }
       await processWatchlistChunkOutcome(chunkIndexes, outcome, thrown);
+      const fatal = detectFatal(outcome, thrown);
+      if (fatal) {
+        aiFatal = fatal;
+        stoppedAt = start + chunkIndexes.length;
+        logger.error(
+          `[ai-workflow] 关注股购入检查遇致命错误，中止后续批次: reviewId=${reviewId}, part=${partNo}, `
+          + `code=${fatal.errorCode ?? '-'}, message=${fatal.message.slice(0, 300)}`,
+        );
+        break;
+      }
     }
+
+    // 因致命错误未启动的剩余项：统一标记失败并记日志，不再发起真实调用
+    if (aiFatal) {
+      const remaining = runnableIndexes.slice(stoppedAt);
+      if (remaining.length) {
+        for (const i of remaining) {
+          markItemFailed(i, {
+            category: aiFatal.category,
+            errorCode: aiFatal.errorCode ?? null,
+            message: `已中止：${aiFatal.message}`,
+          });
+        }
+        logger.warn(
+          `[ai-workflow] 关注股购入检查致命错误，跳过剩余未启动项: reviewId=${reviewId}, skipped=${remaining.length}, `
+          + `code=${aiFatal.errorCode ?? '-'}`,
+        );
+      }
+    }
+    return aiFatal;
   }
 
   /**
-   * AI 全部完成后：状态自动置 CONFIRMED，并按 AI 建议对关注股累计积分（幂等）。
-   * 替代原「仅落 AI_DONE + 人工确认计分」流程，适配移除人工确认后的自动放行。
+   * AI 收尾：全部成功才置 CONFIRMED 并计分；否则保留 AI_DONE，允许只重试失败项。
+   * 计分按逐项 ID 幂等：旧记录已计过分的成功项不会重复加分，新补跑成功的项只加一次。
    */
   private async finalizeWatchlistPurchaseCheckConfirmed(
     reviewId: number,
     items: WatchlistPurchaseCheckItem[],
     userId: number,
+    aiFatal: WatchlistPurchaseAiFatalError | null = null,
   ): Promise<WatchlistPurchaseCheck> {
-    const db = getDb();
     const review = await this.getReviewById(userId, reviewId);
     const check = review?.watchlistPurchaseCheck
       ? this.asPurchaseCheck(review.watchlistPurchaseCheck)
       : null;
-    const exitedStocks: Array<{ stockCode: string; stockName: string; score: number }> = [];
-    if (check?.scoreApplied !== true) {
-      // AI 建议 → 积分增量：建议购入+1 / 观望0 / 不购入-1，未知按0
-      const DECISION_DELTA: Record<string, number> = { '建议购入': 1, '观望': 0, '不购入': -1 };
-      const deltas = items.map((it) => ({
-        watchlistId: Number(it.watchlistId),
-        delta: DECISION_DELTA[String(it.aiSuggest || '')] ?? 0,
-      }));
-      const res = await watchlistService.applyDecisionScores(userId, deltas);
-      exitedStocks.push(...res.exited);
+    // 注意区分「显式空数组」和「字段缺失」：
+    // 自愈时已确认没有任何项计过分，会写入 []；此时补跑成功项必须正常计分。
+    const scoredIds = Array.isArray(check?.scoredWatchlistIds)
+      ? check.scoredWatchlistIds
+      : inferLegacyScoredIds(items, check?.scoreApplied === true);
+
+    if (!isAllAnalyzed(items)) {
+      return this.saveWatchlistPurchaseCheck(reviewId, {
+        status: 'AI_DONE',
+        updatedAt: this.nowIso(),
+        items,
+        // 致命错误落库：前端轮询到后弹框说明；本轮无致命错误则显式清空
+        aiFatalError: aiFatal,
+        scoreApplied: check?.scoreApplied === true,
+        scoredWatchlistIds: scoredIds,
+      });
+    }
+
+    const deltas = buildScoreDeltas(items, scoredIds);
+    if (deltas.length) {
+      // AI 建议 → 积分增量：建议购入+1 / 观望0 / 不购入-1；只处理未计分项
+      await watchlistService.applyDecisionScores(userId, deltas);
     }
     return this.saveWatchlistPurchaseCheck(reviewId, {
       status: 'CONFIRMED',
       updatedAt: this.nowIso(),
       items,
+      aiFatalError: aiFatal,
       scoreApplied: true,
+      scoredWatchlistIds: items
+        .map((it) => Number(it.watchlistId))
+        .filter((id) => Number.isFinite(id) && id > 0),
     });
   }
 
@@ -3718,6 +4002,7 @@ export class ReviewService {
         status: 'CONFIRMED',
         updatedAt: this.nowIso(),
         items,
+        scoredWatchlistIds: check.scoredWatchlistIds,
       });
       return { ...saved, todayClearedReminders };
     }
@@ -3754,6 +4039,10 @@ export class ReviewService {
         updatedAt: this.nowIso(),
         items,
         scoreApplied: true,
+        // 已计分项保持幂等：本次新计分则把全部项标记为已计分
+        scoredWatchlistIds: alreadyScored
+          ? (check.scoredWatchlistIds ?? inferLegacyScoredIds(items, true))
+          : items.map((it) => Number(it.watchlistId)).filter((id) => Number.isFinite(id) && id > 0),
       });
       // 已累计过积分时本次无新增退出（不携带退出名单）
       return { ...saved, todayClearedReminders, exitedStocks };
@@ -3773,6 +4062,7 @@ export class ReviewService {
       status: nextStatus,
       updatedAt: this.nowIso(),
       items,
+      scoredWatchlistIds: check.scoredWatchlistIds,
     });
     return { ...saved, todayClearedReminders };
   }

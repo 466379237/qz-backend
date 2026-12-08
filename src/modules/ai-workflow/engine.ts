@@ -15,6 +15,7 @@ import {
   aggregateBatchResults,
   batchFailureItem,
   normalizeBatchConfig,
+  padFatalBatchResults,
   resolveBatchConcurrency,
   resolveBatchItems,
   type BatchNodeConfig,
@@ -186,6 +187,8 @@ interface BatchNodeParams {
   bizKey?: string | null;
   input: Record<string, any>;
   config: EngineConfig;
+  /** 全局 ai_workflow_max_llm_calls 原值，仅用于把配额来源写进报错文案 */
+  globalMaxLlmCalls: number;
   limits: EffectiveLimits;
   counters: Counters;
   vars: Record<string, any>;
@@ -314,6 +317,8 @@ async function executeBatchNode(params: BatchNodeParams): Promise<NodeExecutionR
           outputs: {},
           attemptsSignal: params.signal,
           config,
+          globalMaxLlmCalls: params.globalMaxLlmCalls,
+          llmLimitSource: params.limits.maxLlmCalls !== params.globalMaxLlmCalls ? 'definition' : 'global',
           counters,
           stepSeq,
           outgoingEdges: def.edges.filter((edge) => edge.from === current.nodeKey),
@@ -419,14 +424,24 @@ async function executeBatchNode(params: BatchNodeParams): Promise<NodeExecutionR
   const settled = await Promise.allSettled(workers);
   const rejected = settled.find((item) => item.status === 'rejected');
   if (rejected && rejected.status === 'rejected') {
+    const fatalError = normalizeError(rejected.reason);
+    const failedNodeKey = String((rejected.reason as any)?.failedNodeKey ?? node.nodeKey);
+    // 致命错误会中止后续项，但已完成项已经花过钱：补齐未启动项后聚合，
+    // 把完整数组挂到错误上，供调用方回填成功项（否则 28 只成功会被整批标失败）。
+    padFatalBatchResults(results, items.length, failedNodeKey, fatalError);
+    const fatalAggregated = aggregateBatchResults(batchConfig.aggregate, results, items.length);
     await aiWorkflowRunService.updateStepRun(parentStepId, {
       status: 'FAILED',
-      errorMessage: truncate(normalizeError(rejected.reason).message, 2000),
-      errorCodeName: normalizeError(rejected.reason).errorCode,
+      outputJson: safeJson(fatalAggregated.value),
+      errorMessage: truncate(fatalError.message, 2000),
+      errorCodeName: fatalError.errorCode,
       durationMs: Date.now() - startMs,
       finishedAt: new Date(),
     });
-    throw rejected.reason;
+    throw Object.assign(fatalError, {
+      batchOutput: fatalAggregated.value,
+      failedNodeKey,
+    });
   }
 
   const aggregated = aggregateBatchResults(batchConfig.aggregate, results, items.length);
@@ -729,6 +744,8 @@ interface ExecuteCoreParams {
  */
 const NON_DEGRADABLE_ERROR_CODES = new Set<string>([
   ENGINE_ERRORS.CANCELLED.errorCode,
+  // 余额/鉴权/网络类供应商错误：继续扇出只会让每一项都失败，直接中止并保留已完成项
+  ENGINE_ERRORS.LLM_PROVIDER_ERROR.errorCode,
   ENGINE_ERRORS.MAX_STEPS.errorCode,
   ENGINE_ERRORS.MAX_LLM_CALLS.errorCode,
   ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED.errorCode,
@@ -1146,6 +1163,7 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
             bizKey,
             input,
             config: effectiveConfig,
+            globalMaxLlmCalls: config.maxLlmCalls,
             limits,
             counters,
             vars,
@@ -1175,6 +1193,8 @@ async function executeCore(params: ExecuteCoreParams): Promise<WorkflowRunOutcom
             outputs: resumeOutputs,
             attemptsSignal: controller.signal,
             config: effectiveConfig,
+            globalMaxLlmCalls: config.maxLlmCalls,
+            llmLimitSource: limits.maxLlmCalls !== config.maxLlmCalls ? 'definition' : 'global',
             counters,
             stepSeq,
             outgoingEdges: outEdgesMap.get(node.nodeKey) ?? [],
@@ -1428,6 +1448,10 @@ interface NodeAttemptParams {
   outputs: Record<string, any>;
   attemptsSignal: AbortSignal;
   config: EngineConfig;
+  /** 全局 ai_workflow_max_llm_calls 原值，仅用于把配额来源写进报错文案 */
+  globalMaxLlmCalls: number;
+  /** 当前生效的 maxLlmCalls 来自工作流定义还是全局配置 */
+  llmLimitSource: 'definition' | 'global';
   counters: Counters;
   stepSeq: number;
   /** 本节点出边（branch 求值用；其他类型用不到） */
@@ -1516,9 +1540,13 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
     // LLM 配额在调用前拦截：超限即终止，不产生真实费用（仍落一条 FAILED trace，保证节点 trace 完整）
     if (node.nodeType === 'llm') {
       if (params.counters.llmAttempts >= params.config.maxLlmCalls) {
+        const limitSource = params.llmLimitSource === 'definition'
+          ? '工作流定义 limits.maxLlmCalls'
+          : '全局 ai_workflow_max_llm_calls';
         lastError = WorkflowError.from(
           ENGINE_ERRORS.MAX_LLM_CALLS,
-          `超过 LLM 调用上限 ai_workflow_max_llm_calls=${params.config.maxLlmCalls}（节点 ${node.nodeKey}）`,
+          `超过 LLM 调用上限 maxLlmCalls=${params.config.maxLlmCalls}`
+            + `（来源：${limitSource}；全局值 ${params.globalMaxLlmCalls}）（节点 ${node.nodeKey}）`,
         );
         const blockedAt = new Date();
         await aiWorkflowRunService.createStepRun({
@@ -1706,6 +1734,7 @@ async function executeNodeWithRetry(node: WorkflowNodeDef, params: NodeAttemptPa
       if (
         workflowError.errorCode === ENGINE_ERRORS.MAX_STEPS.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.MAX_LLM_CALLS.errorCode
+        || workflowError.errorCode === ENGINE_ERRORS.LLM_PROVIDER_ERROR.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.MAX_COST_YUAN_EXCEEDED.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.UNKNOWN_NODE_TYPE.errorCode
         || workflowError.errorCode === ENGINE_ERRORS.MISSING_HANDLER.errorCode
@@ -1815,6 +1844,7 @@ async function finishOutcome(params: FinishParams): Promise<WorkflowRunOutcome> 
       ? `[${params.error.code}] ${params.error.errorCode}: ${params.error.message}`
       : (noteText ? truncate(noteText, 500) : null),
     output: params.output,
+    batchOutput: (params.error as any)?.batchOutput ?? undefined,
     fallbackRequired,
     fallbackBlocked: quotaBlocked,
     cycleDetected: params.cycleDetected,

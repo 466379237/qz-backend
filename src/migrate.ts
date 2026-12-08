@@ -2877,6 +2877,51 @@ async function runMigrations() {
       logger.warn('248 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 249：三号战法信号状态表 stock_strategy_runs
+    // 个人复盘个股页「三号战法 v9」卡片的数据源；建表语句带 IF NOT EXISTS，重复执行无副作用
+    try {
+      const strategyRunsStatements = parseSqlFile(join(__dirname, '..', 'migrations', '249CreateStockStrategyRuns.sql'));
+      for (const stmt of strategyRunsStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('249CreateStockStrategyRuns.sql 迁移完成（新建 stock_strategy_runs）');
+    } catch (error: any) {
+      logger.warn('249 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 250：战法测试模版表 strategy_test_templates
+    // 战法管理页「测试」环节的模版存储；建表语句带 IF NOT EXISTS，重复执行无副作用
+    try {
+      const strategyTestTemplatesStatements = parseSqlFile(join(__dirname, '..', 'migrations', '250CreateStrategyTestTemplates.sql'));
+      for (const stmt of strategyTestTemplatesStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('250CreateStrategyTestTemplates.sql 迁移完成（新建 strategy_test_templates）');
+    } catch (error: any) {
+      logger.warn('250 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 251：关注股票分类收敛（status → WATCHING/HOLDING/EXITED，删除 watch_level）
+    // 说明：文件内既有 UPDATE 也有改列/删列，必须 perStatement 逐条判断，已生效语句自动跳过
+    try {
+      await applyMigration(connection, join(__dirname, '..', 'migrations', '251RefactorWatchlistCategory.sql'), {
+        perStatement: true,
+      });
+      logger.info('251RefactorWatchlistCategory.sql 迁移完成（关注股票 4 分类）');
+    } catch (error: any) {
+      logger.warn('251 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 252：关注股参数快照 + 趋势筛选阈值（每列单独 ALTER，配合 perStatement 幂等重跑）
+    try {
+      await applyMigration(connection, join(__dirname, '..', 'migrations', '252AddWatchlistParamSnapshot.sql'), {
+        perStatement: true,
+      });
+      logger.info('252AddWatchlistParamSnapshot.sql 迁移完成（关注股参数与趋势筛选）');
+    } catch (error: any) {
+      logger.warn('252 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');  } catch (error) {
     logger.error('数据库迁移失败:', error);

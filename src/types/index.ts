@@ -676,7 +676,9 @@ export interface WatchlistItem {
   aiSummary: string | null;
   aiRaw: string | null;
   evaluatedAt: string | null;
-  status: 'WATCHING' | 'HOLDING' | 'PAST_HOLDING';
+  status: 'WATCHING' | 'HOLDING' | 'EXITED';
+  /** 用户可见主分类：EXITED > HOLDING > STOP_LOSS_BREAK > WATCHING（由 status + watchTag 派生） */
+  category?: WatchlistCategory;
   /** 关注标识：STOP_LOSS_BREAK=止损破位（复盘自动打标） */
   watchTag: string | null;
   promotedTradeId: number | null;
@@ -703,17 +705,20 @@ export interface CreateWatchlistDto {
   watchTag?: string;
 }
 
+/** 关注股用户可见分类（4 类，来源/标识不再作为并列状态） */
+export type WatchlistCategory = 'WATCHING' | 'HOLDING' | 'EXITED' | 'STOP_LOSS_BREAK';
+
 /** 更新关注列表请求 */
 export interface UpdateWatchlistDto {
   stockName?: string;
   note?: string;
-  status?: 'WATCHING' | 'HOLDING' | 'PAST_HOLDING';
+  status?: 'WATCHING' | 'HOLDING' | 'EXITED';
   dkStatus?: string;
   bollStatus?: string;
   aiSummary?: string;
   aiRaw?: string;
   evaluatedAt?: string;
-  /** 累计积分（手动调整关注等级时直接改写，后端会同步派生 watch_level） */
+  /** 累计积分（复盘购入检查自动累计；不再派生关注级别） */
   watchScore?: number;
 }
 

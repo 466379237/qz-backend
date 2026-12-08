@@ -1,76 +1,76 @@
 {
-  "fetchedAt": "2026-12-04 14:38:59",
+  "fetchedAt": "2026-12-08 14:37:39",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "电子",
-      "sectorCode": "BK1201",
+      "sectorName": "国防军工",
+      "sectorCode": "BK1204",
       "stocks": [
         {
-          "code": "688709",
-          "name": "成都华微",
-          "changePct": 20.02,
+          "code": "300696",
+          "name": "爱乐达",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "301421",
-          "name": "波长光电",
-          "changePct": 11.5,
+          "code": "688510",
+          "name": "航亚科技",
+          "changePct": 17.33,
           "analysis": null
         },
         {
-          "code": "600171",
-          "name": "上海贝岭",
-          "changePct": 10.02,
+          "code": "688636",
+          "name": "智明达",
+          "changePct": 16.14,
           "analysis": null
         },
         {
-          "code": "000536",
-          "name": "华映科技",
-          "changePct": 9.97,
+          "code": "300900",
+          "name": "广联航空",
+          "changePct": 13.47,
           "analysis": null
         },
         {
-          "code": "002855",
-          "name": "捷荣技术",
-          "changePct": 9.96,
+          "code": "688776",
+          "name": "国光电气",
+          "changePct": 13.16,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "计算机",
-      "sectorCode": "BK1207",
+      "sectorName": "有色金属",
+      "sectorCode": "BK0478",
       "stocks": [
         {
-          "code": "300366",
-          "name": "创意信息",
-          "changePct": 20,
+          "code": "300963",
+          "name": "中洲特材",
+          "changePct": 15.39,
           "analysis": null
         },
         {
-          "code": "688489",
-          "name": "三未信安",
-          "changePct": 18.53,
+          "code": "688456",
+          "name": "有研粉材",
+          "changePct": 14.31,
           "analysis": null
         },
         {
-          "code": "000066",
-          "name": "中国长城",
-          "changePct": 10.02,
+          "code": "300855",
+          "name": "图南股份",
+          "changePct": 11.42,
           "analysis": null
         },
         {
-          "code": "002268",
-          "name": "电科网安",
-          "changePct": 10.02,
+          "code": "301522",
+          "name": "上大股份",
+          "changePct": 10.85,
           "analysis": null
         },
         {
-          "code": "600410",
-          "name": "华胜天成",
-          "changePct": 10,
+          "code": "688231",
+          "name": "隆达股份",
+          "changePct": 10.67,
           "analysis": null
         }
       ],
@@ -81,70 +81,70 @@
       "sectorCode": "BK1205",
       "stocks": [
         {
-          "code": "603169",
-          "name": "兰石重装",
-          "changePct": 10.04,
+          "code": "301661",
+          "name": "N猎奇",
+          "changePct": 377.8,
           "analysis": null
         },
         {
-          "code": "002026",
-          "name": "山东威达",
-          "changePct": 9.99,
+          "code": "300809",
+          "name": "华辰装备",
+          "changePct": 20.01,
           "analysis": null
         },
         {
-          "code": "920693",
-          "name": "阿为特",
-          "changePct": 9.33,
+          "code": "688290",
+          "name": "景业智能",
+          "changePct": 18.31,
           "analysis": null
         },
         {
-          "code": "300293",
-          "name": "蓝英装备",
-          "changePct": 6.62,
+          "code": "920396",
+          "name": "常辅股份",
+          "changePct": 17.39,
           "analysis": null
         },
         {
-          "code": "002131",
-          "name": "利欧股份",
-          "changePct": 5.23,
+          "code": "688071",
+          "name": "华依科技",
+          "changePct": 14.6,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "通信",
-      "sectorCode": "BK1215",
+      "sectorName": "电子",
+      "sectorCode": "BK1201",
       "stocks": [
         {
-          "code": "600198",
-          "name": "大唐电信",
-          "changePct": 10.03,
+          "code": "300991",
+          "name": "创益通",
+          "changePct": 20.01,
           "analysis": null
         },
         {
-          "code": "002104",
-          "name": "恒宝股份",
-          "changePct": 7.6,
+          "code": "688449",
+          "name": "联芸科技",
+          "changePct": 20,
           "analysis": null
         },
         {
-          "code": "003040",
-          "name": "楚天龙",
-          "changePct": 7.32,
+          "code": "688286",
+          "name": "敏芯股份",
+          "changePct": 17.22,
           "analysis": null
         },
         {
-          "code": "300205",
-          "name": "*ST天喻",
-          "changePct": 6.9,
+          "code": "688322",
+          "name": "奥比中光-W",
+          "changePct": 13.36,
           "analysis": null
         },
         {
-          "code": "688027",
-          "name": "国盾量子",
-          "changePct": 5.8,
+          "code": "688535",
+          "name": "华海诚科",
+          "changePct": 12.26,
           "analysis": null
         }
       ],
@@ -153,117 +153,148 @@
   ],
   "week": [
     {
-      "sectorName": "半导体",
-      "sectorCode": "BK1036",
+      "sectorName": "计算机",
+      "sectorCode": "BK1207",
       "stocks": [
         {
-          "code": "688709",
-          "name": "成都华微",
-          "changePct": 20.02,
+          "code": "002195",
+          "name": "岩山科技",
+          "changePct": 10.04,
           "analysis": null
         },
         {
-          "code": "688262",
-          "name": "国芯科技",
-          "changePct": 20.01,
-          "analysis": null
-        },
-        {
-          "code": "688385",
-          "name": "复旦微电",
-          "changePct": 10.58,
-          "analysis": null
-        },
-        {
-          "code": "600171",
-          "name": "上海贝岭",
+          "code": "603232",
+          "name": "格尔软件",
           "changePct": 10.02,
           "analysis": null
         },
         {
-          "code": "002213",
-          "name": "大为股份",
-          "changePct": 10,
-          "analysis": null
-        }
-      ],
-      "etfs": [
-        {
-          "code": "512480",
-          "name": "国联安中证全指半导体产品与设备交易型开放式指数证券投资基金",
-          "changePct": 2.14
-        }
-      ]
-    },
-    {
-      "sectorName": "算力概念",
-      "sectorCode": "BK1134",
-      "stocks": [
-        {
-          "code": "300570",
-          "name": "太辰光",
-          "changePct": 13.54,
-          "analysis": null
-        },
-        {
-          "code": "605289",
-          "name": "罗曼股份",
-          "changePct": 10.01,
-          "analysis": null
-        },
-        {
-          "code": "002298",
-          "name": "中电鑫龙",
+          "code": "000555",
+          "name": "神州信息",
           "changePct": 10,
           "analysis": null
         },
         {
-          "code": "600410",
-          "name": "华胜天成",
-          "changePct": 9.12,
+          "code": "003005",
+          "name": "竞业达",
+          "changePct": 10,
           "analysis": null
         },
         {
-          "code": "301070",
-          "name": "开勒股份",
-          "changePct": 7.17,
+          "code": "002990",
+          "name": "盛视科技",
+          "changePct": 9.99,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "固态电池",
-      "sectorCode": "BK0968",
+      "sectorName": "机械设备",
+      "sectorCode": "BK1205",
       "stocks": [
         {
-          "code": "002324",
-          "name": "普利特",
-          "changePct": 10.06,
+          "code": "301311",
+          "name": "昆船智能",
+          "changePct": 20.02,
           "analysis": null
         },
         {
-          "code": "603626",
-          "name": "科森科技",
-          "changePct": 10,
+          "code": "300946",
+          "name": "恒而达",
+          "changePct": 14.39,
           "analysis": null
         },
         {
-          "code": "002026",
-          "name": "山东威达",
+          "code": "603273",
+          "name": "天元智能",
           "changePct": 9.99,
           "analysis": null
         },
         {
-          "code": "300354",
-          "name": "东华测试",
-          "changePct": 9.78,
+          "code": "605186",
+          "name": "健麾信息",
+          "changePct": 7.17,
           "analysis": null
         },
         {
-          "code": "603186",
-          "name": "华正新材",
-          "changePct": 5.14,
+          "code": "920505",
+          "name": "九菱科技",
+          "changePct": 5.67,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "国防军工",
+      "sectorCode": "BK1204",
+      "stocks": [
+        {
+          "code": "688311",
+          "name": "盟升电子",
+          "changePct": 14.75,
+          "analysis": null
+        },
+        {
+          "code": "688002",
+          "name": "睿创微纳",
+          "changePct": 2.54,
+          "analysis": null
+        },
+        {
+          "code": "001270",
+          "name": "铖昌科技",
+          "changePct": 1.75,
+          "analysis": null
+        },
+        {
+          "code": "688175",
+          "name": "高凌信息",
+          "changePct": 0.92,
+          "analysis": null
+        },
+        {
+          "code": "300474",
+          "name": "景嘉微",
+          "changePct": 0.69,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "电子",
+      "sectorCode": "BK1201",
+      "stocks": [
+        {
+          "code": "300735",
+          "name": "光弘科技",
+          "changePct": 14.67,
+          "analysis": null
+        },
+        {
+          "code": "300686",
+          "name": "智动力",
+          "changePct": 12.8,
+          "analysis": null
+        },
+        {
+          "code": "688802",
+          "name": "沐曦股份-U",
+          "changePct": 10.64,
+          "analysis": null
+        },
+        {
+          "code": "000536",
+          "name": "华映科技",
+          "changePct": 10.08,
+          "analysis": null
+        },
+        {
+          "code": "000062",
+          "name": "深圳华强",
+          "changePct": 10.01,
           "analysis": null
         }
       ],

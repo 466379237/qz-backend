@@ -4,6 +4,7 @@ import { getCurrentUserId } from '../utils/auth.js';
 import { reviewService } from '../modules/data-analysis/providers/business/review.provider.js';
 import { activeEtfService } from '../modules/data-analysis/providers/business/activeEtf.provider.js';
 import { holdingReconcileService } from '../services/holdingReconcile.service.js';
+import { strategyV9Service } from '../services/strategyV9.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getDb } from '../config/database.js';
@@ -480,6 +481,7 @@ export const reviewController = {
   /**
    * 主动ETF检查结果（个人复盘第5环节）
    * 支持 ?uuid= 与数字 id；结果不存在时返回 null，由前端决定是否触发采集。
+   * 行情易过期，仅在读取 DONE 结果时附加（不落库）；RUNNING 轮询不取行情。
    */
   async getActiveEtfCheck(c: Context) {
     try {
@@ -489,7 +491,8 @@ export const reviewController = {
         ? await getReviewIdByUuid(userId, uuidParam)
         : parseInt(c.req.param('id'));
       const result = await activeEtfService.getCheck(userId, id);
-      return c.json(success(result));
+      const enriched = await activeEtfService.attachRealtimeQuotes(result);
+      return c.json(success(enriched));
     } catch (error: any) {
       logger.error('获取主动ETF检查结果失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
@@ -561,6 +564,50 @@ export const reviewController = {
       return c.json(success(record));
     } catch (error: any) {
       logger.error('获取持仓对账记录失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * 三号战法 v9：按最新日K推进一次信号并落库（个人复盘个股页进入 / 切股时触发）
+   * 只读建议：不自动下单、不改股池；同一信号日重复调用结果覆盖，幂等。
+   * body: { stockCode, stockName?, params?: { initialStockValue?, ... }, reset?: boolean }
+   */
+  async runStrategyV9(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json().catch(() => ({}));
+      const stockCode = String(body?.stockCode || '').trim();
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, '股票代码需为 6 位数字'));
+      const rawParams = body?.params;
+      const result = await strategyV9Service.run({
+        userId,
+        stockCode,
+        stockName: typeof body?.stockName === 'string' ? body.stockName.slice(0, 32) : undefined,
+        params: rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams) ? rawParams : undefined,
+        reset: body?.reset === true,
+      });
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('三号战法 v9 信号计算失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /** 三号战法 v9：最近一次落库的信号（只读查看，不重算）；带 limit 时返回最近 N 个信号日 */
+  async getStrategyV9(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const stockCode = String(c.req.query('stockCode') || '').trim();
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, '股票代码需为 6 位数字'));
+      const limit = c.req.query('limit');
+      if (limit != null && limit !== '') {
+        return c.json(success(await strategyV9Service.getHistory(userId, stockCode, Number(limit))));
+      }
+      const record = await strategyV9Service.getLatest(userId, stockCode);
+      return c.json(success(record));
+    } catch (error: any) {
+      logger.error('获取三号战法 v9 信号失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
     }
   },

@@ -15,6 +15,9 @@ export function registerReviewRoutes(app: Hono) {
   // 持仓做T对账：进入个股页触发（纯规则工作流，异步不阻塞）
   review.post('/personal/reconcile-check', (c) => reviewController.runReconcileCheck(c));
   review.get('/personal/reconcile-check', (c) => reviewController.getReconcileCheck(c));
+  // 三号战法 v9：进入个股页 / 切股时按最新日K推进信号（纯规则，只读建议，同一信号日幂等）
+  review.post('/personal/strategy-v9/run', (c) => reviewController.runStrategyV9(c));
+  review.get('/personal/strategy-v9/latest', (c) => reviewController.getStrategyV9(c));
   review.post('/:id/complete', (c) => reviewController.completeReview(c));
   review.post('/:id/holdings/:holdingId/run-ai', (c) => reviewController.runHoldingAi(c));
   review.post('/:id/holdings/:holdingId/save-ai-result', (c) => reviewController.saveHoldingAiResult(c));

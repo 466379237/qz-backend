@@ -208,11 +208,8 @@ async function main() {
     // ---------- 1. 引擎配置 ----------
     section('1. 引擎配置读取（sys_configs 8 项）');
     const config = await loadEngineConfig();
-    // 不把「开关必须为 false」写死：该用例验证的是「配置读通」，不是生产开关状态。
-    // 期望值直接取库里的现值，避免环境已全量开启时误报；缺行时仍按默认 false 断言。
-    const enabledRow = await db.select().from(sysConfigs).where(eq(sysConfigs.configKey, 'ai_workflow_enabled')).limit(1);
-    const expectedEnabled = String(enabledRow[0]?.configValue ?? 'false').trim() === 'true';
-    check(config.enabled === expectedEnabled, `ai_workflow_enabled 与库现值一致（库=${expectedEnabled}, 读取=${config.enabled}）`);
+    // ai_workflow_enabled 已退出主路径（链路全量常开），EngineConfig 不再暴露该字段；
+    // 这里只校验仍生效的运行参数，避免对已废弃键做无意义断言。
     check(config.nodeTimeoutMs === 60000, `ai_workflow_node_timeout_ms=60000（实际 ${config.nodeTimeoutMs}）`);
     check(config.nodeMaxRetry === 1, `ai_workflow_node_max_retry=1（实际 ${config.nodeMaxRetry}）`);
     check(config.maxSteps === 20, `ai_workflow_max_steps=20（实际 ${config.maxSteps}）`);
