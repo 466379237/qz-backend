@@ -13,11 +13,11 @@ import { requireAnalytics } from '../utils/permissions.js';
  */
 
 /**
- * 时区修正：MySQL 容器是 UTC（@@time_zone = SYSTEM），client_ts 存的是 UTC 时间。
- * 所有按小时/按天聚合的表达式都要 +8 小时，否则「早上 9:30 看盘」会被统计成凌晨 1:30。
- * 不要改数据库连接时区——那会让其他业务表的时间整体偏移。
+ * client_ts 已在 2026-12-15 首批历史迁移中统一为北京墙钟；
+ * 应用连接同样为 +08，因此按小时/星期聚合直接使用原列，不能再次 +8。
+ * 新上报数据由服务端按北京会话写入/解释。
  */
-const LOCAL_TS = 'DATE_ADD(client_ts, INTERVAL 8 HOUR)';
+const LOCAL_TS = 'client_ts';
 
 /**
  * 自动事件不算「功能使用」，在功能频次里排除。

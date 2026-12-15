@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { aiWorkflowAuditLogs, sysConfigs, users } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
+import { parseBeijingBoundary } from '../config/timezone.js';
 
 /**
  * AI 工作流操作审计（U3 后端留痕）
@@ -61,25 +62,12 @@ const AUDIT_PROJECTION = {
   createdAt: aiWorkflowAuditLogs.createdAt,
 };
 
-const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
-
 /**
- * 时间过滤口径：
- *   - startTime / endTime 传 `YYYY-MM-DD` 时按自然日处理，endTime 含当天（转成 < 次日 0 点）；
- *   - 传完整时间戳时按字面值比较（gte / lt）。
- * 非法值直接忽略该边界，不让审计查询因为一个脏参数 400。
+ * 时间过滤口径：YYYY-MM-DD 按北京自然日，endTime 转成 < 次日 0 点；
+ * 完整时间戳按自带偏移或北京墙钟解释。非法值忽略边界，避免脏参数导致 400。
  */
 function parseBoundary(raw: string | undefined, isEnd: boolean): Date | null {
-  const text = String(raw ?? '').trim();
-  if (!text) return null;
-  if (DATE_ONLY.test(text)) {
-    const date = new Date(`${text}T00:00:00`);
-    if (Number.isNaN(date.getTime())) return null;
-    if (isEnd) date.setDate(date.getDate() + 1);
-    return date;
-  }
-  const date = new Date(text);
-  return Number.isNaN(date.getTime()) ? null : date;
+  return raw ? parseBeijingBoundary(raw, isEnd) : null;
 }
 
 class AiWorkflowAuditService {

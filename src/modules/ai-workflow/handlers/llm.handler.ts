@@ -229,8 +229,9 @@ export async function executeLlmNode(
       // 三种都带上 ai_mode_run_id，便于直接回查 ai_mode_runs.responseLog。
       const parseStatus = String(result?.parseStatus ?? 'none');
       const errorMessage = String(result?.errorMessage || runStatus || '未知原因');
+      // 「未返回有效内容」属于供应商侧空响应：文案已改为「模型输出异常」，这里补关键词保持原归类与整批中止行为
       const providerFailure = runStatus === 'error'
-        && /HTTP\s*\d{3}|鉴权失败|请求超时|无法连接|API 地址|API Key/i.test(errorMessage);
+        && /HTTP\s*\d{3}|鉴权失败|请求超时|无法连接|API 地址|API Key|未返回有效内容/i.test(errorMessage);
       const outputInvalid = !providerFailure && parseStatus === 'failed';
       const label = providerFailure ? '供应商调用失败' : outputInvalid ? '输出无法解析' : '调用失败';
       throw WorkflowError.from(

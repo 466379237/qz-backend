@@ -4,6 +4,7 @@ import { getDb } from '../config/database.js';
 import { tradingRounds, trades, reviewHoldings, reviewRecords, holdingSnapshots, clearedHoldingsHistory } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import type { TradingRound, RoundDetail, ReviewHoldingInfo } from '../types/index.js';
+import { toBeijingIso } from '../config/timezone.js';
 
 /**
  * 本地时区 YYYY-MM-DD 日期键（轮次边界按「日历日」粒度比较，避免时区偏移）
@@ -309,7 +310,7 @@ export class TradingRoundService {
         quantity: t.quantity,
         price: parseFloat(t.price),
         amount: parseFloat(t.amount),
-        tradeDate: t.tradeTime.toISOString(),
+        tradeDate: toBeijingIso(t.tradeTime),
         source: t.source,
         relatedSignalId: t.relatedSignalId,
         parseConfidence: t.parseConfidence ? parseFloat(t.parseConfidence) : null,
@@ -317,8 +318,8 @@ export class TradingRoundService {
         manualCorrected: t.manualCorrected,
         note: t.note,
         reason: t.reason,
-        createdAt: t.createdAt.toISOString(),
-        updatedAt: t.updatedAt.toISOString(),
+        createdAt: toBeijingIso(t.createdAt),
+        updatedAt: toBeijingIso(t.updatedAt),
       })),
       reviewHoldings: await this.getRoundReviewHoldings(userId, round),
     };
@@ -378,9 +379,9 @@ export class TradingRoundService {
           stockName,
           roundNumber: rounds.length + 1,
           status: 'ACTIVE',
-          openDate: p.snapshotDate.toISOString(),
-          createdAt: p.snapshotDate.toISOString(),
-          updatedAt: p.snapshotDate.toISOString(),
+          openDate: toBeijingIso(p.snapshotDate),
+          createdAt: toBeijingIso(p.snapshotDate),
+          updatedAt: toBeijingIso(p.snapshotDate),
           records: [],
         };
         rounds.push(current);
@@ -497,7 +498,7 @@ export class TradingRoundService {
   /** 复盘持股记录字段映射（两处查询共用） */
   private mapReviewHolding(h: any): ReviewHoldingInfo {
     return {
-      reviewTime: h.reviewTime.toISOString(),
+      reviewTime: toBeijingIso(h.reviewTime),
       reviewTitle: h.reviewTitle,
       quantity: h.quantity,
       costPrice: h.costPrice != null ? parseFloat(h.costPrice as any) : null,
@@ -520,12 +521,12 @@ export class TradingRoundService {
       stockSource: round.stockSource || undefined,
       roundNumber: round.roundNumber,
       status: round.status,
-      openDate: round.openDate.toISOString(),
-      closeDate: round.closeDate?.toISOString(),
+      openDate: toBeijingIso(round.openDate),
+      closeDate: toBeijingIso(round.closeDate),
       totalProfit: round.totalProfit ? parseFloat(round.totalProfit) : undefined,
       strategyId: round.strategyId ?? null,
-      createdAt: round.createdAt.toISOString(),
-      updatedAt: round.updatedAt.toISOString(),
+      createdAt: toBeijingIso(round.createdAt),
+      updatedAt: toBeijingIso(round.updatedAt),
     };
   }
 }

@@ -18,6 +18,8 @@ export function registerReviewRoutes(app: Hono) {
   // 三号战法 v9：进入个股页 / 切股时按最新日K推进信号（纯规则，只读建议，同一信号日幂等）
   review.post('/personal/strategy-v9/run', (c) => reviewController.runStrategyV9(c));
   review.get('/personal/strategy-v9/latest', (c) => reviewController.getStrategyV9(c));
+  // 主力行为（洗盘/破位）：进入个股页按需计算；当天 15:00 后成功过则复用
+  review.post('/personal/tech-pattern/run', (c) => reviewController.runTechPattern(c));
   review.post('/:id/complete', (c) => reviewController.completeReview(c));
   review.post('/:id/holdings/:holdingId/run-ai', (c) => reviewController.runHoldingAi(c));
   review.post('/:id/holdings/:holdingId/save-ai-result', (c) => reviewController.saveHoldingAiResult(c));
@@ -32,6 +34,10 @@ export function registerReviewRoutes(app: Hono) {
   // 主动ETF（个人复盘第5环节）：读取结果 / 手动重新采集
   review.get('/:id/active-etf-check', (c) => reviewController.getActiveEtfCheck(c));
   review.post('/:id/active-etf-check/run', (c) => reviewController.runActiveEtfCheck(c));
+  // 复盘关联事件上下文（AS_OF/LATEST 筛选、手动范围、重新语义筛选）
+  review.get('/:id/event-context', (c) => reviewController.getEventContext(c));
+  review.put('/:id/event-scope', (c) => reviewController.saveEventScope(c));
+  review.post('/:id/event-context/screen', (c) => reviewController.screenEventContext(c));
   review.get('/:id', (c) => reviewController.getReviewDetail(c));
   review.put('/:id', (c) => reviewController.updateReview(c));
   review.delete('/:id', (c) => reviewController.deleteReview(c));

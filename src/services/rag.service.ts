@@ -4,6 +4,7 @@ import { getDb } from '../config/database.js';
 import { ragChunks, ragConfigs, ragDocuments } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
 import { logger } from '../utils/logger.js';
+import { startLlmCall } from './llmCallLog.service.js';
 import type { SaveRagConfigDto } from '../types/index.js';
 
 /**
@@ -282,6 +283,15 @@ export const ragService = {
     config: RagConfigInternal,
   ): Promise<number[][]> {
     const url = `${normalizeBaseUrl(config.baseUrl)}/embeddings`;
+    const totalChars = texts.reduce((sum, text) => sum + String(text ?? '').length, 0);
+    const log = startLlmCall({
+      scene: 'RAG_EMBED',
+      requestType: 'EMBEDDING',
+      model: config.embeddingModel,
+      apiUrl: url,
+      // 只记条数与总字符数，避免把整段知识库正文落进日志
+      request: { model: config.embeddingModel, textCount: texts.length, totalChars },
+    });
     let response: any;
     try {
       response = await axios.post(
@@ -295,7 +305,9 @@ export const ragService = {
           timeout: config.timeout,
         },
       );
+      log.success({ httpStatus: response.status });
     } catch (error: any) {
+      log.failure(error);
       logger.warn(`[rag] embedding 调用失败: ${toEmbeddingErrorText(error)}`);
       throw new RagError(1001, `embedding 调用失败：${toEmbeddingErrorText(error)}`);
     }

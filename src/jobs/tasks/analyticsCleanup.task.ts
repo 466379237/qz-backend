@@ -7,7 +7,7 @@ import type { SchedulerTask } from '../scheduler.js';
  *
  * 只保留最近 90 天的行为数据：再久远的记录对「使用习惯」分析没有价值。
  * 分批 DELETE（5000/批、单轮最多 20 批），避免一次性删几十万行造成长事务锁表。
- * 时区说明：client_ts 存 UTC，NOW() 在容器里也是 UTC，两者可直接比较。
+ * 时区说明：client_ts 已统一为北京墙钟，NOW() 使用 +08 会话，两者可直接比较。
  */
 
 const RUN_INTERVAL_MS = 6 * 60 * 60 * 1000;

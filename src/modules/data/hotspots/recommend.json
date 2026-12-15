@@ -1,76 +1,76 @@
 {
-  "fetchedAt": "2026-12-08 14:37:39",
+  "fetchedAt": "2026-12-15 10:57:29",
   "source": "mx-xuangu+mx-data",
   "today": [
     {
-      "sectorName": "国防军工",
-      "sectorCode": "BK1204",
+      "sectorName": "汽车",
+      "sectorCode": "BK1211",
       "stocks": [
         {
-          "code": "300696",
-          "name": "爱乐达",
-          "changePct": 20,
+          "code": "301667",
+          "name": "纳百川",
+          "changePct": 14.66,
           "analysis": null
         },
         {
-          "code": "688510",
-          "name": "航亚科技",
-          "changePct": 17.33,
+          "code": "920690",
+          "name": "捷众科技",
+          "changePct": 11.32,
           "analysis": null
         },
         {
-          "code": "688636",
-          "name": "智明达",
-          "changePct": 16.14,
+          "code": "600375",
+          "name": "汉马科技",
+          "changePct": 10.1,
           "analysis": null
         },
         {
-          "code": "300900",
-          "name": "广联航空",
-          "changePct": 13.47,
+          "code": "000559",
+          "name": "万向钱潮",
+          "changePct": 10.01,
           "analysis": null
         },
         {
-          "code": "688776",
-          "name": "国光电气",
-          "changePct": 13.16,
+          "code": "000572",
+          "name": "海马汽车",
+          "changePct": 10,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "有色金属",
-      "sectorCode": "BK0478",
+      "sectorName": "煤炭",
+      "sectorCode": "BK0437",
       "stocks": [
         {
-          "code": "300963",
-          "name": "中洲特材",
-          "changePct": 15.39,
+          "code": "600403",
+          "name": "大有能源",
+          "changePct": 6.85,
           "analysis": null
         },
         {
-          "code": "688456",
-          "name": "有研粉材",
-          "changePct": 14.31,
+          "code": "605011",
+          "name": "杭州热电",
+          "changePct": 4.27,
           "analysis": null
         },
         {
-          "code": "300855",
-          "name": "图南股份",
-          "changePct": 11.42,
+          "code": "601666",
+          "name": "平煤股份",
+          "changePct": 3.28,
           "analysis": null
         },
         {
-          "code": "301522",
-          "name": "上大股份",
-          "changePct": 10.85,
+          "code": "600985",
+          "name": "淮北矿业",
+          "changePct": 2.44,
           "analysis": null
         },
         {
-          "code": "688231",
-          "name": "隆达股份",
-          "changePct": 10.67,
+          "code": "603393",
+          "name": "新天然气",
+          "changePct": 2.37,
           "analysis": null
         }
       ],
@@ -81,70 +81,70 @@
       "sectorCode": "BK1205",
       "stocks": [
         {
+          "code": "300278",
+          "name": "华昌达",
+          "changePct": 20.06,
+          "analysis": null
+        },
+        {
+          "code": "301138",
+          "name": "华研精机",
+          "changePct": 13.19,
+          "analysis": null
+        },
+        {
           "code": "301661",
-          "name": "N猎奇",
-          "changePct": 377.8,
+          "name": "猎奇智能",
+          "changePct": 12.8,
           "analysis": null
         },
         {
-          "code": "300809",
-          "name": "华辰装备",
-          "changePct": 20.01,
+          "code": "920593",
+          "name": "鼎智科技",
+          "changePct": 11.98,
           "analysis": null
         },
         {
-          "code": "688290",
-          "name": "景业智能",
-          "changePct": 18.31,
-          "analysis": null
-        },
-        {
-          "code": "920396",
-          "name": "常辅股份",
-          "changePct": 17.39,
-          "analysis": null
-        },
-        {
-          "code": "688071",
-          "name": "华依科技",
-          "changePct": 14.6,
+          "code": "603400",
+          "name": "华之杰",
+          "changePct": 10,
           "analysis": null
         }
       ],
       "etfs": []
     },
     {
-      "sectorName": "电子",
-      "sectorCode": "BK1201",
+      "sectorName": "银行",
+      "sectorCode": "BK1283",
       "stocks": [
         {
-          "code": "300991",
-          "name": "创益通",
-          "changePct": 20.01,
+          "code": "600000",
+          "name": "浦发银行",
+          "changePct": 1.57,
           "analysis": null
         },
         {
-          "code": "688449",
-          "name": "联芸科技",
-          "changePct": 20,
+          "code": "601997",
+          "name": "贵阳银行",
+          "changePct": 1.54,
           "analysis": null
         },
         {
-          "code": "688286",
-          "name": "敏芯股份",
-          "changePct": 17.22,
+          "code": "601665",
+          "name": "齐鲁银行",
+          "changePct": 1.47,
           "analysis": null
         },
         {
-          "code": "688322",
-          "name": "奥比中光-W",
-          "changePct": 13.36,
+          "code": "601528",
+          "name": "瑞丰银行",
+          "changePct": 1.46,
           "analysis": null
         },
         {
-          "code": "688535",
-          "name": "华海诚科",
-          "changePct": 12.26,
+          "code": "002966",
+          "name": "苏州银行",
+          "changePct": 1.15,
           "analysis": null
         }
       ],
@@ -153,148 +153,124 @@
   ],
   "week": [
     {
-      "sectorName": "计算机",
-      "sectorCode": "BK1207",
+      "sectorName": "美容护理",
+      "sectorCode": "BK1035",
       "stocks": [
         {
-          "code": "002195",
-          "name": "岩山科技",
+          "code": "301009",
+          "name": "可靠股份",
+          "changePct": 2.2,
+          "analysis": null
+        },
+        {
+          "code": "603193",
+          "name": "润本股份",
+          "changePct": 1.3,
+          "analysis": null
+        },
+        {
+          "code": "002612",
+          "name": "朗姿股份",
+          "changePct": 1.08,
+          "analysis": null
+        },
+        {
+          "code": "605009",
+          "name": "豪悦护理",
+          "changePct": 1.05,
+          "analysis": null
+        },
+        {
+          "code": "000615",
+          "name": "*ST美谷",
+          "changePct": 0.68,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "白酒",
+      "sectorCode": "BK1277",
+      "stocks": [
+        {
+          "code": "603198",
+          "name": "迎驾贡酒",
+          "changePct": 0.62,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "社会服务",
+      "sectorCode": "BK1214",
+      "stocks": [
+        {
+          "code": "000978",
+          "name": "桂林旅游",
+          "changePct": 10.01,
+          "analysis": null
+        },
+        {
+          "code": "003032",
+          "name": "传智教育",
+          "changePct": 10.01,
+          "analysis": null
+        },
+        {
+          "code": "000721",
+          "name": "西安饮食",
+          "changePct": 9.99,
+          "analysis": null
+        },
+        {
+          "code": "000888",
+          "name": "峨眉山Ａ",
+          "changePct": 9.99,
+          "analysis": null
+        },
+        {
+          "code": "300338",
+          "name": "*ST开元",
+          "changePct": 6.67,
+          "analysis": null
+        }
+      ],
+      "etfs": []
+    },
+    {
+      "sectorName": "农林牧渔",
+      "sectorCode": "BK0433",
+      "stocks": [
+        {
+          "code": "300313",
+          "name": "天山生物",
+          "changePct": 20,
+          "analysis": null
+        },
+        {
+          "code": "002696",
+          "name": "百洋股份",
+          "changePct": 10.06,
+          "analysis": null
+        },
+        {
+          "code": "001338",
+          "name": "永顺泰",
           "changePct": 10.04,
           "analysis": null
         },
         {
-          "code": "603232",
-          "name": "格尔软件",
-          "changePct": 10.02,
-          "analysis": null
-        },
-        {
-          "code": "000555",
-          "name": "神州信息",
+          "code": "600127",
+          "name": "金健米业",
           "changePct": 10,
           "analysis": null
         },
         {
-          "code": "003005",
-          "name": "竞业达",
-          "changePct": 10,
-          "analysis": null
-        },
-        {
-          "code": "002990",
-          "name": "盛视科技",
-          "changePct": 9.99,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "机械设备",
-      "sectorCode": "BK1205",
-      "stocks": [
-        {
-          "code": "301311",
-          "name": "昆船智能",
-          "changePct": 20.02,
-          "analysis": null
-        },
-        {
-          "code": "300946",
-          "name": "恒而达",
-          "changePct": 14.39,
-          "analysis": null
-        },
-        {
-          "code": "603273",
-          "name": "天元智能",
-          "changePct": 9.99,
-          "analysis": null
-        },
-        {
-          "code": "605186",
-          "name": "健麾信息",
-          "changePct": 7.17,
-          "analysis": null
-        },
-        {
-          "code": "920505",
-          "name": "九菱科技",
-          "changePct": 5.67,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "国防军工",
-      "sectorCode": "BK1204",
-      "stocks": [
-        {
-          "code": "688311",
-          "name": "盟升电子",
-          "changePct": 14.75,
-          "analysis": null
-        },
-        {
-          "code": "688002",
-          "name": "睿创微纳",
-          "changePct": 2.54,
-          "analysis": null
-        },
-        {
-          "code": "001270",
-          "name": "铖昌科技",
-          "changePct": 1.75,
-          "analysis": null
-        },
-        {
-          "code": "688175",
-          "name": "高凌信息",
-          "changePct": 0.92,
-          "analysis": null
-        },
-        {
-          "code": "300474",
-          "name": "景嘉微",
-          "changePct": 0.69,
-          "analysis": null
-        }
-      ],
-      "etfs": []
-    },
-    {
-      "sectorName": "电子",
-      "sectorCode": "BK1201",
-      "stocks": [
-        {
-          "code": "300735",
-          "name": "光弘科技",
-          "changePct": 14.67,
-          "analysis": null
-        },
-        {
-          "code": "300686",
-          "name": "智动力",
-          "changePct": 12.8,
-          "analysis": null
-        },
-        {
-          "code": "688802",
-          "name": "沐曦股份-U",
-          "changePct": 10.64,
-          "analysis": null
-        },
-        {
-          "code": "000536",
-          "name": "华映科技",
-          "changePct": 10.08,
-          "analysis": null
-        },
-        {
-          "code": "000062",
-          "name": "深圳华强",
-          "changePct": 10.01,
+          "code": "300021",
+          "name": "大禹节水",
+          "changePct": 7.52,
           "analysis": null
         }
       ],

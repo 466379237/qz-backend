@@ -16,6 +16,7 @@ import {
   LLM_SYNTH_MAX_TOKENS_FALLBACK,
 } from '../../../constants/llmParams.js';
 import { clampMaxOutputTokens, resolveLlmModelCapability } from '../../../utils/llmModelCapability.js';
+import { startLlmCall } from '../../../services/llmCallLog.service.js';
 import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../../../types/index.js';
 
 /** 多 Agent 角色配置 */
@@ -1092,15 +1093,46 @@ export class AiModeService {
       signal: options?.signal,
     };
     let response;
+    /** 每次真实 HTTP 调用都单独记日志（含 response_format 降级重发与重试） */
+    const postWithLog = async () => {
+      const log = startLlmCall({
+        scene: 'AI_MODE',
+        model: model?.modelName || model?.model,
+        apiUrl: model?.apiUrl,
+        request: body,
+      });
+      try {
+        const resp = await axios.post(model.apiUrl, body, requestConfig);
+        // 先校验内容再记成功：空响应按失败记录，避免日志里出现「成功但不可用」
+        if (!resp.data?.choices?.[0]?.message?.content) {
+          throw new Error('响应格式异常：未返回有效内容');
+        }
+        log.success({
+          httpStatus: resp.status,
+          usage: resp.data?.usage
+            ? {
+                promptTokens: resp.data.usage.prompt_tokens,
+                completionTokens: resp.data.usage.completion_tokens,
+                totalTokens: resp.data.usage.total_tokens,
+              }
+            : undefined,
+          response: resp.data,
+        });
+        return resp;
+      } catch (error) {
+        log.failure(error);
+        throw error;
+      }
+    };
     try {
-      response = await axios.post(model.apiUrl, body, requestConfig);
+      response = await postWithLog();
     } catch (e: any) {
       // 部分兼容接口不支持 response_format：400 且报错提及该参数时自动降级重发一次
       const errBody = JSON.stringify(e.response?.data || '');
       if (e.response?.status === 400 && body.response_format && /response_format|json_object/i.test(errBody)) {
         logger.warn(`模型接口不支持 response_format，降级为普通请求: model=${model.modelName}`);
         delete body.response_format;
-        response = await axios.post(model.apiUrl, body, requestConfig);
+        response = await postWithLog();
       } else {
         throw e;
       }
@@ -1704,7 +1736,8 @@ export class AiModeService {
     if (error.code === 'ENOTFOUND' || error.code === 'ECONNREFUSED' || error.code === 'ERR_INVALID_URL') {
       return '无法连接 API 地址，请检查地址是否可访问';
     }
-    return `无法连接 API 地址：${error.message}`;
+    // 非网络类异常（如「响应格式异常：未返回有效内容」）不能包装成连接失败，否则会误导排查方向
+    return `模型输出异常：${error.message}`;
   }
 }
 

@@ -5,6 +5,7 @@ import { logger } from '../utils/logger.js';
 import { quoteScheduler } from '../modules/data-fetch/providers/quoteScheduler.js';
 import { DOT_WATCH_PRIORITY } from '../constants/doTParams.js';
 import { roundPriceByType } from '../utils/securityType.js';
+import { toBeijingIso } from '../config/timezone.js';
 
 /** 触发阈值：价差百分比 <= 0.5% 判定为触发（与需求一致） */
 export const GRID_TRIGGER_PCT = 0.5;
@@ -123,7 +124,7 @@ export class GridTradingMonitorService {
 
     if (!targets.length) {
       logger.info(`网格交易监控：无符合条件的持仓，跳过（本轮 monitored=0）`);
-      return { monitoredCount: 0, priceFetched: 0, buyCount: 0, sellCount: 0, checkedAt: now.toISOString() };
+      return { monitoredCount: 0, priceFetched: 0, buyCount: 0, sellCount: 0, checkedAt: toBeijingIso(now) };
     }
 
     // 统一走 quoteScheduler：单飞/TTL/退避/同 tick 合并；stale 或缺失一律不触发
@@ -200,7 +201,7 @@ export class GridTradingMonitorService {
       priceFetched,
       buyCount,
       sellCount,
-      checkedAt: now.toISOString(),
+      checkedAt: toBeijingIso(now),
     };
   }
 
@@ -254,7 +255,7 @@ export class GridTradingMonitorService {
       if (sellTrig) triggers.push('sell');
       if (triggerOnly && !triggers.length) continue;
 
-      const at = r.gridMonitorAt ? new Date(r.gridMonitorAt).toISOString() : null;
+      const at = toBeijingIso(r.gridMonitorAt);
       if (at && (!maxAt || at > maxAt)) maxAt = at;
 
       monitored.push({

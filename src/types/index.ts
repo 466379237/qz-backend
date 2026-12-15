@@ -1610,7 +1610,124 @@ export interface PromoteBatchDto {
 
 export type InvestmentEventLevel = 'HIGH' | 'MEDIUM' | 'LOW';
 export type InvestmentEventStatus = 'FOLLOWING' | 'URGENT' | 'IGNORED' | 'DEFERRED';
-export type InvestmentEventAiEvalStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'AI_ERROR';
+export type InvestmentEventAiEvalStatus = 'PENDING' | 'AI_RUNNING' | 'AI_DONE' | 'AI_PARTIAL' | 'AI_ERROR';
+export type InvestmentEventFactStatus =
+  | 'VERIFIED'
+  | 'PARTIALLY_VERIFIED'
+  | 'REFUTED'
+  | 'DISPUTED'
+  | 'UNVERIFIABLE'
+  | 'NOT_CHECKED';
+export type InvestmentEventImpactDirection = 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL' | 'MIXED' | 'UNKNOWN';
+export type InvestmentEventImpactStrength = 'HIGH' | 'MEDIUM' | 'LOW' | 'UNKNOWN';
+export type InvestmentEventAnalysisTriggerType = 'AI' | 'MANUAL_CORRECTION';
+
+export interface InvestmentEventEvidenceItem {
+  evidenceId: string;
+  sourceLevel: 'A' | 'B' | 'C';
+  publisher: string;
+  title: string;
+  url: string;
+  publishedAt: string | null;
+  excerpt: string;
+  stance: 'SUPPORT' | 'REFUTE' | 'CONTEXT';
+}
+
+export interface InvestmentEventHistoricalCase {
+  historyId?: string;
+  title: string;
+  eventDate: string | null;
+  publishedAt: string | null;
+  summary: string;
+  similarity: number | null;
+  difference?: string;
+  sourceUrl: string | null;
+}
+
+export interface InvestmentEventImpactSector {
+  rawName?: string;
+  sectorCode: string | null;
+  sectorName: string;
+  direction: InvestmentEventImpactDirection;
+  strength: InvestmentEventImpactStrength;
+  relevance: 'DIRECT' | 'INDIRECT';
+  matchSource?: 'EXACT_CODE' | 'EXACT_NAME' | 'ALIAS' | 'AI' | 'MANUAL';
+  reason?: string;
+  confidence?: number | null;
+}
+
+export interface InvestmentEventImpactStock {
+  code: string;
+  name: string;
+  direction: InvestmentEventImpactDirection;
+  reason?: string;
+  confidence?: number | null;
+}
+
+export interface InvestmentEventAnalysisResultV2 {
+  schemaVersion: 'investment-event-analysis/v2';
+  summary: string;
+  verification: {
+    status: InvestmentEventFactStatus;
+    confidence: number | null;
+    conclusion: string;
+    evidence: InvestmentEventEvidenceItem[];
+    errorCode?: string | null;
+  };
+  historicalCases: {
+    status: 'FOUND' | 'NONE_FOUND' | 'INSUFFICIENT_DATA';
+    conclusion: string;
+    items: InvestmentEventHistoricalCase[];
+  };
+  impact: {
+    direction: InvestmentEventImpactDirection;
+    strength: InvestmentEventImpactStrength;
+    startDate: string | null;
+    endDate: string | null;
+    longTerm: boolean;
+    periodBasis: string;
+    transmission: string;
+    sectors: InvestmentEventImpactSector[];
+    stocks: InvestmentEventImpactStock[];
+    risks: string[];
+  };
+  generatedAt: string;
+  informationCutoffAt: string;
+  disclaimer: string;
+  meta?: Record<string, any>;
+}
+
+export interface InvestmentEventAnalysisVersion {
+  id: number;
+  eventId: number;
+  revisionId: number;
+  versionNo: number;
+  triggerType: InvestmentEventAnalysisTriggerType;
+  parentVersionId?: number | null;
+  workflowRunId?: number | null;
+  aiModeId?: number | null;
+  aiModelId?: number | null;
+  schemaVersion: string;
+  factStatus: InvestmentEventFactStatus;
+  impactDirection: InvestmentEventImpactDirection;
+  impactStrength: InvestmentEventImpactStrength;
+  impactStartDate?: string | null;
+  impactEndDate?: string | null;
+  longTerm: boolean;
+  informationCutoffAt?: string | null;
+  generatedAt: string;
+  status: 'SUCCESS' | 'PARTIAL';
+  errorCode?: string | null;
+  result?: InvestmentEventAnalysisResultV2 | null;
+}
+
+export interface InvestmentEventSectorSummary {
+  sectorCode: string | null;
+  sectorName: string;
+  direction: InvestmentEventImpactDirection;
+  strength: InvestmentEventImpactStrength;
+  matchSource?: string;
+}
 
 /** 事件-股票关联来源：MANUAL 手动 / AI 自动 */
 export type InvestmentEventStockSource = 'MANUAL' | 'AI';
@@ -1659,6 +1776,20 @@ export interface InvestmentEventItem {
   aiRaw?: string | null;
   evaluatedAt?: string | null;
   note?: string | null;
+  currentRevisionId?: number | null;
+  currentAnalysisVersionId?: number | null;
+  factStatus?: InvestmentEventFactStatus;
+  impactDirection?: InvestmentEventImpactDirection;
+  impactStrength?: InvestmentEventImpactStrength;
+  impactStartDate?: string | null;
+  impactEndDate?: string | null;
+  longTerm?: boolean;
+  /** 原文修订已变更而当前分析版本尚未匹配 */
+  analysisStale?: boolean;
+  /** 当前版本波及板块摘要 */
+  sectors?: InvestmentEventSectorSummary[];
+  /** 详情接口返回的当前分析版本（含解析结果） */
+  currentAnalysis?: InvestmentEventAnalysisVersion | null;
   createdAt: string;
   updatedAt: string;
   /** 关联股票列表（手动 + AI 自动） */
@@ -1698,6 +1829,88 @@ export interface InvestmentEventListQuery {
   status?: InvestmentEventStatus;
   level?: InvestmentEventLevel;
   aiEvalStatus?: InvestmentEventAiEvalStatus;
+  factStatus?: InvestmentEventFactStatus;
+  impactDirection?: InvestmentEventImpactDirection;
+  sector?: string;
+  effectiveDate?: string;
+}
+
+export interface ImpactAssessmentDto {
+  impactStartDate?: string | null;
+  impactEndDate?: string | null;
+  longTerm?: boolean;
+  direction?: InvestmentEventImpactDirection;
+  strength?: InvestmentEventImpactStrength;
+  sectors?: Array<{
+    rawName?: string;
+    sectorCode?: string | null;
+    sectorName: string;
+    direction?: InvestmentEventImpactDirection;
+    strength?: InvestmentEventImpactStrength;
+    relevance?: 'DIRECT' | 'INDIRECT';
+    reason?: string;
+  }>;
+}
+
+export type ReviewEventView = 'AS_OF' | 'LATEST';
+export interface ReviewEventScopeSector {
+  sectorCode: string | null;
+  sectorName: string;
+  sources: Array<{ source: string; retrospective: boolean; tradeDate?: string | null }>;
+}
+export interface ReviewEventStockScope {
+  stockCode: string;
+  stockName: string;
+  sectorCodes: string[];
+  sectorNames: string[];
+}
+export interface ReviewEventItem {
+  eventId: number;
+  title: string;
+  summary: string;
+  factStatus: InvestmentEventFactStatus;
+  impactDirection: InvestmentEventImpactDirection;
+  impactStrength: InvestmentEventImpactStrength;
+  impactStartDate: string | null;
+  impactEndDate: string | null;
+  longTerm: boolean;
+  analysisVersionId: number | null;
+  revisionId: number | null;
+  generatedAt: string | null;
+  informationCutoffAt: string | null;
+  sectors: InvestmentEventSectorSummary[];
+  directStockCodes: string[];
+  matchedSectors: Array<{ sectorCode: string | null; sectorName: string; matchSource: string }>;
+  reasonCode: string;
+  reasonLabel: string;
+  ruleOnly?: boolean;
+  degraded?: boolean;
+}
+export interface ReviewEventContext {
+  view: ReviewEventView;
+  reviewDate: string;
+  cutoffAt: string;
+  scopeHash: string;
+  scope: {
+    sectors: ReviewEventScopeSector[];
+    stockScopes: ReviewEventStockScope[];
+  };
+  included: ReviewEventItem[];
+  pending: ReviewEventItem[];
+  excluded: ReviewEventItem[];
+  byStock: Array<{ stockCode: string; stockName: string; eventIds: number[] }>;
+  screening: {
+    status: 'NOT_RUN' | 'DONE' | 'NO_CANDIDATES' | 'DEGRADED';
+    runId: number | null;
+    degraded: boolean;
+    warning?: string | null;
+    truncated: boolean;
+    candidateTotal: number;
+    modelId?: number | null;
+    modeId?: number | null;
+  };
+  needsScreen?: boolean;
+  generatedAt: string;
 }
 
 export interface BatchCreateInvestmentEventsDto {

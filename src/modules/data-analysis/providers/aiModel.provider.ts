@@ -4,6 +4,7 @@ import { generateUuid } from '../../../utils/uuid.js';
 import { getDb } from '../../../config/database.js';
 import { aiModels } from '../../../db/schema.js';
 import { logger } from '../../../utils/logger.js';
+import { startLlmCall } from '../../../services/llmCallLog.service.js';
 import type { SaveAiModelDto } from '../../../types/index.js';
 
 /**
@@ -184,15 +185,22 @@ export class AiModelService {
     if (!model.apiKey) throw new Error('配置不完整：API Key 未填写');
     if (!model.model) throw new Error('配置不完整：模型名未填写');
 
+    const requestBody = {
+      model: model.model,
+      messages: [{ role: 'user', content: '请回复：连接正常' }],
+      max_tokens: 20,
+      temperature: 0,
+    };
+    const log = startLlmCall({
+      scene: 'MODEL_TEST',
+      model: model.model,
+      apiUrl: model.apiUrl,
+      request: requestBody,
+    });
     try {
       const response = await axios.post(
         model.apiUrl,
-        {
-          model: model.model,
-          messages: [{ role: 'user', content: '请回复：连接正常' }],
-          max_tokens: 20,
-          temperature: 0,
-        },
+        requestBody,
         {
           headers: {
             'Authorization': `Bearer ${model.apiKey}`,
@@ -204,9 +212,11 @@ export class AiModelService {
       );
       const reply = response.data?.choices?.[0]?.message?.content;
       if (!reply) throw new Error('响应格式异常：未返回有效内容');
+      log.success({ httpStatus: response.status, response: response.data });
       logger.info(`AI 模型测试成功: id=${id}, modelName=${model.modelName}`);
       return { reply: reply.slice(0, 100) };
     } catch (error: any) {
+      log.failure(error);
       logger.warn(`AI 模型测试失败: id=${id}, modelName=${model.modelName}, error=${error.message}`);
       // 按错误类型归类，输出可排查的友好信息
       if (error.response) {

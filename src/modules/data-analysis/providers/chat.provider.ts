@@ -13,6 +13,7 @@ import {
 } from '../../../db/schema.js';
 import { generateUuid } from '../../../utils/uuid.js';
 import { logger } from '../../../utils/logger.js';
+import { startLlmCall } from '../../../services/llmCallLog.service.js';
 import { stockEvalService } from './business/stockEval.provider.js';
 import { marketBreadthService } from '../../data-fetch/providers/marketBreadth.provider.js';
 import { stockCandidatesService } from '../../../services/stockCandidates.service.js';
@@ -1201,13 +1202,21 @@ export class ChatService {
       question,
     );
 
+    const body: Record<string, any> = {
+      model: model.model,
+      messages,
+      temperature: agent.temperature != null ? Number(agent.temperature) : 0.3,
+      max_tokens: agent.maxTokens && Number(agent.maxTokens) > 0 ? Number(agent.maxTokens) : 2000,
+    };
+    const log = startLlmCall({
+      scene: 'CHAT',
+      userId,
+      model: model.modelName || model.model,
+      apiUrl: model.apiUrl,
+      request: body,
+    });
+
     try {
-      const body: Record<string, any> = {
-        model: model.model,
-        messages,
-        temperature: agent.temperature != null ? Number(agent.temperature) : 0.3,
-        max_tokens: agent.maxTokens && Number(agent.maxTokens) > 0 ? Number(agent.maxTokens) : 2000,
-      };
       const response = await axios.post(model.apiUrl, body, {
         headers: {
           Authorization: `Bearer ${model.apiKey}`,
@@ -1223,6 +1232,7 @@ export class ChatService {
             completionTokens: response.data.usage.completion_tokens,
           }
         : undefined;
+      log.success({ httpStatus: response.status, usage, response: response.data });
       const durationMs = Date.now() - started;
       await this.finalize(assistant.uuid, conv.id, {
         content,
@@ -1246,6 +1256,7 @@ export class ChatService {
         contextSummary,
       };
     } catch (error: any) {
+      log.failure(error);
       const durationMs = Date.now() - started;
       const msg = error?.message || '调用大模型失败';
       await this.finalize(assistant.uuid, conv.id, {
@@ -1308,17 +1319,24 @@ export class ChatService {
 
     let content = '';
     let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+    const body: Record<string, any> = {
+      model: model.model,
+      messages,
+      temperature: agent.temperature != null ? Number(agent.temperature) : 0.3,
+      max_tokens: agent.maxTokens && Number(agent.maxTokens) > 0 ? Number(agent.maxTokens) : 2000,
+      stream: true,
+      // 部分网关支持在流末尾返回 usage，不支持时会忽略该字段
+      stream_options: { include_usage: true },
+    };
+    const log = startLlmCall({
+      scene: 'CHAT',
+      userId,
+      model: model.modelName || model.model,
+      apiUrl: model.apiUrl,
+      request: body,
+    });
 
     try {
-      const body: Record<string, any> = {
-        model: model.model,
-        messages,
-        temperature: agent.temperature != null ? Number(agent.temperature) : 0.3,
-        max_tokens: agent.maxTokens && Number(agent.maxTokens) > 0 ? Number(agent.maxTokens) : 2000,
-        stream: true,
-        // 部分网关支持在流末尾返回 usage，不支持时会忽略该字段
-        stream_options: { include_usage: true },
-      };
       const response = await axios.post(model.apiUrl, body, {
         headers: {
           Authorization: `Bearer ${model.apiKey}`,
@@ -1371,6 +1389,7 @@ export class ChatService {
 
       const durationMs = Date.now() - started;
       if (!content.trim()) throw new Error('模型没有返回有效内容，请重试');
+      log.success({ httpStatus: 200, usage, response: content });
       await this.finalize(assistant.uuid, conv.id, {
         content,
         status: 'success',
@@ -1395,6 +1414,8 @@ export class ChatService {
     } catch (error: any) {
       const durationMs = Date.now() - started;
       const aborted = isChatCancelled(error, handlers.signal);
+      if (aborted) log.cancelled(error);
+      else log.failure(error);
       const msg = aborted ? '已停止生成' : error?.message || '调用大模型失败';
       // 已生成的部分要保留下来，用户能看到「半截答案」而不是空白
       await this.finalize(assistant.uuid, conv.id, {

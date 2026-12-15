@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { aiModelService } from '../modules/data-analysis/providers/aiModel.provider.js';
 import { logger } from '../utils/logger.js';
+import { startLlmCall } from './llmCallLog.service.js';
 import type {
   ConditionImageRow,
   HoldingImageRow,
@@ -233,6 +234,7 @@ export class ReviewImageVisionService {
     let successFiles = 0;
 
     for (const file of files) {
+      let llmLog: ReturnType<typeof startLlmCall> | null = null;
       try {
         if (!ALLOWED_MIME.has(file.type)) throw new Error('仅支持 PNG / JPEG / WebP 图片');
         if (file.size <= 0) throw new Error('图片为空');
@@ -245,6 +247,12 @@ export class ReviewImageVisionService {
         const mime = isPng ? 'image/png' : isJpeg ? 'image/jpeg' : 'image/webp';
         const base64 = buffer.toString('base64');
         const prompt = kind === 'holdings' ? HOLDING_PROMPT : CONDITION_PROMPT;
+        llmLog = startLlmCall({
+          scene: 'VISION',
+          model: options.modelName?.trim() || model.model,
+          apiUrl: model.apiUrl,
+          request: { prompt, imageBytes: buffer.length, note: '[image omitted]' },
+        });
         const response = await axios.post(
           model.apiUrl,
           {
@@ -272,9 +280,11 @@ export class ReviewImageVisionService {
         const parsed = extractJson(typeof content === 'string' ? content : JSON.stringify(content));
         const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
         if (!rows.length) throw new Error('未识别到表格数据行，请确认图片完整且清晰');
+        llmLog.success({ httpStatus: response.status, response: content });
         allRows.push(...rows);
         successFiles += 1;
       } catch (error: any) {
+        llmLog?.failure(error);
         const status = error.response?.status;
         const detail = error.response?.data?.error?.message
           || error.response?.data?.message

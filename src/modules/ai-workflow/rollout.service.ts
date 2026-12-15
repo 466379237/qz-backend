@@ -15,6 +15,9 @@ export const STOCK_EVAL_WORKFLOW_KEY = 'stock_eval_v1';
 /** 投资事件解读工作流的稳定业务键（M1 第 1 条链路） */
 export const INVESTMENT_EVENT_WORKFLOW_KEY = 'investment_event_v1';
 
+/** 复盘事件语义筛选工作流的稳定业务键（每次复盘 1 个 LLM 节点，≤50 候选） */
+export const INVESTMENT_EVENT_REVIEW_SCREEN_WORKFLOW_KEY = 'investment_event_review_screen_v1';
+
 /** 定时 AI 盯盘工作流的稳定业务键（M1 第 2 条链路） */
 export const SCHEDULED_AI_WATCH_WORKFLOW_KEY = 'scheduled_ai_watch_v1';
 
@@ -38,6 +41,9 @@ export const REVIEW_OVERVIEW_WORKFLOW_KEY = 'review_overview_v1';
 
 /** 复盘逐股工作流的稳定业务键（M3 第 2 条链路） */
 export const REVIEW_STOCK_WORKFLOW_KEY = 'review_stock_v1';
+
+/** 通用技术面判断子工作流的稳定业务键（洗盘/破位/洗盘结束，供其他链路以 workflow 节点复用） */
+export const TECH_PATTERN_JUDGE_WORKFLOW_KEY = 'tech_pattern_judge_v1';
 
 /** 灰度配置项元数据（GET 接口回显 + PUT 白名单校验共用同一份事实源） */
 export interface WorkflowConfigDef {

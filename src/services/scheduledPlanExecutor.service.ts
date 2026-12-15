@@ -13,6 +13,7 @@ import { getBeijingParts } from '../utils/beijingTime.js';
 import { runWorkflow } from '../modules/ai-workflow/engine.js';
 import { SCHEDULED_AI_WATCH_WORKFLOW_KEY } from '../modules/ai-workflow/rollout.service.js';
 import { isTradingDay, nextTradingDay } from '../utils/tradingDays.js';
+import { getLatestMap, isCheckFreshForNow, markSuccess } from './stockCheckLatest.service.js';
 import type { ScheduledRecurType, ScheduledTaskType } from '../types/index.js';
 import type { HotspotPeriod } from './hotspot.service.js';
 
@@ -472,6 +473,20 @@ export class ScheduledPlanExecutorService {
       }
     }
 
+    // ④ 股票级当天最新：规则绑定股票时，北京时间 15:00 后已成功检查过则跳过；
+    //    方向型规则（stock_code 为空）继续沿用上面 workflow 的 rule+planDate 幂等。
+    const watchStockCode = String(rule.stockCode || '').trim();
+    if (watchStockCode && !opts?.force) {
+      const latestMap = await getLatestMap(userId, 'SCHEDULED_AI_WATCH', [watchStockCode]);
+      const latestRow = latestMap.get(watchStockCode);
+      if (latestRow && isCheckFreshForNow(latestRow.validDate)) {
+        logger.info(
+          `[scheduledPlanExecutor] AI 盯盘跳过：当天15:00后已分析 ruleId=${rule.id}, code=${watchStockCode}`,
+        );
+        return { status: 'SKIP', reason: '当天15:00后已分析' };
+      }
+    }
+
     const userInput = hotspotSnapshotService.enrichUserInput(question, 'today');
 
     // ── M1 第 2 条：定时 AI 盯盘全量走工作流 ──────────────────────────────
@@ -504,6 +519,16 @@ export class ScheduledPlanExecutorService {
       );
       // 并发下另一路已写入同日有效行：本次结果作废，按「今日已分析」跳过
       if (!written.inserted) return { status: 'SKIP', reason: '今日已分析' };
+      // 成功才登记股票级「当天最新检查」；失败不写，保证可重试
+      if (watchStockCode) {
+        await markSuccess({
+          userId,
+          scene: 'SCHEDULED_AI_WATCH',
+          stockCode: watchStockCode,
+          result: data.parseResult,
+          runId: outcome.runId ?? null,
+        });
+      }
       return { status: data.status, parseResult: data.parseResult };
     }
     const msg = outcome.errorMessage || '工作流执行失败';
@@ -559,6 +584,7 @@ export class ScheduledPlanExecutorService {
       return {
         ok: true,
         replay: false,
+        runId: outcome.runId,
         data: {
           direction: String(output.direction ?? rule.name),
           resultText: String(output.resultText ?? ''),

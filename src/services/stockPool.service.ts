@@ -9,6 +9,7 @@ import { sysConfigService } from './sysConfig.service.js';
 import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
 import { activeEtfService } from '../modules/data-analysis/providers/business/activeEtf.provider.js';
 import { roundPriceByType } from '../utils/securityType.js';
+import { toBeijingIso } from '../config/timezone.js';
 
 /**
  * 冻结数量（网格冻结 + 股票锁定）不能超过持仓。
@@ -624,8 +625,8 @@ export class StockPoolService {
       roundNumber: item.roundNumber,
       reason: item.reason ?? null,
       note: item.note ?? null,
-      createdAt: item.createdAt?.toISOString ? item.createdAt.toISOString() : item.createdAt,
-      updatedAt: item.updatedAt?.toISOString ? item.updatedAt.toISOString() : item.updatedAt,
+      createdAt: toBeijingIso(item.createdAt),
+      updatedAt: toBeijingIso(item.updatedAt),
     };
   }
 

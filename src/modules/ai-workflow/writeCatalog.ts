@@ -106,6 +106,21 @@ export const INVESTMENT_EVENT_CREATE_WRITE_SPEC: WriteNodeSpec = {
   configKeys: ['params'],
 };
 
+/** 事件 AI 分析 v2 版本化落库：写 analysis_versions 并同步事件当前指针/板块/关联股票 */
+export const INVESTMENT_EVENT_ANALYSIS_WRITE_SPEC: WriteNodeSpec = {
+  writeKey: 'write.investmentEvent.analysis',
+  targetTable: 'investment_event_analysis_versions',
+  operation: 'INSERT',
+  allowedFields: [
+    'eventId', 'revisionId', 'triggerType', 'schemaVersion', 'summary', 'factStatus',
+    'impactDirection', 'impactStrength', 'impactStartDate', 'impactEndDate', 'longTerm',
+    'partial', 'preserveManualPeriod', 'workflowRunId', 'aiModeId', 'aiModelId', 'result',
+  ],
+  keyFields: ['eventId', 'revisionId', 'triggerType', 'workflowRunId'],
+  maxRowsPerRun: 1,
+  configKeys: [],
+};
+
 /** 写节点静态契约表（编译期固定；数据库/配置无法新增条目） */
 export const WRITE_NODE_SPECS: Record<string, WriteNodeSpec> = {
   [STOCK_POOL_WRITE_SPEC.writeKey]: STOCK_POOL_WRITE_SPEC,
@@ -115,6 +130,7 @@ export const WRITE_NODE_SPECS: Record<string, WriteNodeSpec> = {
   [CHANNEL_STOCK_ADD_WRITE_SPEC.writeKey]: CHANNEL_STOCK_ADD_WRITE_SPEC,
   [CHANNEL_STOCK_DELETE_WRITE_SPEC.writeKey]: CHANNEL_STOCK_DELETE_WRITE_SPEC,
   [INVESTMENT_EVENT_CREATE_WRITE_SPEC.writeKey]: INVESTMENT_EVENT_CREATE_WRITE_SPEC,
+  [INVESTMENT_EVENT_ANALYSIS_WRITE_SPEC.writeKey]: INVESTMENT_EVENT_ANALYSIS_WRITE_SPEC,
 };
 
 /** 按 writeKey 取静态契约 */

@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, isNull, lte, ne, or } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { chatMessages, intradayTRecords } from '../db/schema.js';
 import { formatLocalDateTime } from '../utils/doTCommon.js';
+import { toBeijingIso } from '../config/timezone.js';
 import { doTRecordService } from './doTRecord.service.js';
 import { logger } from '../utils/logger.js';
 import { sysConfigService } from './sysConfig.service.js';
@@ -21,6 +22,7 @@ import { trainingService } from './training.service.js';
 import { chatService, isChatCancelled } from '../modules/data-analysis/providers/chat.provider.js';
 import type { ChatAskResult, ChatStreamHandlers, ChatTurn } from '../modules/data-analysis/providers/chat.provider.js';
 import { ENGINE_ERRORS } from '../modules/ai-workflow/types.js';
+import { startLlmCall } from './llmCallLog.service.js';
 
 /**
  * 聊天工作流编排服务
@@ -322,7 +324,7 @@ class ChatOrchestratorService {
           toolKey: route.targetKey,
           formSchema: waiting.formSchema ?? null,
           draft: waiting.draft ?? null,
-          expiresAt: confirmation?.expiresAt ? confirmation.expiresAt.toISOString() : null,
+          expiresAt: toBeijingIso(confirmation?.expiresAt),
           messageUuid: assistant.uuid,
         };
         content = '需要你确认后继续执行';
@@ -966,7 +968,7 @@ class ChatOrchestratorService {
       draft,
       prompt: approval?.promptText ?? '需要你确认后继续执行',
       summaryPreview: approval?.summaryPreview ?? null,
-      expiresAt: approval?.expiresAt ? approval.expiresAt.toISOString() : null,
+      expiresAt: toBeijingIso(approval?.expiresAt),
       messageUuid,
       status: 'pending',
     };
@@ -1286,24 +1288,47 @@ class ChatOrchestratorService {
       max_tokens: maxTokens,
       response_format: { type: 'json_object' },
     };
+    /** 每次真实 HTTP 调用单独记日志（含去掉 response_format 的降级重发） */
+    const postWithLog = async () => {
+      const log = startLlmCall({
+        scene: 'CHAT_ORCH',
+        model: model.modelName || model.model,
+        apiUrl: model.apiUrl,
+        request: body,
+      });
+      try {
+        const resp = await axios.post(model.apiUrl, body, {
+          headers: { Authorization: `Bearer ${model.apiKey}`, 'Content-Type': 'application/json' },
+          timeout,
+          signal,
+        });
+        log.success({
+          httpStatus: resp.status,
+          usage: resp.data?.usage
+            ? {
+                promptTokens: resp.data.usage.prompt_tokens,
+                completionTokens: resp.data.usage.completion_tokens,
+              }
+            : undefined,
+          response: resp.data,
+        });
+        return resp;
+      } catch (error) {
+        if (signal?.aborted) log.cancelled(error);
+        else log.failure(error);
+        throw error;
+      }
+    };
     let response;
     try {
-      response = await axios.post(model.apiUrl, body, {
-        headers: { Authorization: `Bearer ${model.apiKey}`, 'Content-Type': 'application/json' },
-        timeout,
-        signal,
-      });
+      response = await postWithLog();
     } catch (error: any) {
       throwIfCancelled(signal);
       if (isCancelled(error, signal)) throw error;
       // 部分网关不支持 response_format，去掉后再试一次
       delete body.response_format;
       throwIfCancelled(signal);
-      response = await axios.post(model.apiUrl, body, {
-        headers: { Authorization: `Bearer ${model.apiKey}`, 'Content-Type': 'application/json' },
-        timeout,
-        signal,
-      });
+      response = await postWithLog();
     }
     return {
       content: String(response.data?.choices?.[0]?.message?.content ?? ''),
@@ -1323,64 +1348,78 @@ class ChatOrchestratorService {
     onDelta: (text: string) => void,
     onContent?: (content: string) => void,
   ): Promise<{ content: string; usage?: { promptTokens?: number; completionTokens?: number } }> {
-    const response = await axios.post(model.apiUrl, {
+    const body: Record<string, any> = {
       model: model.model,
       messages,
       temperature,
       max_tokens: maxTokens,
       stream: true,
       stream_options: { include_usage: true },
-    }, {
-      headers: { Authorization: `Bearer ${model.apiKey}`, 'Content-Type': 'application/json' },
-      responseType: 'stream',
-      timeout: 120000,
-      signal,
+    };
+    const log = startLlmCall({
+      scene: 'CHAT_ORCH',
+      model: model.modelName || model.model,
+      apiUrl: model.apiUrl,
+      request: body,
     });
-
-    const stream = response.data as NodeJS.ReadableStream;
-    let content = '';
-    let usage: { promptTokens?: number; completionTokens?: number } | undefined;
-    let buffer = '';
-
-    await new Promise<void>((resolve, reject) => {
-      const handleLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) return;
-        const payload = trimmed.slice(5).trim();
-        if (!payload || payload === '[DONE]') return;
-        try {
-          const json = JSON.parse(payload);
-          const delta = json?.choices?.[0]?.delta?.content;
-          if (typeof delta === 'string' && delta) {
-            content += delta;
-            onDelta(delta);
-            onContent?.(content);
-          }
-          if (json?.usage) {
-            usage = {
-              promptTokens: json.usage.prompt_tokens,
-              completionTokens: json.usage.completion_tokens,
-            };
-          }
-        } catch {
-          // 单个分片解析失败不影响整体
-        }
-      };
-      stream.on('data', (chunk: Buffer | string) => {
-        buffer += chunk.toString();
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) handleLine(line);
+    try {
+      const response = await axios.post(model.apiUrl, body, {
+        headers: { Authorization: `Bearer ${model.apiKey}`, 'Content-Type': 'application/json' },
+        responseType: 'stream',
+        timeout: 120000,
+        signal,
       });
-      stream.on('end', () => {
-        if (buffer) handleLine(buffer);
-        resolve();
-      });
-      stream.on('error', (error: any) => reject(error));
-    });
 
-    if (!content.trim()) throw new Error('模型没有返回有效内容，请重试');
-    return { content, usage };
+      const stream = response.data as NodeJS.ReadableStream;
+      let content = '';
+      let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+      let buffer = '';
+
+      await new Promise<void>((resolve, reject) => {
+        const handleLine = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith('data:')) return;
+          const payload = trimmed.slice(5).trim();
+          if (!payload || payload === '[DONE]') return;
+          try {
+            const json = JSON.parse(payload);
+            const delta = json?.choices?.[0]?.delta?.content;
+            if (typeof delta === 'string' && delta) {
+              content += delta;
+              onDelta(delta);
+              onContent?.(content);
+            }
+            if (json?.usage) {
+              usage = {
+                promptTokens: json.usage.prompt_tokens,
+                completionTokens: json.usage.completion_tokens,
+              };
+            }
+          } catch {
+            // 单个分片解析失败不影响整体
+          }
+        };
+        stream.on('data', (chunk: Buffer | string) => {
+          buffer += chunk.toString();
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) handleLine(line);
+        });
+        stream.on('end', () => {
+          if (buffer) handleLine(buffer);
+          resolve();
+        });
+        stream.on('error', (error: any) => reject(error));
+      });
+
+      if (!content.trim()) throw new Error('模型没有返回有效内容，请重试');
+      log.success({ httpStatus: response.status, usage, response: content });
+      return { content, usage };
+    } catch (error) {
+      if (signal?.aborted) log.cancelled(error);
+      else log.failure(error);
+      throw error;
+    }
   }
 
   /** 直接文本也按小块推给前端，保持流式观感 */

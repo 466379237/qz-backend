@@ -1,3 +1,4 @@
+import './config/timezone.js';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { logger } from './utils/logger.js';
@@ -5,6 +6,7 @@ import { errorHandler } from './middleware/errorHandler.middleware.js';
 import { rateLimiter } from './middleware/rateLimiter.middleware.js';
 import { authMiddleware } from './middleware/auth.middleware.js';
 import { registerRoutes } from './routes/index.js';
+import { serializeBeijingJson } from './config/timezone.js';
 
 /**
  * Hono 应用实例
@@ -13,6 +15,15 @@ import { registerRoutes } from './routes/index.js';
 const app = new Hono();
 
 // --- 全局中间件 ---
+
+// 所有 c.json 响应统一把真正的 Date 输出为 +08:00；字符串正文不做正则替换。
+app.use('*', async (c, next) => {
+  const originalJson = c.json.bind(c);
+  c.json = ((object: unknown, ...rest: unknown[]) => (
+    originalJson(serializeBeijingJson(object), ...rest)
+  )) as typeof c.json;
+  await next();
+});
 
 // CORS 跨域配置
 app.use('*', cors({
@@ -47,7 +58,7 @@ registerRoutes(app);
 
 // 健康检查
 app.get('/api/health', (c) => {
-  return c.json({ code: 0, data: { status: 'ok', timestamp: new Date().toISOString() }, message: 'success' });
+  return c.json({ code: 0, data: { status: 'ok', timestamp: new Date() }, message: 'success' });
 });
 
 export default app;

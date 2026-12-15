@@ -5,6 +5,7 @@ import { users } from '../db/schema.js';
 import { comparePassword, hashPassword } from '../utils/crypto.js';
 import { buildPermissions } from '../utils/permissions.js';
 import { CONFIG } from '../config/index.js';
+import { toBeijingIso } from '../config/timezone.js';
 import { logger } from '../utils/logger.js';
 import { watchlistParamRefreshService } from './watchlistParamRefresh.service.js';
 
@@ -62,7 +63,7 @@ export class AuthService {
         username: user.username,
         displayName: user.displayName,
         role: user.role,
-        lastLoginAt: user.lastLoginAt?.toISOString() || null,
+        lastLoginAt: toBeijingIso(user.lastLoginAt),
         // 能力位随用户信息下发，前端据此控制隐藏页入口（如 analytics:view）
         permissions: buildPermissions(user),
       },
@@ -88,7 +89,7 @@ export class AuthService {
       username: user.username,
       displayName: user.displayName,
       role: user.role,
-      lastLoginAt: user.lastLoginAt?.toISOString() || null,
+      lastLoginAt: toBeijingIso(user.lastLoginAt),
       // 路由守卫每次刷新都会调 profile，权限位在这里同样要下发，
       // 否则「登录后有权限、刷新页面后菜单/页面消失」
       permissions: buildPermissions(user),

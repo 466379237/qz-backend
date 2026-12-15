@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { stockDailyBars } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { getBeijingParts } from '../utils/beijingTime.js';
+import { toBeijingDateKey } from '../config/timezone.js';
 import { latestTradingDay } from '../utils/tradingDays.js';
 import { resolveMarketPhase } from '../modules/data-fetch/marketSession.js';
 import { sysConfigService } from './sysConfig.service.js';
@@ -48,7 +49,7 @@ async function isCacheEnabled(): Promise<boolean> {
 
 /** 统一日期为 YYYY-MM-DD */
 function toDateStr(value: unknown): string {
-  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  if (value instanceof Date) return toBeijingDateKey(value);
   return String(value ?? '').slice(0, 10);
 }
 

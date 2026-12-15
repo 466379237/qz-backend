@@ -13,6 +13,7 @@ import { previewIntradayTriggers } from './trainingTriggerPreview.js';
 import type { MinuteSeries } from '../modules/data-fetch/types.js';
 import { sysConfigService } from './sysConfig.service.js';
 import { generateUuid } from '../utils/uuid.js';
+import { toBeijingDateKey, toBeijingIso } from '../config/timezone.js';
 import { logger } from '../utils/logger.js';
 import { round2, round3, roundPrice, trainingEngine } from './trainingEngine.service.js';
 import {
@@ -62,7 +63,7 @@ function num(value: unknown, fallback = 0): number {
 
 /** date/datetime 列统一转 YYYY-MM-DD */
 function toDateStr(value: unknown): string {
-  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  if (value instanceof Date) return toBeijingDateKey(value);
   return String(value ?? '').slice(0, 10);
 }
 
@@ -394,7 +395,7 @@ export class TrainingService {
         equity,
         retPct: initialCash > 0 ? round2(((equity - initialCash) / initialCash) * 100) : 0,
         winRate: winItem && winItem.total ? round2((winItem.win / winItem.total) * 100) : null,
-        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+        createdAt: toBeijingIso(row.createdAt),
       };
     });
 
@@ -1160,9 +1161,7 @@ export class TrainingService {
       buyPaused: row.buyPaused === true,
       buyPausedAt: row.buyPausedAt ? toDateStr(row.buyPausedAt) : null,
       buyPausedReason: row.buyPausedReason || '',
-      buyResumedAt: row.buyResumedAt
-        ? (row.buyResumedAt instanceof Date ? row.buyResumedAt.toISOString() : String(row.buyResumedAt))
-        : null,
+      buyResumedAt: toBeijingIso(row.buyResumedAt),
       anchorPrice: num(row.anchorPrice),
       tpPrice: num(row.tpPrice),
       slPrice: num(row.slPrice),
@@ -1211,15 +1210,13 @@ export class TrainingService {
       buyPaused: row.buyPaused === true,
       buyPausedAt: row.buyPausedAt ? toDateStr(row.buyPausedAt) : null,
       buyPausedReason: row.buyPausedReason || null,
-      buyResumedAt: row.buyResumedAt
-        ? (row.buyResumedAt instanceof Date ? row.buyResumedAt.toISOString() : String(row.buyResumedAt))
-        : null,
+      buyResumedAt: toBeijingIso(row.buyResumedAt),
       anchorPrice: num(row.anchorPrice),
       tpPrice: num(row.tpPrice),
       slPrice: num(row.slPrice),
       targetPrice: num(row.targetPrice),
       createdDate,
-      createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+      createdAt: toBeijingIso(row.createdAt),
     };
   }
 

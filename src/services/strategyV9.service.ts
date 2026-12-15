@@ -315,24 +315,24 @@ class StrategyV9Service {
       eq(stockStrategyRuns.strategy, V9_STRATEGY_ID),
       eq(stockStrategyRuns.tradeDate, tradeDate),
     );
-    const [existing] = await db
+    // 原子 upsert：同一天重复运行 / 并发请求都安全，避免「先查后插」在并发下撞唯一键 1062。
+    // set 只包含业务字段，唯一键列（user_id/stock_code/strategy/trade_date）与 uuid 不参与更新。
+    await db.insert(stockStrategyRuns).values({
+      uuid: generateUuid(),
+      userId,
+      stockCode,
+      strategy: V9_STRATEGY_ID,
+      tradeDate,
+      ...values,
+    } as any).onDuplicateKeyUpdate({ set: values as any });
+
+    // MySQL 重复键时 insertId 不可靠，回查一次唯一键拿记录 id（recordId 允许为空，失败不影响主流程）
+    const [row] = await db
       .select({ id: stockStrategyRuns.id })
       .from(stockStrategyRuns)
       .where(where)
       .limit(1);
-    if (!existing) {
-      const [inserted] = await db.insert(stockStrategyRuns).values({
-        uuid: generateUuid(),
-        userId,
-        stockCode,
-        strategy: V9_STRATEGY_ID,
-        tradeDate,
-        ...values,
-      } as any).$returningId();
-      return inserted?.id ?? null;
-    }
-    await db.update(stockStrategyRuns).set(values as any).where(eq(stockStrategyRuns.id, existing.id));
-    return Number(existing.id);
+    return row?.id != null ? Number(row.id) : null;
   }
 
   /** 最近一次落库的信号（只读查看，不重算） */

@@ -7,7 +7,9 @@ import type { InvestmentEventListQuery } from '../types/index.js';
 
 const EVENT_STATUSES = ['FOLLOWING', 'URGENT', 'IGNORED', 'DEFERRED'];
 const EVENT_LEVELS = ['HIGH', 'MEDIUM', 'LOW'];
-const AI_EVAL_STATUSES = ['PENDING', 'AI_RUNNING', 'AI_DONE', 'AI_ERROR'];
+const AI_EVAL_STATUSES = ['PENDING', 'AI_RUNNING', 'AI_DONE', 'AI_PARTIAL', 'AI_ERROR'];
+const FACT_STATUSES = ['VERIFIED', 'PARTIALLY_VERIFIED', 'REFUTED', 'DISPUTED', 'UNVERIFIABLE', 'NOT_CHECKED'];
+const IMPACT_DIRECTIONS = ['POSITIVE', 'NEGATIVE', 'NEUTRAL', 'MIXED', 'UNKNOWN'];
 
 /**
  * 投资关注事件控制器
@@ -24,6 +26,10 @@ export const investmentEventController = {
         status: c.req.query('status') as InvestmentEventListQuery['status'],
         level: c.req.query('level') as InvestmentEventListQuery['level'],
         aiEvalStatus: c.req.query('aiEvalStatus') as InvestmentEventListQuery['aiEvalStatus'],
+        factStatus: c.req.query('factStatus') as InvestmentEventListQuery['factStatus'],
+        impactDirection: c.req.query('impactDirection') as InvestmentEventListQuery['impactDirection'],
+        sector: c.req.query('sector') || undefined,
+        effectiveDate: c.req.query('effectiveDate') || undefined,
       };
       if (query.status && !EVENT_STATUSES.includes(query.status)) {
         return c.json(fail(1001, 'status 参数无效'));
@@ -33,6 +39,15 @@ export const investmentEventController = {
       }
       if (query.aiEvalStatus && !AI_EVAL_STATUSES.includes(query.aiEvalStatus)) {
         return c.json(fail(1001, 'aiEvalStatus 参数无效'));
+      }
+      if (query.factStatus && !FACT_STATUSES.includes(query.factStatus)) {
+        return c.json(fail(1001, 'factStatus 参数无效'));
+      }
+      if (query.impactDirection && !IMPACT_DIRECTIONS.includes(query.impactDirection)) {
+        return c.json(fail(1001, 'impactDirection 参数无效'));
+      }
+      if (query.effectiveDate && !/^\d{4}-\d{2}-\d{2}$/.test(query.effectiveDate)) {
+        return c.json(fail(1001, 'effectiveDate 参数无效（需 YYYY-MM-DD）'));
       }
       const result = await investmentEventService.getList(userId, query);
       return c.json(success(result));
@@ -146,13 +161,70 @@ export const investmentEventController = {
     }
   },
 
+  /** GET /api/v1/investment/events/:id/analyses */
+  async getAnalyses(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const id = parseInt(c.req.param('id'), 10);
+      if (!id) return c.json(fail(1001, 'id 参数无效'));
+      const list = await investmentEventService.getAnalyses(userId, id);
+      if (!list) return c.json(fail(4004, '关注事件不存在'));
+      return c.json(success(list));
+    } catch (error: any) {
+      logger.error('查询事件分析版本失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** GET /api/v1/investment/events/:id/analyses/:versionId */
+  async getAnalysisVersion(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const id = parseInt(c.req.param('id'), 10);
+      const versionId = parseInt(c.req.param('versionId'), 10);
+      if (!id || !versionId) return c.json(fail(1001, 'id/versionId 参数无效'));
+      const version = await investmentEventService.getAnalysisVersion(userId, id, versionId);
+      if (!version) return c.json(fail(4004, '分析版本不存在'));
+      return c.json(success(version));
+    } catch (error: any) {
+      logger.error('查询事件分析版本详情失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** PUT /api/v1/investment/events/:id/impact-assessment */
+  async applyImpactAssessment(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const id = parseInt(c.req.param('id'), 10);
+      if (!id) return c.json(fail(1001, 'id 参数无效'));
+      const body = await c.req.json();
+      const result = await investmentEventService.applyImpactCorrection(userId, id, body || {});
+      return c.json(success(result, '影响评估已修正'));
+    } catch (error: any) {
+      const msg = error?.message || '服务器内部错误';
+      logger.warn('人工修正影响评估失败:', msg);
+      if (/日期|参数|格式|最多/.test(msg)) return c.json(fail(1001, msg));
+      if (/不存在/.test(msg)) return c.json(fail(4004, msg));
+      if (/尚无分析版本|无法人工修正/.test(msg)) return c.json(fail(2001, msg));
+      return c.json(fail(5000, msg));
+    }
+  },
+
   /** POST /api/v1/investment/events/:id/ai-eval */
   async aiEval(c: Context) {
     try {
       const userId = getCurrentUserId(c);
       const id = parseInt(c.req.param('id'), 10);
       if (!id) return c.json(fail(1001, 'id 参数无效'));
-      const result = await investmentEventService.triggerAiEval(id, userId);
+      let preserveManualPeriod = true;
+      try {
+        const body = await c.req.json();
+        if (body && body.preserveManualPeriod !== undefined) {
+          preserveManualPeriod = body.preserveManualPeriod !== false;
+        }
+      } catch { /* 空 body 使用默认值 */ }
+      const result = await investmentEventService.triggerAiEval(id, userId, { preserveManualPeriod });
       return c.json(success(result, 'AI 评估已启动'));
     } catch (error: any) {
       logger.error('关注事件 AI 评估失败:', error.message);

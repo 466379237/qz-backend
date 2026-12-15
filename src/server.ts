@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import './config/timezone.js';
 import { serve } from '@hono/node-server';
 import app from './app.js';
 import { initDatabase } from './config/database.js';

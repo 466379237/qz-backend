@@ -19,6 +19,7 @@ COPY tsconfig.json ./
 # 环境变量
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV TZ=Asia/Shanghai
 
 EXPOSE 3000
 

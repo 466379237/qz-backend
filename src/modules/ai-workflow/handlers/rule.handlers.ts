@@ -52,6 +52,8 @@ import { approvalPayloadHandler } from './approvalPayload.handler.js';
 import { holdingChangeDirectionHandler } from './holdingChange.handlers.js';
 import { holdingReconcileCheckHandler } from './holdingReconcile.handler.js';
 import { newTradeInquiryPromptHandler } from './newTradeInquiry.handler.js';
+import { techPatternFinalizeHandler, techPatternJudgeHandler } from './techPattern.handlers.js';
+import { investmentEventReviewScreenNormalizeHandler } from './investmentEventReview.handlers.js';
 
 /**
  * rule 节点 handler 白名单注册表（拆解 T17~T20）
@@ -109,6 +111,9 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** M1 投资事件解读：解析归一化 + 权威行情补齐（不写库，落库留在 service） */
   investmentEventNormalize: investmentEventNormalizeHandler,
+
+  /** 复盘事件语义筛选：校验模型返回的事件/板块 ID 并补齐未返回项（不写库） */
+  investmentEventReviewScreenNormalize: investmentEventReviewScreenNormalizeHandler,
 
   /** M1 定时 AI 盯盘：校验 service 预先组装的 userInput 与模板（不取数、不写库） */
   scheduledAiWatchBuildContext: scheduledAiWatchBuildContextHandler,
@@ -193,6 +198,12 @@ export const RULE_HANDLERS: Record<string, NodeHandler> = {
 
   /** 新增交易询问：按对账差额生成总结与回复示例（只读、0 LLM） */
   newTradeInquiryPrompt: newTradeInquiryPromptHandler,
+
+  /** 通用技术面判断：取日K + 筹码代理 + 指标，输出洗盘结构/破位有效性/洗盘结束五维（只读） */
+  techPatternJudge: techPatternJudgeHandler,
+
+  /** 通用技术面判断：权威字段以 rule 为准，仅合并 LLM 叙述（只读） */
+  techPatternFinalize: techPatternFinalizeHandler,
 };
 
 /**
@@ -207,6 +218,7 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   stockEvalBuildContext: [],
   investmentEventBuildContext: [],
   investmentEventNormalize: [],
+  investmentEventReviewScreenNormalize: [],
   scheduledAiWatchBuildContext: [],
   scheduledAiWatchNormalize: [],
   weeklyReviewBuildContext: [],
@@ -235,6 +247,8 @@ export const RULE_HANDLER_CONFIG_KEYS: Record<string, readonly string[]> = {
   holdingChangeDirection: [],
   holdingReconcileCheck: [],
   newTradeInquiryPrompt: [],
+  techPatternJudge: [],
+  techPatternFinalize: [],
   placeholderSanitize: ['onPlaceholder', 'maxRedo'],
   stockEvalDataGuard: ['required', 'maxAttempts', 'onIncomplete'],
   outputContractValidate: [
@@ -259,6 +273,7 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   outputContractValidate: '业务输出契约校验：必填/类型/枚举/数组长度/战法维度/持仓口径，失败精确到字段路径',
   investmentEventBuildContext: '投资事件解读：透传 runAiEval 预先拼好的提示词（不取数、不写库）',
   investmentEventNormalize: '投资事件解读：解析归一化 + 权威行情补齐（不写库，落库留在 service）',
+  investmentEventReviewScreenNormalize: '复盘事件语义筛选：校验模型返回的事件/板块 ID 并补齐未返回候选（不写库）',
   scheduledAiWatchBuildContext: '定时 AI 盯盘：校验 service 预先组装的 userInput 与模板（不取数、不写库）',
   scheduledAiWatchNormalize: '定时 AI 盯盘：把 LLM 结果整理成 scheduled_ai_runs 落库字段（不写库）',
   weeklyReviewBuildContext: '热点周度复盘：校验 service 预先组装的提示词与 mode/model id（不取数、不写库）',
@@ -287,6 +302,8 @@ export const RULE_HANDLER_DESCRIPTIONS: Record<string, string> = {
   holdingChangeDirection: '持股变动：按净变动正负判断正T/反T，并组装做T 首腿草稿（不取数、不写库）',
   holdingReconcileCheck: '持仓做T对账：上一快照 + 当日正T买入 - 反T卖出 = 最新持股，输出实时性/完整性/依赖/异常检查项与风险等级（只读）',
   newTradeInquiryPrompt: '新增交易询问：按对账差额生成净变动总结与「做几笔」回复示例（只读、0 LLM）',
+  techPatternJudge: '通用技术面判断：取日K + 筹码代理 + MACD/BOLL/均线，判定洗盘结构（箱体/下降三角/上升三角/收敛三角）、破位有效性、洗盘结束五维信号（只读、不写库）',
+  techPatternFinalize: '通用技术面判断：权威字段（阶段/结构/破位/五维）以规则结果为准，仅合并 LLM 的结论/证据/风险叙述（只读）',
 };
 
 export function getRuleHandler(handlerKey: string): NodeHandler | undefined {

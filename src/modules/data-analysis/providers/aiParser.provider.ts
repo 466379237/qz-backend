@@ -2,6 +2,7 @@ import axios from 'axios';
 import { CONFIG } from '../../../config/index.js';
 import { logger } from '../../../utils/logger.js';
 import { aiModelService } from './aiModel.provider.js';
+import { startLlmCall } from '../../../services/llmCallLog.service.js';
 
 /**
  * AI解析结果类型
@@ -83,18 +84,25 @@ export class AiParserService {
    * @param llmConfig 运行时模型配置（默认模型）
    */
   private async callLlmApi(prompt: string, llmConfig: ResolvedLlmConfig): Promise<string> {
+    const requestBody = {
+      model: llmConfig.model,
+      messages: [
+        { role: 'system', content: this.buildSystemPrompt() },
+        { role: 'user', content: prompt },
+      ],
+      temperature: 0.1,
+      max_tokens: 500,
+    };
+    const log = startLlmCall({
+      scene: 'AI_PARSER',
+      model: llmConfig.model,
+      apiUrl: llmConfig.apiUrl,
+      request: requestBody,
+    });
     try {
       const response = await axios.post(
         llmConfig.apiUrl,
-        {
-          model: llmConfig.model,
-          messages: [
-            { role: 'system', content: this.buildSystemPrompt() },
-            { role: 'user', content: prompt },
-          ],
-          temperature: 0.1,
-          max_tokens: 500,
-        },
+        requestBody,
         {
           headers: {
             'Authorization': `Bearer ${llmConfig.apiKey}`,
@@ -103,8 +111,20 @@ export class AiParserService {
           timeout: llmConfig.timeout,
         }
       );
+      log.success({
+        httpStatus: response.status,
+        usage: response.data?.usage
+          ? {
+              promptTokens: response.data.usage.prompt_tokens,
+              completionTokens: response.data.usage.completion_tokens,
+              totalTokens: response.data.usage.total_tokens,
+            }
+          : undefined,
+        response: response.data,
+      });
       return response.data?.choices?.[0]?.message?.content || '';
     } catch (error: any) {
+      log.failure(error);
       logger.error('LLM API 调用失败:', error.message);
       throw new Error(`LLM API 调用失败: ${error.message}`);
     }

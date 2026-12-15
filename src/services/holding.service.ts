@@ -4,6 +4,7 @@ import { trades, stockPrices, holdingSnapshots, tradingRounds, stockPool, cleare
 import { tradingRoundService } from './tradingRound.service.js';
 import { stockPoolService } from './stockPool.service.js';
 import type { HoldingView, HoldingDetail, SourceStatsItem, ReviewHoldingInfo } from '../types/index.js';
+import { toBeijingIso } from '../config/timezone.js';
 
 /**
  * 持仓计算服务 — 基于交易记录实时计算持仓，集成止损判断
@@ -332,7 +333,7 @@ export class HoldingService {
     if (!h) return null;
 
     return {
-      reviewTime: h.reviewTime.toISOString(),
+      reviewTime: toBeijingIso(h.reviewTime),
       reviewTitle: h.reviewTitle,
       quantity: h.quantity,
       costPrice: h.costPrice != null ? parseFloat(h.costPrice as any) : null,

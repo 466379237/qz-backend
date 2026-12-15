@@ -4,6 +4,7 @@ import mysql from 'mysql2/promise';
 import * as schema from '../db/schema.js';
 import { CONFIG } from './index.js';
 import { logger } from '../utils/logger.js';
+import '../config/timezone.js';
 
 /**
  * Drizzle ORM 数据库连接
@@ -25,17 +26,14 @@ export async function initDatabase() {
       charset: 'utf8mb4', // 显式指定连接字符集，避免因MySQL默认连接编码(latin1)导致中文字符乱码
     });
     /**
-     * 时间口径统一走 UTC。
+     * DATETIME 字面值与 DB 默认时间统一为北京时间。
      *
-     * drizzle 的 datetime 列写入时按 toISOString（UTC）落库，而 DB 侧
-     * DEFAULT CURRENT_TIMESTAMP 用的是会话时区（本地 +08），同一列里会混着两种口径。
-     * 这里把每个新连接的会话时区切成 UTC，让 DB 默认值也写 UTC。
-     *
-     * 注意：不要给连接加 timezone:'Z' —— 那会让 DATE 列的参数（如交易日）按 UTC 格式化，
-     * 本地零点会变成前一天 16:00，交易日整体前移一天。会话时区对 DATETIME/DATE 字面量无影响。
+     * ORM 的 Date 模式 DATETIME 已在 db/beijing-datetime.ts 显式按 +08 编解码；
+     * 这里再把 MySQL 会话切到 +08，保证 NOW()/CURDATE()/CURRENT_TIMESTAMP 同口径。
+     * DATE 日历日仍按字符串使用，不能在业务层额外加 8 小时。
      */
     pool.on('connection', (connection) => {
-      connection.query("SET time_zone = '+00:00'");
+      connection.query("SET time_zone = '+08:00'");
     });
 
     db = drizzle(pool, { schema, mode: 'default' });

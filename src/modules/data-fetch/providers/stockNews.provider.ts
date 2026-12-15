@@ -275,6 +275,68 @@ export class StockNewsService {
   }
 
   /**
+   * 通用资讯检索（供事件证据/历史案例等任意查询词使用）
+   * 复用妙想 /news-search 通道与来源黑名单；返回归一化后的资讯条目。
+   * 失败不抛异常，返回 { ok:false, error }，由调用方决定降级。
+   */
+  async searchNewsByQuery(params: {
+    query: string;
+    maxItems?: number;
+    startDate?: string;
+    endDate?: string;
+  }): Promise<{
+    ok: boolean;
+    items: Array<{ title: string; date: string | null; content: string; institution: string; informationType: string; sourceUrl: string | null }>;
+    error?: string;
+    costMs: number;
+  }> {
+    const query = String(params.query || '').trim();
+    const started = Date.now();
+    if (!query) return { ok: false, items: [], error: 'EMPTY_QUERY', costMs: 0 };
+    const apiKey = this.getApiKey();
+    if (!apiKey) return { ok: false, items: [], error: 'MX_NOT_CONFIGURED', costMs: 0 };
+    const maxItems = Math.min(30, Math.max(1, Number(params.maxItems ?? 10) || 10));
+    try {
+      const { data, costMs } = await this.mxNewsSearch(query);
+      const llm = data?.data?.data?.llmSearchResponse;
+      const rawItems: MxNewsItem[] = Array.isArray(llm?.data) ? llm.data : [];
+      const rules = await loadNewsSourceRules();
+      const seen = new Set<string>();
+      const items: Array<{ title: string; date: string | null; content: string; institution: string; informationType: string; sourceUrl: string | null }> = [];
+      for (const raw of rawItems) {
+        const title = String(raw.title ?? '').trim();
+        if (!title) continue;
+        const date = normalizeDate(raw.date) ?? normalizeDate(title);
+        if (params.startDate && date && date < params.startDate) continue;
+        if (params.endDate && date && date > params.endDate) continue;
+        const sourceUrl = String(raw.jumpUrl ?? raw.sourceUrl ?? raw.url ?? '').trim() || null;
+        const domain = extractDomain(sourceUrl);
+        if (domain && rules.blacklist.size > 0 && hitRules(rules.blacklist, domain)) continue;
+        const dedupKey = `${date || ''}|${normalizeTitleForDedup(title)}`;
+        if (!dedupKey.endsWith('|') && seen.has(dedupKey)) continue;
+        if (!dedupKey.endsWith('|')) seen.add(dedupKey);
+        items.push({
+          title,
+          date,
+          content: String(raw.content ?? '').trim(),
+          institution: String(raw.insName ?? '').trim(),
+          informationType: String(raw.informationType ?? '').trim().toUpperCase(),
+          sourceUrl,
+        });
+      }
+      items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      return { ok: true, items: items.slice(0, maxItems), costMs };
+    } catch (error: any) {
+      const msg = String(error?.message || error || 'MX_ERROR');
+      let errorCode = 'MX_ERROR';
+      if (/HTTP\s+(\d+)/i.test(msg)) errorCode = `MX_HTTP_${msg.match(/HTTP\s+(\d+)/i)?.[1] || 'ERR'}`;
+      else if (/timeout|aborted|timeout/i.test(msg)) errorCode = 'MX_TIMEOUT';
+      logger.warn(`stockNews 通用资讯检索失败 query=${query.slice(0, 80)}: ${msg}`);
+      return { ok: false, items: [], error: errorCode, costMs: Date.now() - started };
+    }
+  }
+
+  /**
    * 查询某只股票近 N 天的公告和重要事件
    * @param stockCode 6 位股票代码
    * @param days 近 N 天，默认 3

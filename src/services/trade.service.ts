@@ -1,5 +1,6 @@
 import { eq, and, like, gte, lte, desc, asc, count, isNull, sql } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
+import { toBeijingDateKey } from '../config/timezone.js';
 import { getDb } from '../config/database.js';
 import { trades, stockPool, watchlist } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
@@ -177,7 +178,7 @@ export class TradeService {
    */
   async getTodayTrades(userId: number) {
     const db = getDb();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = toBeijingDateKey(new Date());
     const conditions = [
       eq(trades.userId, userId),
       isNull(trades.deletedAt),

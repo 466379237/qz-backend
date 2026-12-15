@@ -51,6 +51,11 @@ async function main(): Promise<void> {
       try {
         await connection.execute(stmt);
       } catch (error: any) {
+        // 幂等重跑：列/索引/表已存在视为已落地，继续执行后续语句（与 migrate.ts 历史口径一致）
+        if ([1050, 1060, 1061].includes(Number(error?.errno))) {
+          console.log(`  ↷ 第 ${index} 条跳过（已存在 errno=${error.errno}）`);
+          continue;
+        }
         console.error(`  ❌ 第 ${index} 条失败: ${error?.sqlMessage ?? error?.message}`);
         console.error(`     语句片段: ${stmt.slice(0, 160).replace(/\s+/g, ' ')}...`);
         throw error;

@@ -20,7 +20,8 @@ import {
   SECURITY_TYPE_FOCUS,
 } from '../../../../utils/securityType.js';
 import { MissingQuoteError, type MissingQuoteItem } from '../../../../utils/missingQuoteError.js';
-import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto } from '../../../../types/index.js';
+import type { CreateReviewDto, UpdateReviewDto, SavePersonalReviewsDto, ReviewEventItem } from '../../../../types/index.js';
+import { investmentEventReviewService } from '../../../../services/investmentEventReview.service.js';
 import { dataFetch } from '../../../data-fetch/index.js';
 import { stockHolderService } from '../../../data-fetch/providers/stockHolder.provider.js';
 import { stockMarginService } from '../../../data-fetch/providers/stockMargin.provider.js';
@@ -43,6 +44,13 @@ import { investmentEventService } from '../../../../services/investmentEvent.ser
 import { memosService } from '../../../../services/memos.service.js';
 import { buildMemoContextBlock } from '../../../ai-workflow/reviewMemoContext.js';
 import { watchlistService } from '../../../../services/watchlist.service.js';
+import {
+  getLatestMap,
+  isCheckFreshForNow,
+  markSuccess,
+  parseReusableResult,
+  type StockCheckLatestRow,
+} from '../../../../services/stockCheckLatest.service.js';
 import { watchlistParamRefreshService } from '../../../../services/watchlistParamRefresh.service.js';
 import { stopLossWatchService } from '../../../../services/stopLossWatch.service.js';
 import { strategyIndicatorService, type EnabledStrategyMeta, type StrategySignals } from '../strategyIndicator.provider.js';
@@ -380,6 +388,15 @@ export class ReviewService {
    * - ETF：etf_ai_mode_id → 回退股票链
    * - CB：cb_ai_mode_id → 回退股票链
    */
+  /** 对外暴露复盘事件筛选所需的智能体/模型配置（STOCK 复盘模式 + 默认模型） */
+  async resolveReviewAiConfig(): Promise<{ modeId: number; modelId: number }> {
+    const mode = await this.resolveAiReviewModeByType('STOCK', { requireEnabled: true });
+    if (!mode) throw new Error('未配置复盘智能体，请先在常用设置中选择启用中的智能体');
+    const model = await aiModelService.getDefaultEnabled();
+    if (!model) throw new Error('未配置可用的AI模型，请先在AI模型页配置');
+    return { modeId: Number(mode.id), modelId: Number(model.id) };
+  }
+
   private async resolveAiReviewModeByType(
     type: 'STOCK' | 'ETF' | 'CB' = 'STOCK',
     options?: { requireEnabled?: boolean },
@@ -2136,7 +2153,7 @@ export class ReviewService {
    * 执行 AI 复盘：先总览，再按个人复盘顺序逐股串行；每步最多重试 20 次
    * 边跑边落库；已有总览/个股 AI 时续跑跳过（completeReview 默认续跑）
    */
-  private async runAiAnalysis(userId: number, reviewId: number) {
+  private async runAiAnalysis(userId: number, reviewId: number, opts?: { force?: boolean }) {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) {
       throw new Error('复盘记录不存在');
@@ -2184,11 +2201,30 @@ export class ReviewService {
       usedAiModes.unshift({ type: 'STOCK', id: mode.id, modeName: mode.modeName });
     }
 
+    let reviewEventContext: any = existing.eventContext || null;
+    let stockEventMap = new Map<string, ReviewEventItem[]>();
+    let overviewEventBlock = '';
+    // 复盘事件上下文：一次构建/复用快照，总览与逐股共用（失败不阻断复盘）
+    try {
+      const prepared = await investmentEventReviewService.prepareForAi({
+        userId,
+        reviewId,
+        view: 'AS_OF',
+        aiConfig: { modeId: Number(mode.id), modelId: Number(model?.id || 0) },
+      });
+      if (prepared.context) reviewEventContext = prepared.context;
+      stockEventMap = prepared.stockEventMap;
+      overviewEventBlock = prepared.overviewBlock;
+    } catch (eventCtxError: any) {
+      logger.warn(`[ai-review] 事件上下文准备失败（不阻断复盘）: reviewId=${reviewId}, ${eventCtxError?.message || eventCtxError}`);
+    }
+
     const buildResult = (progress: AiReviewProgress) => ({
       summary,
       overallAnalysis,
       eventReview,
       memoRefs,
+      eventContext: reviewEventContext,
       suggestions,
       stocks,
       usedAiMode,
@@ -2228,13 +2264,6 @@ export class ReviewService {
             }),
           );
 
-          // 关联事件分析上下文（本次复盘全部持股去重）
-          const overallEventsContext = await this.buildEventsContext(
-            userId,
-            holdings.map((h) => h.stockCode),
-          );
-          // 关注事件复盘上下文（用户全部关注中的事件，不限持仓股关联）
-          const followingEventsContext = await this.buildFollowingEventsContext(userId);
           // 本次相关备忘：命中复盘日期 + 持仓股/持仓板块的备忘（legacy 与工作流共用同一份数据）
           const relatedMemos = await this.listReviewMemos(userId, holdings, tradeDateHint);
           memoRefs = relatedMemos.map((memo) => this.toMemoRef(memo));
@@ -2244,7 +2273,7 @@ export class ReviewService {
             '【输出 JSON 顶层字段】summary、overallAnalysis、eventReview、suggestions；stocks 必须为 []。',
             // 结构化行情适合度：驱动系统主题色（后端在复盘完成时按此结论切换正常/轻松/警戒）
             '【行情适合度】summary 必须额外输出 marketSuitability（仅取 SUITABLE=适合投资 / NEUTRAL=中性观望 / UNSUITABLE=不适合投资）与 marketSuitabilityReason（≤50字，结合大盘环境、板块强弱与持仓风险说明理由）。',
-            'eventReview 为数组：对输入【关注事件】逐条复盘，每项 { "title": "<事件标题，须与输入一致>", "review": "<复盘评估：事件当前进展判断 + 对持仓操作的影响与建议，≤80字>" }；无【关注事件】输入时 eventReview 输出 []。',
+            'eventReview 为数组：对输入【本次纳入事件】逐条复盘，每项 { "title": "<事件标题，须与输入一致>", "review": "<复盘评估：事件当前进展判断 + 对持仓操作的影响与建议，≤80字>" }；无【本次纳入事件】输入时 eventReview 输出 []。',
             '【权威行情｜price/changePct/volume/dataDate 禁止编造假日期】',
             '代码 | 名称 | 数量 | 成本价 | 现价',
             ...holdings.map((h) => this.buildHoldingAuthorityLine(h)),
@@ -2252,8 +2281,7 @@ export class ReviewService {
             // 大盘环境 + 今日板块涨幅榜（总览视角：结合大盘/板块强弱评估整体持仓状态）
             await this.buildMarketContextBlock(),
             hotspotSnapshotService.buildTodaySectorRankCompact() ?? '',
-            overallEventsContext,
-            followingEventsContext,
+            overviewEventBlock,
           ].filter(Boolean).join('\n');
 
           // M3 第 1 条：总览是单次聚合调用（非 1+N），灰度命中走工作流，否则原路径
@@ -2321,6 +2349,11 @@ export class ReviewService {
 
       // 先收集待复盘项（跳过已有 aiAnalysis 的续跑项），并一次性补齐 usedAiModes 快照。
       // 关态串行路径与开态 batch 扇出共用这份 pending，保证「哪些股要跑」的判定只有一处。
+      // 当天 15:00 后已成功检查过的股票：复用结果，跳过重复 LLM；手动“重新生成”传 force=true 时忽略
+      const reviewLatestMap = opts?.force
+        ? new Map<string, StockCheckLatestRow>()
+        : await getLatestMap(userId, 'REVIEW_STOCK', holdings.map((h) => h.stockCode));
+      let reusedStockCount = 0;
       const pending: Array<{ index: number; h: AiHoldingRow; type: string; typeMode: any }> = [];
       for (let i = 0; i < holdings.length; i++) {
         const h = holdings[i];
@@ -2350,7 +2383,24 @@ export class ReviewService {
           continue;
         }
 
+        // 当天最新复用：写回当前复盘（新复盘也能看到结果），不再进入 pending
+        const latestRow = reviewLatestMap.get(code);
+        const reusable = parseReusableResult(latestRow);
+        if (!opts?.force && latestRow && isCheckFreshForNow(latestRow.validDate) && reusable) {
+          await this.applyReusedReviewStock(h, reusable);
+          const reusedIdx = stocks.findIndex((s) => String(s?.code) === code);
+          if (reusedIdx >= 0) stocks[reusedIdx] = reusable;
+          else stocks.push(reusable);
+          reusedStockCount += 1;
+          continue;
+        }
+
         pending.push({ index: i, h, type, typeMode });
+      }
+      if (reusedStockCount > 0) {
+        logger.info(
+          `[ai-review] 复用当天逐股结果: reviewId=${reviewId}, 复用${reusedStockCount}只, 待复盘${pending.length}只`,
+        );
       }
 
       // 单项失败记录（结构化 aiOutcome）；无失败时不写入结果，保持结构键一致
@@ -2366,6 +2416,7 @@ export class ReviewService {
           enabledStrategyMetas,
           summaryHint,
           tradeDateHint,
+          stockEventMap,
         })
         : [];
 
@@ -2488,7 +2539,7 @@ export class ReviewService {
    * 异步执行：先落"总览进行中"进度（保留已有结果）后立即返回，
    * 前端轮询 aiReviewResult.progress 展示进度；失败态落库后可再次重试
    */
-  async completeReview(userId: number, id: number) {
+  async completeReview(userId: number, id: number, opts?: { force?: boolean }) {
     const review = await this.getReviewById(userId, id);
     if (!review) {
       throw new Error('复盘记录不存在');
@@ -2509,7 +2560,7 @@ export class ReviewService {
       },
     });
     // fire-and-forget：runAiAnalysis 内部失败会落库 phase='failed' 供前端重试，这里仅记日志
-    this.runAiAnalysis(userId, id).catch((error: any) => {
+    this.runAiAnalysis(userId, id, opts).catch((error: any) => {
       logger.warn(`续跑AI分析失败(后台): reviewId=${id}, error=${error.message}`);
     });
     return this.getReviewById(userId, id);
@@ -2535,8 +2586,10 @@ export class ReviewService {
     enabledStrategyMetas: EnabledStrategyMeta[];
     summaryHint: string;
     tradeDateHint: string;
+    stockEventMap?: Map<string, ReviewEventItem[]>;
   }): Promise<Array<{ index: number; ok: boolean; matched?: any; failure?: AiOutcome }>> {
     const { userId, reviewId, pending, model, enabledStrategyMetas, summaryHint, tradeDateHint } = params;
+    const stockEventMap = params.stockEventMap || new Map<string, ReviewEventItem[]>();
 
     const results: Array<{ index: number; ok: boolean; matched?: any; failure?: AiOutcome }> = [];
     const prepared: Array<{
@@ -2564,6 +2617,7 @@ export class ReviewService {
           summaryHint,
           tradeDateHint,
           holderTrend,
+          screenedStockEvents: stockEventMap.get(String(p.h.stockCode || '')) || [],
         });
         prepared.push({
           index: p.index,
@@ -2667,6 +2721,14 @@ export class ReviewService {
             holderTrend: p.holderTrend,
           });
           results.push({ index: p.index, ok: true, matched: finalMatched });
+          // 成功才登记「当天最新检查」：失败不写，保证可重试
+          await markSuccess({
+            userId,
+            scene: 'REVIEW_STOCK',
+            stockCode: p.h.stockCode,
+            result: finalMatched,
+            runId: outcome?.runId ?? null,
+          });
         } catch (error: any) {
           results.push({
             index: p.index,
@@ -2711,13 +2773,14 @@ export class ReviewService {
     summaryHint: string;
     tradeDateHint: string;
     holderTrend: Awaited<ReturnType<typeof stockHolderService.getHolderTrend>> | null;
+    screenedStockEvents?: ReviewEventItem[];
   }): Promise<{ prompt: string; indicator: { text: string; signals: StrategySignals | null } }> {
     const { userId, reviewId, h, type, enabledStrategyMetas, summaryHint, tradeDateHint, holderTrend } = params;
     const code = String(h.stockCode || '');
     const strategyKeyList = enabledStrategyMetas.map((s) => s.strategyKey).join('|');
 
-    // 关联事件分析上下文（当前标的）
-    const stockEventsContext = await this.buildEventsContext(userId, [code]);
+    // 关联事件分析上下文（当前标的，使用复盘统一筛选后的纳入事件）
+    const stockEventsContext = investmentEventReviewService.formatStockEventContextBlock(params.screenedStockEvents || []);
     // 技术指标权威快照（功能维度 + 战法维度，先获取日K再计算后注入，禁止模型编造指标）
     const indicator = await this.buildIndicatorAuthorityBlock(code, userId, h, enabledStrategyMetas);
     const indicatorBlock = indicator.text;
@@ -2891,12 +2954,30 @@ export class ReviewService {
   }
 
   /**
+   * 复用当天逐股结果：把快照写回当前复盘的 review_holdings（只回填 AI 字段）。
+   * 新复盘也能看到当天已有结论，避免“跳过但页面空白”。
+   */
+  private async applyReusedReviewStock(h: AiHoldingRow, matched: any): Promise<void> {
+    const db = getDb();
+    await db
+      .update(reviewHoldings)
+      .set({
+        aiAnalysis: matched?.assessment ?? null,
+        aiSuggestion: matched?.advice ?? null,
+        updatedAt: new Date(),
+      })
+      .where(eq(reviewHoldings.id, h.id));
+    h.aiAnalysis = matched?.assessment ?? null;
+    h.aiSuggestion = matched?.advice ?? null;
+  }
+
+  /**
    * 单只个股手动 AI 分析（同步等待，前端按钮 loading）
    * 仅重算目标持股：先生成该股 AI 分析并写回 review_holdings，
    * 再 upsert 到 aiReviewResult.stocks（保留原 summary/overallAnalysis/eventReview/suggestions/usedAiModes/progress），
    * 最后返回完整复盘详情供前端合并刷新。
    */
-  async runSingleHoldingAi(userId: number, reviewId: number, holdingId: number) {
+  async runSingleHoldingAi(userId: number, reviewId: number, holdingId: number, opts?: { force?: boolean }) {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) {
       throw new Error('复盘记录不存在');
@@ -2936,23 +3017,44 @@ export class ReviewService {
     const type = classifySecurityType(String(h.stockCode || ''), h.stockName);
     const typeMode = modesByType[type] || modesByType.STOCK || mode;
 
-    // 单股 AI 分析同样走 review_stock_v1（单元素扇出），不再直连大模型
-    const results = await this.runStockReviewViaWorkflow({
-      userId,
-      reviewId,
-      pending: [{ index: 0, h, type, typeMode }],
-      model,
-      enabledStrategyMetas,
-      summaryHint,
-      tradeDateHint,
-    });
-    const hit = results[0];
-    if (!hit || !hit.ok || !hit.matched) {
-      const failure = hit?.failure && hit.failure.status === 'FAILED' ? hit.failure : null;
-      throw new Error(failure?.message || '单股 AI 分析失败');
+    // 当天 15:00 后已成功检查过：复用快照直接写回，不再调用 LLM（手动“重新分析”传 force=true 时忽略）
+    let matched: any = null;
+    if (!opts?.force) {
+      const latestMap = await getLatestMap(userId, 'REVIEW_STOCK', [h.stockCode]);
+      const latestRow = latestMap.get(String(h.stockCode));
+      const reusable = parseReusableResult(latestRow);
+      if (latestRow && isCheckFreshForNow(latestRow.validDate) && reusable) {
+        await this.applyReusedReviewStock(h, reusable);
+        matched = reusable;
+        logger.info(`[ai-review] 单股复用当天结果: reviewId=${reviewId}, code=${h.stockCode}`);
+      }
+    }
+
+    if (!matched) {
+      // 单股 AI 分析同样走 review_stock_v1（单元素扇出），不再直连大模型
+      const stockEvents = await investmentEventReviewService
+        .getStockEventsForReview(userId, reviewId, String(h.stockCode || ''), 'AS_OF')
+        .catch(() => []);
+      const singleStockEventMap = new Map<string, ReviewEventItem[]>();
+      singleStockEventMap.set(String(h.stockCode || ''), stockEvents);
+      const results = await this.runStockReviewViaWorkflow({
+        userId,
+        reviewId,
+        pending: [{ index: 0, h, type, typeMode }],
+        model,
+        enabledStrategyMetas,
+        summaryHint,
+        tradeDateHint,
+        stockEventMap: singleStockEventMap,
+      });
+      const hit = results[0];
+      if (!hit || !hit.ok || !hit.matched) {
+        const failure = hit?.failure && hit.failure.status === 'FAILED' ? hit.failure : null;
+        throw new Error(failure?.message || '单股 AI 分析失败');
+      }
+      matched = hit.matched;
     }
     const code = String(h.stockCode);
-    const matched = hit.matched;
 
     // upsert aiReviewResult.stocks（同 code 覆盖，供前端 buildCurrentAiAssessment 匹配展示）
     const stocks = Array.isArray(existing.stocks) ? [...existing.stocks] : [];
@@ -3521,7 +3623,7 @@ export class ReviewService {
    * DB 中的 AI_RUNNING 若进程内无任务，视为进程重启后的僵尸状态，先恢复（recoverZombieWatchlistCheck）再启动
    * 实际串行 AI 循环由 executeWatchlistPurchaseAiTask 在后台执行，进度边跑边写库，前端通过 GET 轮询
    */
-  async runWatchlistPurchaseCheckAi(userId: number, reviewId: number) {
+  async runWatchlistPurchaseCheckAi(userId: number, reviewId: number, opts?: { force?: boolean }) {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) throw new Error('复盘记录不存在');
 
@@ -3564,7 +3666,7 @@ export class ReviewService {
 
     // fire-and-forget：后台执行串行 AI，失败已在 execute 内落库兜底，这里仅记日志
     this.runningAiTasks.add(taskKey);
-    this.executeWatchlistPurchaseAiTask(reviewId, taskKey, [...check.items], userId)
+    this.executeWatchlistPurchaseAiTask(reviewId, taskKey, [...check.items], userId, opts?.force === true)
       .catch((error: any) => {
         logger.warn(`关注股购入检查 AI 后台任务异常: reviewId=${reviewId}, error=${error?.message || error}`);
       });
@@ -3578,6 +3680,7 @@ export class ReviewService {
     taskKey: string,
     items: WatchlistPurchaseCheckItem[],
     userId: number,
+    force = false,
   ) {
     let aiFatal: WatchlistPurchaseAiFatalError | null = null;
     try {
@@ -3585,7 +3688,7 @@ export class ReviewService {
       const retryIndexes = selectRetryIndexes(items);
       if (retryIndexes.length) {
         // 结果先回填到内存 items，由 finalize 统一落库，避免中途覆盖 scoreApplied/scoredWatchlistIds
-        aiFatal = await this.runWatchlistPurchaseViaWorkflow(reviewId, items, userId, retryIndexes);
+        aiFatal = await this.runWatchlistPurchaseViaWorkflow(reviewId, items, userId, retryIndexes, force);
       }
 
       // 全部成功才自动确认（CONFIRMED）并按 AI 建议计分；仍有失败则落 AI_DONE 供再次重试
@@ -3662,6 +3765,7 @@ export class ReviewService {
     items: WatchlistPurchaseCheckItem[],
     userId: number,
     targetIndexes?: number[],
+    force = false,
   ): Promise<WatchlistPurchaseAiFatalError | null> {
     const mode = await stockEvalService.resolveWatchlistPurchaseAiMode({ requireEnabled: true });
     const model = await stockEvalService.resolveWatchlistPurchaseAiModel();
@@ -3672,12 +3776,37 @@ export class ReviewService {
         .filter((i) => Number.isInteger(i) && i >= 0 && i < items.length),
     ));
 
+    // 当天 15:00 后已成功检查过的股票：跳过 LLM 并复用结果；手动“重新分析”传 force=true 时忽略
+    const latestMap = force
+      ? new Map<string, StockCheckLatestRow>()
+      : await getLatestMap(userId, 'WATCHLIST_PURCHASE', indexes.map((i) => items[i]?.stockCode));
+    const pendingIndexes: number[] = [];
+    let reusedCount = 0;
+    for (const i of indexes) {
+      const code = String(items[i]?.stockCode || '').trim();
+      const row = latestMap.get(code);
+      const reusable = parseReusableResult(row);
+      if (!force && row && isCheckFreshForNow(row.validDate) && reusable) {
+        // 复用当天结果：只回填 AI 字段，人工决策/备注保留当前复盘
+        this.applyWatchlistPurchaseEval(items, i, reusable);
+        reusedCount += 1;
+        continue;
+      }
+      pendingIndexes.push(i);
+    }
+    if (reusedCount > 0) {
+      logger.info(
+        `[ai-workflow] 关注股购入检查跳过已检查: reviewId=${reviewId}, 跳过${reusedCount}只, 待检查${pendingIndexes.length}只`,
+      );
+    }
+    if (pendingIndexes.length === 0) return null;
+
     // 逐项只读取数 + 拼装（与 legacy 同一函数）；prepared 留在本地用于结果还原与战法落库
     // 单只取数失败不终止整批：记为失败项，其余项继续扇出（与 LLM 单只失败的 continue 同语义）
     const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareWatchlistPurchaseWorkflowItem>> | null>
       = new Array(items.length).fill(null);
     const runnableIndexes: number[] = [];
-    for (const i of indexes) {
+    for (const i of pendingIndexes) {
       try {
         preparedList[i] = await stockEvalService.prepareWatchlistPurchaseWorkflowItem(items[i].stockCode, userId, mode);
         runnableIndexes.push(i);
@@ -3792,6 +3921,14 @@ export class ReviewService {
               runRaw.responseLog,
             );
             this.applyWatchlistPurchaseEval(items, i, evalResult.parsed);
+            // 成功才登记「当天最新检查」：失败不写，保证可重试
+            await markSuccess({
+              userId,
+              scene: 'WATCHLIST_PURCHASE',
+              stockCode: items[i].stockCode,
+              result: evalResult.parsed,
+              runId: outcome?.runId ?? null,
+            });
             await stockEvalService.persistWatchlistPurchaseSideEffects(userId, prepared.prepared);
           } catch (error: any) {
             markItemFailed(i, {
@@ -4338,7 +4475,7 @@ export class ReviewService {
    * DB 中的 AI_RUNNING 若进程内无任务，视为进程重启后的僵尸状态，先恢复（recoverZombieChannelCheck）再启动
    * 实际串行 AI 循环由 executeChannelHoldingAiTask 在后台执行，进度边跑边写库，前端通过 GET 轮询
    */
-  async runChannelHoldingCheckAi(userId: number, reviewId: number) {
+  async runChannelHoldingCheckAi(userId: number, reviewId: number, opts?: { force?: boolean }) {
     const review = await this.getReviewById(userId, reviewId);
     if (!review) throw new Error('复盘记录不存在');
 
@@ -4370,7 +4507,7 @@ export class ReviewService {
 
     // fire-and-forget：后台执行串行 AI，失败已在 execute 内落库兜底，这里仅记日志
     this.runningAiTasks.add(taskKey);
-    this.executeChannelHoldingAiTask(reviewId, taskKey, [...check.items], userId)
+    this.executeChannelHoldingAiTask(reviewId, taskKey, [...check.items], userId, opts?.force === true)
       .catch((error: any) => {
         logger.warn(`渠道商持仓检查 AI 后台任务异常: reviewId=${reviewId}, error=${error?.message || error}`);
       });
@@ -4448,6 +4585,7 @@ export class ReviewService {
     taskKey: string,
     items: ChannelHoldingCheckItem[],
     userId: number,
+    force = false,
   ) {
     // 本轮已完成股票的 AI 结果（stockId -> 更新项）。
     // 落库以 DB 持久化 items 为成员基准、按 stockId 覆盖 AI 字段：
@@ -4475,7 +4613,7 @@ export class ReviewService {
       });
     };
     try {
-      await this.runChannelHoldingViaWorkflow(reviewId, items, userId, resultsByStockId);
+      await this.runChannelHoldingViaWorkflow(reviewId, items, userId, resultsByStockId, force);
       // 批量聚合后一次落库：仍是同一行的同结构 JSON（行数不变，仅更新次数变少）
       await persistProgress('AI_RUNNING');
 
@@ -4497,27 +4635,43 @@ export class ReviewService {
     items: ChannelHoldingCheckItem[],
     userId: number,
     resultsByStockId: Map<number, ChannelHoldingCheckItem>,
+    force = false,
   ): Promise<void> {
     const mode = await stockEvalService.resolveChannelHoldingAiMode({ requireEnabled: true });
     const model = await stockEvalService.resolveChannelHoldingAiModel();
 
+    // 当天 15:00 后已成功检查过的股票：跳过 LLM 并复用结果；手动“重新分析”传 force=true 时忽略
+    const latestMap = force
+      ? new Map<string, StockCheckLatestRow>()
+      : await getLatestMap(userId, 'CHANNEL_HOLDING', items.map((it) => it.stockCode));
+    let reusedCount = 0;
+
     // 逐项只读取数 + 拼装（与 legacy 同一函数）；prepared 留在本地用于结果还原与战法落库
     // 单只取数失败不终止整批：记为 DATA_FETCH 失败项，其余项继续扇出
-    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareChannelHoldingWorkflowItem>> | null> = [];
+    const preparedList: Array<Awaited<ReturnType<typeof stockEvalService.prepareChannelHoldingWorkflowItem>> | null>
+      = new Array(items.length).fill(null);
     const runnableIndexes: number[] = [];
     for (let i = 0; i < items.length; i++) {
+      const code = String(items[i]?.stockCode || '').trim();
+      const row = latestMap.get(code);
+      const reusable = parseReusableResult(row);
+      if (!force && row && isCheckFreshForNow(row.validDate) && reusable) {
+        // 复用当天结果：只回填 AI 字段，人工决策/备注保留当前复盘
+        this.applyChannelHoldingEval(items, i, reusable);
+        resultsByStockId.set(Number(items[i].stockId), items[i]);
+        reusedCount += 1;
+        continue;
+      }
       try {
-        preparedList.push(
-          await stockEvalService.prepareChannelHoldingWorkflowItem(
-            items[i].stockCode,
-            items[i].channelName,
-            userId,
-            mode,
-          ),
+        preparedList[i] = await stockEvalService.prepareChannelHoldingWorkflowItem(
+          items[i].stockCode,
+          items[i].channelName,
+          userId,
+          mode,
         );
         runnableIndexes.push(i);
       } catch (error: any) {
-        preparedList.push(null);
+        preparedList[i] = null;
         logger.warn(
           `[ai-workflow] 渠道商持仓检查单只取数失败: reviewId=${reviewId}, code=${items[i].stockCode}, error=${error?.message || error}`,
         );
@@ -4529,7 +4683,12 @@ export class ReviewService {
         resultsByStockId.set(Number(items[i].stockId), items[i]);
       }
     }
-    // 全部取数失败：无可扇出项，已按失败项落库，直接返回（不回落，避免重复取数）
+    if (reusedCount > 0) {
+      logger.info(
+        `[ai-workflow] 渠道商持仓检查跳过已检查: reviewId=${reviewId}, 跳过${reusedCount}只, 待检查${runnableIndexes.length}只`,
+      );
+    }
+    // 全部取数失败/全部命中当天最新：无可扇出项，直接返回（不回落，避免重复取数）
     if (runnableIndexes.length === 0) return;
 
     let outcome: WorkflowRunOutcome | null = null;
@@ -4596,6 +4755,14 @@ export class ReviewService {
             runRaw.responseLog,
           );
           this.applyChannelHoldingEval(items, i, evalResult.parsed);
+          // 成功才登记「当天最新检查」：失败不写，保证可重试
+          await markSuccess({
+            userId,
+            scene: 'CHANNEL_HOLDING',
+            stockCode: items[i].stockCode,
+            result: evalResult.parsed,
+            runId: outcome?.runId ?? null,
+          });
           await stockEvalService.persistChannelHoldingSideEffects(userId, prepared.prepared);
         } catch (error: any) {
           logger.warn(

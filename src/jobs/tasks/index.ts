@@ -7,6 +7,7 @@ import { aiWorkflowWriteClaimsCleanupTask } from './aiWorkflowWriteClaimsCleanup
 import { aiWorkflowAuditCleanupTask } from './aiWorkflowAuditCleanup.task.js';
 import { marketDataRunCleanupTask } from './marketDataRunCleanup.task.js';
 import { watchlistParamRefreshTask } from './watchlistParamRefresh.task.js';
+import { llmCallLogCleanupTask } from './llmCallLogCleanup.task.js';
 
 /**
  * 调度任务注册表
@@ -23,4 +24,5 @@ export const SCHEDULER_TASKS: SchedulerTask[] = [
   aiWorkflowAuditCleanupTask,
   marketDataRunCleanupTask,
   watchlistParamRefreshTask,
+  llmCallLogCleanupTask,
 ];

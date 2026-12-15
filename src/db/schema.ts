@@ -1,26 +1,11 @@
-import { mysqlTable, bigint, varchar, text, mediumtext, longtext, datetime, decimal, int, boolean, mysqlEnum, date, json, index, unique, customType } from 'drizzle-orm/mysql-core';
+import { mysqlTable, bigint, varchar, text, mediumtext, longtext, decimal, int, boolean, mysqlEnum, date, json, index, unique } from 'drizzle-orm/mysql-core';
+import { beijingDateTime as datetime } from './beijing-datetime.js';
 
 /**
- * 本地时区 DATETIME 列（仅用于由代码写入 Date 的执行时间字段）
- *
- * 背景：Drizzle 内置 datetime 会把 JS Date 序列化成 UTC 字符串（toISOString），
- * 而本项目其余时间（created_at / 审计 created_at 等）由 MySQL CURRENT_TIMESTAMP
- * 按数据库本地时区（+08:00）写入。两者混用会让 started_at/finished_at 比 created_at 早 8 小时。
- * 这里在列级别统一按本地时区格式化写入；读取仍由 mysql2 按本地时区解析成 Date，
- * 与 DB 默认值口径一致，不需要改全局连接或 dateStrings 配置。
+ * 所有 Date 模式 DATETIME 统一使用北京时间字面值与 +08 解析。
+ * DATE 日历日仍使用 Drizzle 原生 date，不做时区平移。
  */
-const localDateTime = customType<{ data: Date; driverData: string }>({
-  dataType() {
-    return 'datetime';
-  },
-  toDriver(value: Date) {
-    // 运行时容错：已有本地时间字符串时原样透传（避免二次格式化）
-    if (!(value instanceof Date)) return value as unknown as string;
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} `
-      + `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`;
-  },
-});
+const localDateTime = datetime;
 
 // ============================================================
 // Drizzle ORM Schema 定义 — 8张表
@@ -201,6 +186,33 @@ export const stockPool = mysqlTable('stock_pool', {
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
 });
+
+/**
+ * 股票最新成功检查登记表 stock_check_latest
+ * 按「用户 + 流程 + 股票」记录当天 15:00 后是否已成功检查过，
+ * 供复盘/检查类流程跳过重复 LLM 调用并复用当天结果。
+ */
+export const stockCheckLatest = mysqlTable('stock_check_latest', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  /** 流程标识：WATCHLIST_PURCHASE / CHANNEL_HOLDING / REVIEW_STOCK / SCHEDULED_AI_WATCH */
+  scene: varchar('scene', { length: 32 }).notNull(),
+  stockCode: varchar('stock_code', { length: 10 }).notNull(),
+  /** 北京时间 15:00 后成功检查所属日期；NULL=当日尚未在收盘后成功 */
+  validDate: date('valid_date', { mode: 'string' }),
+  /** 最近一次成功检查完成时间（数据库本地时间） */
+  lastSuccessAt: datetime('last_success_at'),
+  /** 最近一次成功结果快照（JSON 字符串），供跨复盘复用 */
+  lastResultJson: mediumtext('last_result_json'),
+  /** 最近一次成功 run id */
+  lastRunId: bigint('last_run_id', { mode: 'number' }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+  updatedAt: datetime('updated_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukUserSceneCode: unique('uk_scl_user_scene_code').on(table.userId, table.scene, table.stockCode),
+  idxUserSceneValid: index('idx_scl_user_scene_valid').on(table.userId, table.scene, table.validDate),
+}));
 
 /**
  * 日历事件表 calendar_events
@@ -971,6 +983,8 @@ export const reviewRecords = mysqlTable('review_records', {
   holdingData: json('holding_data'),
   /** AI逐行复盘结果（JSON格式） */
   aiReviewResult: json('ai_review_result'),
+  /** 复盘事件范围配置（手动补充板块等，JSON） */
+  eventScopeJson: json('event_scope_json'),
   /** 关注股购入检查结果（AI建议 + 人工确认，JSON） */
   watchlistPurchaseCheck: json('watchlist_purchase_check'),
   /** 渠道商持仓检查结果（AI建议 + 人工确认，JSON） */
@@ -1508,13 +1522,29 @@ export const investmentEvents = mysqlTable('investment_events', {
   /** 业务状态：关注/紧急/忽略/押后 */
   status: mysqlEnum('status', ['FOLLOWING', 'URGENT', 'IGNORED', 'DEFERRED']).default('FOLLOWING').notNull(),
   /** AI 评估状态 */
-  aiEvalStatus: mysqlEnum('ai_eval_status', ['PENDING', 'AI_RUNNING', 'AI_DONE', 'AI_ERROR']).default('PENDING').notNull(),
+  aiEvalStatus: mysqlEnum('ai_eval_status', ['PENDING', 'AI_RUNNING', 'AI_DONE', 'AI_PARTIAL', 'AI_ERROR']).default('PENDING').notNull(),
   /** AI 建议摘要（列表展示） */
   aiSuggest: varchar('ai_suggest', { length: 500 }),
   /** AI 完整结构化结果 */
   aiRaw: mediumtext('ai_raw'),
   /** AI 评估完成时间 */
   evaluatedAt: datetime('evaluated_at'),
+  /** 当前事实原文修订ID（investment_event_revisions.id） */
+  currentRevisionId: bigint('current_revision_id', { mode: 'number' }),
+  /** 当前分析版本ID（investment_event_analysis_versions.id） */
+  currentAnalysisVersionId: bigint('current_analysis_version_id', { mode: 'number' }),
+  /** 当前核验状态（列表筛选用冗余字段） */
+  factStatus: varchar('fact_status', { length: 24 }).notNull().default('NOT_CHECKED'),
+  /** 当前整体影响方向（列表筛选用冗余字段） */
+  impactDirection: varchar('impact_direction', { length: 16 }).notNull().default('UNKNOWN'),
+  /** 当前影响强度（列表筛选用冗余字段） */
+  impactStrength: varchar('impact_strength', { length: 16 }).notNull().default('UNKNOWN'),
+  /** 影响开始日（YYYY-MM-DD） */
+  impactStartDate: date('impact_start_date', { mode: 'string' }),
+  /** 影响结束日（YYYY-MM-DD，空=未确定或长期由 longTerm 表达） */
+  impactEndDate: date('impact_end_date', { mode: 'string' }),
+  /** 是否长期有效（1=长期，0=非长期） */
+  longTerm: int('long_term').notNull().default(0),
   /** 用户备注 */
   note: text('note'),
   createdAt: datetime('created_at').default(new Date()).notNull(),
@@ -1522,6 +1552,140 @@ export const investmentEvents = mysqlTable('investment_events', {
   deletedAt: datetime('deleted_at'),
   deletedBy: varchar('deleted_by', { length: 50 }),
 });
+
+/**
+ * 关注事件事实原文修订表 investment_event_revisions
+ * 标题/详情/发生时间任何变化都新增一条修订，供 AS_OF 复盘按时间点回放。
+ */
+export const investmentEventRevisions = mysqlTable('investment_event_revisions', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  eventId: bigint('event_id', { mode: 'number' }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  revisionNo: int('revision_no').notNull(),
+  title: varchar('title', { length: 200 }).notNull(),
+  content: text('content'),
+  occurredAt: datetime('occurred_at').notNull(),
+  contentHash: varchar('content_hash', { length: 64 }),
+  /** 迁移回填标记：1=旧数据迁移生成，0=正常修订 */
+  backfilled: int('backfilled').notNull().default(0),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukEventRevision: unique('uk_ier_event_revision').on(table.eventId, table.revisionNo),
+  idxEventCreated: index('idx_ier_event_created').on(table.eventId, table.createdAt),
+  idxUser: index('idx_ier_user').on(table.userId),
+}));
+
+/**
+ * 关注事件状态历史表 investment_event_status_history
+ * 状态/等级/关注期限/备注/关联股票/删除状态变化时追加一条快照，供 AS_OF 回放当时状态。
+ */
+export const investmentEventStatusHistory = mysqlTable('investment_event_status_history', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  eventId: bigint('event_id', { mode: 'number' }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  statusVersionNo: int('status_version_no').notNull(),
+  factRevisionId: bigint('fact_revision_id', { mode: 'number' }),
+  status: varchar('status', { length: 16 }).notNull(),
+  level: varchar('level', { length: 16 }).notNull(),
+  followExpireAt: datetime('follow_expire_at'),
+  note: text('note'),
+  /** 当时生效的关联股票快照 JSON */
+  stockLinksJson: json('stock_links_json'),
+  /** 当时是否已删除（1=是，0=否） */
+  isDeleted: int('is_deleted').notNull().default(0),
+  /** 变更原因：CREATE/UPDATE/AI_STOCK_SYNC/DELETE/RESTORE/BACKFILL */
+  changeReason: varchar('change_reason', { length: 24 }).notNull().default('UPDATE'),
+  /** 迁移回填标记 */
+  backfilled: int('backfilled').notNull().default(0),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukEventStatusVersion: unique('uk_iesh_event_status_version').on(table.eventId, table.statusVersionNo),
+  idxEventCreated: index('idx_iesh_event_created').on(table.eventId, table.createdAt),
+  idxUser: index('idx_iesh_user').on(table.userId),
+}));
+
+/**
+ * 关注事件分析版本表 investment_event_analysis_versions
+ * 每次 AI 评估 / 人工修正生成新版本，不覆盖历史结论，供版本追溯与 AS_OF 截断。
+ */
+export const investmentEventAnalysisVersions = mysqlTable('investment_event_analysis_versions', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull().unique(),
+  eventId: bigint('event_id', { mode: 'number' }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  revisionId: bigint('revision_id', { mode: 'number' }).notNull(),
+  versionNo: int('version_no').notNull(),
+  /** 触发类型：AI / MANUAL_CORRECTION */
+  triggerType: varchar('trigger_type', { length: 24 }).notNull().default('AI'),
+  parentVersionId: bigint('parent_version_id', { mode: 'number' }),
+  workflowRunId: bigint('workflow_run_id', { mode: 'number' }),
+  aiModeId: bigint('ai_mode_id', { mode: 'number' }),
+  aiModelId: bigint('ai_model_id', { mode: 'number' }),
+  schemaVersion: varchar('schema_version', { length: 48 }).notNull().default('investment-event-analysis/v2'),
+  resultJson: json('result_json'),
+  factStatus: varchar('fact_status', { length: 24 }).notNull().default('NOT_CHECKED'),
+  impactDirection: varchar('impact_direction', { length: 16 }).notNull().default('UNKNOWN'),
+  impactStrength: varchar('impact_strength', { length: 16 }).notNull().default('UNKNOWN'),
+  impactStartDate: date('impact_start_date', { mode: 'string' }),
+  impactEndDate: date('impact_end_date', { mode: 'string' }),
+  longTerm: int('long_term').notNull().default(0),
+  /** 分析引用的信息截止时间（证据检索完成时刻） */
+  informationCutoffAt: datetime('information_cutoff_at'),
+  /** 分析版本生成时间 */
+  generatedAt: datetime('generated_at').notNull(),
+  /** 版本状态：SUCCESS / PARTIAL */
+  status: varchar('status', { length: 16 }).notNull().default('SUCCESS'),
+  errorCode: varchar('error_code', { length: 64 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukEventVersion: unique('uk_ieav_event_version').on(table.eventId, table.versionNo),
+  idxUserEventGenerated: index('idx_ieav_user_event_generated').on(table.userId, table.eventId, table.generatedAt),
+  idxRevision: index('idx_ieav_revision').on(table.revisionId),
+}));
+
+/**
+ * 关注事件分析板块关系表 investment_event_sector_links
+ * 供事件列表筛选、复盘相关性匹配和版本追溯。
+ */
+export const investmentEventSectorLinks = mysqlTable('investment_event_sector_links', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  eventId: bigint('event_id', { mode: 'number' }).notNull(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  analysisVersionId: bigint('analysis_version_id', { mode: 'number' }).notNull(),
+  rawName: varchar('raw_name', { length: 128 }).notNull().default(''),
+  sectorCode: varchar('sector_code', { length: 32 }),
+  sectorName: varchar('sector_name', { length: 64 }).notNull().default(''),
+  direction: varchar('direction', { length: 16 }).notNull().default('UNKNOWN'),
+  strength: varchar('strength', { length: 16 }).notNull().default('UNKNOWN'),
+  relevance: varchar('relevance', { length: 16 }).notNull().default('DIRECT'),
+  /** 匹配来源：EXACT_CODE/EXACT_NAME/ALIAS/AI/MANUAL */
+  matchSource: varchar('match_source', { length: 16 }).notNull().default('AI'),
+  reason: text('reason'),
+  confidence: decimal('confidence', { precision: 5, scale: 4 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  idxUserSectorCode: index('idx_iesl_user_sector_code').on(table.userId, table.sectorCode),
+  idxEventVersion: index('idx_iesl_event_version').on(table.eventId, table.analysisVersionId),
+}));
+
+/**
+ * 关注事件板块别名表 investment_event_sector_aliases
+ * 将 AI 原始板块名映射到标准板块（user_id=0 为公共别名）。
+ */
+export const investmentEventSectorAliases = mysqlTable('investment_event_sector_aliases', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  userId: bigint('user_id', { mode: 'number' }).notNull(),
+  aliasName: varchar('alias_name', { length: 128 }).notNull(),
+  normalizedAlias: varchar('normalized_alias', { length: 128 }).notNull(),
+  sectorCode: varchar('sector_code', { length: 32 }),
+  sectorName: varchar('sector_name', { length: 64 }).notNull(),
+  /** 来源：SYSTEM / MANUAL */
+  source: varchar('source', { length: 16 }).notNull().default('SYSTEM'),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukUserAlias: unique('uk_iesa_user_alias').on(table.userId, table.normalizedAlias),
+}));
 
 /**
  * 关注事件-股票关联表 investment_event_stocks
@@ -3340,4 +3504,46 @@ export const strategyTestTemplates = mysqlTable('strategy_test_templates', {
   ukSttUuid: unique('uk_stt_uuid').on(table.uuid),
   idxSttUserStrategy: index('idx_stt_user_strategy').on(table.userId, table.strategyId, table.updatedAt),
   idxSttUserDefault: index('idx_stt_user_default').on(table.userId, table.strategyId, table.isDefault),
+}));
+
+/**
+ * 大模型调用日志 llm_call_logs（迁移 255）
+ *
+ * 为什么单独建表：要求「所有调用大模型的地方都留存日志」，
+ * 而 ai_mode_runs / ai_workflow_runs / chat_messages 都是按「业务运行」落库，
+ * 覆盖不到短信解析、截图视觉识别、RAG Embedding、模型连通性测试等链路；
+ * 这里按「每一次真实 HTTP 模型调用」记一行，成功/失败/取消都记。
+ *
+ * 保留 7 天：由 jobs/tasks/llmCallLogCleanup.task.ts 分批删除超期行。
+ * 大字段约束：request_json / response_json 落库前统一脱敏（Key/图片 base64）并截断。
+ */
+export const llmCallLogs = mysqlTable('llm_call_logs', {
+  id: bigint('id', { mode: 'number' }).primaryKey().autoincrement(),
+  uuid: varchar('uuid', { length: 36 }).notNull(),
+  /** 调用发起用户；工作流内部/定时任务拿不到时为空 */
+  userId: bigint('user_id', { mode: 'number' }),
+  /** 场景：AI_MODE / AI_PARSER / MODEL_TEST / CHAT / CHAT_ORCH / VISION / RAG_EMBED */
+  scene: varchar('scene', { length: 64 }).notNull(),
+  /** CHAT / EMBEDDING */
+  requestType: varchar('request_type', { length: 16 }).notNull().default('CHAT'),
+  model: varchar('model', { length: 128 }).notNull().default(''),
+  apiUrl: varchar('api_url', { length: 512 }).notNull().default(''),
+  /** SUCCESS / FAILED / CANCELLED */
+  status: varchar('status', { length: 16 }).notNull(),
+  httpStatus: int('http_status'),
+  durationMs: int('duration_ms'),
+  promptTokens: int('prompt_tokens'),
+  completionTokens: int('completion_tokens'),
+  totalTokens: int('total_tokens'),
+  /** 请求体（脱敏 + 截断） */
+  requestJson: mediumtext('request_json'),
+  /** 响应内容（脱敏 + 截断） */
+  responseJson: mediumtext('response_json'),
+  errorMessage: varchar('error_message', { length: 1024 }),
+  createdAt: datetime('created_at').default(new Date()).notNull(),
+}, (table) => ({
+  ukLlmCallLogUuid: unique('uk_llm_call_logs_uuid').on(table.uuid),
+  idxLlmCallLogCreated: index('idx_llm_call_logs_created_at').on(table.createdAt),
+  idxLlmCallLogSceneCreated: index('idx_llm_call_logs_scene_created').on(table.scene, table.createdAt),
+  idxLlmCallLogUserCreated: index('idx_llm_call_logs_user_created').on(table.userId, table.createdAt),
 }));

@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { watchlist } from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 import { isTradingDay } from '../utils/tradingDays.js';
+import { toBeijingIso } from '../config/timezone.js';
 import { stockPriceService } from '../modules/data-fetch/providers/stockPrice.provider.js';
 import { stockSectorService } from '../modules/data-fetch/providers/stockSector.provider.js';
 import { sectorHeatService } from '../modules/data-fetch/providers/sectorHeat.provider.js';
@@ -155,7 +156,7 @@ export class WatchlistParamRefreshService {
     }
     return {
       tradeDate,
-      refreshedAt: refreshedAt ? refreshedAt.toISOString() : null,
+      refreshedAt: toBeijingIso(refreshedAt),
       totalWatch: rows.length,
     };
   }

@@ -5,10 +5,12 @@ import { reviewService } from '../modules/data-analysis/providers/business/revie
 import { activeEtfService } from '../modules/data-analysis/providers/business/activeEtf.provider.js';
 import { holdingReconcileService } from '../services/holdingReconcile.service.js';
 import { strategyV9Service } from '../services/strategyV9.service.js';
+import { techPatternPanelService } from '../services/techPatternPanel.service.js';
 import { success, fail } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
 import { getDb } from '../config/database.js';
 import { reviewRecords } from '../db/schema.js';
+import { investmentEventReviewService } from '../services/investmentEventReview.service.js';
 
 /** 根据 uuid 查找 review_records 的内部 id（限定当前用户） */
 async function getReviewIdByUuid(userId: number, uuid: string): Promise<number> {
@@ -94,6 +96,74 @@ export const reviewController = {
       }
       logger.error('创建复盘失败:', error.message);
       return c.json(fail(5000, error.message || '服务器内部错误'));
+    }
+  },
+
+  /** GET /api/v1/reviews/:id/event-context?view=AS_OF|LATEST */
+  async getEventContext(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const id = parseInt(c.req.param('id'), 10);
+      if (!id) return c.json(fail(1001, 'id 参数无效'));
+      const view = String(c.req.query('view') || 'AS_OF').toUpperCase();
+      if (!['AS_OF', 'LATEST'].includes(view)) {
+        return c.json(fail(1001, 'view 参数无效（需 AS_OF 或 LATEST）'));
+      }
+      const context = await investmentEventReviewService.getContext(userId, id, view);
+      if (!context) return c.json(fail(1005, '复盘记录不存在'));
+      return c.json(success(context));
+    } catch (error: any) {
+      logger.error('获取复盘事件上下文失败:', error.message);
+      return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /** PUT /api/v1/reviews/:id/event-scope */
+  async saveEventScope(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const id = parseInt(c.req.param('id'), 10);
+      if (!id) return c.json(fail(1001, 'id 参数无效'));
+      const body = await c.req.json();
+      const manualSectors = Array.isArray(body?.manualSectors) ? body.manualSectors : [];
+      const saved = await investmentEventReviewService.saveManualScope(userId, id, manualSectors);
+      if (!saved) return c.json(fail(1005, '复盘记录不存在'));
+      const context = await investmentEventReviewService.getContext(userId, id, 'AS_OF');
+      return c.json(success({ manualSectors: saved.manualSectors, context }, '事件范围已保存'));
+    } catch (error: any) {
+      const msg = error?.message || '服务器内部错误';
+      logger.warn('保存复盘事件范围失败:', msg);
+      if (/格式|最多/.test(msg)) return c.json(fail(1001, msg));
+      return c.json(fail(5000, msg));
+    }
+  },
+
+  /** POST /api/v1/reviews/:id/event-context/screen */
+  async screenEventContext(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const id = parseInt(c.req.param('id'), 10);
+      if (!id) return c.json(fail(1001, 'id 参数无效'));
+      const body = await c.req.json().catch(() => ({}));
+      const view = String(body?.view || 'AS_OF').toUpperCase();
+      if (!['AS_OF', 'LATEST'].includes(view)) {
+        return c.json(fail(1001, 'view 参数无效（需 AS_OF 或 LATEST）'));
+      }
+      let aiConfig: { modeId: number; modelId: number };
+      try {
+        aiConfig = await reviewService.resolveReviewAiConfig();
+      } catch (cfgError: any) {
+        return c.json(fail(2001, cfgError?.message || '未配置复盘 AI 智能体/模型'));
+      }
+      const existing = await investmentEventReviewService.getContext(userId, id, view);
+      if (!existing) return c.json(fail(1005, '复盘记录不存在'));
+      const context = await investmentEventReviewService.screenAndSave(userId, id, view, aiConfig);
+      if (!context) return c.json(fail(1005, '复盘记录不存在'));
+      return c.json(success(context, '事件筛选完成'));
+    } catch (error: any) {
+      const msg = error?.message || '服务器内部错误';
+      logger.error('复盘事件语义筛选失败:', msg);
+      return c.json(fail(5000, msg));
     }
   },
 
@@ -184,7 +254,8 @@ export const reviewController = {
         return c.json(fail(1005, '复盘记录不存在'));
       }
 
-      const result = await reviewService.completeReview(userId, id);
+      const force = ['1', 'true'].includes(String(c.req.query('force') || '').toLowerCase());
+      const result = await reviewService.completeReview(userId, id, { force });
       return c.json(success(result, 'AI复盘完成'));
     } catch (error: any) {
       const msg = error.message || '服务器内部错误';
@@ -221,7 +292,8 @@ export const reviewController = {
         return c.json(fail(1005, '复盘记录不存在'));
       }
 
-      const result = await reviewService.runSingleHoldingAi(userId, id, holdingId);
+      const force = ['1', 'true'].includes(String(c.req.query('force') || '').toLowerCase());
+      const result = await reviewService.runSingleHoldingAi(userId, id, holdingId, { force });
       return c.json(success(result, '该股AI分析完成'));
     } catch (error: any) {
       const msg = error.message || '服务器内部错误';
@@ -406,7 +478,8 @@ export const reviewController = {
       const id = uuidParam
         ? await getReviewIdByUuid(userId, uuidParam)
         : parseInt(c.req.param('id'));
-      const result = await reviewService.runWatchlistPurchaseCheckAi(userId, id);
+      const force = ['1', 'true'].includes(String(c.req.query('force') || '').toLowerCase());
+      const result = await reviewService.runWatchlistPurchaseCheckAi(userId, id, { force });
       return c.json(success(result, '关注股购入检查 AI 已完成'));
     } catch (error: any) {
       logger.error('关注股购入检查 AI 失败:', error.message);
@@ -454,7 +527,8 @@ export const reviewController = {
       const id = uuidParam
         ? await getReviewIdByUuid(userId, uuidParam)
         : parseInt(c.req.param('id'));
-      const result = await reviewService.runChannelHoldingCheckAi(userId, id);
+      const force = ['1', 'true'].includes(String(c.req.query('force') || '').toLowerCase());
+      const result = await reviewService.runChannelHoldingCheckAi(userId, id, { force });
       return c.json(success(result, '渠道商持仓检查 AI 已完成'));
     } catch (error: any) {
       logger.error('渠道商持仓检查 AI 失败:', error.message);
@@ -589,8 +663,11 @@ export const reviewController = {
       });
       return c.json(success(result));
     } catch (error: any) {
-      logger.error('三号战法 v9 信号计算失败:', error.message);
-      return c.json(fail(5000, error.message || '服务器内部错误'));
+      // DrizzleQueryError.message 只有 SQL + 参数，真正原因在 cause；
+      // 技术细节只进日志，前端统一显示可读文案，避免把表结构/参数暴露到页面。
+      const cause = error?.cause;
+      logger.error(`三号战法 v9 信号计算失败: ${cause?.message || error?.message || 'unknown'}`);
+      return c.json(fail(5000, '信号计算失败，请稍后重试'));
     }
   },
 
@@ -609,6 +686,25 @@ export const reviewController = {
     } catch (error: any) {
       logger.error('获取三号战法 v9 信号失败:', error.message);
       return c.json(fail(5000, '服务器内部错误'));
+    }
+  },
+
+  /**
+   * 个人复盘个股页：主力行为（洗盘/破位）判定
+   * 同一用户同一股票当天 15:00 后已成功过则直接复用，不再调 LLM；force=1 强制重算。
+   */
+  async runTechPattern(c: Context) {
+    try {
+      const userId = getCurrentUserId(c);
+      const body = await c.req.json().catch(() => ({}));
+      const stockCode = String(body?.stockCode || c.req.query('stockCode') || '').trim();
+      if (!/^\d{6}$/.test(stockCode)) return c.json(fail(1001, '股票代码需为 6 位数字'));
+      const force = ['1', 'true'].includes(String(body?.force ?? c.req.query('force') ?? '').toLowerCase());
+      const result = await techPatternPanelService.getPanelResult(userId, stockCode, force);
+      return c.json(success(result));
+    } catch (error: any) {
+      logger.error('主力行为判断失败:', error.message);
+      return c.json(fail(5000, error.message || '服务器内部错误'));
     }
   },
 };

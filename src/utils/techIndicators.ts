@@ -86,6 +86,15 @@ export function calcMa3Ma8(klines: KlineBar[]): { ma3: Array<number | null>; ma8
 }
 
 /**
+ * 计算任意周期的简单移动平均序列（供技术面判断复用）
+ * 与 calcMa3Ma8 同口径：窗口不足处为 null，不改变现有函数行为
+ */
+export function calcSmaSeries(klines: KlineBar[], period: number): Array<number | null> {
+  const closes = (Array.isArray(klines) ? klines : []).map((k) => Number(k.close));
+  return calcSma(closes, Math.max(1, Math.floor(Number(period) || 1)));
+}
+
+/**
  * 计算 MACD（12,26,9）
  * @param klines 升序日K
  * @returns { dif, dea, macd } 各序列与输入等长，窗口不足处为 null

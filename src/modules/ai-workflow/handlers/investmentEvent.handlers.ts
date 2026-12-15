@@ -2,9 +2,10 @@ import { eq } from 'drizzle-orm';
 import { getDb } from '../../../config/database.js';
 import { aiModeRuns } from '../../../db/schema.js';
 import {
-  parseAndEnrichInvestmentEventResult,
-  type InvestmentEventAiParsed,
+  normalizeInvestmentEventResultV2,
+  type EventEvidencePack,
 } from '../../data-analysis/providers/business/investmentEventNormalize.js';
+import { investmentEventSectorService } from '../../../services/investmentEventSector.service.js';
 import {
   ENGINE_ERRORS,
   WorkflowError,
@@ -13,14 +14,11 @@ import {
 } from '../types.js';
 
 /**
- * 投资关注事件解读工作流节点（M1 第 1 条链路）
+ * 投资关注事件解读工作流节点（v2：核验 + 历史案例 + 结构化板块影响 + 版本化写库）
  *
- * 与 legacy（investmentEvent.service.runAiEval）的关系：
- *   - 提示词由 runAiEval 用 `buildInvestmentEventPrompt` 预先拼好，通过 input.prompt 传入，
- *     本节点只做「透传 + 缺失即拒绝」，不取数、不写库（与 stockEvalBuildContext 同范式）；
- *   - 解析/归一化/行情补齐复用 `parseAndEnrichInvestmentEventResult` 同一份纯函数；
- *   - 落库（investment_events 回写 + syncEventStocks）留在 service，工作流内无写副作用，
- *     因此影子执行天然零写入。
+ * - 提示词由 service 预先拼好（含证据包），buildContext 只透传；
+ * - normalize 节点读取 run 入参 evidencePack 与 llm 输出，完成 v2 Schema/引用校验与板块标准化；
+ * - 版本落库由后续写节点 write.investmentEvent.analysis 完成，本节点不写业务表。
  */
 
 function isPlainObject(value: unknown): value is Record<string, any> {
@@ -36,10 +34,7 @@ function resolveInput(ctx: NodeContext): Record<string, any> {
   return source;
 }
 
-/**
- * 上下文构建：把 service 预先拼好的提示词原样交给 llm 节点。
- * 不做 trim —— 必须与 legacy 传给 aiModeService.run 的 input 逐字符一致。
- */
+/** 上下文构建：把 service 预先拼好的提示词原样交给 llm 节点（不取数、不写库） */
 export const investmentEventBuildContextHandler: NodeHandler = async (_node, ctx) => {
   const raw = (ctx.input as Record<string, any>)?.prompt;
   const prompt = typeof raw === 'string' ? raw : '';
@@ -52,15 +47,33 @@ export const investmentEventBuildContextHandler: NodeHandler = async (_node, ctx
   return { output: prompt };
 };
 
+/** 空证据包兜底（正常路径由 service 传入完整证据包） */
+function normalizeEvidencePack(raw: unknown): EventEvidencePack {
+  if (isPlainObject(raw)) {
+    return {
+      fetchedAt: String(raw.fetchedAt || new Date().toISOString()),
+      factEvidence: Array.isArray(raw.factEvidence) ? raw.factEvidence : [],
+      historyCandidates: Array.isArray(raw.historyCandidates) ? raw.historyCandidates : [],
+      searchErrors: Array.isArray(raw.searchErrors) ? raw.searchErrors : [],
+      queries: Array.isArray(raw.queries) ? raw.queries : [],
+    };
+  }
+  return {
+    fetchedAt: new Date().toISOString(),
+    factEvidence: [],
+    historyCandidates: [],
+    searchErrors: [{ queryType: 'FACT', code: 'EVIDENCE_PACK_MISSING' }],
+    queries: [],
+  };
+}
+
 /**
- * 结果归一化 + 权威行情补齐。
- * 入参为 llm 节点输出 `{ data, aiModeRunId, contentDigest }`：
- *   - 优先用 data（parseResult 对象）；
- *   - data 为空时按 aiModeRunId 回读 ai_mode_runs.response_log 原文（避免 contentDigest 截断影响解析）；
- * 输出 `{ parsed, aiModeRunId }`，落库仍由 service 完成。
+ * 结果归一化：读取 run 入参 evidencePack/eventMeta，校验模型 JSON 与证据引用，
+ * 输出 { analysis, meta, partial, aiModeRunId } 交给写节点落库。
  */
 export const investmentEventNormalizeHandler: NodeHandler = async (_node, ctx) => {
   const prev = resolveInput(ctx);
+  const runInput = isPlainObject(ctx.input) ? ctx.input : {};
 
   const aiModeRunIdRaw = Number(prev.aiModeRunId);
   const aiModeRunId = Number.isFinite(aiModeRunIdRaw) && aiModeRunIdRaw > 0 ? aiModeRunIdRaw : null;
@@ -75,15 +88,42 @@ export const investmentEventNormalizeHandler: NodeHandler = async (_node, ctx) =
       .limit(1);
     responseLog = String(run?.responseLog ?? '');
   }
-  // 没有 run 记录时退化为节点留存的摘要（截断），只用于兜底，不影响正常路径
   if (!responseLog && typeof prev.contentDigest === 'string') {
     responseLog = prev.contentDigest;
   }
 
-  const parsed: InvestmentEventAiParsed = await parseAndEnrichInvestmentEventResult({
-    parseResult: prev.data ?? null,
+  const evidencePack = normalizeEvidencePack(runInput.evidencePack);
+  const eventMeta = {
+    eventId: Number(runInput.eventId ?? 0) || 0,
+    revisionId: Number(runInput.revisionId ?? 0) || 0,
+    triggerType: (String(runInput.triggerType || 'AI') === 'MANUAL_CORRECTION' ? 'MANUAL_CORRECTION' : 'AI') as 'AI' | 'MANUAL_CORRECTION',
+    preserveManualPeriod: runInput.preserveManualPeriod !== false,
+  };
+
+  const normalized = await normalizeInvestmentEventResultV2({
+    raw: prev.data ?? null,
     responseLog,
+    evidencePack,
+    eventMeta,
+    resolveSectors: (items) => investmentEventSectorService.resolveSectors(ctx.userId, items),
   });
 
-  return { output: { parsed, aiModeRunId } };
+  if (!normalized.ok) {
+    const errors = (normalized as { errors?: Array<{ path: string; message: string }> }).errors || [];
+    const detail = errors.map((e) => `${e.path}: ${e.message}`).join('; ') || '未知校验错误';
+    throw WorkflowError.from(ENGINE_ERRORS.NODE_FAILED, `事件分析结果校验失败: ${detail}`);
+  }
+
+  return {
+    output: {
+      analysis: normalized.analysis,
+      partial: normalized.partial,
+      aiModeRunId,
+      meta: {
+        ...eventMeta,
+        preserveManualPeriod: runInput.preserveManualPeriod !== false,
+        workflowRunId: ctx.runId,
+      },
+    },
+  };
 };

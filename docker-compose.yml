@@ -16,6 +16,8 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+    environment:
+      TZ: Asia/Shanghai
     env_file:
       - .env.production
     volumes:

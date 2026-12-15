@@ -1,5 +1,6 @@
 import { and, desc, eq, gte, isNull, lt, sql } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
+import { parseBeijingBoundary } from '../config/timezone.js';
 import {
   aiModeRuns,
   aiModeSkills,
@@ -24,20 +25,9 @@ import {
  * 全部为瘦投影查询：不 select 任何 mediumtext 大字段。
  */
 
-const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
-
-/** 时间边界解析：与 aiWorkflowAudit.service.parseBoundary 保持一致（该函数未导出，这里复刻同口径） */
+/** 时间边界统一按北京自然日解析；end=true 时返回次日 00:00（不含）。 */
 function parseTimeBoundary(raw: string | undefined, isEnd: boolean): Date | null {
-  const text = String(raw ?? '').trim();
-  if (!text) return null;
-  if (DATE_ONLY.test(text)) {
-    const date = new Date(`${text}T00:00:00`);
-    if (Number.isNaN(date.getTime())) return null;
-    if (isEnd) date.setDate(date.getDate() + 1);
-    return date;
-  }
-  const date = new Date(text);
-  return Number.isNaN(date.getTime()) ? null : date;
+  return raw ? parseBeijingBoundary(raw, isEnd) : null;
 }
 
 export interface TimeRangeParams {

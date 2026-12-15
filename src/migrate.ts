@@ -2922,6 +2922,81 @@ async function runMigrations() {
       logger.warn('252 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 253：通用技术面判断子工作流 tech_pattern_judge_v1
+    // 只读子流程（洗盘结构/破位有效性/洗盘结束五维），供其他链路以 workflow 节点复用
+    try {
+      const techPatternStatements = parseSqlFile(join(__dirname, '..', 'migrations', '253SeedTechPatternJudgeWorkflow.sql'));
+      for (const stmt of techPatternStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('253SeedTechPatternJudgeWorkflow.sql 迁移完成（tech_pattern_judge_v1 定义 seed）');
+    } catch (error: any) {
+      logger.warn('253 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 254：股票最新成功检查登记 stock_check_latest
+    // 复盘/检查类流程按「用户+流程+股票」判断当天 15:00 后是否已成功检查，用于跳过与跨复盘复用
+    try {
+      const stockCheckLatestStatements = parseSqlFile(join(__dirname, '..', 'migrations', '254CreateStockCheckLatest.sql'));
+      for (const stmt of stockCheckLatestStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('254CreateStockCheckLatest.sql 迁移完成（新建 stock_check_latest）');
+    } catch (error: any) {
+      logger.warn('254 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 255：大模型调用日志表 llm_call_logs
+    // 每次真实模型调用落一行，保留 7 天；建表语句带 IF NOT EXISTS，重复执行无副作用
+    try {
+      const llmCallLogStatements = parseSqlFile(join(__dirname, '..', 'migrations', '255CreateLlmCallLogs.sql'));
+      for (const stmt of llmCallLogStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('255CreateLlmCallLogs.sql 迁移完成（新建 llm_call_logs）');
+    } catch (error: any) {
+      logger.warn('255 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 256：投资事件 AI 核验与复盘筛选数据底座
+    try {
+      const eventAnalysisV2Statements = parseSqlFile(join(__dirname, '..', 'migrations', '256AddInvestmentEventAnalysisV2.sql'));
+      for (const stmt of eventAnalysisV2Statements) {
+        try {
+          await connection.execute(stmt);
+        } catch (error: any) {
+          // 1060=列已存在，1061=索引已存在，1050=表已存在 → 幂等重跑跳过
+          if ([1050, 1060, 1061].includes(Number(error?.errno))) continue;
+          throw error;
+        }
+      }
+      logger.info('256AddInvestmentEventAnalysisV2.sql 迁移完成（事件修订/状态历史/分析版本/板块关系）');
+    } catch (error: any) {
+      logger.warn('256 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 257：投资事件解读工作流 v2（证据核验 + 写节点版本化落库）
+    try {
+      const eventWorkflowV2Statements = parseSqlFile(join(__dirname, '..', 'migrations', '257SeedInvestmentEventWorkflowV2.sql'));
+      for (const stmt of eventWorkflowV2Statements) {
+        await connection.execute(stmt);
+      }
+      logger.info('257SeedInvestmentEventWorkflowV2.sql 迁移完成（investment_event_v1 v2）');
+    } catch (error: any) {
+      logger.warn('257 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
+    // 258：复盘事件语义筛选工作流 investment_event_review_screen_v1
+    try {
+      const reviewEventScreenStatements = parseSqlFile(join(__dirname, '..', 'migrations', '258SeedReviewEventScreenWorkflowV1.sql'));
+      for (const stmt of reviewEventScreenStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('258SeedReviewEventScreenWorkflowV1.sql 迁移完成（investment_event_review_screen_v1）');
+    } catch (error: any) {
+      logger.warn('258 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');  } catch (error) {
     logger.error('数据库迁移失败:', error);

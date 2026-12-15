@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gte, inArray, isNull, lte } from 'drizzle-orm';
 import { getDb } from '../config/database.js';
 import { strategies, strategyTestTemplates, stockDailyBars } from '../db/schema.js';
 import { generateUuid } from '../utils/uuid.js';
+import { toBeijingDateKey } from '../config/timezone.js';
 import { logger } from '../utils/logger.js';
 import { dataFetch } from '../modules/data-fetch/index.js';
 import { BUILTIN_STRATEGY_KEYS } from '../constants/assessmentStrategies.js';
@@ -123,7 +124,7 @@ function isDate(value: string): boolean {
 function addDays(date: string, days: number): string {
   const d = new Date(`${date}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
+  return toBeijingDateKey(d);
 }
 
 function parseJson(value: unknown): any {

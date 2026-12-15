@@ -3,6 +3,7 @@ import { getDb } from '../config/database.js';
 import { users } from '../db/schema.js';
 import { hashPassword } from '../utils/crypto.js';
 import { generateUuid } from '../utils/uuid.js';
+import { toBeijingIso } from '../config/timezone.js';
 
 export type UserRole = 'SUPER_ADMIN' | 'ADMIN';
 
@@ -55,9 +56,9 @@ export class UserService {
     return {
       list: list.map((u) => ({
         ...u,
-        lastLoginAt: u.lastLoginAt?.toISOString() || null,
-        createdAt: u.createdAt.toISOString(),
-        updatedAt: u.updatedAt.toISOString(),
+        lastLoginAt: toBeijingIso(u.lastLoginAt),
+        createdAt: toBeijingIso(u.createdAt),
+        updatedAt: toBeijingIso(u.updatedAt),
       })),
       total,
       page,
@@ -128,9 +129,9 @@ export class UserService {
     const u = list[0];
     return {
       ...u,
-      lastLoginAt: u.lastLoginAt?.toISOString() || null,
-      createdAt: u.createdAt.toISOString(),
-      updatedAt: u.updatedAt.toISOString(),
+      lastLoginAt: toBeijingIso(u.lastLoginAt),
+      createdAt: toBeijingIso(u.createdAt),
+      updatedAt: toBeijingIso(u.updatedAt),
     };
   }
 
