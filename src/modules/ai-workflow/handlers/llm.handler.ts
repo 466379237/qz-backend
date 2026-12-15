@@ -212,6 +212,8 @@ export async function executeLlmNode(
       modelId,
       input,
       systemPrompt,
+      // 单请求四角色灰度按「用户白名单」判定；不透传则一律按并行角色路径执行
+      userId: ctx.userId,
       ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
       ...(maxTokens ? { maxTokens } : {}),
       ...(skipSnapshotEnrich ? { skipSnapshotEnrich: true } : {}),

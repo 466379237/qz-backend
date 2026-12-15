@@ -4,7 +4,7 @@ import { getDb } from '../../../../config/database.js';
 import { reviewRecords, reviewHoldings, holdingSnapshots, aiModes, watchlist, channels, channelStocks, stockPool, clearedHoldingsHistory, stockMaDiffHistory, investmentEvents, investmentEventStocks, sectorMa38Score, tradingRounds } from '../../../../db/schema.js';
 import { stockLookupService } from '../../../data-fetch/providers/stockLookup.provider.js';
 import { logger } from '../../../../utils/logger.js';
-import { aiModeService } from '../aiMode.provider.js';
+import { aiModeService, resolveSinglePassRolesGate } from '../aiMode.provider.js';
 import { aiModelService } from '../aiModel.provider.js';
 import {
   REVIEW_AI_MODE_CONFIG_KEY,
@@ -2011,6 +2011,30 @@ export class ReviewService {
   }
 
   /**
+   * 单请求四角色灰度判定（提示词侧）：命中时逐股/总览提示词才允许并强制 roleViews。
+   * 与 aiMode.provider 共用同一判定函数，避免两处口径漂移；结果按模式缓存，一次复盘只查一次。
+   */
+  private async resolveRoleViewsPromptGate(
+    userId: number,
+    modeId: number,
+    cache?: Map<number, boolean>,
+  ): Promise<boolean> {
+    if (cache?.has(modeId)) return cache.get(modeId)!;
+    try {
+      const row = await aiModeService.getById(modeId);
+      const gate = await resolveSinglePassRolesGate((row as any)?.agentConfig ?? null, userId);
+      cache?.set(modeId, gate.active);
+      return gate.active;
+    } catch (error: any) {
+      logger.warn(
+        `[ai-review] 单请求四角色灰度判定失败，按并行路径提示词处理: modeId=${modeId}, error=${error?.message || error}`,
+      );
+      cache?.set(modeId, false);
+      return false;
+    }
+  }
+
+  /**
    * 复盘总览单步执行（M3 第 1 条）
    *
    * 全量走 review_overview_v1（rule 校验 → llm → rule 归一化），失败直接抛错（fail_fast）。
@@ -2268,9 +2292,16 @@ export class ReviewService {
           const relatedMemos = await this.listReviewMemos(userId, holdings, tradeDateHint);
           memoRefs = relatedMemos.map((memo) => this.toMemoRef(memo));
 
+          // 单请求四角色灰度命中时，总览也要求顶层 roleViews（服务端不消费，仅保证四视角产出）
+          const overviewRoleViews = await this.resolveRoleViewsPromptGate(userId, Number(mode.id));
           const input = [
             '【任务】持仓总览复盘。只输出总览，不要逐股长文。',
-            '【输出 JSON 顶层字段】summary、overallAnalysis、eventReview、suggestions；stocks 必须为 []。',
+            overviewRoleViews
+              ? '【输出 JSON 顶层字段】summary、overallAnalysis、eventReview、suggestions、roleViews；stocks 必须为 []。'
+              : '【输出 JSON 顶层字段】summary、overallAnalysis、eventReview、suggestions；stocks 必须为 []。',
+            ...(overviewRoleViews
+              ? ['roleViews 为对象，必须含 short、long、industry、volume 四个键（依次为短中期/长期/行业板块/量能资金观点），每条≤80字，必须真正不同。']
+              : []),
             // 结构化行情适合度：驱动系统主题色（后端在复盘完成时按此结论切换正常/轻松/警戒）
             '【行情适合度】summary 必须额外输出 marketSuitability（仅取 SUITABLE=适合投资 / NEUTRAL=中性观望 / UNSUITABLE=不适合投资）与 marketSuitabilityReason（≤50字，结合大盘环境、板块强弱与持仓风险说明理由）。',
             'eventReview 为数组：对输入【本次纳入事件】逐条复盘，每项 { "title": "<事件标题，须与输入一致>", "review": "<复盘评估：事件当前进展判断 + 对持仓操作的影响与建议，≤80字>" }；无【本次纳入事件】输入时 eventReview 输出 []。',
@@ -2602,12 +2633,19 @@ export class ReviewService {
     }> = [];
 
     // prepare：与 legacy 同一 buildHoldingReviewPrompt，取数失败在扇出前标注 DATA_FETCH（不消耗 LLM）
+    // 单请求四角色灰度按模式缓存判定，仅命中时逐股提示词才允许并强制 roleViews
+    const roleViewsGateCache = new Map<number, boolean>();
     for (const p of pending) {
       const code = String(p.h.stockCode || '');
       try {
         const holderTrend = p.type === 'STOCK'
           ? await stockHolderService.getHolderTrend(code).catch(() => null)
           : null;
+        const includeRoleViews = await this.resolveRoleViewsPromptGate(
+          userId,
+          Number(p.typeMode.id),
+          roleViewsGateCache,
+        );
         const { prompt, indicator } = await this.buildHoldingReviewPrompt({
           userId,
           reviewId,
@@ -2618,6 +2656,7 @@ export class ReviewService {
           tradeDateHint,
           holderTrend,
           screenedStockEvents: stockEventMap.get(String(p.h.stockCode || '')) || [],
+          includeRoleViews,
         });
         prepared.push({
           index: p.index,
@@ -2774,6 +2813,8 @@ export class ReviewService {
     tradeDateHint: string;
     holderTrend: Awaited<ReturnType<typeof stockHolderService.getHolderTrend>> | null;
     screenedStockEvents?: ReviewEventItem[];
+    /** 单请求四角色灰度命中：stocks[0] 允许并强制输出 roleViews（下游 DTO 字段） */
+    includeRoleViews?: boolean;
   }): Promise<{ prompt: string; indicator: { text: string; signals: StrategySignals | null } }> {
     const { userId, reviewId, h, type, enabledStrategyMetas, summaryHint, tradeDateHint, holderTrend } = params;
     const code = String(h.stockCode || '');
@@ -2790,7 +2831,12 @@ export class ReviewService {
       `【证券类型】${SECURITY_TYPE_LABEL[type]}（${type}）`,
       `【关注点】${SECURITY_TYPE_FOCUS[type]}`,
       '【输出】JSON 顶层含 stocks 数组，且 stocks 有且仅有 1 项对应该标的。',
-      'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis,strategyAnalysis。',
+      params.includeRoleViews
+        ? 'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis,strategyAnalysis,roleViews。'
+        : 'stocks[0] 字段仅限：code,name,assessment,advice,suggest,reason,dangerLevel,price,changePct,dataDate,indicatorAnalysis,strategyAnalysis。',
+      params.includeRoleViews
+        ? 'roleViews 为对象，必须含 short、long、industry、volume 四个键（依次为短中期/长期/行业板块/量能资金观点），每条≤80字，必须真正不同。'
+        : '',
       'indicatorAnalysis 为数组：6 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 trend|support|reversal|volatility|volume|divergence（含义与对应指标见下方「指标维度说明」）；仅基于输入权威技术指标快照判断，某维度快照不可用时该项 analysis 输出 null，禁止编造。该规则优先级高于系统提示词中的表达规则；禁止输出「暂无权威XX数据」「暂无法确认」等占位文案，快照可用时必须基于数值判断。',
       // 战法维度动态：数量与键清单由「战法管理」启用战法驱动；无启用战法时整段剔除
       enabledStrategyMetas.length

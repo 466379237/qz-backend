@@ -58,6 +58,15 @@ export const CHAT_AI_MODE_CONFIG_KEY = 'chat_ai_mode_id';
 /** 聊天窗口 AI 模型（值为 ai_models.id；空则跟随智能体或全局默认） */
 export const CHAT_AI_MODEL_CONFIG_KEY = 'chat_ai_model_id';
 
+/** 单请求四角色总开关（默认关闭；仅 multi_agent 且 agent_config.executionMode 非 parallel_roles 时生效） */
+export const AI_MODE_SINGLE_PASS_ENABLED_CONFIG_KEY = 'ai_mode_single_pass_enabled';
+
+/** 单请求四角色灰度用户白名单（逗号分隔用户 id；* = 全量） */
+export const AI_MODE_SINGLE_PASS_USER_IDS_CONFIG_KEY = 'ai_mode_single_pass_user_ids';
+
+/** 单请求四角色的单次输出上限（tokens；空/0 时按模式 maxTokens×2 或汇总兜底） */
+export const AI_MODE_SINGLE_PASS_MAX_TOKENS_CONFIG_KEY = 'ai_mode_single_pass_max_tokens';
+
 /**
  * 系统配置服务
  * 管理系统运行参数（如同步频率、通知开关等）

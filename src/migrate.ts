@@ -2997,6 +2997,18 @@ async function runMigrations() {
       logger.warn('258 迁移文件不存在或执行失败，跳过:', error.message);
     }
 
+    // 259：单请求四角色（日复盘合并 LLM 调用）配置项
+    // 只加配置行：总开关（默认 false）/ 用户灰度白名单 / 单请求 max_tokens；不改表结构
+    try {
+      const singlePassConfigStatements = parseSqlFile(join(__dirname, '..', 'migrations', '259AddAiModeSinglePassConfig.sql'));
+      for (const stmt of singlePassConfigStatements) {
+        await connection.execute(stmt);
+      }
+      logger.info('259AddAiModeSinglePassConfig.sql 迁移完成（单请求四角色配置）');
+    } catch (error: any) {
+      logger.warn('259 迁移文件不存在或执行失败，跳过:', error.message);
+    }
+
     await connection.end();
     logger.info('数据库迁移全部完成');  } catch (error) {
     logger.error('数据库迁移失败:', error);

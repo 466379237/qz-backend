@@ -921,6 +921,11 @@ export interface RunAiModeDto {
   maxTokens?: number;
   /** 临时覆盖本次 LLM 调用超时（毫秒）；工作流 llm 节点用节点 timeoutMs 注入，未传时仍用 ai_models.timeout */
   timeoutMs?: number;
+  /**
+   * 调用方用户 id（工作流 llm 节点透传 ctx.userId）。
+   * 仅用于「单请求四角色」灰度白名单判定；不传=不命中白名单，行为与改造前一致。
+   */
+  userId?: number;
 }
 
 /** 智能体调试运行结果 */

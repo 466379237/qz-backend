@@ -45,6 +45,28 @@ export function llmCallFactorFromModeRow(
   }
   try {
     const config = mode.agentConfig ? JSON.parse(String(mode.agentConfig)) : null;
+    /**
+     * 单请求四角色（方案 A）/ 两段式（方案 B）按配置估算：
+     *   - single_pass_roles = 1 次请求（含四角色观点 + 汇总）；
+     *   - two_pass_roles    = 角色观点 1 次 + 汇总 1 次 = 2 次。
+     * 方案 A 异常时会在运行时回退 B（真实调用 3 次），实际成本仍按 provider 回传的
+     * llmCallCount 计入引擎与 llm_call_logs，这里只做预检/预估口径。
+     */
+    const executionMode = String(config?.executionMode ?? '').trim();
+    if (executionMode === 'single_pass_roles') {
+      return {
+        factor: 1,
+        source: 'mode_config',
+        detail: 'single_pass_roles 单请求（四角色观点 + 汇总）1 次',
+      };
+    }
+    if (executionMode === 'two_pass_roles') {
+      return {
+        factor: 2,
+        source: 'mode_config',
+        detail: 'two_pass_roles 角色观点 1 次 + 汇总 1 次',
+      };
+    }
     const roles = Array.isArray(config?.roles) ? config.roles.length : 0;
     if (roles >= 2 && roles <= MAX_AGENT_ROLES) {
       return {
