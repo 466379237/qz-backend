@@ -10,10 +10,17 @@ import type { WorkflowDefinition } from './types.js';
  * 为什么需要：多角色模式的 1 个 llm 节点 = 角色数 + 1 次汇总调用，
  * 引擎的 maxLlmCalls 与预检若按「节点数」算会低估 5 倍（复盘总览实测 1 节点打 5 次）。
  *
- * K 的来源选择：读 ai_modes 的 run_mode / agent_config.roles，而不是在定义里声明常数。
- *   1) 角色数是模式侧配置，运维改角色时定义不会跟着改；写在定义里必然漂移；
+ * K 的来源选择：读 ai_modes 的 run_mode / agent_config.roles / agent_config.executionMode，
+ * 而不是在定义里声明常数。
+ *   1) 角色数与执行方式是模式侧配置，运维改角色时定义不会跟着改；写在定义里必然漂移；
  *   2) 七条已有链路的定义 hash 不允许动，读模式配置不产生定义变更；
  *   3) 角色数只有运行时那一份真实来源，预检读它才能和实际调用对齐。
+ * 执行方式口径：
+ *   - single_pass_roles → 1 次（四角色观点 + 汇总合并为一次请求）；
+ *   - two_pass_roles    → 2 次（角色观点 1 次 + 汇总 1 次）；
+ *   - parallel_roles/未配置 → 角色数 + 1 次汇总。
+ * 注意：这是「预检/预估」口径，single_pass 解析失败回退两段式时实际会多花 1 次，
+ * 真实次数以运行时回传与 llm_call_logs 为准。
  * 拿不到模式或角色数不可解析时，按最大角色数（8）+ 1 汇总 = 9 保守估计：
  * 配额宽一次只是多拦一次预检，窄一次则会跑到一半把钱花掉。
  */
@@ -43,18 +50,28 @@ export function llmCallFactorFromModeRow(
   if (String(mode.runMode ?? 'single') !== 'multi_agent') {
     return { factor: 1, source: 'single', detail: 'single 模式 1 次' };
   }
+  let config: any = null;
   try {
-    const config = mode.agentConfig ? JSON.parse(String(mode.agentConfig)) : null;
-    const roles = Array.isArray(config?.roles) ? config.roles.length : 0;
-    if (roles >= 2 && roles <= MAX_AGENT_ROLES) {
-      return {
-        factor: roles + 1,
-        source: 'mode_config',
-        detail: `multi_agent ${roles} 角色 + 1 次汇总`,
-      };
-    }
+    config = mode.agentConfig ? JSON.parse(String(mode.agentConfig)) : null;
   } catch (error: any) {
     logger.warn(`[ai-workflow] 模式 agent_config 解析失败，按保守上界估计: ${error?.message || error}`);
+    return CONSERVATIVE;
+  }
+  // 执行方式优先：合并调用下 K 与角色数解耦（single=1 / two_pass=2）
+  const executionMode = String(config?.executionMode ?? '').trim();
+  if (executionMode === 'single_pass_roles') {
+    return { factor: 1, source: 'mode_config', detail: 'single_pass_roles 单请求合并 1 次（回退两段式时为 2~3 次）' };
+  }
+  if (executionMode === 'two_pass_roles') {
+    return { factor: 2, source: 'mode_config', detail: 'two_pass_roles 角色 1 次 + 汇总 1 次' };
+  }
+  const roles = Array.isArray(config?.roles) ? config.roles.length : 0;
+  if (roles >= 2 && roles <= MAX_AGENT_ROLES) {
+    return {
+      factor: roles + 1,
+      source: 'mode_config',
+      detail: `multi_agent ${roles} 角色 + 1 次汇总`,
+    };
   }
   return CONSERVATIVE;
 }

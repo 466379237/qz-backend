@@ -911,6 +911,8 @@ export interface RunAiModeDto {
   input: string;
   /** 临时覆盖技能 ID 列表（缺省用模式绑定） */
   skillIds?: number[];
+  /** 触发本次运行的用户 id（工作流 llm 节点从 NodeContext 注入）；单请求四角色灰度白名单按它匹配 */
+  userId?: number;
   /** 临时覆盖系统提示词（缺省用模式配置） */
   systemPrompt?: string;
   /** 为 true 时跳过热点的权威快照注入（用于个股分析，避免兄弟股 analysis 污染） */

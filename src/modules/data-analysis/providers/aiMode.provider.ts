@@ -17,7 +17,19 @@ import {
 } from '../../../constants/llmParams.js';
 import { clampMaxOutputTokens, resolveLlmModelCapability } from '../../../utils/llmModelCapability.js';
 import { startLlmCall } from '../../../services/llmCallLog.service.js';
+import {
+  AI_MODE_SINGLE_PASS_DEFAULT_MAX_TOKENS,
+  parseSinglePassUserWhitelist,
+  sysConfigService,
+} from '../../../services/sysConfig.service.js';
+import { assessRoleViewDiversity } from './roleViewDiversity.js';
 import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../../../types/index.js';
+
+/** 多 Agent 执行方式：并行（原路径）/ 单请求四角色 / 强制两段式 */
+type AiModeExecutionMode = 'parallel_roles' | 'single_pass_roles' | 'two_pass_roles';
+
+/** 允许的 executionMode 取值（保存时校验，运行时不识别一律按并行） */
+const AI_MODE_EXECUTION_MODES: AiModeExecutionMode[] = ['parallel_roles', 'single_pass_roles', 'two_pass_roles'];
 
 /** 多 Agent 角色配置 */
 interface AgentRoleConfig {
@@ -35,6 +47,8 @@ interface AgentConfig {
   synthModelId?: number;
   /** true=汇总步保留完整输入（调试用）；默认 false 只发输入摘要 */
   keepInputInSynth: boolean;
+  /** 执行方式（未配置=parallel_roles，行为与改造前一致） */
+  executionMode: AiModeExecutionMode;
 }
 
 /** LLM 单次调用 token 用量（接口未返回时字段为 undefined） */
@@ -644,6 +658,19 @@ export class AiModeService {
     }
     const synthModel = await resolveModel(agentConfig.synthModelId);
 
+    /**
+     * A+B 合并调用分流：executionMode=single_pass_roles / two_pass_roles 时优先走合并路径。
+     * 返回 null 表示前置校验要求回并行路径（开关关闭 / 白名单不命中 / 角色与汇总模型不一致），
+     * 此时继续走下面的并行实现，保证「开关默认关闭时行为与改造前一致」。
+     */
+    if (agentConfig.executionMode === 'single_pass_roles' || agentConfig.executionMode === 'two_pass_roles') {
+      const merged = await this.runMergedRoles(mode, model, dto, llmOptions, exec, agentConfig, {
+        roleModels,
+        synthModel,
+      });
+      if (merged) return merged;
+    }
+
     const noToolConstraint = this.buildMultiAgentNoToolConstraint();
     const startedAt = Date.now();
 
@@ -937,6 +964,625 @@ export class AiModeService {
     }), llmCallCount);
   }
 
+  // ==================================================================
+  // A+B：单请求四角色（single_pass_roles）/ 强制两段式（two_pass_roles）
+  // ==================================================================
+
+  /**
+   * 合并调用前置校验：总开关 + 灰度白名单（两道门）。
+   * 为什么两道门都要：总开关是全局闸门，白名单决定灰度范围；
+   * 任一不满足都回并行角色路径，保证「开关关闭时行为与改造前一致」。
+   * 白名单留空按「不命中任何人」处理（避免误开总开关就全量合并）。
+   */
+  private async resolveSinglePassGate(
+    userId?: number,
+  ): Promise<{ allowed: boolean; reason: string; maxTokens: number }> {
+    try {
+      const settings = await sysConfigService.getSinglePassSettings();
+      if (!settings.enabled) {
+        return { allowed: false, reason: '总开关 ai_mode_single_pass_enabled=false', maxTokens: settings.maxTokens };
+      }
+      const whitelist = parseSinglePassUserWhitelist(settings.userWhitelist);
+      if (!whitelist.length) {
+        return { allowed: false, reason: '灰度白名单为空', maxTokens: settings.maxTokens };
+      }
+      if (!whitelist.includes('*')) {
+        const uid = Number(userId);
+        if (!Number.isFinite(uid) || uid <= 0) {
+          return { allowed: false, reason: '无用户上下文，白名单不命中', maxTokens: settings.maxTokens };
+        }
+        if (!whitelist.includes(String(Math.floor(uid)))) {
+          return { allowed: false, reason: `用户 ${Math.floor(uid)} 不在灰度白名单`, maxTokens: settings.maxTokens };
+        }
+      }
+      return { allowed: true, reason: 'ok', maxTokens: settings.maxTokens };
+    } catch (error: any) {
+      logger.warn(`读取单请求四角色开关失败，按关闭处理: ${error?.message || error}`);
+      return { allowed: false, reason: '开关配置读取失败', maxTokens: AI_MODE_SINGLE_PASS_DEFAULT_MAX_TOKENS };
+    }
+  }
+
+  /**
+   * 合并调用里角色提示词的裁剪：只保留「本视角要求」。
+   * 角色原文是写给「单一视角 Agent」的完整任务，含 role/stance/overall 的 JSON 输出要求；
+   * 合并后输出结构由统一契约定义，两套结构同时存在会让模型按旧结构输出，进而触发回退。
+   */
+  private trimRolePromptForMerge(prompt: string): string {
+    const text = String(prompt || '').trim();
+    if (!text) return '';
+    const viewIdx = text.indexOf('## 你的视角');
+    if (viewIdx >= 0) return text.slice(viewIdx).replace(/^##\s*你的视角[：:]?\s*/m, '').trim();
+    const outIdx = text.indexOf('## 输出');
+    return (outIdx >= 0 ? text.slice(0, outIdx) : text).trim();
+  }
+
+  /** 各角色视角段落 */
+  private buildMergedRoleSections(roles: AgentRoleConfig[]): string {
+    return roles
+      .map((role) => `### 视角 ${role.key}（${role.name}）\n${this.trimRolePromptForMerge(role.systemPrompt)}`)
+      .join('\n\n');
+  }
+
+  /**
+   * 合并调用的统一输出契约。
+   * includeSummary=true 为单请求（四角色观点 + 汇总一次产出）；
+   * false 为两段式的第一段（只出四角色观点与各视角整体看法）。
+   */
+  private buildMergedOutputContract(roles: AgentRoleConfig[], includeSummary: boolean): string {
+    const roleViewsExample = roles
+      .map((role) => `        "${role.key}": "${role.name}视角结论（≤60字白话，只讲本视角理由）"`)
+      .join(',\n');
+    const overallsExample = roles
+      .map((role) => `    "${role.key}": "${role.name}视角整体看法（≤80字白话）"`)
+      .join(',\n');
+    const body = includeSummary
+      ? `{
+  "stocks": [
+    {
+      "code": "000063",
+      "name": "中兴通讯",
+      "roleViews": {
+${roleViewsExample}
+      },
+      "assessment": "综合评估（≤80字白话，先结论）",
+      "advice": "操作建议（≤80字白话，仅参考）",
+      "suggest": "关注",
+      "reason": "建议理由（≤80字白话）"
+    }
+  ],
+  "overallAnalysis": "整体分析（≤200字白话，先结论）",
+  "suggestions": ["建议1（≤40字白话）", "建议2"]
+}`
+      : `{
+  "stocks": [
+    {
+      "code": "000063",
+      "name": "中兴通讯",
+      "roleViews": {
+${roleViewsExample}
+      }
+    }
+  ],
+  "roleOveralls": {
+${overallsExample}
+  }
+}`;
+    return `## 输出结构（唯一合法 JSON，字段名不可增删改名）\n${body}`;
+  }
+
+  /** 合并调用的硬性约束 */
+  private buildMergedRules(roles: AgentRoleConfig[], includeSummary: boolean): string {
+    const keys = roles.map((role) => role.key);
+    return `## 硬性约束
+1. 只输出一个完整合法 JSON（不要 markdown 代码围栏、不要工具调用/DSML/tool_used/其它文字）。
+2. 每只股票必须给出全部 ${keys.length} 个 roleViews 键（${keys.join('/')}）；每个键写本视角自己的结论，四个视角不得互相复述同一句话。
+3. 角色视角互相独立：多头只给本视角的持有/加仓理由，空头只给本视角的回撤/减仓理由，行业、成交量同理；不要替其它视角辩解。
+4. roleViews 每条 ≤60 字白话；结构化分析字段（indicatorAnalysis/strategyAnalysis）缺数据直接输出 null。
+5. 数据缺失时统一写「缺少<具体数据名>数据，无法判断」，禁止写「暂无法确认」「暂无权威数据」「XX」等占位说明。
+6. 必须覆盖输入中出现的全部股票代码${includeSummary ? '；suggest 仅限 关注/观望/不建议' : ''}。`;
+  }
+
+  /** 单请求（A）系统提示词：四角色视角 + 汇总，一次产出 */
+  private buildSinglePassSystemPrompt(roles: AgentRoleConfig[], noToolConstraint: string): string {
+    return [
+      `你是 A 股分析中的多视角 Agent。一次请求内分别以 ${roles.map((r) => r.name).join('、')} 视角独立分析同一批股票，并直接给出综合结论。`,
+      '## 各视角要求（视角之间互相独立）',
+      this.buildMergedRoleSections(roles),
+      this.buildMergedOutputContract(roles, true),
+      this.buildMergedRules(roles, true),
+      noToolConstraint,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  /** 两段式（B）第一段系统提示词：只产出四角色观点与各视角整体看法 */
+  private buildTwoPassRoleSystemPrompt(roles: AgentRoleConfig[], noToolConstraint: string): string {
+    return [
+      `你是 A 股分析中的多视角 Agent。一次请求内分别以 ${roles.map((r) => r.name).join('、')} 视角独立分析同一批股票，本次只输出各视角观点。`,
+      '## 各视角要求（视角之间互相独立）',
+      this.buildMergedRoleSections(roles),
+      this.buildMergedOutputContract(roles, false),
+      this.buildMergedRules(roles, false),
+      noToolConstraint,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  /**
+   * roleViews 下沉归一化 + 一次纠偏：
+   * 键名大小写/空白差异、模型把观点写到 view/扁平字段、占位文案，都按「缺键」处理；
+   * 返回 missing 供调用方决定是否回退两段式。
+   */
+  private normalizeMergedRoleViews(
+    parseResult: Record<string, any>,
+    roles: AgentRoleConfig[],
+  ): { ok: boolean; missing: string[] } {
+    const stocks = Array.isArray(parseResult?.stocks) ? (parseResult.stocks as Record<string, any>[]) : [];
+    if (!stocks.length) return { ok: false, missing: ['stocks'] };
+    const missing: string[] = [];
+    for (const stock of stocks) {
+      const rawViews = stock?.roleViews && typeof stock.roleViews === 'object' ? stock.roleViews as Record<string, any> : {};
+      const upperViews = stock?.role_views && typeof stock.role_views === 'object' ? stock.role_views as Record<string, any> : {};
+      const flatViews = stock?.views && typeof stock.views === 'object' ? stock.views as Record<string, any> : {};
+      const resolved: Record<string, string> = {};
+      for (const role of roles) {
+        const lowerKey = role.key.toLowerCase();
+        const matchedKey = Object.keys(rawViews).find((k) => String(k).trim().toLowerCase() === lowerKey)
+          ?? Object.keys(upperViews).find((k) => String(k).trim().toLowerCase() === lowerKey);
+        let value = matchedKey ? String(rawViews[matchedKey] ?? upperViews[matchedKey] ?? '').trim() : '';
+        if (!value) value = String(flatViews[role.key] ?? '').trim();
+        if (!value && typeof stock?.[role.key] === 'string') value = String(stock[role.key]).trim();
+        if (!value || value === 'null' || isPlaceholderText(value)) {
+          missing.push(`${String(stock?.code || stock?.name || '未命名')}.${role.key}`);
+          continue;
+        }
+        resolved[role.key] = value;
+      }
+      stock.roleViews = { ...rawViews, ...upperViews, ...resolved };
+    }
+    return { ok: missing.length === 0, missing };
+  }
+
+  /**
+   * 单请求质量校验：解析 / 截断 / roleViews 完整 / 观点差异度。
+   * 返回 null=合格；返回字符串=回退两段式的原因（写进 request_log，便于统计回退率）。
+   */
+  private inspectSinglePassResult(
+    parsed: { result: Record<string, any> | null; status: 'success' | 'failed' },
+    finishReason: string | undefined,
+    content: string,
+    roles: AgentRoleConfig[],
+  ): string | null {
+    if (parsed.status !== 'success' || !parsed.result) return '输出无法解析为 JSON';
+    if (finishReason === 'length') return '输出被 max_tokens 截断';
+    if (this.looksLikeTruncatedJson(content)) return '输出疑似截断';
+    const normalized = this.normalizeMergedRoleViews(parsed.result, roles);
+    if (!normalized.ok) return `roleViews 缺键：${normalized.missing.slice(0, 6).join('、')}`;
+    const diversity = assessRoleViewDiversity(
+      Array.isArray(parsed.result.stocks) ? parsed.result.stocks : [],
+      roles.map((role) => role.key),
+    );
+    if (diversity.homogeneous) return diversity.reason || '角色观点同质化';
+    return null;
+  }
+
+  /**
+   * 合并调用主流程。
+   * 返回 null = 前置校验要求回并行路径（调用方继续走原并行实现）；
+   * 返回结果 = 已经落库的 AiModeRunResult。
+   *
+   * 记账口径：回退两段式时保留 A 已发生的 token 与调用次数（llmCallCount/usageList 不重置）。
+   */
+  private async runMergedRoles(
+    mode: any,
+    model: any,
+    dto: RunAiModeDto,
+    llmOptions: { temperature?: number; maxTokens?: number; signal?: AbortSignal } = {},
+    exec: { runId?: number } = {},
+    agentConfig: AgentConfig,
+    resolved: { roleModels: Map<string, any>; synthModel: any },
+  ): Promise<AiModeRunResult | null> {
+    const roles = agentConfig.roles;
+    const requestedMode = agentConfig.executionMode === 'single_pass_roles' ? 'single_pass_roles' : 'two_pass_roles';
+
+    // 前置 1：四角色与汇总必须是同一个模型，不一致时禁止强行合并
+    const modelIds = new Set<number>();
+    for (const role of roles) modelIds.add(Number(resolved.roleModels.get(role.key)?.id ?? 0));
+    modelIds.add(Number(resolved.synthModel?.id ?? 0));
+    if (modelIds.size !== 1) {
+      logger.warn(
+        `多Agent合并调用跳过（角色/汇总模型不一致），回并行角色路径: modeId=${mode.id}, models=${[...modelIds].join(',')}`,
+      );
+      return null;
+    }
+    const mergedModel = resolved.synthModel ?? model;
+
+    // 前置 2：总开关 + 灰度白名单
+    const gate = await this.resolveSinglePassGate(dto.userId);
+    if (!gate.allowed) {
+      logger.info(`多Agent合并调用未生效（${gate.reason}），回并行角色路径: modeId=${mode.id}`);
+      return null;
+    }
+
+    const noToolConstraint = this.buildMultiAgentNoToolConstraint();
+    const startedAt = Date.now();
+    const agentTraces: AgentTrace[] = [];
+    const requestSteps: any[] = [];
+    const usageList: (LlmUsage | undefined)[] = [];
+    let llmCallCount = 0;
+    let responseLog = '';
+    let fallbackReason: string | null = null;
+    const capability = resolveLlmModelCapability(mergedModel.model);
+
+    /** 占位废话防线：检测 → 定向纠偏重做一次 → 返回（净化兜底由调用方做） */
+    const applyPlaceholderDefense = async (
+      result: Record<string, any>,
+      messages: { role: string; content: string }[],
+      timeout: number,
+      maxTokens: number,
+    ): Promise<Record<string, any>> => {
+      const issues = collectPlaceholderIssues(result);
+      if (!issues.length || llmOptions.signal?.aborted) return result;
+      const correction = buildPlaceholderCorrection(issues);
+      logger.warn(
+        `合并调用输出含 ${issues.length} 个占位说明字段，触发纠偏重做: modeId=${mode.id}, fields=${issues.map((i) => i.target).join('、')}`,
+      );
+      const retryStarted = Date.now();
+      try {
+        const retry = await this.callLlmForJson(
+          mergedModel,
+          [...messages, { role: 'assistant', content: responseLog }, { role: 'user', content: correction }],
+          timeout,
+          { ...llmOptions, maxTokens },
+        );
+        llmCallCount += retry.callCount;
+        usageList.push(retry.usage);
+        if (retry.parsed.status === 'success' && retry.parsed.result) {
+          responseLog = retry.content;
+          agentTraces.push({
+            role: 'placeholder-retry',
+            name: '占位纠偏',
+            status: 'success',
+            durationMs: Date.now() - retryStarted,
+            parseStatus: retry.parsed.status,
+            parseResult: retry.parsed.result,
+            responseLog: retry.content,
+            usage: retry.usage,
+          });
+          return retry.parsed.result;
+        }
+      } catch (error: any) {
+        // 重做失败保留原输出，由净化兜底杜绝占位透出
+        logger.warn(`合并调用占位纠偏失败（保留原输出走净化）: modeId=${mode.id}, error=${error?.message || error}`);
+      }
+      return result;
+    };
+
+    // ---- A：单请求四角色 + 汇总 ----
+    if (requestedMode === 'single_pass_roles') {
+      const system = this.buildSinglePassSystemPrompt(roles, noToolConstraint);
+      const timeout = this.resolveCallTimeout(mergedModel, dto.timeoutMs);
+      // 单请求输出上限取 sys_config，最终按模型能力夹紧（deepseek-chat 单次上限 8192）
+      const maxTokens = clampMaxOutputTokens(gate.maxTokens, capability.maxOutputTokens);
+      const messages = [
+        { role: 'system', content: system },
+        { role: 'user', content: dto.input },
+      ];
+      requestSteps.push({
+        role: 'single_pass',
+        name: '四角色合并',
+        apiUrl: mergedModel.apiUrl,
+        model: mergedModel.model,
+        modelName: mergedModel.modelName,
+        timeout,
+        maxTokens,
+        messagePreview: { systemLen: system.length, userLen: dto.input.length },
+      });
+      const stepStarted = Date.now();
+      try {
+        const single = await this.callLlmForJson(mergedModel, messages, timeout, { ...llmOptions, maxTokens });
+        llmCallCount += single.callCount;
+        usageList.push(single.usage);
+        responseLog = single.content;
+        agentTraces.push({
+          role: 'single_pass',
+          name: '四角色合并',
+          status: 'success',
+          durationMs: Date.now() - stepStarted,
+          parseStatus: single.parsed.status,
+          parseResult: single.parsed.result,
+          responseLog: single.content,
+          usage: single.usage,
+        });
+        if (llmOptions.signal?.aborted) {
+          return this.persistMergedRun({
+            mode, model: mergedModel, dto, exec, startedAt, runMode: requestedMode,
+            agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+            parseResult: { agentTraces }, parseStatus: 'none', status: 'cancelled',
+            errorMessage: '运行已取消', fallbackReason: null,
+          });
+        }
+        const issue = this.inspectSinglePassResult(single.parsed, single.finishReason, single.content, roles);
+        if (!issue && single.parsed.result) {
+          const defended = await applyPlaceholderDefense(single.parsed.result, messages, timeout, maxTokens);
+          const removed = sanitizePlaceholderFields(defended);
+          if (removed > 0) logger.warn(`合并调用占位净化兜底：置空 ${removed} 个字段: modeId=${mode.id}`);
+          return this.persistMergedRun({
+            mode, model: mergedModel, dto, exec, startedAt, runMode: requestedMode,
+            agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+            parseResult: { ...defended, agentTraces }, parseStatus: 'success', status: 'success',
+            errorMessage: null, fallbackReason: null,
+          });
+        }
+        fallbackReason = issue || '单请求结果不合格';
+      } catch (error: any) {
+        if (llmOptions.signal?.aborted) {
+          agentTraces.push({
+            role: 'single_pass', name: '四角色合并', status: 'error',
+            durationMs: Date.now() - stepStarted, parseStatus: 'none', parseResult: null,
+            responseLog: '', errorMessage: '运行已取消',
+          });
+          return this.persistMergedRun({
+            mode, model: mergedModel, dto, exec, startedAt, runMode: requestedMode,
+            agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+            parseResult: { agentTraces }, parseStatus: 'none', status: 'cancelled',
+            errorMessage: '运行已取消', fallbackReason: null,
+          });
+        }
+        fallbackReason = `单请求失败：${this.classifyLlmError(error)}`;
+        agentTraces.push({
+          role: 'single_pass', name: '四角色合并', status: 'error',
+          durationMs: Date.now() - stepStarted, parseStatus: 'none', parseResult: null,
+          responseLog: '', errorMessage: fallbackReason,
+        });
+      }
+      logger.warn(`单请求四角色回退两段式: modeId=${mode.id}, reason=${fallbackReason}`);
+    }
+
+    // ---- B：两段式（角色观点 1 次 + 汇总 1 次）----
+    const roleSystem = this.buildTwoPassRoleSystemPrompt(roles, noToolConstraint);
+    const roleTimeout = this.resolveCallTimeout(mergedModel, dto.timeoutMs);
+    const roleMaxTokens = clampMaxOutputTokens(
+      llmOptions.maxTokens && llmOptions.maxTokens > 0
+        ? Math.max(llmOptions.maxTokens, LLM_DEFAULT_MAX_OUTPUT_TOKENS)
+        : LLM_SYNTH_MAX_TOKENS_FALLBACK,
+      capability.maxOutputTokens,
+    );
+    const roleMessages = [
+      { role: 'system', content: roleSystem },
+      { role: 'user', content: dto.input },
+    ];
+    requestSteps.push({
+      role: 'roles',
+      name: '四角色观点',
+      apiUrl: mergedModel.apiUrl,
+      model: mergedModel.model,
+      modelName: mergedModel.modelName,
+      timeout: roleTimeout,
+      maxTokens: roleMaxTokens,
+      messagePreview: { systemLen: roleSystem.length, userLen: dto.input.length },
+    });
+
+    let roleResult: Record<string, any> | null = null;
+    const pass1Started = Date.now();
+    try {
+      const pass1 = await this.callLlmForJson(mergedModel, roleMessages, roleTimeout, {
+        ...llmOptions,
+        maxTokens: roleMaxTokens,
+      });
+      llmCallCount += pass1.callCount;
+      usageList.push(pass1.usage);
+      responseLog = pass1.content;
+      agentTraces.push({
+        role: 'roles',
+        name: '四角色观点',
+        status: 'success',
+        durationMs: Date.now() - pass1Started,
+        parseStatus: pass1.parsed.status,
+        parseResult: pass1.parsed.result,
+        responseLog: pass1.content,
+        usage: pass1.usage,
+      });
+      if (llmOptions.signal?.aborted) {
+        return this.persistMergedRun({
+          mode, model: mergedModel, dto, exec, startedAt, runMode: 'two_pass_roles',
+          agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+          parseResult: { agentTraces }, parseStatus: 'none', status: 'cancelled',
+          errorMessage: '运行已取消', fallbackReason,
+        });
+      }
+      if (pass1.parsed.status === 'success' && pass1.parsed.result) {
+        roleResult = pass1.parsed.result;
+        // 两段式下缺键只告警不阻断：汇总仍可基于其余视角产出（避免整次复盘白跑）
+        const normalized = this.normalizeMergedRoleViews(roleResult, roles);
+        if (!normalized.ok) {
+          logger.warn(
+            `两段式角色观点缺键（汇总继续）: modeId=${mode.id}, missing=${normalized.missing.slice(0, 8).join('、')}`,
+          );
+        }
+      } else {
+        const truncated = pass1.finishReason === 'length' || this.looksLikeTruncatedJson(pass1.content);
+        return this.persistMergedRun({
+          mode, model: mergedModel, dto, exec, startedAt, runMode: 'two_pass_roles',
+          agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+          parseResult: { agentTraces }, parseStatus: 'failed', status: 'error',
+          errorMessage: truncated
+            ? '角色观点输出疑似被截断（max_tokens 不足），请重试或减少单次复盘股票数'
+            : '角色观点未返回有效 JSON',
+          fallbackReason,
+        });
+      }
+    } catch (error: any) {
+      const cancelled = llmOptions.signal?.aborted === true;
+      const message = cancelled ? '运行已取消' : this.classifyLlmError(error);
+      agentTraces.push({
+        role: 'roles', name: '四角色观点', status: 'error',
+        durationMs: Date.now() - pass1Started, parseStatus: 'none', parseResult: null,
+        responseLog: '', errorMessage: message,
+      });
+      logger.warn(`两段式角色观点失败: modeId=${mode.id}, error=${message}`);
+      return this.persistMergedRun({
+        mode, model: mergedModel, dto, exec, startedAt, runMode: 'two_pass_roles',
+        agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+        parseResult: { agentTraces }, parseStatus: cancelled ? 'none' : 'failed',
+        status: cancelled ? 'cancelled' : 'error', errorMessage: message, fallbackReason,
+      });
+    }
+
+    // ---- 汇总步：纳入角色 view（≤60 字）与 overall（≤80 字）----
+    const overalls = roleResult && roleResult.roleOveralls && typeof roleResult.roleOveralls === 'object'
+      ? roleResult.roleOveralls as Record<string, any>
+      : {};
+    const roleStocks = Array.isArray(roleResult?.stocks) ? roleResult!.stocks as Record<string, any>[] : [];
+    const rolePayload = roles.map((role) => ({
+      role: role.key,
+      name: role.name,
+      ok: true,
+      overall: this.truncateText(overalls?.[role.key], 80),
+      stocks: roleStocks.map((stock) => ({
+        code: stock?.code,
+        name: stock?.name,
+        view: this.truncateText(
+          stock?.roleViews && typeof stock.roleViews === 'object' ? stock.roleViews[role.key] : null,
+          60,
+        ),
+      })),
+    }));
+    const synthPrompt = withAntiPlaceholderRule(
+      (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '',
+    );
+    const synthSystem = [synthPrompt, noToolConstraint, this.buildSynthCompactConstraint()]
+      .filter(Boolean)
+      .join('\n\n');
+    const synthUser = `${this.buildSynthInputDigest(dto.input, agentConfig)}\n\n## ${roles.length} 个角色分析结果（已压缩）\n${JSON.stringify(rolePayload)}\n\n说明：综合每个角色的 stocks[].view（单股观点）与 overall（该视角整体看法）给出结论，不得无视任一角色的关键风险点；必须覆盖输入中全部股票代码。指标/战法分析必须使用摘要中的权威快照，不得因「没有完整输入」而留空。`;
+    const synthMessages = [
+      { role: 'system', content: synthSystem },
+      { role: 'user', content: synthUser },
+    ];
+    const synthBaseMaxTokens = llmOptions.maxTokens && llmOptions.maxTokens > 0
+      ? llmOptions.maxTokens * 2
+      : LLM_SYNTH_MAX_TOKENS_FALLBACK;
+    const synthMaxTokens = clampMaxOutputTokens(synthBaseMaxTokens, capability.maxOutputTokens);
+    const synthTimeout = this.resolveCallTimeout(mergedModel, dto.timeoutMs);
+    requestSteps.push({
+      role: 'synth',
+      name: '汇总',
+      apiUrl: mergedModel.apiUrl,
+      model: mergedModel.model,
+      modelName: mergedModel.modelName,
+      timeout: synthTimeout,
+      maxTokens: synthMaxTokens,
+      messagePreview: { systemLen: synthSystem.length, userLen: synthUser.length },
+    });
+
+    const synthStarted = Date.now();
+    try {
+      const synth = await this.callLlmForJson(mergedModel, synthMessages, synthTimeout, {
+        ...llmOptions,
+        maxTokens: synthMaxTokens,
+      });
+      llmCallCount += synth.callCount;
+      usageList.push(synth.usage);
+      responseLog = synth.content;
+      agentTraces.push({
+        role: 'synth',
+        name: '汇总',
+        status: 'success',
+        durationMs: Date.now() - synthStarted,
+        parseStatus: synth.parsed.status,
+        parseResult: synth.parsed.result,
+        responseLog: synth.content,
+        usage: synth.usage,
+      });
+      if (synth.parsed.status === 'success' && synth.parsed.result) {
+        const defended = await applyPlaceholderDefense(synth.parsed.result, synthMessages, synthTimeout, synthMaxTokens);
+        const removed = sanitizePlaceholderFields(defended);
+        if (removed > 0) logger.warn(`合并调用占位净化兜底：置空 ${removed} 个字段: modeId=${mode.id}`);
+        return this.persistMergedRun({
+          mode, model: mergedModel, dto, exec, startedAt, runMode: 'two_pass_roles',
+          agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+          parseResult: { ...defended, agentTraces }, parseStatus: 'success', status: 'success',
+          errorMessage: null, fallbackReason,
+        });
+      }
+      const truncated = synth.finishReason === 'length' || this.looksLikeTruncatedJson(synth.content);
+      return this.persistMergedRun({
+        mode, model: mergedModel, dto, exec, startedAt, runMode: 'two_pass_roles',
+        agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+        parseResult: { agentTraces }, parseStatus: 'failed', status: 'error',
+        errorMessage: truncated
+          ? '汇总输出疑似被截断（持仓过多或 max_tokens 不足），请重试或减少单次复盘股票数'
+          : '汇总Agent未返回有效 JSON',
+        fallbackReason,
+      });
+    } catch (error: any) {
+      const cancelled = llmOptions.signal?.aborted === true;
+      const message = cancelled ? '运行已取消' : this.classifyLlmError(error);
+      agentTraces.push({
+        role: 'synth', name: '汇总', status: 'error',
+        durationMs: Date.now() - synthStarted, parseStatus: 'none', parseResult: null,
+        responseLog: '', errorMessage: message,
+      });
+      logger.warn(`两段式汇总失败: modeId=${mode.id}, error=${message}`);
+      return this.persistMergedRun({
+        mode, model: mergedModel, dto, exec, startedAt, runMode: 'two_pass_roles',
+        agentTraces, requestSteps, usageList, llmCallCount, responseLog,
+        parseResult: { agentTraces }, parseStatus: cancelled ? 'none' : 'failed',
+        status: cancelled ? 'cancelled' : 'error', errorMessage: message, fallbackReason,
+      });
+    }
+  }
+
+  /** 合并调用落库：request_log 里带 runMode 与回退标记，便于统计回退率 */
+  private async persistMergedRun(params: {
+    mode: any;
+    model: any;
+    dto: RunAiModeDto;
+    exec: { runId?: number };
+    startedAt: number;
+    runMode: 'single_pass_roles' | 'two_pass_roles';
+    agentTraces: AgentTrace[];
+    requestSteps: any[];
+    usageList: (LlmUsage | undefined)[];
+    llmCallCount: number;
+    responseLog: string;
+    parseResult: Record<string, any> | null;
+    parseStatus: 'none' | 'success' | 'failed';
+    status: 'success' | 'error' | 'cancelled';
+    errorMessage: string | null;
+    fallbackReason: string | null;
+  }): Promise<AiModeRunResult> {
+    const requestLog = JSON.stringify(
+      {
+        runMode: params.runMode,
+        ...(params.fallbackReason
+          ? { single_pass_fallback: true, fallbackTo: 'two_pass_roles', fallbackReason: params.fallbackReason }
+          : {}),
+        steps: params.requestSteps,
+      },
+      null,
+      2,
+    );
+    const usage = this.sumUsage(params.usageList);
+    return this.withCallCount(await this.persistRun({
+      modeId: params.mode.id,
+      model: params.model,
+      input: params.dto.input,
+      requestLog,
+      responseLog: params.responseLog,
+      parseResult: params.parseResult,
+      parseStatus: params.parseStatus,
+      status: params.status,
+      errorMessage: params.errorMessage,
+      durationMs: Date.now() - params.startedAt,
+      usage,
+      costYuan: this.computeCostYuan(params.model, usage),
+      runId: params.exec.runId,
+    }), params.llmCallCount);
+  }
+
   /**
    * 解析并校验 agent_config（roles 2~8 个 + 可选 synthModelId / keepInputInSynth）
    * 配置非法时抛出带具体原因的错误（JSON 语法 / 缺字段 / key 重复 / 数量越界）
@@ -975,7 +1621,18 @@ export class AiModeService {
       if (!Number.isInteger(mid) || mid <= 0) throw new Error(`agent_config synthModelId 非法：${cfg.synthModelId}`);
       synthModelId = mid;
     }
-    return { roles: parsedRoles, synthModelId, keepInputInSynth: cfg.keepInputInSynth === true };
+    // 执行方式：未配置=并行（改造前行为）；非法值直接报错，避免拼错后静默回并行难以排查
+    let executionMode: AiModeExecutionMode = 'parallel_roles';
+    const rawExecutionMode = cfg.executionMode == null ? '' : String(cfg.executionMode).trim();
+    if (rawExecutionMode) {
+      if (!AI_MODE_EXECUTION_MODES.includes(rawExecutionMode as AiModeExecutionMode)) {
+        throw new Error(
+          `agent_config executionMode 非法：${rawExecutionMode}（可选 ${AI_MODE_EXECUTION_MODES.join(' / ')}）`,
+        );
+      }
+      executionMode = rawExecutionMode as AiModeExecutionMode;
+    }
+    return { roles: parsedRoles, synthModelId, keepInputInSynth: cfg.keepInputInSynth === true, executionMode };
   }
 
   /**

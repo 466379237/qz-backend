@@ -212,6 +212,8 @@ export async function executeLlmNode(
       modelId,
       input,
       systemPrompt,
+      // 单请求四角色灰度按用户维度判断；节点/工作流已带 userId，这里原样透传
+      userId: Number(ctx.userId) > 0 ? Number(ctx.userId) : undefined,
       ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
       ...(maxTokens ? { maxTokens } : {}),
       ...(skipSnapshotEnrich ? { skipSnapshotEnrich: true } : {}),

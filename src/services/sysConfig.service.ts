@@ -1,4 +1,4 @@
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, inArray } from 'drizzle-orm';
 import { generateUuid } from '../utils/uuid.js';
 import { getDb } from '../config/database.js';
 import { sysConfigs, aiModes, aiModels } from '../db/schema.js';
@@ -58,6 +58,36 @@ export const CHAT_AI_MODE_CONFIG_KEY = 'chat_ai_mode_id';
 /** 聊天窗口 AI 模型（值为 ai_models.id；空则跟随智能体或全局默认） */
 export const CHAT_AI_MODEL_CONFIG_KEY = 'chat_ai_model_id';
 
+/** 单请求四角色总开关（true=允许合并调用；默认 false，行为与改造前一致） */
+export const AI_MODE_SINGLE_PASS_ENABLED_KEY = 'ai_mode_single_pass_enabled';
+
+/** 单请求四角色灰度用户白名单（逗号分隔；* 表示全量；空=不生效） */
+export const AI_MODE_SINGLE_PASS_USER_IDS_KEY = 'ai_mode_single_pass_user_ids';
+
+/** 单请求四角色单请求输出上限（默认 16384，运行时按模型能力夹紧） */
+export const AI_MODE_SINGLE_PASS_MAX_TOKENS_KEY = 'ai_mode_single_pass_max_tokens';
+
+/** 单请求输出上限默认值（与迁移 259 的默认值保持一致） */
+export const AI_MODE_SINGLE_PASS_DEFAULT_MAX_TOKENS = 16384;
+
+/** 单请求四角色运行开关快照 */
+export interface SinglePassSettings {
+  /** 总开关是否打开 */
+  enabled: boolean;
+  /** 白名单原文（逗号分隔；* 表示全量；空串表示不生效） */
+  userWhitelist: string;
+  /** 单请求输出上限（已过滤非法值，回落默认） */
+  maxTokens: number;
+}
+
+/** 把白名单文本解析为可比较的用户 id 集合（* 单独判断，不混入集合） */
+export function parseSinglePassUserWhitelist(raw: string | null | undefined): string[] {
+  return String(raw ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 /**
  * 系统配置服务
  * 管理系统运行参数（如同步频率、通知开关等）
@@ -78,6 +108,48 @@ export class SysConfigService {
     const db = getDb();
     const result = await db.select().from(sysConfigs).where(eq(sysConfigs.configKey, configKey)).limit(1);
     return result[0] || null;
+  }
+
+  /**
+   * 读取单请求四角色开关快照（迁移 259 写入的三条配置）。
+   *
+   * 为什么集中在这里：总开关、灰度白名单、单请求输出上限必须一起判断，
+   * 分散到调用方会出现「开关开了但白名单没读」「上限没夹紧」这类口径漂移。
+   * 配置行缺失或 enabled=false 时一律按关闭处理（保守：回并行角色路径）。
+   */
+  async getSinglePassSettings(): Promise<SinglePassSettings> {
+    const db = getDb();
+    const rows = await db
+      .select({
+        configKey: sysConfigs.configKey,
+        configValue: sysConfigs.configValue,
+        enabled: sysConfigs.enabled,
+      })
+      .from(sysConfigs)
+      .where(
+        and(
+          isNull(sysConfigs.deletedAt),
+          inArray(sysConfigs.configKey, [
+            AI_MODE_SINGLE_PASS_ENABLED_KEY,
+            AI_MODE_SINGLE_PASS_USER_IDS_KEY,
+            AI_MODE_SINGLE_PASS_MAX_TOKENS_KEY,
+          ]),
+        ),
+      );
+    const pick = (key: string): string | null => {
+      const row = rows.find((r) => r.configKey === key);
+      if (!row || row.enabled === false) return null;
+      return String(row.configValue ?? '');
+    };
+    const enabledRaw = String(pick(AI_MODE_SINGLE_PASS_ENABLED_KEY) ?? '').trim().toLowerCase();
+    const maxTokensRaw = Number(pick(AI_MODE_SINGLE_PASS_MAX_TOKENS_KEY));
+    return {
+      enabled: enabledRaw === 'true' || enabledRaw === '1',
+      userWhitelist: String(pick(AI_MODE_SINGLE_PASS_USER_IDS_KEY) ?? '').trim(),
+      maxTokens: Number.isFinite(maxTokensRaw) && maxTokensRaw > 0
+        ? Math.floor(maxTokensRaw)
+        : AI_MODE_SINGLE_PASS_DEFAULT_MAX_TOKENS,
+    };
   }
 
   /**
