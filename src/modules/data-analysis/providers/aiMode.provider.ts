@@ -23,6 +23,7 @@ import {
   sysConfigService,
 } from '../../../services/sysConfig.service.js';
 import { assessRoleViewDiversity } from './roleViewDiversity.js';
+import { MISSING_DATA_WORDING, normalizeRolePromptForMerge } from './agentPromptCompat.js';
 import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../../../types/index.js';
 
 /** 多 Agent 执行方式：并行（原路径）/ 单请求四角色 / 强制两段式 */
@@ -68,7 +69,7 @@ interface LlmUsage {
 const ANTI_PLACEHOLDER_MARKER = '【最高优先级——禁止输出占位说明文字】';
 const ANTI_PLACEHOLDER_RULE = `${ANTI_PLACEHOLDER_MARKER}
 1. 本提示词示例结构中的中文字符串（如「综合评估一两句（白话，先结论）」「操作建议及理由（白话，仅参考）」「多头观点摘要（白话）」「建议1（白话）」等）仅是字段含义的示意说明，不是可用值；严禁把这类说明文字原样作为任何字段的值输出。
-2. 所有叙述性字段（assessment、advice、reason、roleViews、view、summary、overallAnalysis、suggestions、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出真实、具体的白话分析；数据缺失时明确写「缺少XX数据，无法判断」，禁止留占位文字。
+2. 所有叙述性字段（assessment、advice、reason、roleViews、view、summary、overallAnalysis、suggestions、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出真实、具体的白话分析；数据缺失时统一写「${MISSING_DATA_WORDING}」（如「缺少成交量数据，无法判断」），禁止写「暂无法确认」「暂无权威数据」「XX」「<具体数据名>」等占位说明。
 3. 本约束为严格禁止项：任何字段出现占位说明文字，系统检测到后将把该只股票整体作废并强制重新分析，不会接受局部修补。`;
 
 /** 旧版防复刻标记（部分模式 DB 提示词已含），存在则不重复注入新规则 */
@@ -83,13 +84,18 @@ function withAntiPlaceholderRule(prompt: string): string {
 }
 
 /**
- * 占位说明文字识别：整值短（≤28字）且形如「XX（白话…）」。
- * 真实分析不会只有一句字段说明；长度阈值避免误伤含括号的长分析。
+ * 占位说明文字识别（P0 收敛后口径）：
+ *   1) 短值且形如「XX（白话…）」——模型复刻了示例字段说明；
+ *   2) 整值就是「暂无法确认 / 暂无权威数据 / XX / <具体数据名>」——缺数据口径被当成结论；
+ *   3) 长度 ≤40 且含字面 XX / <具体数据名>——模板占位原样透出。
+ * 真实分析不会只有一句字段说明；长度阈值避免误伤「缺少成交量数据，无法判断」这类合规表述。
  */
 function isPlaceholderText(v: unknown): boolean {
   const s = String(v ?? '').trim();
-  if (!s || s.length > 28) return false;
-  return /（白话[^）]*）/.test(s);
+  if (!s) return false;
+  if (/^(暂无法确认|暂无权威数据|无法判断|XX|xx|<具体数据名>)$/.test(s)) return true;
+  if (/（白话[^）]*）/.test(s) && s.length <= 40) return true;
+  return s.length <= 40 && /XX|<具体数据名>|具体数据名/.test(s);
 }
 
 /** 占位命中项：字段定位 + 当前占位值（供纠偏指令引用） */
@@ -1006,14 +1012,10 @@ export class AiModeService {
    * 合并调用里角色提示词的裁剪：只保留「本视角要求」。
    * 角色原文是写给「单一视角 Agent」的完整任务，含 role/stance/overall 的 JSON 输出要求；
    * 合并后输出结构由统一契约定义，两套结构同时存在会让模型按旧结构输出，进而触发回退。
+   * P0 收敛后统一交给 agentPromptCompat：剥离输出契约 + 去掉跨角色义务 + 统一缺数据口径。
    */
   private trimRolePromptForMerge(prompt: string): string {
-    const text = String(prompt || '').trim();
-    if (!text) return '';
-    const viewIdx = text.indexOf('## 你的视角');
-    if (viewIdx >= 0) return text.slice(viewIdx).replace(/^##\s*你的视角[：:]?\s*/m, '').trim();
-    const outIdx = text.indexOf('## 输出');
-    return (outIdx >= 0 ? text.slice(0, outIdx) : text).trim();
+    return normalizeRolePromptForMerge(prompt);
   }
 
   /** 各角色视角段落 */
@@ -1078,7 +1080,7 @@ ${overallsExample}
 2. 每只股票必须给出全部 ${keys.length} 个 roleViews 键（${keys.join('/')}）；每个键写本视角自己的结论，四个视角不得互相复述同一句话。
 3. 角色视角互相独立：多头只给本视角的持有/加仓理由，空头只给本视角的回撤/减仓理由，行业、成交量同理；不要替其它视角辩解。
 4. roleViews 每条 ≤60 字白话；结构化分析字段（indicatorAnalysis/strategyAnalysis）缺数据直接输出 null。
-5. 数据缺失时统一写「缺少<具体数据名>数据，无法判断」，禁止写「暂无法确认」「暂无权威数据」「XX」等占位说明。
+5. 数据缺失时统一写「${MISSING_DATA_WORDING}」，禁止写「暂无法确认」「暂无权威数据」「XX」等占位说明。
 6. 必须覆盖输入中出现的全部股票代码${includeSummary ? '；suggest 仅限 关注/观望/不建议' : ''}。`;
   }
 
@@ -2131,7 +2133,7 @@ ${overallsExample}
     return `## 运行约束（必须遵守）
 1. 当前环境不支持技能/工具调用；禁止输出 tool_calls、tool_used、DSML、函数调用、XML/标签或解释性散文。
 2. 只输出一个完整合法 JSON 对象（不要 markdown 代码围栏）。
-3. 缺少权威行情/财务数字时，在对应文字字段说明「暂无权威数据」，严禁编造具体数值。`;
+3. 缺少权威行情/财务数字时，在对应文字字段写「${MISSING_DATA_WORDING}」，严禁编造具体数值；结构化字段缺数据直接输出 null。`;
   }
 
   /** 汇总 Agent 短 JSON 约束：降低持仓多时输出截断概率 */
@@ -2205,6 +2207,11 @@ ${overallsExample}
     if (result.overallAnalysis != null) {
       out.overallAnalysis = this.truncateText(result.overallAnalysis, 120);
     }
+    // P0：汇总步必须真正拿到角色观点（view ≤60 字）与各视角整体看法（overall ≤80 字），
+    // 否则「综合四角色」只是口头要求，汇总只能看到代码/名称。
+    if (result.overall != null) {
+      out.overall = this.truncateText(result.overall, 80);
+    }
     if (Array.isArray(result.suggestions)) {
       out.suggestions = result.suggestions
         .slice(0, 5)
@@ -2215,6 +2222,8 @@ ${overallsExample}
       out.stocks = result.stocks.map((s: any) => ({
         code: s?.code,
         name: s?.name,
+        // 角色单股观点：并行模式下汇总原本拿不到 view，导致 roleViews 只能靠事后回填
+        view: this.truncateText(s?.view, 60),
         assessment: this.truncateText(s?.assessment, 80),
         advice: this.truncateText(s?.advice, 60),
         suggest: s?.suggest,

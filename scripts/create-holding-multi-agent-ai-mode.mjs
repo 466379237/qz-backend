@@ -15,7 +15,7 @@ const DESCRIPTION = `角色：${AI_ROLE}｜擅长：${EXPERTISE}｜真多Agent�
 const PLAIN_LANG = `【表达-小白可读】（仅作用于 assessment / advice / overallAnalysis / suggestions / roleViews / view / overall 等中文字段）
 - 先结论，再一两句白话原因；
 - 专业词首次出现用括号解释（如「放量（成交比平时明显增多）」）；
-- 少堆黑话；缺数据说「暂无法确认」并点明缺什么；
+- 少堆黑话；缺数据统一写「缺少<具体数据名>数据，无法判断」；
 - 只给参考，不替用户做最终买卖决定。
 - 仍只输出合法 JSON，不得增删字段名或改枚举。`;
 
@@ -50,7 +50,7 @@ const agentConfig = {
       systemPrompt: rolePrompt(
         'long',
         '多头',
-        '从趋势延续、盈亏优势、持有/加仓理由出发；即使看空也要给出多头会怎么辩解。stance 倾向看多或中性。用白话写 view。',
+        '从趋势延续、盈亏优势、持有/加仓理由出发；只给本视角结论。stance 倾向看多或中性。用白话写 view。',
       ),
     },
     {
@@ -59,7 +59,7 @@ const agentConfig = {
       systemPrompt: rolePrompt(
         'short',
         '空头',
-        '从回撤风险、成本压力、减仓/撤离理由出发；即使看多也要指出空头担忧。stance 倾向看空或中性。用白话写 view。',
+        '从回撤风险、成本压力、减仓/撤离理由出发；只给本视角结论。stance 倾向看空或中性。用白话写 view。',
       ),
     },
     {

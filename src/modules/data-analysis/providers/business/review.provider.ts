@@ -1961,7 +1961,8 @@ export class ReviewService {
    */
   private isPlaceholderAnalysis(text: unknown): boolean {
     if (typeof text !== 'string') return true;
-    return /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用)/.test(text.trim());
+    // P0：缺数据口径统一为「缺少<具体数据名>数据，无法判断」，在结构化分析字段里同样属于无效分析 → null
+    return /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用|缺少)/.test(text.trim());
   }
 
   /**

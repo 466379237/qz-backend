@@ -147,6 +147,7 @@ function checkPlaceholder(failures: string[]): void {
   assertTrue(isPlaceholderText('多头观点摘要（白话）'), '示例占位说明未被识别', failures);
   assertTrue(isPlaceholderText('XX'), '字面 XX 未被识别为占位', failures);
   assertTrue(isPlaceholderText('<具体数据名>'), '字面 <具体数据名> 未被识别为占位', failures);
+  assertTrue(isPlaceholderText('暂无法确认'), '字面暂无法确认未被识别为占位', failures);
 }
 
 function checkCallFactor(failures: string[]): void {

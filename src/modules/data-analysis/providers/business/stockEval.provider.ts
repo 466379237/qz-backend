@@ -817,7 +817,8 @@ export class StockEvalService {
       const dimension = String((item as any).dimension ?? '').trim();
       if (!dimension || !allowed.has(dimension)) continue;
       const text = (item as any).analysis == null ? '' : String((item as any).analysis).trim();
-      const isPlaceholder = !text || /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用)/.test(text);
+      // P0：缺数据口径统一为「缺少<具体数据名>数据，无法判断」，结构化字段里它同样是无效分析 → null
+      const isPlaceholder = !text || /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用|缺少)/.test(text);
       items.push({ dimension, analysis: isPlaceholder ? null : text });
     }
     return items.length ? items : null;
@@ -1060,7 +1061,7 @@ export class StockEvalService {
       const snapshot = code ? await buildTechIndicatorSnapshot(code) : '';
       const functionalLines = [
         FUNCTIONAL_DIMENSION_HINT,
-        `indicatorAnalysis 为数组：${FUNCTIONAL_DIMENSION_KEYS.length} 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 ${keyList}（含义见「指标维度说明」）；仅基于输入【权威技术指标快照】判断，某维度快照不可用时该项 analysis 输出 null，禁止编造；禁止输出「暂无权威XX数据」「暂无法确认」等占位文案，快照可用时必须基于数值判断。`,
+        `indicatorAnalysis 为数组：${FUNCTIONAL_DIMENSION_KEYS.length} 个功能维度对象，每项 { "dimension": "<固定键>", "analysis": "<≤50字白话>" }；dimension 仅限固定键 ${keyList}（含义见「指标维度说明」）；仅基于输入【权威技术指标快照】判断，某维度快照不可用时该项 analysis 输出 null，禁止编造；结构化字段缺数据必须输出 null，禁止输出「缺少<具体数据名>数据，无法判断」等说明文字，快照可用时必须基于数值判断。`,
         snapshot || '【权威技术指标快照】暂不可用（日K数据缺失或窗口不足），indicatorAnalysis 各维度 analysis 请输出 null。',
       ];
       prompt = `${prompt}\n${functionalLines.join('\n')}`;
