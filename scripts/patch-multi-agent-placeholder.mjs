@@ -18,7 +18,7 @@ const MARK = '【最高优先级——防复刻示例】';
 const HARDENING =
 `【最高优先级——防复刻示例】
 1. 下方示例 JSON 中的中文字符串（如「建议理由（白话）」「综合评估（白话，先结论）」「多头观点摘要（白话）」「操作建议（白话，仅参考）」等）仅为字段含义的示意说明，并非可用的字段值。禁止把这些说明文字原样作为任何字段的值输出。
-2. 所有叙述性字段（roleViews、assessment、advice、reason、summary、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出 ≥1 句真实的白话分析；数据缺失时明确说明缺什么（如「缺少XX数据，无法判断」），不得复刻示例占位文字。
+2. 所有叙述性字段（roleViews、assessment、advice、reason、summary、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出 ≥1 句真实的白话分析；数据缺失时写「缺少<具体数据名>数据，无法判断」（禁止照抄 XX 等占位词），不得复刻示例占位文字。
 3. suggest 的取值以本次任务最后给出的额外约束为准；若任务额外要求把 suggest 改为「继续持有/减仓/卖出」等其它枚举，必须遵守任务约束，忽略本示例中的 suggest 值。
 
 `;

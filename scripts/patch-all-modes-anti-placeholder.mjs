@@ -20,7 +20,7 @@ const LEGACY_MARKERS = ['【最高优先级——防复刻示例】'];
 
 const RULE = `${MARKER}
 1. 本提示词示例结构中的中文字符串（如「综合评估一两句（白话，先结论）」「操作建议及理由（白话，仅参考）」「多头观点摘要（白话）」「建议1（白话）」等）仅是字段含义的示意说明，不是可用值；严禁把这类说明文字原样作为任何字段的值输出。
-2. 所有叙述性字段（assessment、advice、reason、roleViews、view、summary、overallAnalysis、suggestions、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出真实、具体的白话分析；数据缺失时明确写「缺少XX数据，无法判断」，禁止留占位文字。
+2. 所有叙述性字段（assessment、advice、reason、roleViews、view、summary、overallAnalysis、suggestions、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出真实、具体的白话分析；数据缺失时写「缺少<具体数据名>数据，无法判断」（禁止照抄 XX 等占位词），禁止留占位文字。
 3. 本约束为严格禁止项：任何字段出现占位说明文字，系统检测到后将把该只股票整体作废并强制重新分析，不会接受局部修补。
 
 `;

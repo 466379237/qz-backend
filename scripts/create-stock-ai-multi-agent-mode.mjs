@@ -15,8 +15,8 @@ const DESCRIPTION = `角色：${AI_ROLE}｜擅长：${EXPERTISE}｜复盘与股�
 const PLAIN_LANG = `【表达-小白可读】（仅作用于 assessment / advice / reason / *Analysis / roleViews / view / overall 等中文字段）
 - 先结论，再一两句白话原因；
 - 专业词首次出现用括号解释（如「放量（成交比平时明显增多）」）；
-- 少堆黑话；叙述性字段（assessment/advice/reason/roleViews/view/overall）缺数据可说「暂无法确认」并点明缺什么；
-- 结构化分析字段（indicatorAnalysis/strategyAnalysis 的 analysis）缺数据必须输出 null，禁止输出「暂无权威XX数据」「暂无法确认」等占位文案；
+- 少堆黑话；叙述性字段（assessment/advice/reason/roleViews/view/overall）数据缺失时写「缺少<具体数据名>数据，无法判断」，禁止使用「暂无法确认」；
+- 结构化分析字段（indicatorAnalysis/strategyAnalysis 的 analysis）缺数据必须输出 null，禁止输出「暂无法确认」等占位文案；
 - 只给参考，不替用户做最终买卖决定。
 - 仍只输出合法 JSON，不得增删字段名或改枚举。`;
 
@@ -27,20 +27,20 @@ ${ROLE_PLAIN}
 ## 输入
 输入可能是：
 A) 单只股票测评：名称或代码（可能附带说明）
-B) 持仓复盘列表，每行：代码 | 名称 | 数量 | 成本价 | 现价（数量为 0 视为已清仓，不输出）
-## 输出
-只输出合法 JSON（不要 markdown、不要工具调用/DSML/tool_used/函数调用），结构：
-{
-  "role": "{{ROLE_KEY}}",
-  "stocks": [
-    { "code": "000063", "name": "中兴通讯", "stance": "看多|中性|看空", "view": "一两句白话论据；缺少权威数字时说「暂无法确认」并点明缺什么，禁止编造行情/财务数字" }
-  ],
-  "overall": "该视角整体看法（一两句白话）"
-}
-规则：有持仓行时 name 用用户输入名称；单股测评时尽量解析出 code/name；严禁编造数值；本环境无法执行技能，禁止尝试调用 mx-data 等工具。`;
+B) 持仓复盘列表，每行：代码 | 名称 | 数量 | 成本价 | 现价（数量为 0 视为已清仓，不输出）`;
+
+const MERGE_ROLE_PERSPECTIVE_END = '【视角段结束】';
 
 function rolePrompt(key, name, focus) {
-  return ROLE_COMMON.replace('{{ROLE_KEY}}', key) + `\n## 你的视角：${name}\n${focus}`;
+  return `${ROLE_COMMON}\n## 你的视角：${name}\n${focus}\n${MERGE_ROLE_PERSPECTIVE_END}\n${parallelRoleOutput(key)}`;
+}
+
+/** 并行模式的角色输出契约（合并模式在【视角段结束】处截断） */
+function parallelRoleOutput(key) {
+  return `## 输出（仅并行模式使用）
+只输出合法 JSON（不要 markdown、不要工具调用/DSML/tool_used/函数调用）：
+{"role":"${key}","stocks":[{"code":"600519","name":"贵州茅台","stance":"看多|中性|看空","view":"本视角观点（白话，≤80字）"}],"overall":"本视角整体看法（白话）"}
+规则：有持仓行时 name 用用户输入名称；单股测评时尽量解析出 code/name；严禁编造数值；本环境无法执行技能，禁止尝试调用 mx-data 等工具。`;
 }
 
 const agentConfig = {
@@ -51,7 +51,7 @@ const agentConfig = {
       systemPrompt: rolePrompt(
         'long',
         '多头',
-        '从趋势延续、盈亏/估值优势、持有或关注理由出发；即使看空也要给出多头会怎么辩解。stance 倾向看多或中性。用白话写 view。',
+        '从趋势延续、盈亏/估值优势、持有或关注理由出发，只给本视角的多头结论。用白话写 view，先结论后依据，不替其它角色发言。',
       ),
     },
     {
@@ -60,7 +60,7 @@ const agentConfig = {
       systemPrompt: rolePrompt(
         'short',
         '空头',
-        '从回撤风险、成本/估值压力、减仓或回避理由出发；即使看多也要指出空头担忧。stance 倾向看空或中性。用白话写 view。',
+        '从回撤风险、成本/估值压力、减仓或回避理由出发，只给本视角的空头结论。用白话写 view，先结论后依据，不替其它角色发言。',
       ),
     },
     {
@@ -69,7 +69,7 @@ const agentConfig = {
       systemPrompt: rolePrompt(
         'industry',
         '行业',
-        '从板块/产业链位置、同业对比、政策与景气、个股与板块是否联动出发；缺少外部数据时在 view 中说明需查询项，禁止编造板块涨跌幅。用白话写 view。',
+        '从板块/产业链位置、同业对比、政策与景气、个股与板块是否联动出发；缺少<具体数据名>数据时写「缺少<具体数据名>数据，无法判断」，禁止编造板块涨跌幅。用白话写 view，先结论后依据，只给本视角结论。',
       ),
     },
     {
@@ -78,7 +78,7 @@ const agentConfig = {
       systemPrompt: rolePrompt(
         'volume',
         '成交量',
-        '从量价配合、放量（成交比平时明显增多）/缩量、主力资金态度、下跌是否企稳角度分析；无数据时明确说明并给出观察口径，禁止编造成交额/换手率数字。用白话写 view。',
+        '从量价配合、放量（成交比平时明显增多）/缩量、主力资金态度、下跌是否企稳角度分析；无数据时写「缺少<具体数据名>数据，无法判断」，禁止编造成交额/换手率数字。用白话写 view，先结论后依据，只给本视角结论。',
       ),
     },
   ],
@@ -98,7 +98,7 @@ ${PLAIN_LANG}
 5. 持仓汇总字段必须可由 stocks 推导时再填；无权威数据时相关字段用 null（勿填假 0 日期）。
 6. 单股测评时 stocks 通常仅 1 只；持仓复盘时覆盖数量>0 的股票。
 7. 本环境无法执行 mx-data 等技能，禁止输出 tool_calls / tool_used / DSML。
-8. 【结构化字段输出规范】indicatorAnalysis 固定 6 维（trend|support|reversal|volatility|volume|divergence）、strategyAnalysis 按启用战法维度输出；每项 analysis ≤50 字白话且只能基于输入中的权威快照判断；快照不可用 → null，禁止用「暂无权威XX数据」「暂无法确认」等占位文案代替；signal/values 由服务端回写，禁止输出。
+8. 【结构化字段输出规范】indicatorAnalysis 固定 6 维（trend|support|reversal|volatility|volume|divergence）、strategyAnalysis 按启用战法维度输出；每项 analysis ≤50 字白话且只能基于输入中的权威快照判断；快照不可用 → null，禁止用「暂无法确认」等占位文案代替；signal/values 由服务端回写，禁止输出。
 
 ## 一、输出结构（字段名不可增删改名）
 {
@@ -116,20 +116,12 @@ ${PLAIN_LANG}
     {
       "code": "000063",
       "name": "中兴通讯",
-      "quantity": null,
-      "costPrice": null,
-      "currentPrice": null,
       "price": 0,
       "changePct": 0,
       "volume": "最近成交量（含单位）",
       "volumeChange": "放量",
       "industry": "行业或板块",
       "dataDate": "YYYY-MM-DD",
-      "marketValue": null,
-      "totalCost": null,
-      "pnl": null,
-      "pnlRatio": null,
-      "stockStatus": "持有",
       "dangerLevel": "safe",
       "sectorAnalysis": "板块分析与是否联动说明（白话）",
       "sectorLinked": "是",
@@ -153,8 +145,7 @@ ${PLAIN_LANG}
       "assessment": "综合评估（白话，先结论）",
       "advice": "操作建议（白话，仅参考）",
       "suggest": "关注",
-      "reason": "建议理由（白话）",
-      "skillQueries": []
+      "reason": "建议理由（白话）"
     }
   ],
   "overallAnalysis": "整体分析（白话，先结论）",
@@ -166,14 +157,16 @@ ${PLAIN_LANG}
 - sectorLinked：是 / 否 / 弱联动
 - priceStabilized：是 / 否 / 不适用（未明显下跌填不适用）
 - suggest：关注 / 观望 / 不建议
-- stockStatus：稳定|持有|紧急|撤离（无持仓成本时可用持有）
 - dangerLevel：safe|warning|danger
 
 ## 三、综合四角色
 对每只股票阅读四角色 stance/view，写入 roleViews，并给出 assessment / advice / suggest / reason；不得无视任一角色的关键风险点；中文字段面向股市小白可读。
 若输入含【权威融资融券快照】（融资余额/融资余额环比/融资买入额/融券余额），在 mainForceAnalysis 与 assessment 中据此补充杠杆资金维度：融资余额上升或融资买入额放大→杠杆做多偏多；融资余额下降→去杠杆偏空；融券余额高→做空压力偏空；仅供参考，最终建议以整体为准。缺失时不得编造融资数值。
-单股测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘优先保证数量/成本与输入现价一致，dataDate 用复盘交易日或留空，禁止编造旧日期。
-indicatorAnalysis：按 6 个功能维度数组输出，dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)、support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)、reversal=超买/超卖反转(RSI/KDJ/BOLL)、volatility=波动率/止损(ATR/BOLL/Supertrend)、volume=资金/量能验证(Volume量比)、divergence=背离判断(RSI/MACD/Volume/KDJ)；每维基于【权威技术指标快照】写白话结论，快照缺失时该项 analysis 输出 null，不得自行编造。`;
+单股测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘的数量/成本/市值/盈亏由服务端按持仓权威回填，AI 只需基于输入现价分析，dataDate 用复盘交易日或留空，禁止编造旧日期。
+indicatorAnalysis：按 6 个功能维度数组输出，dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)、support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)、reversal=超买/超卖反转(RSI/KDJ/BOLL)、volatility=波动率/止损(ATR/BOLL/Supertrend)、volume=资金/量能验证(Volume量比)、divergence=背离判断(RSI/MACD/Volume/KDJ)；每维基于【权威技术指标快照】写白话结论，快照缺失时该项 analysis 输出 null，不得自行编造。
+
+## 服务端权威回填字段（模型不要输出）
+quantity、costPrice、currentPrice、marketValue、totalCost、pnl、pnlRatio、stockStatus、skillQueries 由服务端从持仓/行情/规则引擎权威回填；模型不要输出这些字段，也不要据此编造 summary 中的数量/市值/成本/盈亏汇总值。`;
 
 async function request(method, path, { token, body } = {}) {
   const headers = { 'Content-Type': 'application/json; charset=utf-8' };

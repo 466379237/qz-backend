@@ -24,6 +24,11 @@ import {
   sysConfigService,
 } from '../../../services/sysConfig.service.js';
 import { computeRoleViewDiversity, ROLE_VIEW_DIVERSITY_MAX } from './roleViewDiversity.js';
+import {
+  MERGED_ROLE_RULES,
+  extractRolePerspective,
+  unifyMissingDataWording,
+} from './agentPromptCompat.js';
 import type { SaveAiModeDto, RunAiModeDto, AiModeRunResult } from '../../../types/index.js';
 
 /** 多 Agent 角色配置 */
@@ -72,28 +77,35 @@ interface LlmUsage {
 const ANTI_PLACEHOLDER_MARKER = '【最高优先级——禁止输出占位说明文字】';
 const ANTI_PLACEHOLDER_RULE = `${ANTI_PLACEHOLDER_MARKER}
 1. 本提示词示例结构中的中文字符串（如「综合评估一两句（白话，先结论）」「操作建议及理由（白话，仅参考）」「多头观点摘要（白话）」「建议1（白话）」等）仅是字段含义的示意说明，不是可用值；严禁把这类说明文字原样作为任何字段的值输出。
-2. 所有叙述性字段（assessment、advice、reason、roleViews、view、summary、overallAnalysis、suggestions、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出真实、具体的白话分析；数据缺失时明确写「缺少XX数据，无法判断」，禁止留占位文字。
+2. 所有叙述性字段（assessment、advice、reason、roleViews、view、summary、overallAnalysis、suggestions、sectorAnalysis、trendAnalysis、mainForceAnalysis 等）必须针对当前股票写出真实、具体的白话分析；数据缺失时写「缺少<具体数据名>数据，无法判断」（禁止照抄 XX 等占位词），禁止留占位文字。
 3. 本约束为严格禁止项：任何字段出现占位说明文字，系统检测到后将把该只股票整体作废并强制重新分析，不会接受局部修补。`;
 
 /** 旧版防复刻标记（部分模式 DB 提示词已含），存在则不重复注入新规则 */
 const LEGACY_ANTI_PLACEHOLDER_MARKERS = ['【最高优先级——防复刻示例】'];
 
-/** 幂等注入防占位规则：空提示词或已含标记（新/旧）时原样返回 */
+/** 幂等注入防占位规则：空提示词或已含标记（新/旧）时原样返回；存量规则同步统一缺数据表达 */
 function withAntiPlaceholderRule(prompt: string): string {
   const p = (prompt || '').trim();
-  if (!p || p.includes(ANTI_PLACEHOLDER_MARKER)) return p;
-  if (LEGACY_ANTI_PLACEHOLDER_MARKERS.some((m) => p.includes(m))) return p;
+  if (!p) return p;
+  if (p.includes(ANTI_PLACEHOLDER_MARKER)) return unifyMissingDataWording(p);
+  if (LEGACY_ANTI_PLACEHOLDER_MARKERS.some((m) => p.includes(m))) return unifyMissingDataWording(p);
   return `${ANTI_PLACEHOLDER_RULE}\n\n${p}`;
 }
 
 /**
- * 占位说明文字识别：整值短（≤28字）且形如「XX（白话…）」。
- * 真实分析不会只有一句字段说明；长度阈值避免误伤含括号的长分析。
+ * 占位说明文字识别：
+ *   - 整值短（≤28字）且形如「XX（白话…）」；
+ *   - 统一缺数据短语中的字面占位词（XX / <具体数据名>）被原样复刻；
+ *   - 仅剩「暂无法确认 / 暂无权威数据」的短占位值。
+ * 真实分析（如「缺少成交量数据，无法判断」）不会命中。
  */
 function isPlaceholderText(v: unknown): boolean {
   const s = String(v ?? '').trim();
   if (!s || s.length > 28) return false;
-  return /（白话[^）]*）/.test(s);
+  if (/（白话[^）]*）/.test(s)) return true;
+  if (/^(暂无法确认|暂无权威)/.test(s)) return true;
+  if (/缺少\s*(XX|xx|<[^>]+>|具体数据名|某数据)/.test(s)) return true;
+  return false;
 }
 
 /** 占位命中项：字段定位 + 当前占位值（供纠偏指令引用） */
@@ -1627,19 +1639,21 @@ export class AiModeService {
     singlePassBreaker.delete(modeId);
   }
 
-  /** 单请求 system：四个角色提示词 + 汇总提示词（按 short → long → industry → volume 顺序） */
+  /**
+   * 单请求 system：只保留四个角色的「视角」+ 一份共同要求 + 汇总提示词。
+   * 角色模板内的 role/stance/overall JSON 示例不进入合并提示词，输出结构只由统一契约定义。
+   */
   private buildSinglePassSystemPrompt(mode: any, dto: RunAiModeDto, roles: AgentRoleConfig[]): string {
     const roleSections = roles
-      .map((role, index) => `## 角色 ${index + 1}｜${role.name}（${role.key}）\n${withAntiPlaceholderRule(role.systemPrompt.trim())}`)
+      .map((role, index) => `## 角色 ${index + 1}｜${role.name}（${role.key}）\n${extractRolePerspective(role.systemPrompt)}`)
       .join('\n\n');
-    const synthPrompt = withAntiPlaceholderRule(
-      (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '')?.trim() || '',
-    );
-    return [
+    const synthPrompt = (dto.systemPrompt !== undefined ? dto.systemPrompt : mode.systemPrompt || '').trim();
+    return withAntiPlaceholderRule([
       `你是多角色复盘引擎。请在本次响应内依次以 ${roles.length} 个角色完成分析（顺序：${roles.map((r) => r.key).join(' → ')}），随后以汇总角色输出最终结论。严禁跳过任何角色。`,
+      MERGED_ROLE_RULES,
       roleSections,
       synthPrompt,
-    ].filter(Boolean).join('\n\n');
+    ].filter(Boolean).join('\n\n'));
   }
 
   /** 单请求输出契约：roleViews 键与下游 DTO 对齐，并与汇总字段共存 */
@@ -1652,15 +1666,16 @@ export class AiModeService {
 5. 必须覆盖输入中的全部股票代码；price/changePct/dataDate 使用输入中的权威值，禁止编造。`;
   }
 
-  /** 两段式第 1 段 system：四个角色提示词（不含汇总提示词，避免与汇总步重复） */
+  /** 两段式第 1 段 system：只保留角色视角 + 一份共同要求，不含汇总提示词与角色输出示例 */
   private buildRoleOnlySystemPrompt(mode: any, dto: RunAiModeDto, roles: AgentRoleConfig[]): string {
     const roleSections = roles
-      .map((role, index) => `## 角色 ${index + 1}｜${role.name}（${role.key}）\n${withAntiPlaceholderRule(role.systemPrompt.trim())}`)
+      .map((role, index) => `## 角色 ${index + 1}｜${role.name}（${role.key}）\n${extractRolePerspective(role.systemPrompt)}`)
       .join('\n\n');
-    return [
+    return withAntiPlaceholderRule([
       `你是多角色复盘引擎。请在本次响应内依次以 ${roles.length} 个角色完成分析（顺序：${roles.map((r) => r.key).join(' → ')}），只输出角色观点，不做最终汇总。`,
+      MERGED_ROLE_RULES,
       roleSections,
-    ].filter(Boolean).join('\n\n');
+    ].filter(Boolean).join('\n\n'));
   }
 
   /** 两段式第 1 段输出契约：只要求 roleViews，降低截断概率 */
@@ -2435,6 +2450,10 @@ ${lines.join('\n') || '  · （未定位到具体字段）'}
     if (result.overallAnalysis != null) {
       out.overallAnalysis = this.truncateText(result.overallAnalysis, 120);
     }
+    // 角色视角的整体看法（角色输出字段名是 overall，不是 overallAnalysis）
+    if (result.overall != null) {
+      out.overall = this.truncateText(result.overall, 80);
+    }
     if (Array.isArray(result.suggestions)) {
       out.suggestions = result.suggestions
         .slice(0, 5)
@@ -2445,6 +2464,8 @@ ${lines.join('\n') || '  · （未定位到具体字段）'}
       out.stocks = result.stocks.map((s: any) => ({
         code: s?.code,
         name: s?.name,
+        // 角色核心结论：不带上汇总就只剩代码/名称，无法真正综合四视角
+        view: this.truncateText(s?.view, 60),
         assessment: this.truncateText(s?.assessment, 80),
         advice: this.truncateText(s?.advice, 60),
         suggest: s?.suggest,

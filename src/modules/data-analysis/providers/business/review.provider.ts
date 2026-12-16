@@ -1961,7 +1961,7 @@ export class ReviewService {
    */
   private isPlaceholderAnalysis(text: unknown): boolean {
     if (typeof text !== 'string') return true;
-    return /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用)/.test(text.trim());
+    return /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用|缺少)/.test(text.trim());
   }
 
   /**

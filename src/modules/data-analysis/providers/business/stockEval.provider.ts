@@ -578,7 +578,7 @@ export class StockEvalService {
         ].join('\n'),
       );
     } else {
-      lines.push('【权威行情】暂未取到实时行情：price/changePct/volume/dataDate 填 null 或「暂无权威数据」，禁止编造。');
+      lines.push('【权威行情】暂未取到实时行情：price/changePct/volume/dataDate 一律填 null，禁止编造或用「暂无权威数据」等文案代替。');
     }
     // 筹码概览块（多期股东户数趋势 + 筹码集中度 + 户均持股金额，统一提示词）
     lines.push(stockHolderService.buildChipContextBlock(holderTrend ?? null));
@@ -817,7 +817,7 @@ export class StockEvalService {
       const dimension = String((item as any).dimension ?? '').trim();
       if (!dimension || !allowed.has(dimension)) continue;
       const text = (item as any).analysis == null ? '' : String((item as any).analysis).trim();
-      const isPlaceholder = !text || /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用)/.test(text);
+      const isPlaceholder = !text || /^(暂无|暂无法确认|无权威|数据缺失|快照缺失|不可用|缺少)/.test(text);
       items.push({ dimension, analysis: isPlaceholder ? null : text });
     }
     return items.length ? items : null;

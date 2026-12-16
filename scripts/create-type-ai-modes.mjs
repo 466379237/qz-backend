@@ -17,10 +17,10 @@ const TYPES = [
     expertise: '跟踪指数与板块联动、流动性、网格区间、溢价折价',
     description: '角色：ETF/基金测评顾问｜擅长：跟踪指数与板块联动、流动性、网格区间、溢价折价｜多角色并行后汇总',
     roleFocus: {
-      long: '从跟踪指数/板块景气、趋势延续、网格或定投逻辑、资金份额流入出发；即使看空也要给出多头会怎么辩解。stance 倾向看多或中性。用白话写 view。',
-      short: '从流动性不足、溢价/折价、回撤风险、跟踪误差出发；即使看多也要指出空头担忧。stance 倾向看空或中性。用白话写 view。',
-      industry: '从 ETF 所跟踪指数/板块走势、行业政策与景气、ETF 与板块联动性出发；缺少外部数据时说明需查询项，禁止编造指数涨跌幅。用白话写 view。',
-      volume: '从量能、流动性、换手、资金份额变化角度分析；无数据时明确说明并给出观察口径，禁止编造成交额/份额数字。用白话写 view。',
+      long: '从跟踪指数/板块景气、趋势延续、网格或定投逻辑、资金份额流入出发，只给本视角的多头结论。用白话写 view，先结论后依据，不替其它角色发言。',
+      short: '从流动性不足、溢价/折价、回撤风险、跟踪误差出发，只给本视角的空头结论。用白话写 view，先结论后依据，不替其它角色发言。',
+      industry: '从 ETF 所跟踪指数/板块走势、行业政策与景气、ETF 与板块联动性出发；缺少<具体数据名>数据时写「缺少<具体数据名>数据，无法判断」，禁止编造指数涨跌幅。用白话写 view，先结论后依据，只给本视角结论。',
+      volume: '从量能、流动性、换手、资金份额变化角度分析；无数据时写「缺少<具体数据名>数据，无法判断」，禁止编造成交额/份额数字。用白话写 view，先结论后依据，只给本视角结论。',
     },
     systemPromptExt: `【类型要点】标的为 ETF（交易所交易基金），复盘关注：跟踪指数与板块联动、成交量/流动性、网格区间、溢价折价。无权威数据（溢价率/份额等）时禁止编造，说明需查询项。`,
   },
@@ -32,10 +32,10 @@ const TYPES = [
     expertise: '价格区间（面值/强赎线）、溢价率、正股联动、网格博弈',
     description: '角色：可转债测评顾问｜擅长：价格区间（面值/强赎线）、溢价率、正股联动、网格博弈｜多角色并行后汇总',
     roleFocus: {
-      long: '从价格低于面值/强赎线、正股上涨预期、条款博弈（下修/回售）出发；即使看空也要给出多头会怎么辩解。stance 倾向看多或中性。用白话写 view。',
-      short: '从强赎风险、溢价率过高、正股下跌拖累、回售压力出发；即使看多也要指出空头担忧。stance 倾向看空或中性。用白话写 view。',
-      industry: '从正股及其行业走势、板块景气与联动出发；缺少外部数据时说明需查询项，禁止编造正股涨跌幅。用白话写 view。',
-      volume: '从转债成交量/换手、市场情绪角度分析；无数据时明确说明并给出观察口径，禁止编造成交额/换手率数字。用白话写 view。',
+      long: '从价格低于面值/强赎线、正股上涨预期、条款博弈（下修/回售）出发，只给本视角的多头结论。用白话写 view，先结论后依据，不替其它角色发言。',
+      short: '从强赎风险、溢价率过高、正股下跌拖累、回售压力出发，只给本视角的空头结论。用白话写 view，先结论后依据，不替其它角色发言。',
+      industry: '从正股及其行业走势、板块景气与联动出发；缺少<具体数据名>数据时写「缺少<具体数据名>数据，无法判断」，禁止编造正股涨跌幅。用白话写 view，先结论后依据，只给本视角结论。',
+      volume: '从转债成交量/换手、市场情绪角度分析；无数据时写「缺少<具体数据名>数据，无法判断」，禁止编造成交额/换手率数字。用白话写 view，先结论后依据，只给本视角结论。',
     },
     systemPromptExt: `【类型要点】标的是可转债（债券类），复盘关注：价格区间（面值/强赎线）、溢价率、正股联动、网格博弈。溢价率/强赎线/正股价格等无权威数据时禁止编造，说明需查询项。`,
   },
@@ -44,8 +44,8 @@ const TYPES = [
 const PLAIN_LANG = `【表达-小白可读】（仅作用于 assessment / advice / reason / *Analysis / roleViews / view / overall 等中文字段）
 - 先结论，再一两句白话原因；
 - 专业词首次出现用括号解释（如「溢价（交易价高于面值的部分）」）；
-- 少堆黑话；叙述性字段（assessment/advice/reason/roleViews/view/overall）缺数据可说「暂无法确认」并点明缺什么；
-- 结构化分析字段（indicatorAnalysis/strategyAnalysis 的 analysis）缺数据必须输出 null，禁止输出「暂无权威XX数据」「暂无法确认」等占位文案；
+- 少堆黑话；叙述性字段（assessment/advice/reason/roleViews/view/overall）数据缺失时写「缺少<具体数据名>数据，无法判断」，禁止使用「暂无法确认」；
+- 结构化分析字段（indicatorAnalysis/strategyAnalysis 的 analysis）缺数据必须输出 null，禁止输出「暂无法确认」等占位文案；
 - 只给参考，不替用户做最终买卖决定。
 - 仍只输出合法 JSON，不得增删字段名或改枚举。`;
 
@@ -56,20 +56,18 @@ ${ROLE_PLAIN}
 ## 输入
 输入可能是：
 A) 单只标的测评：名称或代码（可能附带说明）
-B) 持仓复盘列表，每行：代码 | 名称 | 数量 | 成本价 | 现价（数量为 0 视为已清仓，不输出）
-## 输出
-只输出合法 JSON（不要 markdown、不要工具调用/DSML/tool_used/函数调用），结构：
-{
-  "role": "{{ROLE_KEY}}",
-  "stocks": [
-    { "code": "000063", "name": "中兴通讯", "stance": "看多|中性|看空", "view": "一两句白话论据；缺少权威数字时说「暂无法确认」并点明缺什么，禁止编造行情/财务数字" }
-  ],
-  "overall": "该视角整体看法（一两句白话）"
-}
-规则：有持仓行时 name 用用户输入名称；单股测评时尽量解析出 code/name；严禁编造数值；本环境无法执行技能，禁止尝试调用 mx-data 等工具。`;
+B) 持仓复盘列表，每行：代码 | 名称 | 数量 | 成本价 | 现价（数量为 0 视为已清仓，不输出）`;
 
 function rolePrompt(key, name, focus) {
-  return ROLE_COMMON.replace('{{ROLE_KEY}}', key) + `\n## 你的视角：${name}\n${focus}`;
+  return `${ROLE_COMMON}\n## 你的视角：${name}\n${focus}\n【视角段结束】\n${parallelRoleOutput(key)}`;
+}
+
+/** 并行模式的角色输出契约（合并模式在【视角段结束】处截断） */
+function parallelRoleOutput(key) {
+  return `## 输出（仅并行模式使用）
+只输出合法 JSON（不要 markdown、不要工具调用/DSML/tool_used/函数调用）：
+{"role":"${key}","stocks":[{"code":"600519","name":"贵州茅台","stance":"看多|中性|看空","view":"本视角观点（白话，≤80字）"}],"overall":"本视角整体看法（白话）"}
+规则：有持仓行时 name 用用户输入名称；单股测评时尽量解析出 code/name；严禁编造数值；本环境无法执行技能，禁止尝试调用 mx-data 等工具。`;
 }
 
 /** 按类型生成四角色配置 */
@@ -99,7 +97,7 @@ ${PLAIN_LANG}
 5. 持仓汇总字段必须可由 stocks 推导时再填；无权威数据时相关字段用 null（勿填假 0 日期）。
 6. 单标的测评时 stocks 通常仅 1 只；持仓复盘时覆盖数量>0 的标的。
 7. 本环境无法执行 mx-data 等技能，禁止输出 tool_calls / tool_used / DSML。
-8. 【结构化字段输出规范】indicatorAnalysis 固定 6 维（trend|support|reversal|volatility|volume|divergence）、strategyAnalysis 按启用战法维度输出；每项 analysis ≤50 字白话且只能基于输入中的权威快照判断；快照不可用 → null，禁止用「暂无权威XX数据」「暂无法确认」等占位文案代替；signal/values 由服务端回写，禁止输出。
+8. 【结构化字段输出规范】indicatorAnalysis 固定 6 维（trend|support|reversal|volatility|volume|divergence）、strategyAnalysis 按启用战法维度输出；每项 analysis ≤50 字白话且只能基于输入中的权威快照判断；快照不可用 → null，禁止用「暂无法确认」等占位文案代替；signal/values 由服务端回写，禁止输出。
 {{TYPE_POINT}}
 ## 一、输出结构（字段名不可增删改名）
 {
@@ -117,20 +115,12 @@ ${PLAIN_LANG}
     {
       "code": "000063",
       "name": "中兴通讯",
-      "quantity": null,
-      "costPrice": null,
-      "currentPrice": null,
       "price": 0,
       "changePct": 0,
       "volume": "最近成交量（含单位）",
       "volumeChange": "放量",
       "industry": "行业或板块",
       "dataDate": "YYYY-MM-DD",
-      "marketValue": null,
-      "totalCost": null,
-      "pnl": null,
-      "pnlRatio": null,
-      "stockStatus": "持有",
       "dangerLevel": "safe",
       "sectorAnalysis": "板块分析与是否联动说明（白话）",
       "sectorLinked": "是",
@@ -158,8 +148,7 @@ ${PLAIN_LANG}
       "assessment": "综合评估（白话，先结论）",
       "advice": "操作建议（白话，仅参考）",
       "suggest": "关注",
-      "reason": "建议理由（白话）",
-      "skillQueries": []
+      "reason": "建议理由（白话）"
     }
   ],
   "overallAnalysis": "整体分析（白话，先结论）",
@@ -171,13 +160,15 @@ ${PLAIN_LANG}
 - sectorLinked：是 / 否 / 弱联动
 - priceStabilized：是 / 否 / 不适用（未明显下跌填不适用）
 - suggest：关注 / 观望 / 不建议
-- stockStatus：稳定|持有|紧急|撤离（无持仓成本时可用持有）
 - dangerLevel：safe|warning|danger
 
 ## 三、综合四角色
 对每只标的阅读四角色 stance/view，写入 roleViews，并给出 assessment / advice / suggest / reason；不得无视任一角色的关键风险点；中文字段面向股市小白可读。
-单标的测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘优先保证数量/成本与输入现价一致，dataDate 用复盘交易日或留空，禁止编造旧日期。
-indicatorAnalysis：按 6 个功能维度数组输出，dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)、support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)、reversal=超买/超卖反转(RSI/KDJ/BOLL)、volatility=波动率/止损(ATR/BOLL/Supertrend)、volume=资金/量能验证(Volume量比)、divergence=背离判断(RSI/MACD/Volume/KDJ)；每维基于【权威技术指标快照】写白话结论，快照缺失时该项 analysis 输出 null，不得自行编造。`;
+单标的测评若输入含【权威行情快照】则原样写入 price/changePct/volume/dataDate，否则留空；持仓复盘的数量/成本/市值/盈亏由服务端按持仓权威回填，AI 只需基于输入现价分析，dataDate 用复盘交易日或留空，禁止编造旧日期。
+indicatorAnalysis：按 6 个功能维度数组输出，dimension 固定键含义与对应指标：trend=趋势方向(Supertrend/MACD/SMC市场结构)、support=支撑/阻力位(Fibonacci/BOLL/SMC供需区)、reversal=超买/超卖反转(RSI/KDJ/BOLL)、volatility=波动率/止损(ATR/BOLL/Supertrend)、volume=资金/量能验证(Volume量比)、divergence=背离判断(RSI/MACD/Volume/KDJ)；每维基于【权威技术指标快照】写白话结论，快照缺失时该项 analysis 输出 null，不得自行编造。
+
+## 服务端权威回填字段（模型不要输出）
+quantity、costPrice、currentPrice、marketValue、totalCost、pnl、pnlRatio、stockStatus、skillQueries 由服务端从持仓/行情/规则引擎权威回填；模型不要输出这些字段，也不要据此编造 summary 中的数量/市值/成本/盈亏汇总值。`;
 
 async function request(method, path, { token, body } = {}) {
   const headers = { 'Content-Type': 'application/json; charset=utf-8' };
